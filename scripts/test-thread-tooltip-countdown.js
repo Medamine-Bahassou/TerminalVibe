@@ -8,9 +8,14 @@ const timer = setTimeout(() => app.exit(1), 15000);
 app.whenReady().then(async () => {
   const win = new BrowserWindow({ show: false }); await win.loadURL('about:blank');
   const source = fs.readFileSync(path.join(__dirname, '..', 'app.js'), 'utf8');
+  const css = fs.readFileSync(path.join(__dirname, '..', 'workspace.css'), 'utf8');
+  await win.webContents.insertCSS(css);
   const tooltips = source.slice(source.indexOf('  function setupAppTooltips()'), source.indexOf("  window.addEventListener('error'"));
   const projectKeys = source.slice(source.indexOf('  function normalizeThreadProjectPath('), source.indexOf("  // A project's own icon"));
   const render = source.slice(source.indexOf('  function renderThreadsSidebar()'), source.indexOf("  tsList.addEventListener('click'"));
+  const quota = source.slice(source.indexOf('  const isChatQuotaError ='), source.indexOf('  function quotaResetTime('));
+  const settledStart = source.indexOf('  const THREAD_IDLE_MS =');
+  const settledStatus = source.slice(settledStart, source.indexOf('  // Inline rename', settledStart));
   console.log(await win.webContents.executeJavaScript(`(async () => {
     const check = (ok, message) => { if (!ok) throw Error(message); };
     let now = 10000;
@@ -24,12 +29,15 @@ app.whenReady().then(async () => {
     const active = { w: { id: 'active', chat: {} }, title: 'Working thread', cwd: '/project', folder: 'Project', updated: 0, models: [], hs: [], work: { since: 0 } };
     const idle = { w: { id: 'idle', chat: {} }, title: 'Idle thread', cwd: '/project', folder: 'Project', updated: 0, models: [], hs: [], work: null };
     const threads = [active, idle];
-    const chatThreads = () => threads, threadInfo = x => x;
+    const allChatTabs = () => threads.map(x => x.w), chatThreads = () => threads, threadInfo = x => x;
+    const threadSettings = {};
     const localStorage = { getItem: () => '/project/' };
     ${projectKeys}
     check(tsProject === '/project', 'Previously saved project filters should match the normalized path');
     tsProject = null;
     ${tooltips}
+    ${quota}
+    ${settledStatus}
     ${render}
     setupAppTooltips(); renderThreadsSidebar();
     const card = tsList.querySelector('[data-tab="active"]'), idleCard = tsList.querySelector('[data-tab="idle"]');
@@ -55,6 +63,31 @@ app.whenReady().then(async () => {
     check(done?.textContent === 'Done' && done.querySelector('.ph-check-circle') && done.nextElementSibling.matches('.ts-time'), 'Unseen completion shows a check icon and label beside the age');
     delete idle.w.chat.unseenCompletion; renderThreadsSidebar();
     check(!tsList.querySelector('.ts-status.done'), 'A seen completion clears the badge');
+    const quotaMessage = "You've hit your 5-hour limit · resets 9:40pm (Africa/Casablanca)";
+    idle.w.chat.errors = [{ at: now, message: 'Claude Code: ' + quotaMessage }];
+    renderThreadsSidebar();
+    const limited = tsList.querySelector('[data-tab="idle"]');
+    check(limited.querySelector('.ts-status.quota')?.textContent === 'Quota', 'Quota failure badges the affected thread');
+    check(limited.getAttribute('aria-label').endsWith('quota reached'), 'The thread button announces the quota status');
+    check(JSON.parse(limited.dataset.tipRows)[0].text === quotaMessage, 'The tooltip includes reset details');
+    check(tsList.querySelectorAll('.ts-status.quota').length === 1, 'Other threads must not inherit the quota status');
+    limited.style.width = '180px';
+    const quotaBadge = limited.querySelector('.ts-status.quota');
+    const age = limited.querySelector('.ts-time');
+    const settle = limited.querySelector('.ts-act');
+    age.textContent = '1s';
+    limited.focus();
+    check(age.getBoundingClientRect().width === 0, 'The Settle action replaces the age on focus');
+    check(settle.getBoundingClientRect().left >= quotaBadge.getBoundingClientRect().right, 'Settle must fit beside the quota badge');
+    limited.blur();
+    check(age.getBoundingClientRect().width > 0, 'The age returns when focus leaves the card');
+    idle.w.chat.quotaRecoveredAt = now + 1;
+    renderThreadsSidebar();
+    check(!tsList.querySelector('.ts-status.quota'), 'A later recovery clears the quota badge');
+    idle.w.chat.quotaReply = { at: now + 2, message: '⚠ Individual quota reached. Resets soon.' };
+    renderThreadsSidebar();
+    check(tsList.querySelector('[data-tab="idle"] .ts-status.quota'), 'Transcript-only quota failures also show a badge');
+    idle.w.chat = {};
     active.title = 'Renamed thread'; renderThreadsSidebar();
     check(tsList.querySelector('[data-tab="active"] .ts-title').textContent === 'Renamed thread', 'Real content changes must still render');
     const settled = Array.from({ length: 12 }, (_, i) => ({

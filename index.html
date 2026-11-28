@@ -176,6 +176,13 @@
       <button type="button" class="thr-scroll-end" id="sbr-thread-scroll-end" hidden><i class="ph ph-caret-down" aria-hidden="true"></i>Scroll to end<span class="thr-scroll-end-queued" hidden></span></button>
       <div class="thr-sides" id="sbr-thread-sides" role="navigation" aria-label="Side chats" hidden></div>
       <div class="thr-ask" id="sbr-thread-ask" role="group" aria-label="The agent's question" hidden></div>
+      <section class="thr-sides thr-quota-resume" aria-label="Quota reset" hidden>
+        <div class="thr-side-row thr-quota-row">
+          <i class="ph ph-clock" aria-hidden="true"></i>
+          <span class="thr-quota-summary"><span class="thr-quota-title">Quota reached</span> · <span role="status"></span></span>
+          <button type="button" class="thr-side-chip thr-quota-action"></button>
+        </div>
+      </section>
       <form class="thr-composer" id="sbr-thread-composer" autocomplete="off">
         <div class="thr-complete" id="sbr-thread-complete" role="listbox" aria-label="Suggestions" hidden></div>
         <div class="thr-attachments" id="sbr-thread-attachments" aria-label="Attached files" hidden></div>
@@ -223,15 +230,11 @@
   <dialog id="chat-schedule" aria-labelledby="chat-schedule-title">
     <form>
       <h2 id="chat-schedule-title"><i class="ph ph-clock" aria-hidden="true"></i> Schedule message</h2>
-      <div class="chat-schedule-mode">
-        <label for="chat-schedule-mode-trigger">Schedule type</label>
-        <select id="chat-schedule-mode" name="mode" class="native-select-hidden" aria-label="Schedule type">
-          <option value="countdown">Countdown</option>
-          <option value="clock">Clock time</option>
-        </select>
-        <div class="custom-dropdown" data-for="chat-schedule-mode"></div>
+      <div class="chat-schedule-tabs" role="tablist" aria-label="Schedule type">
+        <button type="button" id="chat-schedule-countdown-tab" role="tab" aria-controls="chat-schedule-countdown" aria-selected="true" data-schedule-mode="countdown">Countdown</button>
+        <button type="button" id="chat-schedule-clock-tab" role="tab" aria-controls="chat-schedule-clock" aria-selected="false" tabindex="-1" data-schedule-mode="clock">Clock time</button>
       </div>
-      <div class="chat-schedule-countdown" role="group" aria-label="Countdown duration">
+      <div id="chat-schedule-countdown" class="chat-schedule-countdown" role="tabpanel" aria-labelledby="chat-schedule-countdown-tab">
         <div class="chat-timer-part">
           <button type="button" data-timer-field="hours" data-timer-step="1" aria-label="Increase hours"><i class="ph ph-caret-up" aria-hidden="true"></i></button>
           <label><input name="hours" type="number" min="0" step="1" value="00" required><span>Hours</span></label>
@@ -250,7 +253,7 @@
           <button type="button" data-timer-field="seconds" data-timer-step="-1" aria-label="Decrease seconds"><i class="ph ph-caret-down" aria-hidden="true"></i></button>
         </div>
       </div>
-      <div class="chat-schedule-clock" role="group" aria-label="Local clock time" hidden>
+      <div id="chat-schedule-clock" class="chat-schedule-clock" role="tabpanel" aria-labelledby="chat-schedule-clock-tab" hidden>
         <div class="chat-clock-readout">
           <label>Hour <input name="clockHour" type="number" min="1" max="12" step="1" value="9" required disabled></label>
           <span class="chat-time-colon" aria-hidden="true">:</span>
