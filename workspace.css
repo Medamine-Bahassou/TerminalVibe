@@ -358,28 +358,28 @@ body.settings-only #settings-modal { width:100%; height:100%; border:0; border-r
 }
 
 /* Dropdowns: detached popover, left-aligned, plain bright options, subtle selected row. */
-:is(#settings-modal, #chat-schedule) .custom-dropdown { min-width:160px; max-width:100%; }
-:is(#settings-modal, #chat-schedule) .custom-dropdown-btn { padding:7px 12px; gap:12px; font-size:14px; line-height:20px; background:var(--bg); }
-:is(#settings-modal, #chat-schedule) .custom-dropdown-btn.open { border-color:var(--border); border-radius:var(--ui-radius) !important; }
-:is(#settings-modal, #chat-schedule) .custom-dropdown-btn.open .dropdown-arrow { color:var(--muted-text); }
-:is(#settings-modal, #chat-schedule) .custom-dropdown-label { min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-:is(#settings-modal, #chat-schedule) .custom-dropdown-btn .dropdown-arrow { flex-shrink:0; color:var(--muted-text); }
-:is(#settings-modal, #chat-schedule) .custom-dropdown-menu {
+#settings-modal .custom-dropdown { min-width:160px; max-width:100%; }
+#settings-modal .custom-dropdown-btn { padding:7px 12px; gap:12px; font-size:14px; line-height:20px; background:var(--bg); }
+#settings-modal .custom-dropdown-btn.open { border-color:var(--border); border-radius:var(--ui-radius) !important; }
+#settings-modal .custom-dropdown-btn.open .dropdown-arrow { color:var(--muted-text); }
+#settings-modal .custom-dropdown-label { min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+#settings-modal .custom-dropdown-btn .dropdown-arrow { flex-shrink:0; color:var(--muted-text); }
+#settings-modal .custom-dropdown-menu {
   top:calc(100% + 8px); left:0; right:auto; width:max-content;
   min-width:100%; max-width:min(360px,calc(100vw - 48px)); max-height:280px;
   padding:4px; background:var(--bg); border:1px solid var(--border);
   border-radius:var(--ui-radius) !important; box-shadow:0 8px 24px #0005;
   overscroll-behavior:contain;
 }
-:is(#settings-modal, #chat-schedule) .custom-dropdown-option {
+#settings-modal .custom-dropdown-option {
   min-height:34px; padding:7px 10px; gap:10px; font:400 14px/20px var(--ui-font);
   white-space:nowrap; border-radius:6px !important; color:var(--fg);
 }
-:is(#settings-modal, #chat-schedule) .custom-dropdown-option > span:last-child { min-width:0; overflow:hidden; text-overflow:ellipsis; }
-:is(#settings-modal, #chat-schedule) .custom-dropdown-option:hover,
-:is(#settings-modal, #chat-schedule) .custom-dropdown-option.selected { background:var(--ui-hover); color:var(--fg); }
-:is(#settings-modal, #chat-schedule) .custom-dropdown-option .theme-swatch { flex-shrink:0; gap:3px; }
-:is(#settings-modal, #chat-schedule) .custom-dropdown-option .theme-swatch span { width:7px; height:7px; border-radius:2px !important; }
+#settings-modal .custom-dropdown-option > span:last-child { min-width:0; overflow:hidden; text-overflow:ellipsis; }
+#settings-modal .custom-dropdown-option:hover,
+#settings-modal .custom-dropdown-option.selected { background:var(--ui-hover); color:var(--fg); }
+#settings-modal .custom-dropdown-option .theme-swatch { flex-shrink:0; gap:3px; }
+#settings-modal .custom-dropdown-option .theme-swatch span { width:7px; height:7px; border-radius:2px !important; }
 
 /* Toggle switches stay pill-shaped even in sharp corner mode. */
 body.roundless label > input.peer + div,
@@ -1620,6 +1620,8 @@ body.show-emails .xterm .xterm-decoration.term-email-blur { display:none !import
 #threads-sidebar .ts-time { margin-left:auto; flex-shrink:0; font-size:11.5px; color:var(--dim-text); font-variant-numeric:tabular-nums; }
 #threads-sidebar .ts-status { display:inline-flex; align-items:center; gap:4px; flex-shrink:0; font-size:11.5px; color:var(--muted-text); font-variant-numeric:tabular-nums; }
 #threads-sidebar .ts-status i { font-size:12px; }
+#threads-sidebar .ts-status.quota { margin-left:auto; color:var(--ui-error); }
+#threads-sidebar .ts-status.quota + .ts-end { margin-left:0; }
 #threads-sidebar .ts-status.working { color:var(--accent); }
 #threads-sidebar .ts-status.done { color:var(--ui-success); margin-right:8px; }
 #threads-sidebar .ts-spin { animation:ts-spin 900ms linear infinite; }
@@ -1944,32 +1946,32 @@ body .term-group .tg-tab.unsent:hover { background:color-mix(in srgb,var(--ui-wa
 @media (prefers-reduced-motion: reduce) { #sbr-thread .thr-lock-btn { transition:none; } }
 
 /* Chat: a thread's side chats (or a side chat's thread), a tray attached to the composer's top edge. */
-#sbr-thread .thr-sides { display:flex; align-items:center; gap:2px; min-height:32px; width:calc(100% - 36px); max-width:752px; margin:0 auto; padding:3px 6px 3px 12px; overflow-x:auto; scrollbar-width:none;
+:is(#sbr-thread, .thr-snapshot) .thr-sides { display:flex; align-items:center; gap:2px; min-height:32px; width:calc(100% - 36px); max-width:752px; margin:0 auto; padding:3px 6px 3px 12px; overflow-x:auto; scrollbar-width:none;
   background:color-mix(in srgb,var(--fg) 3%,var(--bg)); border:1px solid var(--border); border-bottom:0; border-radius:16px 16px 0 0 !important; font:400 12px var(--ui-font); color:var(--dim-text); }
-#sbr-thread .thr-sides[hidden] { display:none !important; }
-#sbr-thread .thr-sides-label { flex-shrink:0; margin-right:6px; }
-#sbr-thread .thr-side-chip { display:inline-flex; align-items:center; gap:6px; flex-shrink:0; max-width:220px; height:24px; padding:0 8px; background:transparent; border:0; border-radius:6px !important; color:var(--muted-text); font:500 12px var(--ui-font); cursor:pointer; transition:background-color 140ms, color 140ms; }
-#sbr-thread .thr-side-chip span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-#sbr-thread .thr-side-chip > i { font-size:13px; flex-shrink:0; }
-#sbr-thread .thr-side-chip:hover { background:var(--ui-hover); color:var(--fg); }
-#sbr-thread .thr-side-chip:focus-visible { outline:none; box-shadow:0 0 0 2px var(--bg), 0 0 0 4px color-mix(in srgb,var(--accent) 60%,transparent); }
-#sbr-thread .thr-side-spin { margin-left:auto; animation:thr-side-spin 1s linear infinite; color:var(--muted-text); }
-#sbr-thread .thr-sides-count { font-variant-numeric:tabular-nums; }
+:is(#sbr-thread, .thr-snapshot) .thr-sides[hidden] { display:none !important; }
+:is(#sbr-thread, .thr-snapshot) .thr-sides-label { flex-shrink:0; margin-right:6px; }
+:is(#sbr-thread, .thr-snapshot) .thr-side-chip { display:inline-flex; align-items:center; gap:6px; flex-shrink:0; max-width:220px; height:24px; padding:0 8px; background:transparent; border:0; border-radius:6px !important; color:var(--muted-text); font:500 12px var(--ui-font); cursor:pointer; transition:background-color 140ms, color 140ms; }
+:is(#sbr-thread, .thr-snapshot) .thr-side-chip span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+:is(#sbr-thread, .thr-snapshot) .thr-side-chip > i { font-size:13px; flex-shrink:0; }
+:is(#sbr-thread, .thr-snapshot) .thr-side-chip:not(.thr-quota-action):hover { background:var(--ui-hover); color:var(--fg); }
+:is(#sbr-thread, .thr-snapshot) .thr-side-chip:focus-visible { outline:none; box-shadow:0 0 0 2px var(--bg), 0 0 0 4px color-mix(in srgb,var(--accent) 60%,transparent); }
+:is(#sbr-thread, .thr-snapshot) .thr-side-spin { margin-left:auto; animation:thr-side-spin 1s linear infinite; color:var(--muted-text); }
+:is(#sbr-thread, .thr-snapshot) .thr-sides-count { font-variant-numeric:tabular-nums; }
 /* Collapsed: no tray, just a bubble attached to the composer's top-right edge. */
-#sbr-thread .thr-sides.collapsed { justify-content:flex-end; min-height:0; padding:0 0 0 0; background:transparent; border:0; overflow:visible; }
-#sbr-thread .thr-sides .thr-sides-bubble { display:inline-flex; gap:5px; width:auto; height:26px; margin:0; padding:0 8px 0 10px;
+:is(#sbr-thread, .thr-snapshot) .thr-sides.collapsed { justify-content:flex-end; min-height:0; padding:0 0 0 0; background:transparent; border:0; overflow:visible; }
+:is(#sbr-thread, .thr-snapshot) .thr-sides .thr-sides-bubble { display:inline-flex; gap:5px; width:auto; height:26px; margin:0; padding:0 8px 0 10px;
   background:color-mix(in srgb,var(--fg) 3%,var(--bg)); border:1px solid var(--border); border-bottom:0; border-radius:12px 12px 0 0 !important; font:500 12px var(--ui-font); }
-#sbr-thread .thr-sides .thr-sides-bubble:hover { background:color-mix(in srgb,var(--fg) 8%,var(--bg)); }
-#sbr-thread .thr-sides .thr-sides-bubble i:last-child { font-size:11px; color:var(--dim-text); }
-#sbr-thread .thr-sides-toggle { display:grid; place-items:center; flex-shrink:0; width:24px; height:24px; margin-left:auto; padding:0; background:transparent; border:0; border-radius:6px !important; color:var(--muted-text); cursor:pointer; transition:background-color 140ms, color 140ms; }
-#sbr-thread .thr-sides-toggle:hover { background:var(--ui-hover); color:var(--fg); }
-#sbr-thread .thr-sides-toggle:focus-visible { outline:none; box-shadow:0 0 0 2px var(--bg), 0 0 0 4px color-mix(in srgb,var(--accent) 60%,transparent); }
-#sbr-thread .thr-sides-toggle i { font-size:13px; transition:transform 140ms; }
+:is(#sbr-thread, .thr-snapshot) .thr-sides .thr-sides-bubble:hover { background:color-mix(in srgb,var(--fg) 8%,var(--bg)); }
+:is(#sbr-thread, .thr-snapshot) .thr-sides .thr-sides-bubble i:last-child { font-size:11px; color:var(--dim-text); }
+:is(#sbr-thread, .thr-snapshot) .thr-sides-toggle { display:grid; place-items:center; flex-shrink:0; width:24px; height:24px; margin-left:auto; padding:0; background:transparent; border:0; border-radius:6px !important; color:var(--muted-text); cursor:pointer; transition:background-color 140ms, color 140ms; }
+:is(#sbr-thread, .thr-snapshot) .thr-sides-toggle:hover { background:var(--ui-hover); color:var(--fg); }
+:is(#sbr-thread, .thr-snapshot) .thr-sides-toggle:focus-visible { outline:none; box-shadow:0 0 0 2px var(--bg), 0 0 0 4px color-mix(in srgb,var(--accent) 60%,transparent); }
+:is(#sbr-thread, .thr-snapshot) .thr-sides-toggle i { font-size:13px; transition:transform 140ms; }
 /* Expanded: a header row (label + caret), then one full-width row per side chat. */
-#sbr-thread .thr-sides:not(.collapsed) { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:center; row-gap:2px; padding:4px 6px 6px; max-height:180px; overflow-x:hidden; overflow-y:auto; scrollbar-width:thin; scrollbar-color:var(--border) transparent; }
-#sbr-thread .thr-sides:not(.collapsed) .thr-sides-label { grid-row:1; grid-column:1; display:flex; align-items:center; min-height:24px; padding-left:6px; }
-#sbr-thread .thr-sides:not(.collapsed) .thr-sides-toggle { grid-row:1; grid-column:2; }
-#sbr-thread .thr-sides:not(.collapsed) .thr-side-chip { grid-column:1 / -1; width:100%; max-width:none; height:30px; justify-content:flex-start; padding:0 8px; text-align:left; }
+:is(#sbr-thread, .thr-snapshot) .thr-sides:not(.collapsed) { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:center; row-gap:2px; padding:4px 6px 6px; max-height:180px; overflow-x:hidden; overflow-y:auto; scrollbar-width:thin; scrollbar-color:var(--border) transparent; }
+:is(#sbr-thread, .thr-snapshot) .thr-sides:not(.collapsed) .thr-sides-label { grid-row:1; grid-column:1; display:flex; align-items:center; min-height:24px; padding-left:6px; }
+:is(#sbr-thread, .thr-snapshot) .thr-sides:not(.collapsed) .thr-sides-toggle { grid-row:1; grid-column:2; }
+:is(#sbr-thread, .thr-snapshot) .thr-sides:not(.collapsed) .thr-side-chip { grid-column:1 / -1; width:100%; max-width:none; height:30px; justify-content:flex-start; padding:0 8px; text-align:left; }
 #sbr-thread .thr-bring-back:disabled { opacity:.55; cursor:wait; }
 /* Tray motion (only with UI animations on): it rises from behind the composer, chips follow one by one;
    collapsing sinks it back and the bubble rises in its place. The composer (position:relative) paints over it. */
@@ -2347,7 +2349,7 @@ body #settings-modal .custom-dropdown-menu {
 @property --p { syntax:'<number>'; inherits:true; initial-value:0; }
 
 /* Side chats tray: each row is the chat + a delete button at its right (shown on row hover / focus). */
-#sbr-thread .thr-sides:not(.collapsed) .thr-side-row { grid-column:1 / -1; display:flex; align-items:center; gap:2px; min-width:0; }
+:is(#sbr-thread, .thr-snapshot) .thr-sides:not(.collapsed) .thr-side-row { grid-column:1 / -1; display:flex; align-items:center; gap:2px; min-width:0; }
 #sbr-thread .thr-side-row .thr-side-chip { flex:1; min-width:0; }
 #sbr-thread .thr-side-del { display:grid; place-items:center; flex-shrink:0; width:26px; height:26px; padding:0; background:transparent; border:0; border-radius:6px !important;
   color:var(--dim-text); cursor:pointer; opacity:0; transition:opacity 140ms, background-color 140ms, color 140ms; }
@@ -2357,10 +2359,10 @@ body #settings-modal .custom-dropdown-menu {
 #sbr-thread .thr-side-del:focus-visible { outline:none; opacity:1; box-shadow:0 0 0 2px var(--bg), 0 0 0 4px color-mix(in srgb,var(--accent) 60%,transparent); }
 @media (prefers-reduced-motion: reduce) { #sbr-thread .thr-side-del { transition:none; } }
 /* The delete button sits inside the row (over the chip's right end), not beside it; the row highlights as one. */
-#sbr-thread .thr-sides:not(.collapsed) .thr-side-row { position:relative; gap:0; }
+:is(#sbr-thread, .thr-snapshot) .thr-sides:not(.collapsed) .thr-side-row { position:relative; gap:0; }
 /* Beats the tray's `padding:0 8px` chip rule, or the working spinner sits under the delete button. */
 #sbr-thread .thr-sides:not(.collapsed) .thr-side-row .thr-side-chip { padding-right:34px; }
-#sbr-thread .thr-side-row:hover .thr-side-chip { background:var(--ui-hover); color:var(--fg); }
+#sbr-thread .thr-side-row:not(.thr-quota-row):hover .thr-side-chip { background:var(--ui-hover); color:var(--fg); }
 #sbr-thread .thr-side-row .thr-side-del { position:absolute; right:3px; top:50%; transform:translateY(-50%); width:24px; height:24px; }
 #sbr-thread .thr-side-row .thr-side-del:hover { background:color-mix(in srgb,var(--ui-error) 16%,var(--ui-hover)); }
 /* The open tray's header row ("Side chats" + caret) is one click target that collapses it. */
@@ -2382,13 +2384,12 @@ body #settings-modal .custom-dropdown-menu {
 #threads-sidebar .ts-pin:hover { color:var(--fg); }
 #threads-sidebar .ts-end { position:relative; display:flex; align-items:center; justify-content:flex-end; flex-shrink:0; min-width:32px; height:24px; margin-left:auto; }
 #threads-sidebar .ts-time { margin:0; }
-#threads-sidebar :is(.ts-time, .ts-status.done) { transition:opacity 120ms; }
 #threads-sidebar .ts-time.working { color:var(--muted-text); }
 #threads-sidebar .ts-act { position:absolute; top:0; right:-6px; display:grid; place-items:center; width:26px; height:24px; padding:0; background:transparent; border:0; border-radius:6px !important;
-  color:var(--muted-text); cursor:pointer; opacity:0; pointer-events:none; transition:opacity 120ms, background-color 120ms, color 120ms; }
+  color:var(--muted-text); cursor:pointer; opacity:0; pointer-events:none; transition:background-color 120ms, color 120ms; }
 #threads-sidebar .ts-act i { font-size:13px; }
-#threads-sidebar .ts-card:is(:hover, :focus-within) .ts-act { opacity:1; pointer-events:auto; }
-#threads-sidebar .ts-card:is(:hover, :focus-within) .ts-end:has(.ts-act) :is(.ts-time, .ts-status.done) { opacity:0; }
+#threads-sidebar .ts-card:is(:hover, :focus-within) .ts-act { position:static; opacity:1; pointer-events:auto; }
+#threads-sidebar .ts-card:is(:hover, :focus-within) .ts-end:has(.ts-act) :is(.ts-time, .ts-status.done) { display:none; }
 #threads-sidebar .ts-act:hover { background:color-mix(in srgb,var(--fg) 8%,transparent); color:var(--fg); }
 #threads-sidebar :is(.ts-act, .ts-pin):focus-visible { outline:none; opacity:1; box-shadow:0 0 0 2px var(--ui-sidebar), 0 0 0 4px color-mix(in srgb,var(--accent) 60%,transparent); }
 #threads-sidebar .ts-rename { flex:1; min-width:0; height:24px; margin-left:-6px; padding:0 6px; background:var(--bg); border:1px solid var(--accent); border-radius:6px !important;
@@ -2396,7 +2397,7 @@ body #settings-modal .custom-dropdown-menu {
 #threads-sidebar .ts-more { display:flex; align-items:center; gap:6px; width:100%; height:30px; padding:0 10px; background:transparent; border:0; border-radius:6px !important; color:var(--muted-text); font:400 12px var(--ui-font); text-align:left; cursor:pointer; }
 #threads-sidebar .ts-more .ts-count { margin-left:0; }
 #threads-sidebar .ts-more:hover { background:var(--ui-hover); color:var(--fg); }
-@media (prefers-reduced-motion: reduce) { #threads-sidebar :is(.ts-lead, .ts-time, .ts-status.done, .ts-act) { transition:none; } }
+@media (prefers-reduced-motion: reduce) { #threads-sidebar :is(.ts-lead, .ts-act) { transition:none; } }
 /* The full cards (Pinned / Working / Threads) share the hover Settle action, pin and inline rename. */
 #threads-sidebar .ts-card:not(.slim) > .ts-rename { flex:none; width:100%; margin-left:-7px; }
 /* The hover action is labelled in the button (icon + "Settle" / "Un-settle"), no tooltip. */
@@ -2573,17 +2574,26 @@ body #ctx .ts-pick-check { position:absolute; right:-5px; bottom:-4px; font-size
 #chat-schedule label { display:grid; gap:6px; font-size:12px; font-weight:500; color:var(--muted-text); }
 #chat-schedule h2 { display:flex; align-items:center; gap:8px; margin:0; font-size:15px; font-weight:600; }
 #chat-schedule h2 i { font-size:16px; color:var(--muted-text); }
-#chat-schedule .chat-schedule-mode { display:grid; gap:6px; }
+#chat-schedule .chat-schedule-tabs {
+  display:grid; grid-template-columns:repeat(2, minmax(0,1fr)); gap:4px; padding:3px;
+  background:var(--bg); border:1px solid var(--border); border-radius:var(--ui-radius) !important;
+}
+#chat-schedule .chat-schedule-tabs button {
+  min-height:32px; padding:4px 8px; font:inherit; cursor:pointer;
+  color:var(--muted-text); background:transparent; border:1px solid transparent; border-radius:6px !important;
+}
+#chat-schedule .chat-schedule-tabs button:hover { color:var(--fg); background:var(--ui-hover); }
+#chat-schedule .chat-schedule-tabs [aria-selected="true"] {
+  color:var(--fg); background:var(--ui-surface); border-color:var(--border); font-weight:600;
+}
+#chat-schedule .chat-schedule-tabs button:focus-visible { outline:2px solid var(--accent); outline-offset:1px; }
 #chat-schedule input {
   min-width:0; width:100%; height:34px; box-sizing:border-box; padding:0 10px; font:13px var(--ui-font); font-weight:400;
   color:var(--fg); background:var(--bg); border:1px solid var(--border); border-radius:6px !important;
   outline:none; transition:border-color 140ms, box-shadow 140ms; color-scheme:dark;
 }
-#chat-schedule .custom-dropdown { min-width:0; }
-#chat-schedule .custom-dropdown-btn { min-height:34px; padding:6px 10px; border-radius:6px !important; font-size:13px; }
-#chat-schedule .custom-dropdown-option { font-size:13px; }
 #chat-schedule input:hover { border-color:var(--muted-text); }
-#chat-schedule input:focus, #chat-schedule .custom-dropdown-btn:focus-visible {
+#chat-schedule input:focus {
   outline:none; border-color:var(--accent); box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 22%,transparent);
 }
 #chat-schedule :is(.chat-schedule-countdown, .chat-clock-readout) {
@@ -4137,3 +4147,28 @@ body .chat-file-panel .cfp-start-btn { display:flex; align-items:center; justify
 /* Picker dialog from a chat panel's page: Add to chat is the round main button (arrow-up, like the chat's send);
    Copy prompt steps back to a quiet icon button beside it. */
 #pick-modal .pk-bar .pk-copy-quiet { margin-right:0; }
+
+/* Quota reset stays open in the shared composer tray. */
+:is(#sbr-thread, .thr-snapshot) .thr-sides.thr-quota-resume {
+  padding:1px 4px;
+  background:color-mix(in srgb,var(--ansi-yellow) 10%,var(--bg));
+  border-color:color-mix(in srgb,var(--ansi-yellow) 45%,var(--border));
+  color:var(--ansi-yellow);
+}
+:is(#sbr-thread, .thr-snapshot) .thr-sides.thr-quota-resume:not(.collapsed) { padding:3px 4px 3px 12px; }
+:is(#sbr-thread, .thr-snapshot) .thr-quota-resume:not(.collapsed) .thr-quota-row { gap:8px; min-height:30px; padding:0; }
+:is(#sbr-thread, .thr-snapshot) .thr-quota-row > i { flex:none; font-size:13px; }
+.thr-quota-summary { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-variant-numeric:tabular-nums; }
+.thr-quota-title { font-weight:500; }
+/* A small yellow secondary button. Beats the side-chat rows' padding-right:34px (room for their delete button). */
+:is(#sbr-thread, .thr-snapshot) .thr-sides.thr-quota-resume:not(.collapsed) .thr-side-row .thr-quota-action {
+  flex:none; width:auto; height:24px; margin:0; padding:0 10px;
+  border:1px solid color-mix(in srgb,var(--ansi-yellow) 40%,transparent); border-radius:6px !important;
+  background:transparent; color:var(--ansi-yellow); font:500 12px var(--ui-font);
+  transition:background-color 140ms, border-color 140ms, color 140ms;
+}
+:is(#sbr-thread, .thr-snapshot) .thr-sides.thr-quota-resume:not(.collapsed) .thr-side-row .thr-quota-action:not(:disabled):hover {
+  background:color-mix(in srgb,var(--ansi-yellow) 14%,transparent); border-color:color-mix(in srgb,var(--ansi-yellow) 65%,transparent);
+}
+.thr-quota-resume .thr-quota-action:disabled { opacity:.5; cursor:default; }
+@media (prefers-reduced-motion: reduce) { :is(#sbr-thread, .thr-snapshot) .thr-quota-resume .thr-quota-action { transition:none; } }

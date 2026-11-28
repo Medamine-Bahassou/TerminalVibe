@@ -14,7 +14,6 @@ const dialog = markup.match(/<dialog id="chat-schedule"[\s\S]*?<\/dialog>/)[0];
 const confirmation = markup.match(/<dialog id="close-confirm-overlay"[\s\S]*?<\/dialog>/)[0];
 const closeConfirm = source.slice(source.indexOf('  const closeConfirmOverlay ='), source.indexOf('  // Live terminals with a running process'));
 const composer = source.slice(source.indexOf('  let _chatCtrl = false'), source.indexOf('  function syncQueuedEditUI('));
-const dropdown = source.slice(source.indexOf('  let closeActiveDropdown'), source.indexOf('  // Init all custom dropdowns'));
 const queue = source.slice(source.indexOf('  function updateChatQueue('), source.indexOf('  setInterval(', source.indexOf('  async function drainChatQueue(')));
 const timeout = setTimeout(() => app.exit(1), 15000);
 app.whenReady().then(async () => {
@@ -25,6 +24,7 @@ app.whenReady().then(async () => {
     const check = (condition, reason) => { if (!condition) throw Error(reason); };
     document.body.innerHTML = ${JSON.stringify(dialog + confirmation)} + '<div id="chat"><form id="sbr-thread-composer"><textarea></textarea><button type="submit"></button></form></div>';
     const thrPage = document.querySelector('#chat'), thrInput = thrPage.querySelector('textarea'), thrSend = thrPage.querySelector('button');
+    const onThreadPage = (type, listener, options) => thrPage.addEventListener(type, listener, options);
     const tab = { id: 'chat', chat: {} };
     const curChat = () => tab, chatOpts = () => ({ harness: 'codex', access: 'default' }), findTermById = () => ({ term: tab });
     const chatMessageText = (typed, files) => typed + files.map(file => ' ' + file.path).join('');
@@ -37,10 +37,6 @@ app.whenReady().then(async () => {
     const deliverChatMessage = async (_, message, steer) => { sent.push({ message, steer }); return true; };
     ${composer}
     ${closeConfirm}
-    ${dropdown}
-    const modeDropdown = document.querySelector(".custom-dropdown");
-    initCustomDropdown(modeDropdown);
-    const modeTrigger = modeDropdown.querySelector("button");
     ${queue}
     const open = text => {
       thrInput.value = text;
@@ -49,8 +45,9 @@ app.whenReady().then(async () => {
     };
     _chatFiles = [{ path: '/tmp/image.png' }];
     open('Countdown prompt');
-    const { mode, hours, minutes, seconds, clockHour, clockMinute, clockPeriod } = scheduleForm.elements;
-    check(mode.value === 'countdown' && clockHour.disabled && !hours.disabled, 'Countdown should be selected by default');
+    const { hours, minutes, seconds, clockHour, clockMinute, clockPeriod } = scheduleForm.elements;
+    const [countdownTab, clockTab] = scheduleTabs.children;
+    check(countdownTab.getAttribute('aria-selected') === 'true' && clockHour.disabled && !hours.disabled, 'Countdown should be selected by default');
     scheduleForm.querySelector('[data-timer-field="seconds"][data-timer-step="1"]').click();
     check(seconds.valueAsNumber === 51, 'The timer stepper did not increment seconds');
     scheduleForm.querySelector('[data-timer-field="seconds"][data-timer-step="-1"]').click();
@@ -90,17 +87,14 @@ app.whenReady().then(async () => {
     check(timer.textContent === '00:00:00', 'Countdown must stop at zero');
 
     open('Clock prompt');
-    check(document.activeElement === modeTrigger, 'Scheduler should focus the app dropdown');
+    check(document.activeElement === countdownTab, 'Scheduler should focus the Countdown tab');
     const key = (el, key) => el.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
-    key(modeTrigger, 'ArrowDown');
-    const menu = modeDropdown.querySelector('[role="listbox"]');
-    check(menu.matches(':popover-open') && modeTrigger.getAttribute('aria-expanded') === 'true', 'Schedule types should open in the shared popover');
-    key(document.activeElement, 'Escape');
-    check(!menu.matches(':popover-open') && scheduleDialog.open && document.activeElement === modeTrigger, 'Escape should close only the dropdown');
-    key(modeTrigger, 'ArrowDown');
-    key(document.activeElement, 'ArrowDown');
-    key(document.activeElement, 'Enter');
-    check(mode.value === 'clock' && modeTrigger.textContent.trim() === 'Clock time', 'Keyboard selection should update the clock mode and trigger');
+    key(countdownTab, 'ArrowRight');
+    check(document.activeElement === clockTab && clockTab.getAttribute('aria-selected') === 'true' && countdownTab.tabIndex === -1, 'Arrow keys should select and focus the Clock time tab');
+    check(!scheduleClock.hidden && document.getElementById('chat-schedule-countdown').hidden, 'Only the selected tab panel should be visible');
+    countdownTab.click();
+    check(scheduleClock.hidden && !hours.disabled && countdownTab.tabIndex === 0, 'Clicking Countdown should switch back to the timer');
+    clockTab.click();
     check(!scheduleClock.hidden && !clockHour.disabled && hours.disabled && minutes.disabled && seconds.disabled, 'Clock mode must show only its clock picker');
     const dial = scheduleClock.querySelector('.chat-clock-face');
     const hour = dial.querySelector('[data-clock-value="2"]');
@@ -141,11 +135,11 @@ app.whenReady().then(async () => {
     scheduleForm.requestSubmit();
     check(tab.chat.queuedMessages[0].scheduleMode === 'clock' && tab.chat.queuedMessages[0].sendAt === expected, 'Local clock time was converted incorrectly');
     open('Keep this draft');
-    check(mode.value === 'countdown' && modeTrigger.textContent.trim() === 'Countdown', 'Reopening should reset the dropdown');
+    check(countdownTab.getAttribute('aria-selected') === 'true' && document.activeElement === countdownTab, 'Reopening should reset and focus the Countdown tab');
     scheduleForm.querySelector('[data-schedule-cancel]').click();
     check(!scheduleDialog.open && thrInput.value === 'Keep this draft', 'Cancel discarded the draft');
   })()`);
-  console.log('PASS: Alt+Enter, timer steppers, live countdown, clock-face selection and rollover, stacked confirmation, cancellation, and one-time delivery.');
+  console.log('PASS: Alt+Enter, schedule tabs, timer steppers, live countdown, clock-face selection and rollover, stacked confirmation, cancellation, and one-time delivery.');
   clearTimeout(timeout);
   app.exit(0);
 }).catch(error => { console.error(error); app.exit(1); });

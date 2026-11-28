@@ -8566,7 +8566,8 @@
     const panel = document.createElement('section');
     panel.className = 'chat-bottom-terminal';
     panel.id = 'slot-' + entry.id;
-    panel.hidden = true;
+    // Not hidden: xterm must open into a laid-out box, or it measures a 0×0 cell and renders blank.
+    // showChatBottomTerm below hides the other tabs' panels.
     panel.setAttribute('aria-label', 'Project terminal');
     panel.innerHTML = '<div class="chat-bottom-sash" role="separator" tabindex="0" aria-label="Resize project terminal" aria-orientation="horizontal"></div>'
       + '<div class="chat-bottom-header"><div class="chat-bottom-tabs" role="tablist" aria-label="Terminals"></div>'
@@ -8648,7 +8649,7 @@
   }, true);
   // An agent finished its turn: update the chat now, not on the next poll.
   function chatAgentIdle(entry) {
-    void refreshUsageLimits();
+    void refreshUsageLimits().then(() => { if (curChat() === entry) renderQuotaResume(entry); });
     if (curChat() !== entry || !thrPage.offsetParent) return;
     _flowSig = '';
     refreshThreadFlow(entry);
@@ -10050,7 +10051,7 @@
     } else if (ev.type === 'busy') { s.busy = true; t._agentWorking = true; }
     else if (ev.type === 'idle') {
       s.busy = false; s.idleAt = t._idleAt = Date.now(); t._agentWorking = false;
-      if (ev.error) noteChatError(t, `${name}: ${ev.error}`);
+      if (ev.error) noteChatError(t, `${name}: ${ev.error}`, s.harness);
       if (s.harness === 'claude' && claudeSignInRequired(ev.error)) {
         // The next turn must start a fresh Claude process so it reads the new login.
         s.alive = false; s.ask = null;
@@ -10058,7 +10059,12 @@
         void window.electronAPI.chatSdkStop(t.id).catch(() => {});
         refreshWorkspaceProcsSoon();
       }
-      onTerminalFinished({ id: t.id, kind: 'agent', name: s.harness, completed: !ev.error && _turns.has(t.id) });
+      const completed = !ev.error && _turns.has(t.id);
+      if (completed && threadQuotaError(t.chat)) {
+        t.chat.quotaRecoveredAt = Date.now();
+        saveState();
+      }
+      onTerminalFinished({ id: t.id, kind: 'agent', name: s.harness, completed });
       chatAgentIdle(t);
     } else if (ev.type === 'ask') {
       if (s.lastQuestionId !== ev.ask.id) {
@@ -10074,7 +10080,7 @@
       s.alive = s.busy = false; s.ask = null; t._agentWorking = false;
       _tabAgent.set(t.id, null);
       refreshWorkspaceProcsSoon();
-      if (ev.error) noteChatError(t, `${name}: ${ev.error}`);
+      if (ev.error) noteChatError(t, `${name}: ${ev.error}`, s.harness);
       syncTabAgentIcon(t);
       // Died mid-turn (a crash): the turn is over; redraw so its "Interrupted" line shows, and the next message restarts it.
       if (ev.midTurn) { markChatInterrupted(t, 'crash'); _turns.delete(t.id); _pendingMsgs.delete(t.id); _flowSig = ''; if (curChat() === t) refreshThreadFlow(t); }
@@ -10363,6 +10369,7 @@
     // The live page shows the current chat only. A new side chat's setup (setChatOpts) ran before it took the page
     // and painted its empty "What should we work on?" state onto the parent thread's page, which froze as its snapshot.
     if (!ws || (surface === thrPage && ws !== _curChat)) return;
+    renderQuotaResume(ws, surface);
     const thrChip = id => threadPart(surface, id), thrInput = threadPart(surface, 'input');
     const t = liveThreadAgent(ws), h = t && harnessOf(_tabAgent.get(t.id));
     const o = chatOpts(ws), ho = harnessOf(o.harness);
@@ -13325,15 +13332,24 @@
   let _chatCtrl = false, _chatAlt = false;
   const scheduleDialog = document.getElementById('chat-schedule');
   const scheduleForm = scheduleDialog?.querySelector('form');
+  const scheduleTabs = scheduleForm?.querySelector('.chat-schedule-tabs');
+  const scheduleModeTabs = Array.from(scheduleTabs?.children ?? []);
   const scheduleClock = scheduleForm?.querySelector('.chat-schedule-clock');
   const scheduleClockFace = scheduleClock?.querySelector('.chat-clock-face');
   const scheduleClockTicks = scheduleClockFace?.querySelector('.chat-clock-ticks');
   let scheduleTab = null;
   let scheduleClockPart = 'clockHour';
   const formatScheduleNumber = value => String(value).padStart(2, '0');
-  function syncScheduleFields() {
-    const { mode, hours } = scheduleForm.elements;
-    const useClock = mode.value === 'clock';
+  let scheduleMode = 'countdown';
+  function setScheduleMode(mode) {
+    scheduleMode = mode;
+    for (const tab of scheduleModeTabs) {
+      const selected = tab.dataset.scheduleMode === mode;
+      tab.setAttribute('aria-selected', String(selected));
+      tab.tabIndex = selected ? 0 : -1;
+    }
+    const { hours } = scheduleForm.elements;
+    const useClock = mode === 'clock';
     const countdown = hours.closest('.chat-schedule-countdown');
     countdown.hidden = useClock;
     for (const control of countdown.querySelectorAll('input, button')) control.disabled = useClock;
@@ -13450,12 +13466,31 @@
     clockPeriod.value = next.getHours() < 12 ? 'AM' : 'PM';
     scheduleClockPart = 'clockHour';
     scheduleForm.querySelectorAll('input').forEach(field => field.setCustomValidity(''));
-    scheduleForm.elements.mode.dispatchEvent(new Event('change'));
+    setScheduleMode('countdown');
     scheduleDialog.showModal();
-    scheduleForm.querySelector('.custom-dropdown-btn')?.focus();
+    scheduleModeTabs[0].focus();
     syncSendBtn();
   }
-  scheduleForm?.elements.mode.addEventListener('change', syncScheduleFields);
+  scheduleTabs?.addEventListener('click', e => {
+    const tab = e.target.closest('[role="tab"]');
+    if (tab) setScheduleMode(tab.dataset.scheduleMode);
+  });
+  scheduleTabs?.addEventListener('keydown', e => {
+    const index = scheduleModeTabs.indexOf(e.target);
+    if (index === -1) return;
+    const last = scheduleModeTabs.length - 1;
+    const nextIndex = {
+      ArrowLeft: index === 0 ? last : index - 1,
+      ArrowRight: index === last ? 0 : index + 1,
+      Home: 0,
+      End: last,
+    }[e.key];
+    if (!Number.isInteger(nextIndex)) return;
+    e.preventDefault();
+    const next = scheduleModeTabs[nextIndex];
+    setScheduleMode(next.dataset.scheduleMode);
+    next.focus();
+  });
   scheduleForm?.addEventListener('input', e => {
     scheduleForm.elements.seconds.setCustomValidity('');
     e.target.setCustomValidity?.('');
@@ -13476,8 +13511,7 @@
     e.preventDefault();
     const ws = scheduleTab;
     if (!ws || curChat() !== ws) { scheduleDialog.close(); return; }
-    const { mode, hours, minutes, seconds, clockMinute } = scheduleForm.elements;
-    const scheduleMode = mode.value;
+    const { hours, minutes, seconds, clockMinute } = scheduleForm.elements;
     const useClock = scheduleMode === 'clock';
     const now = Date.now();
     const sendAt = useClock ? nextScheduleClockTime(now, readScheduleClockTime())
@@ -13885,6 +13919,7 @@
       if (back) settleBringBack(ws, 'sent', pending.at); // the line goes before this message
       if (ws.chat.interruptedAt && !(ws.chat.interruptions || []).some(item => item.at === ws.chat.interruptedAt)) (ws.chat.interruptions ||= []).push({ at: ws.chat.interruptedAt });
       if (pending.resume) (ws.chat.resumes ||= []).push({ at: pending.at, afterTs: pending.afterTs, ts: pending.resumeTs });
+      delete ws.chat.quotaResume;
       delete ws.chat.interruptedAt; ws.chat.lastContinueAt = Date.now(); saveState();
       if (curChat() === ws) syncThreadComposer(ws);
       for (const ms of [400, 1200]) setTimeout(() => { if (curChat() === ws) refreshThreadFlow(ws); }, ms);
@@ -14030,7 +14065,7 @@
   });
   async function drainChatQueue(ws) {
     const queue = ws.chat?.queuedMessages;
-    if (!queue?.length || ws.chat.queuePaused || ws._editingQueued || _queueDraining.has(ws.id) || _chatSending.has(ws.id) || _chatStarting.has(ws.id)) return;
+    if (ws.chat?.quotaResume || !queue?.length || ws.chat.queuePaused || ws._editingQueued || _queueDraining.has(ws.id) || _chatSending.has(ws.id) || _chatStarting.has(ws.id)) return;
     const now = Date.now();
     const due = queue.reduce((earliest, message) =>
       message.sendAt > 0 && message.sendAt <= now && (!earliest || message.sendAt < earliest.sendAt) ? message : earliest, null);
@@ -14057,8 +14092,12 @@
   }
   setInterval(() => {
     updateScheduleCountdowns(document);
+    const open = curChat();
+    if (open?.chat && threadQuotaEvent(open.chat)) renderQuotaResume(open);
     for (const ws of workspaces) for (const tab of getWorkspaceTerminals(ws)) {
-      if (tab.threadHistory && tab.chat?.queuedMessages?.length) drainChatQueue(tab);
+      if (!tab.threadHistory) continue;
+      if (tab.chat?.quotaResume) void drainQuotaResume(tab);
+      else if (tab.chat?.queuedMessages?.length) drainChatQueue(tab);
     }
   }, 1000);
 
@@ -14197,7 +14236,9 @@
     const settled = x => !x.work && threadSettledAt(x.w.chat, x.updated) > 0;
     const clocks = new Map();
     const row = (x, shelf) => {
-      const tipRows = [{ icon: 'ph-folder', text: x.cwd || 'No project' }, ...(x.openIn ? [{ icon: 'ph-squares-four', text: x.openIn.label }] : []),
+      const quota = !x.draft && !x.work && threadQuotaError(x.w.chat);
+      const quotaStatus = quota ? '<span class="ts-status quota"><i class="ph ph-warning-circle" aria-hidden="true"></i>Quota</span>' : '';
+      const tipRows = [...(quota ? [{ icon: 'ph-warning-circle', text: quota }] : []), { icon: 'ph-folder', text: x.cwd || 'No project' }, ...(x.openIn ? [{ icon: 'ph-squares-four', text: x.openIn.label }] : []),
         ...(x.branch ? [{ icon: 'ph-git-branch', text: x.branch }] : []), ...x.models.map(m => ({ proc: m.h.bin, text: m.text })),
         ...(x.w.chat.forkOf ? [{ icon: 'ph-git-fork', text: `Forked from ${findThreadByKey(x.w.chat.forkOf)?.chat?.title || 'a deleted thread'}` }] : []),
         ...(x.w.chat.side ? [{ icon: 'ph-chats-circle', text: `Side chat of ${findThreadByKey(x.w.chat.side.parentId)?.chat?.title || 'a deleted thread'}` }] : [])];
@@ -14213,9 +14254,9 @@
       const unsent = x.unsent ? ' unsent' : '';
       const draftIcon = x.unsent ? '<i class="ph ph-note-pencil ts-draft-icon" aria-label="Unsent draft"></i>' : '';
 
-      const done = !x.draft && !x.work && x.w.chat.unseenCompletion
+      const done = !quota && !x.draft && !x.work && x.w.chat.unseenCompletion
         ? '<span class="ts-status done"><i class="ph ph-check-circle" aria-hidden="true"></i>Done</span>' : '';
-      const statusLabel = x.work ? ', working' : done ? ', done' : '';
+      const statusLabel = x.work ? ', working' : quota ? ', quota reached' : done ? ', done' : '';
       // Project threads and the active status shelves use full cards; the Settled shelf is slim.
       if (shelf !== 'settled') {
         const heading = shelf === 'project' ? draftIcon + title
@@ -14223,7 +14264,7 @@
         const status = x.work ? '<span class="ts-status working"><i class="ph ph-circle-notch ts-spin" aria-hidden="true"></i></span>' : '';
         return `<div role="button" tabindex="0" class="ts-card${x.draft ? ' draft' : ''}${unsent}${x.work ? ' working' : ''}" draggable="${!x.draft}" data-tab="${x.w.id}"`
           + ` aria-label="${escHtml(x.title)}${statusLabel}" data-tip="${escHtml(x.draft ? 'Draft' : x.title)}" data-tip-rows="${escHtml(JSON.stringify(tipRows))}">`
-          + `<span class="ts-row">${heading}${pin}<span class="ts-end">${done}${x.draft || x.work ? '' : '<span class="ts-time"></span>'}${action}</span>${status}</span>`
+          + `<span class="ts-row">${heading}${pin}${quotaStatus}<span class="ts-end">${done}${x.draft || x.work ? '' : '<span class="ts-time"></span>'}${action}</span>${status}</span>`
           + (shelf === 'project' ? '' : title)
           + (x.draft ? '' : `<span class="ts-row ts-meta">${x.branch ? `<span class="ts-branch"><i class="ph ph-git-branch" aria-hidden="true"></i><span>${escHtml(x.branch)}</span></span>` : '<span></span>'}`
             + (x.hs.length || forkBtn ? `<span class="ts-agents">${forkBtn}${x.hs.map(h => `<span class="ts-agent" title="${escHtml(h.name)}"${h.color ? ` style="color:${h.color}"` : ''}>${procIconHtml(h.bin, 'ph-robot')}</span>`).join('')}</span>` : '') + '</span>')
@@ -14234,7 +14275,7 @@
         : projectIconHtml(x.cwd, x.folder === 'No project' ? 'ph-selection' : 'ph-folder');
       return `<div role="button" tabindex="0" class="ts-card slim${unsent}" draggable="true" data-tab="${x.w.id}"`
         + ` aria-label="${escHtml(x.title)}${statusLabel}" data-tip="${escHtml(x.draft ? 'Draft' : x.title)}" data-tip-rows="${escHtml(JSON.stringify(tipRows))}">`
-        + `<span class="ts-lead">${lead}</span>${draftIcon}${title}${pin}`
+        + `<span class="ts-lead">${lead}</span>${draftIcon}${title}${pin}${quotaStatus}`
         + `<span class="ts-end">${done}<span class="ts-time"></span>${action}</span></div>`;
     };
     const section = (id, label, count, body, folded = false) => {
@@ -14954,11 +14995,12 @@
     if (at > (tab.chat?.lastContinueAt || 0)) { tab.chat ||= {}; tab.chat.interruptedAt ||= at; }
   }
   async function continueInterruptedChat(tab) {
-    if (!tab?.chat?.interruptedAt || tab._resuming || chatWorking(tab) || _chatStarting.has(tab.id) || _chatSending.has(tab.id)) return;
+    if ((!tab?.chat?.interruptedAt && !tab?.chat?.quotaResume) || tab._resuming || chatWorking(tab) || _chatStarting.has(tab.id) || _chatSending.has(tab.id)) return;
     tab._resuming = true;
     try {
       // The agent may have been stopped before it did anything (no session history to continue), so say what the task was.
-      const last = (tab.chat.stopped || []).filter(m => !m.resume && m.text).at(-1)?.text;
+      const quota = tab.chat.quotaResume && threadQuotaEvent(tab.chat);
+      const last = quota ? quota.request : (tab.chat.stopped || []).filter(m => !m.resume && m.text).at(-1)?.text;
       const text = last ? `${resumePrompt}. The interrupted request was: ${last}` : resumePrompt;
       await deliverChatMessage(tab, { id: uuid(), text, typed: text, files: [], resume: true, after: Date.now() });
     } finally {
@@ -14967,6 +15009,7 @@
     }
   }
   function renderChatResume(tab, surface = thrPage) {
+    renderQuotaResume(tab, surface);
     const flow = surface.querySelector('.thr-flow');
     if (!flow) return;
     flow.querySelector('.thr-continue')?.remove();
@@ -15018,6 +15061,106 @@
 
   // The start of an error without its "Agent: " prefix or a trailing "…", to find the same text in a reply.
   const chatErrorNeedle = message => String(message).replace(/^[^:]*?: /, '').replace(/…$/, '').replace(/\s+/g, ' ').trim().slice(0, 120);
+  const isChatQuotaError = message => /^\s*(?:API Error:\s*)?(?:⚠\uFE0F?\s*)?(?:You['’]ve hit your usage limit\b|You['’]ve hit your (?:[\w-]+ )?limit\s*(?:·\s*)?resets\b|(?:(?:individual|weekly|session|daily)\s+)?quota (?:reached|exceeded)\b|(?:usage|rate) limit (?:reached|exceeded)\b)/i.test(message || '');
+  function threadQuotaEvent(chat) {
+    const saved = chat?.errors?.at(-1);
+    const reply = chat?.quotaReply;
+    const latest = reply && reply.at > (saved?.at || 0) ? reply : saved;
+    if (!latest || latest.at <= (chat.quotaRecoveredAt || 0)) return null;
+    const message = latest.message.replace(/^(?:Claude Code|Codex|Antigravity(?: CLI)?|OpenCode|ZCode):\s*/i, '');
+    return isChatQuotaError(message) ? { ...latest, message } : null;
+  }
+  const threadQuotaError = chat => threadQuotaEvent(chat)?.message || '';
+
+  function quotaResetTime(event, windows = []) {
+    if (!event) return 0;
+    const { at, message } = event;
+    const duration = message.match(/\bresets? in\s+(?:(\d+)d\s*)?(?:(\d+)h\s*)?(?:(\d+)m\s*)?(?:(\d+)s)?\b/i);
+    if (duration?.slice(1).some(Boolean)) {
+      const delay = (+duration[1] || 0) * 86400 + (+duration[2] || 0) * 3600 + (+duration[3] || 0) * 60 + (+duration[4] || 0);
+      const reset = at + delay * 1000;
+      if (Number.isFinite(new Date(reset).getTime())) return reset;
+    }
+    const clock = message.match(/\bresets?\s+(?:([A-Za-z]{3,9})\s+(\d{1,2}),?(?:\s+at)?\s+)?(1[0-2]|0?[1-9])(?::([0-5]\d))?\s*(am|pm)\s*\(([^)]+)\)/i);
+    if (clock) {
+      const [, month, day, hour, minute, period, timeZone] = clock;
+      try {
+        const formatter = new Intl.DateTimeFormat('en-GB', {
+          timeZone, year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric', hourCycle: 'h23',
+        });
+        const wallTime = instant => {
+          const parts = Object.fromEntries(formatter.formatToParts(instant).map(({ type, value }) => [type, Number(value)]));
+          return Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour, parts.minute, parts.second);
+        };
+        const local = new Date(wallTime(at));
+        const monthIndex = month ? ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'].indexOf(month.slice(0, 3).toLowerCase()) : local.getUTCMonth();
+        const hours = Number(hour) % 12 + (period.toLowerCase() === 'pm' ? 12 : 0), minutes = Number(minute || 0);
+        let target = Date.UTC(local.getUTCFullYear(), monthIndex, day ? Number(day) : local.getUTCDate(), hours, minutes);
+        if (target < wallTime(at) - 59999) {
+          target = month ? Date.UTC(local.getUTCFullYear() + 1, monthIndex, Number(day), hours, minutes) : target + 86400000;
+        }
+        const instant = Math.floor(at / 1000) * 1000;
+        let reset = target - (wallTime(instant) - instant);
+        reset += target - wallTime(reset);
+        if (monthIndex >= 0 && (!day || new Date(target).getUTCDate() === Number(day)) && wallTime(reset) === target) return reset;
+      } catch { /* Fall back to the reported usage windows if the timezone is unavailable. */ }
+    }
+    return Math.max(0, ...windows.filter(w => w.used >= 100 && Number.isFinite(w.resetsAt) && w.resetsAt > at).map(w => w.resetsAt));
+  }
+
+  function renderQuotaResume(tab, surface = thrPage) {
+    const box = surface?.querySelector('.thr-quota-resume');
+    if (!box) return;
+    const quota = threadQuotaEvent(tab.chat);
+    const scheduled = tab.chat?.quotaResume;
+    const harness = chatOpts(tab).harness;
+    const resetsAt = quota && (scheduled?.sendAt || quotaResetTime(quota, _usageLimits?.[quota.harness || harness]?.windows));
+    // Once the quota has reset there is nothing to wait for: the composer sends normally.
+    box.hidden = !quota || chatWorking(tab) || (!scheduled && resetsAt > 0 && resetsAt <= Date.now());
+    if (box.hidden) return;
+    const title = box.querySelector('.thr-quota-title'), heading = scheduled ? 'Resume scheduled' : 'Quota reached';
+    if (title.textContent !== heading) title.textContent = heading;
+    const status = box.querySelector('[role="status"]');
+    const time = resetsAt && new Date(resetsAt).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+    const label = time ? `Reset · ${time}` : 'Reset time unavailable';
+    if (status.textContent !== label) status.textContent = label;
+    box.querySelector('.thr-quota-summary').title = `${heading} · ${label}`;
+    const button = box.querySelector('.thr-quota-action'), action = scheduled ? 'Cancel' : 'Resume after reset';
+    if (button.textContent !== action) button.textContent = action;
+    button.disabled = !resetsAt || (!scheduled && !!quota.harness && quota.harness !== harness);
+    button.dataset.resetAt = resetsAt;
+  }
+
+  onThreadPage('click', e => {
+    const box = e.target.closest?.('.thr-quota-resume'), tab = curChat();
+    if (!box || !tab?.chat || box.hidden || chatWorking(tab)) return;
+    const button = e.target.closest('.thr-quota-action');
+    if (!button || button.disabled) return;
+    if (tab.chat.quotaResume) delete tab.chat.quotaResume;
+    else {
+      const quota = threadQuotaEvent(tab.chat), harness = chatOpts(tab).harness;
+      const sendAt = Number(button.dataset.resetAt);
+      if (!quota || (quota.harness && quota.harness !== harness) || !Number.isFinite(sendAt) || sendAt <= 0) return;
+      tab.chat.quotaResume = { sendAt, harness };
+    }
+    saveState();
+    renderQuotaResume(tab);
+  });
+
+  async function drainQuotaResume(tab) {
+    const scheduled = tab.chat.quotaResume;
+    if (_chatSending.has(tab.id) || _chatStarting.has(tab.id) || tab._resuming || tab._cliView || chatWorking(tab)) return;
+    const quota = threadQuotaEvent(tab.chat);
+    const active = quota && (!quota.harness || quota.harness === scheduled.harness) && scheduled.harness === chatOpts(tab).harness;
+    if (active && scheduled.sendAt > Date.now()) return;
+    try {
+      if (active && scheduled.sendAt > 0) await continueInterruptedChat(tab);
+    } finally {
+      if (tab.chat.quotaResume === scheduled) delete tab.chat.quotaResume;
+      saveState();
+      if (curChat() === tab) renderQuotaResume(tab);
+    }
+  }
   const claudeSignInRequired = message => /^\s*(?:API Error:\s*)?(?:Failed to authenticate:\s*OAuth session expired\b|Not logged in\b)/i.test(message || '');
   function addClaudeSignIn(container) {
     if (container.querySelector(':scope > .thr-claude-sign-in')) return;
@@ -15057,15 +15200,23 @@
       flow.insertBefore(row, next || flow.querySelector(':scope > :is(.thr-working, .thr-queue)'));
     }
   }
-  function noteChatError(tab, message) {
+  function noteChatError(tab, message, harness) {
     if (!tab) return;
     tab.chat ||= { createdAt: Date.now() };
     const errors = tab.chat.errors ||= [], last = errors.at(-1), at = Date.now();
     markChatInterrupted(tab, 'error', at);
-    if (!last || last.message !== message || at - last.at > 2000) errors.push({ at, message: String(message) });
+    if (!last || last.message !== message || at - last.at > 2000) {
+      const error = { at, message: String(message) };
+      if (harness && isChatQuotaError(chatErrorNeedle(message))) {
+        error.harness = harness;
+        error.request = pendingMessages(tab).findLast(m => !m.resume)?.text;
+      }
+      errors.push(error);
+    }
     _flowSig = '';
     const surface = curChat() === tab ? thrPage : tab.el?.querySelector('.thr-snapshot');
     const flow = surface?.querySelector('.thr-flow');
+    renderQuotaResume(tab, surface);
     if (flow) { const bottom = flow.scrollHeight - flow.scrollTop - flow.clientHeight <= 1; renderChatErrors(tab, flow); if (bottom) flow.scrollTop = flow.scrollHeight; }
     saveState();
   }
@@ -15079,7 +15230,10 @@
     const h = harnessOf(chatOpts(ws).harness), u = h && _usageLimits?.[h.id];
     if (window.electronAPI?.usageLimits && h && usageProviderIds.includes(h.id) && Date.now() - _usageRingAskAt > 5 * 60000) {
       _usageRingAskAt = Date.now(); // at most every 5 min from here (a refresh starts the agent's CLI)
-      void refreshUsageLimits().then(() => { if (curChat()) syncUsageRing(curChat()); });
+      void refreshUsageLimits().then(() => {
+        const tab = curChat();
+        if (tab) { syncUsageRing(tab); renderQuotaResume(tab); }
+      });
     }
     const windows = (u?.windows || []).filter(w => Number.isFinite(w.used));
     el.hidden = !windows.length;
@@ -15189,11 +15343,25 @@
     if (ws.chat?.side && ws.chat.createdAt) for (const h of hist) h.items = h.items.filter(m => !m.ts || Date.parse(m.ts) >= ws.chat.createdAt - 2000);
     // The chat's title (first prompt) and last activity, for its tab and the threads sidebar.
     if (t && !preview) {
-      let first, lastTs = 0;
+      let first, lastReply, lastReplyHarness, lastTs = 0;
       for (const segment of hist) {
         for (const message of segment.items) {
           if (!t.title && !first && message.role === 'user' && message.text) first = message;
+          if (message.role === 'assistant' && message.text) {
+            lastReply = message;
+            lastReplyHarness = segment.harness;
+          }
           lastTs = Math.max(lastTs, Date.parse(message.ts) || 0);
+        }
+      }
+      const replyAt = Date.parse(lastReply?.ts) || 0;
+      if (replyAt > Math.max(t.quotaReply?.at || 0, t.quotaRecoveredAt || 0)) {
+        if (isChatQuotaError(lastReply.text)) {
+          t.quotaReply = { at: replyAt, message: lastReply.text, harness: lastReplyHarness };
+          saveState();
+        } else if (!ws._sdk?.alive && !chatWorking(ws) && threadQuotaError(t) && replyAt > (t.errors?.at(-1)?.at || 0)) {
+          t.quotaRecoveredAt = replyAt;
+          saveState();
         }
       }
       if ((!t.title && first) || lastTs > (t.updatedAt || 0)) {
@@ -15411,10 +15579,7 @@
         if (m.role === 'user' && (m.resume || resumed.has(m.ts))) return resumeStatusHtml(Date.parse(m.ts) || 0);
         const mergePr = m.role === 'user' && mergePrNumber(m.text);
         if (mergePr) return mergeStatusHtml(mergePr, Date.parse(m.ts) || 0, false, m.stopped);
-        const quotaError = m.role === 'assistant' && (
-          (seg.harness === 'antigravity' && /^\s*(?:⚠\uFE0F?\s*)?(?:(?:individual|weekly|session|daily)\s+)?quota reached\b/i.test(m.text || '')) ||
-          (seg.harness === 'claude' && /^\s*You['’]ve hit your (?:(?:weekly|session|daily) )?limit\s*·\s*resets\b/i.test(m.text || ''))
-        );
+        const quotaError = m.role === 'assistant' && isChatQuotaError(m.text);
         const signIn = seg.harness === 'claude' && m.role === 'assistant' && claudeSignInRequired(m.text);
         const cls = `thr-msg ${m.role}${quotaError || signIn ? ' thr-msg-error' : ''}`;
         // A prompt's image paths render as images and its context notes as chips: copy only the typed text.
