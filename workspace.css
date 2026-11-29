@@ -683,7 +683,7 @@ body .browser-url:focus, body .browser-url:focus-visible { outline:none; backgro
 body .browser-url::selection { background:color-mix(in srgb,var(--accent) 35%,transparent); }
 
 /* Command palette (Tabs / Commands / Snippets / History). */
-body .ts-inner { border:1px solid var(--border); border-radius:12px !important; background:var(--ui-surface); box-shadow:0 16px 48px #0006; }
+body .ts-inner { border:1px solid color-mix(in srgb,var(--bg) 96%,var(--fg)); border-radius:12px !important; background:var(--bg); box-shadow:0 16px 48px #0006; }
 body .ts-modes { gap:2px; margin:12px 12px 0; padding:3px; border:1px solid var(--border); border-radius:var(--ui-radius) !important; background:var(--bg); }
 body .ts-modes button { min-height:28px; border:0; border-radius:6px !important; font:500 13px/1 var(--ui-font); color:var(--muted-text); transition:background-color 150ms, color 150ms; }
 body .ts-modes button:hover { background:var(--ui-hover); color:var(--fg); }
@@ -706,8 +706,8 @@ body .ts-item .ts-del { display:grid; place-items:center; width:26px; height:26p
 body .ts-item:hover .ts-del, body .ts-item.selected .ts-del { opacity:1; }
 body .ts-item .ts-del:hover { background:color-mix(in srgb,var(--ui-error) 14%,transparent); color:var(--ui-error); }
 body .ts-empty { font:400 13px/20px var(--ui-font); color:var(--dim-text); }
-body .ts-footer { padding:8px 16px; gap:16px; border-top:1px solid var(--ui-line); font:400 12px/20px var(--ui-font); color:var(--dim-text); }
-body .ts-footer kbd { min-width:20px; margin-right:6px; padding:1px 5px; text-align:center; border:1px solid var(--border); border-radius:4px !important; background:var(--bg); color:var(--muted-text); font:500 11px/16px var(--mono-font); }
+body .ts-footer { padding:8px 16px; gap:16px; border-top:1px solid var(--ui-line); background:var(--ui-surface); font:400 12px/20px var(--ui-font); color:var(--dim-text); }
+body .ts-footer kbd { min-width:20px; margin-right:6px; padding:1px 5px; text-align:center; border:1px solid var(--border); border-radius:4px !important; background:var(--ui-hover); color:var(--muted-text); font:500 11px/16px var(--mono-font); }
 .ts-project-back, .ts-project-heading,
 #tab-search[data-mode="projects"] :is(.ts-modes, .ts-search-icon, .ts-ws) { display:none; }
 #tab-search[data-mode="projects"] .ts-inner { width:min(576px, 100%); }
@@ -717,7 +717,7 @@ body .ts-footer kbd { min-width:20px; margin-right:6px; padding:1px 5px; text-al
   padding:0; border:0; border-radius:4px; background:transparent; cursor:pointer;
 }
 #tab-search[data-mode="projects"] .ts-project-heading {
-  display:block; padding:8px 16px 2px; color:var(--dim-text); font-size:12px;
+  display:block; padding:2px 10px 4px; color:var(--dim-text); font-size:12px; user-select:none;
 }
 #tab-search[data-mode="projects"] .ts-item { gap:9px; flex-wrap:nowrap; }
 #tab-search[data-mode="projects"] .ts-proj-icon { flex:none; width:15px; height:15px; object-fit:contain; border-radius:4px; }

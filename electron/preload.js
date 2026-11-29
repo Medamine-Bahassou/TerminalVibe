@@ -115,6 +115,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   threadDelete: (id, scratchDir, worktree) => ipcRenderer.invoke('threads:delete', id, scratchDir, worktree),
   gitWorktreeAdd: (cwd) => ipcRenderer.invoke('git:worktree-add', cwd),
   threadScratch: () => ipcRenderer.invoke('threads:scratch'),
+  createProject: (parent, name) => ipcRenderer.invoke('project:create', parent, name),
   gitBranch: (cwd) => ipcRenderer.invoke('git:branch', cwd),
   faviconGet: (origin) => ipcRenderer.invoke('favicon:get', origin),
   projectIcon: (cwd) => ipcRenderer.invoke('project:icon', cwd),

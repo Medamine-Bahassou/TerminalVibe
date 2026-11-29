@@ -1184,6 +1184,16 @@ ipcMain.handle('git:worktree-add', async (_e, cwd) => {
   const sub = prefix && path.join(dir, prefix.replace(/\/$/, '')); // "src/"
   return { ok: true, root: dir, path: sub && fs.existsSync(sub) ? sub : dir, branch };
 });
+// "New project": a new folder <parent>/<name> with an empty git repository in it.
+ipcMain.handle('project:create', async (_e, parent, name) => {
+  name = String(name || '').trim();
+  if (!name || name === '.' || name === '..' || /[\\/]/.test(name)) return { ok: false, error: 'Enter a folder name, not a path.' };
+  const dir = path.join(parent || require('os').homedir(), name);
+  try { await fs.promises.mkdir(dir); }
+  catch (err) { return { ok: false, error: err.code === 'EEXIST' ? `${dir} already exists.` : err.message }; }
+  const r = await runGit(dir, ['init']);
+  return r.ok ? { ok: true, path: dir } : { ok: false, error: r.error };
+});
 // A thread started with no project gets its own folder that TerminalVibe owns.
 ipcMain.handle('threads:scratch', async () => {
   const dir = path.join(CONFIG_DIR, 'scratch', require('crypto').randomUUID());

@@ -40,7 +40,7 @@ const PH_TO_LUCIDE = {
   'file-py': 'file-code', 'file-rs': 'file-code', 'file-sql': 'file-code', 'file-svg': 'file-image',
   'file-text': 'file-text', 'file-ts': 'file-code', 'file-tsx': 'file-code', 'file-txt': 'file-text',
   'file-vue': 'file-code', 'folder': 'folder', 'folder-minus': 'folder-minus', 'folder-open': 'folder-open',
-  'folder-plus': 'folder-plus', 'folders': 'folders', 'folder-simple': 'folder', 'folder-simple-plus': 'folder-plus',
+  'folder-plus': 'folder-plus', 'folders': 'folders', 'folder-simple': 'folder', 'folder-simple-plus': 'folder-plus', 'folder-git': 'folder-git',
   'funnel-simple': 'list-filter', 'gauge': 'gauge', 'gear': 'settings', 'gear-six': 'settings',
   'git-branch': 'git-branch', 'git-commit': 'git-commit-horizontal', 'git-fork': 'git-fork', 'git-merge': 'git-merge',
   'git-pull-request': 'git-pull-request', 'globe': 'globe', 'globe-hemisphere-west': 'earth', 'hammer': 'hammer',

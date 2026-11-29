@@ -17388,7 +17388,10 @@
   }
   function onTerminalFinished({ id, kind, name, completed = kind === 'agent' }) {
     const found = findTermById(id);
-    if (!found || (document.hasFocus() && isTermOnScreen(found.ws, id))) return;
+    // On screen = in the layout's visible tab, or a slot shown elsewhere (a chat's Ctrl+J terminal, a side chat panel).
+    if (!found) return;
+    const slot = document.getElementById('slot-' + id);
+    if (document.hasFocus() && (isTermOnScreen(found.ws, id) || (!!slot && slot.getClientRects().length > 0))) return;
     if (completed && found.term.threadHistory && found.term.chat && !found.term.chat.unseenCompletion) {
       found.term.chat.unseenCompletion = true;
       saveState();
@@ -17759,6 +17762,7 @@
   const tabSearchEl = document.getElementById('tab-search');
   const tsInput = document.getElementById('ts-input');
   const tsResults = document.getElementById('ts-results');
+  const tsProjectHeading = document.getElementById('ts-project-heading');
   let tsSelected = -1;
   let tsItems = [];
 
@@ -18040,6 +18044,18 @@
         }
       },
     });
+    if (window.electronAPI?.createProject) projects.push({
+      label: 'New project', sub: 'Start a new Git repository from a name', icon: 'ph-folder-git', always: true,
+      run: () => {
+        // Created next to the current project (its parent folder), or in the home folder.
+        const parent = ws?.cwd ? ws.cwd.replace(/[\\/]+$/, '').replace(/[\\/][^\\/]*$/, '') : '';
+        showPrompt(parent ? `New project in ${parent}` : 'New project name', '', { required: true }, async name => {
+          if (!name.trim()) return;
+          const r = await window.electronAPI.createProject(parent, name).catch(err => ({ ok: false, error: err.message }));
+          if (r.ok) start(r.path); else zoomBadge(r.error || 'Could not create the project');
+        });
+      },
+    });
     return projects;
   }
 
@@ -18051,6 +18067,7 @@
       .sort((a, b) => a.score - b.score || (tsMode === 'history' || tsMode === 'projects' ? a.i - b.i : a.it.label.localeCompare(b.it.label)))
       .map(x => x.it);
     tsResults.innerHTML = '';
+    if (tsMode === 'projects') tsResults.append(tsProjectHeading); // scrolls with the list
     tsInput.removeAttribute('aria-activedescendant');
     document.getElementById('ts-status').textContent = tsShown.length + (tsShown.length === 1 ? ' result' : ' results');
     if (!tsShown.length) {
@@ -18070,12 +18087,12 @@
       row.innerHTML = `${it.path ? projectIconHtml(it.path) : `<i class="ph ${it.icon}"></i>`}<span class="ts-label"></span><span class="ts-ws"></span>`;
       row.querySelector('.ts-label').textContent = it.label;
       row.querySelector('.ts-ws').textContent = it.meta || '';
-      if (it.path) {
+      if (it.path || it.sub) {
         const path = document.createElement('small');
         path.className = 'ts-project-path';
-        path.textContent = `Local · ${it.path}`;
+        path.textContent = it.path ? `Local · ${it.path}` : it.sub;
         row.querySelector('.ts-label').append(path);
-        row.title = it.path;
+        if (it.path) row.title = it.path;
       }
       if (it.metaUi) row.querySelector('.ts-ws').classList.add('ts-ws-ui'); // plain text, not a key/url/command
       if (it.del) {
@@ -18100,8 +18117,9 @@
       el.classList.toggle('selected', idx === i);
       el.setAttribute('aria-selected', String(idx === i));
     });
-    tsInput.setAttribute('aria-activedescendant', tsResults.children[i].id);
-    tsResults.children[i].scrollIntoView({ block: 'nearest' });
+    tsInput.setAttribute('aria-activedescendant', 'ts-result-' + i);
+    if (i === 0) tsResults.scrollTop = 0; // keeps the Projects heading above the first row in view
+    else document.getElementById('ts-result-' + i)?.scrollIntoView({ block: 'nearest' });
   }
 
   function tsPick(i, e) {
@@ -18165,7 +18183,7 @@
   tsInput.addEventListener('input', renderTabSearch);
   tsInput.addEventListener('keydown', e => {
     if (e.key === 'Escape') { e.stopPropagation(); closeTabSearch(); }
-    else if (e.key === 'ArrowDown') { e.preventDefault(); setTsSelected(Math.min(tsSelected + 1, tsResults.children.length - 1)); }
+    else if (e.key === 'ArrowDown') { e.preventDefault(); setTsSelected(Math.min(tsSelected + 1, tsShown.length - 1)); }
     else if (e.key === 'ArrowUp') { e.preventDefault(); setTsSelected(Math.max(tsSelected - 1, 0)); }
     else if (e.key === 'Enter') { e.preventDefault(); tsPick(tsSelected, e); }
   });
