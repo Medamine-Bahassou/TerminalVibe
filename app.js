@@ -11768,7 +11768,9 @@
         if (file.mention && body.includes(file.mention)) body = body.split(file.mention).join('\n' + quote + '\n');
         else quoted.push(quote);
       } else if (file.path) {
-        if (file.mention && body.includes(file.mention)) body = body.split(file.mention).join(shellQuote(file.path));
+        // The path must stand alone: glued to a word ("feedback/home/…") the agent gets a wrong path and the bubble shows raw text.
+        if (file.mention && body.includes(file.mention)) body = body.split(file.mention).reduce((out, part) =>
+          out + (out && !/\s$/.test(out) ? ' ' : '') + shellQuote(file.path) + (part && !/^[\s.,:;!?)\]}]/.test(part) ? ' ' : '') + part);
         else trailing.push(shellQuote(file.path));
       }
     }
@@ -17060,15 +17062,25 @@
       + '<div class="icon-picker-grid" role="listbox" aria-label="Icons"></div><div class="icon-picker-empty" hidden>No icons match</div>';
     const input = pop.querySelector('input'), grid = pop.querySelector('.icon-picker-grid'), empty = pop.querySelector('.icon-picker-empty');
     const all = Object.entries(names).sort(([a], [b]) => a.localeCompare(b));
-    const render = () => {
+    const itemHtml = ([name, cp]) => `<button type="button" class="icon-picker-item${name === current ? ' selected' : ''}" role="option" aria-selected="${name === current}"`
+      + ` data-name="${escHtml(name)}" data-cp="${cp}" aria-label="${escHtml(name)}" data-tip="${escHtml(name)}"><i class="ph" aria-hidden="true">${String.fromCodePoint(cp)}</i></button>`;
+    // Paint the first screenful now and the rest a frame later: ~1.5k buttons at once delayed the popover.
+    let renderId = 0;
+    const render = (onDone) => {
       const q = input.value.trim().toLowerCase().replace(/\s+/g, '-');
       const hits = q ? all.filter(([name]) => name.includes(q)) : all;
-      grid.innerHTML = hits.map(([name, cp]) => `<button type="button" class="icon-picker-item${name === current ? ' selected' : ''}" role="option" aria-selected="${name === current}"`
-        + ` data-name="${escHtml(name)}" data-cp="${cp}" aria-label="${escHtml(name)}" data-tip="${escHtml(name)}"><i class="ph" aria-hidden="true">${String.fromCodePoint(cp)}</i></button>`).join('');
+      const id = ++renderId;
+      grid.innerHTML = hits.slice(0, 96).map(itemHtml).join('');
       empty.hidden = !!hits.length;
+      if (hits.length <= 96) return onDone?.();
+      requestAnimationFrame(() => {
+        if (id !== renderId || !pop.isConnected) return;
+        grid.insertAdjacentHTML('beforeend', hits.slice(96).map(itemHtml).join(''));
+        onDone?.();
+      });
     };
     const choose = btn => { if (!btn) return; pick({ lucide: btn.dataset.name, cp: Number(btn.dataset.cp) }); closeIconPicker(); anchor.focus?.(); };
-    input.addEventListener('input', render);
+    input.addEventListener('input', () => render());
     grid.addEventListener('click', e => choose(e.target.closest('.icon-picker-item')));
     pop.addEventListener('keydown', e => {
       if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeIconPicker(); anchor.focus?.(); }
@@ -17077,13 +17089,12 @@
     const outside = e => { if (!pop.contains(e.target) && !anchor.contains(e.target)) closeIconPicker(); };
     document.addEventListener('pointerdown', outside, true);
     _iconPicker = { close: () => { document.removeEventListener('pointerdown', outside, true); pop.remove(); _iconPicker = null; } };
-    render();
+    render(() => grid.querySelector('.icon-picker-item.selected')?.scrollIntoView({ block: 'center' }));
     document.body.append(pop);
     const r = anchor.getBoundingClientRect(), w = pop.offsetWidth, h = pop.offsetHeight;
     pop.style.left = Math.max(8, Math.min(innerWidth - w - 8, r.left)) + 'px';
     pop.style.top = (r.bottom + 6 + h > innerHeight - 8 ? Math.max(8, r.top - 6 - h) : r.bottom + 6) + 'px';
     input.focus();
-    grid.querySelector('.icon-picker-item.selected')?.scrollIntoView({ block: 'center' });
   }
   function showPrompt(label, value, opts, callback) {
     if (typeof opts === 'function') { callback = opts; opts = {}; }
@@ -17177,6 +17188,7 @@
       setIcon(opts.icon || '');
       promptIconPlaceholder.className = `ph ${opts.iconPicker ? 'ph-shapes' : 'ph-image'}`;
       promptIconBtn.title = opts.iconPicker ? 'Choose an icon' : 'Set workspace icon';
+      if (opts.iconPicker) loadLucideNames().catch(() => {});
       promptIconBtn.onclick = opts.iconPicker
         ? () => openIconPicker(promptIconBtn, isLucideIcon(selectedIcon) ? selectedIcon.lucide : '', setIcon)
         : () => { promptIconFile.value = ''; promptIconFile.click(); };
