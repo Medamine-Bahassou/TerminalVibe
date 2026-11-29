@@ -17408,8 +17408,13 @@
     promptOverlay.classList.add('open');
     promptInput.focus();
     promptInput.select();
+    // A re-render that opened this prompt (new tab group, rename) refocuses its terminal a few frames later:
+    // keep the typing in the prompt while it's open.
+    const keepFocus = e => { if (e.target.closest?.('.term-slot, .browser-slot, .xterm') || e.target.matches?.('webview, iframe')) promptInput.focus(); };
+    document.addEventListener('focusin', keepFocus);
 
     const close = () => {
+      document.removeEventListener('focusin', keepFocus);
       promptOverlay.inert = true;
       promptOverlay.classList.remove('open');
       // Dismiss a still-open Coloris popup and drop its temp input
