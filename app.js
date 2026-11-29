@@ -283,7 +283,7 @@
   };
 
   const SHORTCUT_LABELS = {
-    newTerminal: 'New terminal', closeTerminal: 'Close terminal',
+    newTerminal: 'New terminal', closeTerminal: 'Delete terminal',
     splitH: 'Split horizontal', splitV: 'Split vertical',
     search: 'Search', tabSearch: 'Search tabs', commandPalette: 'Command palette', snippets: 'Snippets', browserTab: 'New browser tab',
     copy: 'Copy selection', paste: 'Paste',
@@ -3463,11 +3463,11 @@
     _closingWs.add(id);
     const termCount = getWorkspaceTerminals(ws).length;
     const msg = termCount > 0
-      ? `Close "${ws.label}" with ${termCount} terminal${termCount > 1 ? 's' : ''}?`
-      : `Close "${ws.label}"?`;
+      ? `Delete "${ws.label}" and its ${termCount} terminal${termCount > 1 ? 's' : ''}?`
+      : `Delete "${ws.label}"?`;
     showConfirm(msg,
       () => { try { _removeWorkspace(id); } finally { _closingWs.delete(id); } },
-      () => _closingWs.delete(id));
+      () => _closingWs.delete(id), { okLabel: 'Delete workspace', danger: true });
   }
 
   function _removeWorkspace(id) {
@@ -4997,21 +4997,22 @@
     if (tab?.threadHistory && tab._chatShellUnused && !tab._cliView) return null;
     return isLiveTerminal(tab) ? checkTerminalRunning(tab.id, true) : null;
   }
-  async function closeTabs(wsId, ids) {
+  async function closeTabs(wsId, ids, confirmed) {
     const wsp = findWs(wsId);
     if (!wsp || !ids.length) return;
-    const entries = getWorkspaceTerminals(wsp).filter(t => ids.includes(t.id));
-    const running = await Promise.all(entries.map(t => runningTabProcess(t).catch(() => 'unknown')));
-    const busy = entries.filter((t, i) => running[i] || t.locked || browserHasContent(t));
     const go = () => {
       // A workspace is never left without tabs: closing them all opens a fresh terminal first.
       if (getWorkspaceTerminals(wsp).every(t => ids.includes(t.id))) addTerminal(wsId, findGroupContainingTerm(wsp.layout, ids[0])?.id);
       for (const id of ids) removeTerminal(wsId, id, false, false, true, true);
     };
+    if (confirmed) return go();
+    const entries = getWorkspaceTerminals(wsp).filter(t => ids.includes(t.id));
+    const running = await Promise.all(entries.map(t => runningTabProcess(t).catch(() => 'unknown')));
+    const busy = entries.filter((t, i) => running[i] || t.locked || browserHasContent(t));
     if (!busy.length) return go();
-    showDangerConfirm(`Close ${ids.length} tab${ids.length > 1 ? 's' : ''}?`,
+    showDangerConfirm(`Delete ${ids.length} tab${ids.length > 1 ? 's' : ''}?`,
       `${busy.map(t => `<span class="cc-label">${escHtml(t.label || 'Tab')}</span>`).join(', ')} ${busy.length > 1 ? 'are' : 'is'} still running, locked or showing a page.`,
-      'Close tabs', go);
+      'Delete tabs', go);
   }
 
   function removeTerminal(wsId, termId, skipRender, skipPtyClose, confirmed, checked) {
@@ -5091,9 +5092,10 @@
         if (confirmed) { closeWs(); return; }
         _closingWs.add(wsId);
         const label = wsp.label;
-        showConfirm(`Close "${label}"?`,
+        showConfirm(`Delete "${label}"? It's the workspace's last tab.`,
           () => { try { closeWs(); } finally { _closingWs.delete(wsId); } },
-          () => { _closingWs.delete(wsId); getWorkspaceTerminals(wsp).find(t => t.id === termId)?._cancelClose?.(); });
+          () => { _closingWs.delete(wsId); getWorkspaceTerminals(wsp).find(t => t.id === termId)?._cancelClose?.(); },
+          { okLabel: 'Delete workspace', danger: true });
         return;
       }
     }
@@ -5168,7 +5170,9 @@
     const groupCountBefore = countGroups(wsp.layout);
     wsp.layout = removeEmptyGroups(wsp.layout);
     // No tab left: re-render so the empty page (or a thread's agent picker) shows.
-    const structureChanged = countGroups(wsp.layout) !== groupCountBefore || !getWorkspaceTerminals(wsp).length;
+    // Closing a tab group's last tab also drops its lane chip, which only a full render removes.
+    const emptiedTabGroup = entry.tabGroupId && !group.terminals.some(t => t.tabGroupId === entry.tabGroupId);
+    const structureChanged = countGroups(wsp.layout) !== groupCountBefore || !getWorkspaceTerminals(wsp).length || emptiedTabGroup;
 
     // Fallback: if the split was destroyed, pass focus to the next available terminal
     const remainingTerms = getWorkspaceTerminals(wsp);
@@ -14053,6 +14057,7 @@
         flow.insertAdjacentHTML('beforeend', pendingHtml(ws, [...flow.querySelectorAll(':scope > .thr-seg')].at(-1)?.dataset.head || ''));
         flow.querySelectorAll('.thr-pending img.thr-img').forEach(bindThreadImage);
         flow.querySelectorAll('.thr-pending .thr-a2ui-answer').forEach(el => fillA2uiAnswer(ws, el));
+        lockPassedA2ui(flow);
         syncThreadComposer(ws);
         if (atBottom) flow.scrollTop = flow.scrollHeight;
       }
@@ -16020,6 +16025,7 @@
       if (d) openChatDiffPanel(ws, d.files, d.cwd, b.closest('.thr-changes').dataset.diffKey);
     }));
     flow.append(content);
+    lockPassedA2ui(flow);
     refreshAgentProcCards();
     renderChatErrors(ws, flow);
     syncWorking(ws, surface);
@@ -16234,6 +16240,13 @@
       v.className = 'thr-a2ui-answer-value'; v.textContent = value;
       return [k, v];
     }));
+  }
+  // A surface whose turn has passed (a user message follows it) is answered too: the user moved on without its button.
+  function lockPassedA2ui(flow) {
+    const last = [...flow.querySelectorAll('.thr-msg.user:not(.thr-queued-message)')].at(-1);
+    if (last) flow.querySelectorAll('.a2ui-block').forEach(b => {
+      if (b.compareDocumentPosition(last) & Node.DOCUMENT_POSITION_FOLLOWING) window.A2UI.lockBlock(b);
+    });
   }
   // Sends text to the chat's agent as if typed, or queues it while the agent is busy.
   function sendChatText(ws, text) {
@@ -16674,7 +16687,7 @@
         ctxEl.appendChild(trigger);
       }
       sep();
-      item('<i class="ph ph-x"></i>', 'Close workspace', '', () => removeWorkspace(wsId), true);
+      item('<i class="ph ph-trash"></i>', 'Delete workspace', '', () => removeWorkspace(wsId), true);
     } else if (type === 'tabbar') {
       const { wsId, groupId } = data;
       item('<i class="ph ph-plus"></i>', 'New terminal', 'Ctrl+Shift+T', () => addTerminal(wsId, groupId));
@@ -16713,7 +16726,12 @@
         renderPaneArea(); saveState();
       });
       sep();
-      item('<i class="ph ph-x"></i>', 'Close group', '', () => closeTabs(wsId, ids()), true);
+      item('<i class="ph ph-trash"></i>', 'Delete group', '', () => {
+        const n = ids().length;
+        showDangerConfirm('Delete group?',
+          `<span class="cc-label">${escHtml(tg.name || 'Unnamed group')}</span> and its ${n} tab${n === 1 ? '' : 's'} will be closed.`,
+          'Delete group', () => closeTabs(wsId, ids(), true));
+      }, true);
     } else if (type === 'chat-cwd') {
       const tab = data, cur = chatCwd(tab);
       const dirs = chatProjectDirs(cur).slice(0, 12);
@@ -17130,11 +17148,11 @@
       const tabs = (wsp && findGroupContainingTerm(wsp.layout, termId)?.terminals.map(t => t.id)) || [];
       const at = tabs.indexOf(termId);
       if (tabs.length > 1) {
-        item('<i class="ph ph-x-square"></i>', 'Close other tabs', '', () => closeTabs(wsId, tabs.filter(id => id !== termId)));
-        if (at < tabs.length - 1) item('<i class="ph ph-arrow-line-right"></i>', 'Close tabs to the right', '', () => closeTabs(wsId, tabs.slice(at + 1)));
-        item('<i class="ph ph-x-circle"></i>', 'Close all tabs', '', () => closeTabs(wsId, tabs));
+        item('<i class="ph ph-x-square"></i>', 'Delete other tabs', '', () => closeTabs(wsId, tabs.filter(id => id !== termId)));
+        if (at < tabs.length - 1) item('<i class="ph ph-arrow-line-right"></i>', 'Delete tabs to the right', '', () => closeTabs(wsId, tabs.slice(at + 1)));
+        item('<i class="ph ph-x-circle"></i>', 'Delete all tabs', '', () => closeTabs(wsId, tabs));
       }
-      item('<i class="ph ph-x"></i>', 'Close terminal', 'Ctrl+Shift+W', () => removeTerminal(wsId, termId), true);
+      item('<i class="ph ph-trash"></i>', 'Delete terminal', 'Ctrl+Shift+W', () => removeTerminal(wsId, termId), true);
     }
 
     // Keep menus in the DOM so motion follows the appearance preference.
@@ -18063,7 +18081,7 @@
     const split = dir => { const w = wsp(), t = act(); const g = w && t && findGroupContainingTerm(w.layout, t.id); if (g) splitGroupDirectly(w.id, g.id, dir); };
     const cmds = [
       ['New terminal', 'newTerminal', 'ph-plus', () => addTerminal()],
-      ['Close terminal', 'closeTerminal', 'ph-x', () => { const w = wsp(); if (w && w.activeTermId) removeTerminal(w.id, w.activeTermId); }],
+      ['Delete terminal', 'closeTerminal', 'ph-trash', () => { const w = wsp(); if (w && w.activeTermId) removeTerminal(w.id, w.activeTermId); }],
       ['Split horizontal', 'splitH', 'ph-columns', () => split('row')],
       ['Split vertical', 'splitV', 'ph-rows', () => split('column')],
       ['New browser tab', 'browserTab', 'ph-globe-hemisphere-west', () => { const w = wsp(), t = act(); const g = w && (t ? findGroupContainingTerm(w.layout, t.id) : findFirstGroup(w.layout)); if (g) addBrowserTab(w.id, g.id); }],

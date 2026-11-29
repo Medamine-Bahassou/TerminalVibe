@@ -4376,3 +4376,26 @@ body .tg-lane.dragging { opacity:0.4; }
 body .tg-lane.drop-left::after, body .tg-lane.drop-right::after { content:''; position:absolute; top:0; bottom:0; width:2px; background:var(--accent); z-index:10; pointer-events:none; }
 body .tg-lane.drop-left::after { left:0; }
 body .tg-lane.drop-right::after { right:0; }
+
+/* Settings → Shortcuts keycaps (user pick D): look like inputs/dropdown triggers. Same fill, edge and radius;
+   hover only brightens the text; recording takes the input focus (accent edge + inset tint); never dashed or pulsing. */
+#settings-modal .shortcut-key {
+  height:28px; padding:0 10px; background:var(--input-bg); border:1px solid var(--input-border);
+  border-radius:var(--control-radius) !important; color:var(--muted-text); font:500 11px/1 var(--mono-font);
+}
+#settings-modal .shortcut-key:hover { background:var(--input-bg); border-color:var(--input-border); color:var(--fg); }
+#settings-modal .shortcut-key.empty { border-style:solid; color:var(--dim-text); }
+#settings-modal .shortcut-key.recording { animation:none; background:var(--input-bg); border-color:var(--input-border-focus); box-shadow:var(--input-ring); color:var(--fg); }
+#settings-modal .shortcut-reset { width:28px; height:28px; }
+#settings-modal :is(.shortcut-key, .shortcut-reset):focus-visible { outline:none; box-shadow:0 0 0 2px var(--bg), 0 0 0 4px color-mix(in srgb,var(--accent) 60%,transparent); }
+@media (prefers-reduced-motion: reduce) { #settings-modal :is(.shortcut-key, .shortcut-reset) { transition:none; } }
+
+/* Profile picker cards (user pick D): borderless tiles; hover lifts to --ui-hover with a lighter avatar disc.
+   The current profile keeps its accent edge. */
+body .pp-box { border-color:transparent; }
+body .pp-box.current { border-color:var(--accent); }
+body .pp-box:hover { background:var(--ui-hover); border-color:transparent; }
+body .pp-box.current:hover { border-color:var(--accent); }
+body .pp-box:hover .pp-avatar-ph { background:color-mix(in srgb,var(--bg) 84%,var(--fg)); }
+body .pp-add:hover .pp-avatar-ph { background:transparent; }
+body .pp-box .pp-edit:hover { background:color-mix(in srgb,var(--bg) 84%,var(--fg)); }

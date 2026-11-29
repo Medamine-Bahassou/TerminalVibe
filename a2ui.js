@@ -817,6 +817,7 @@
   // A chat shows the UI as it was at each reply: a block that updates a surface from an earlier reply renders an updated
   // copy here (its components and what the user entered carried over), which becomes the live one; the earlier one
   // stays in the history as it was. Deleting a surface removes it.
+  const blockSurfaces = new WeakMap(); // block element → the surfaces it shows (lockBlock locks exactly those copies)
   function mount(state, msgs, opts = {}) {
     const out = h('div', 'a2ui-block'), here = new Set();
     const surface = (id, from) => {
@@ -842,6 +843,7 @@
       else setP(s, body.path, body.value);
     }
     here.forEach(render);
+    blockSurfaces.set(out, here);
     return out;
   }
 
@@ -870,5 +872,5 @@
     return { surfaceId: action.surfaceId, rows };
   }
 
-  window.A2UI = { version: V, parse, mount, answer, lock: (state, surfaceId) => lock(state?.surfaces.get(surfaceId)), state: () => ({ surfaces: new Map(), blocks: new Map() }), _test: { interp, fmtDate, getP, setP, call } };
+  window.A2UI = { version: V, parse, mount, answer, lock: (state, surfaceId) => lock(state?.surfaces.get(surfaceId)), lockBlock: el => blockSurfaces.get(el)?.forEach(lock),state: () => ({ surfaces: new Map(), blocks: new Map() }), _test: { interp, fmtDate, getP, setP, call } };
 })();
