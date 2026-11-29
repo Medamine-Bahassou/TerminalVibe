@@ -33,6 +33,21 @@ I wanted to keep an agent conversation, a shell, and the page I'm building in th
 
 **No telemetry in the app.** TerminalVibe is a **local-first app with no cloud backend**. Workspaces, settings, and chat history are stored on your machine. Connected agent CLIs use their own accounts and model providers. Sites you open in browser tabs and GitHub actions use their respective services.
 
+### Why TerminalVibe
+
+TerminalVibe tries to stay balanced. It gives you enough structure to run several agents and harnesses at once (Claude Code, Codex, Antigravity CLI, OpenCode and others) without burying you in panels, dashboards and modes. You keep a chat, a shell and a preview for each project, you see what each agent is doing, and nothing else gets in the way.
+
+How it compares with similar tools:
+
+| Tool | What it is | Where TerminalVibe differs |
+| --- | --- | --- |
+| [Orca](https://github.com/stablyai/orca) | Desktop IDE for running agents in parallel git worktrees | Orca packs a lot onto the screen, with worktrees, fan-out prompts, diffs and integrations all visible together, and that can feel overwhelming. TerminalVibe keeps one quiet layout per project and shows extra panels only when you open them. |
+| [Rex](https://www.mindstudio.ai/blog/rex-terminal-mitchell-hashimoto/) | Programmable terminal multiplexer with an agent status protocol | Rex is mostly a better tmux: sessions, splits and a CLI. TerminalVibe also gives you an agent chat UI, a built-in browser for previews, Git review and usage limits, so you don't have to put those together yourself. |
+| [Herdr](https://github.com/herdrdev/herdr) | Terminal-based workspace manager and multiplexer for coding agents | Herdr lives inside the terminal. TerminalVibe is a desktop app where terminals, chats and browser tabs sit side by side in the same splits. |
+| [T3 Code](https://github.com/pingdotgg/t3code) | Minimal GUI front end for coding agents | T3 Code is a chat front end only. TerminalVibe has the same kind of chat plus real terminals, workspaces, split panes and a browser, so the agent and your own tools share one window. |
+
+**Compared with plain tmux**, TerminalVibe adds mouse-friendly splits and tabs, detection of the process or agent running in each tab, finish notifications, inline images, a browser pane and a chat UI for agents. It is still built on regular shells, so your terminal tools keep working the same way.
+
 ### Built with
 
 Electron and Chromium for the desktop window and browser tabs, node-pty for shell sessions, and xterm.js for terminal rendering. The interface uses JavaScript, HTML, and CSS.
