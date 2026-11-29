@@ -4998,7 +4998,7 @@
     if (!busy.length) return go();
     showDangerConfirm(`Close ${ids.length} tab${ids.length > 1 ? 's' : ''}?`,
       `${busy.map(t => `<span class="cc-label">${escHtml(t.label || 'Tab')}</span>`).join(', ')} ${busy.length > 1 ? 'are' : 'is'} still running, locked or showing a page.`,
-      'Close Tabs', go);
+      'Close tabs', go);
   }
 
   function removeTerminal(wsId, termId, skipRender, skipPtyClose, confirmed, checked) {
@@ -5023,7 +5023,7 @@
         const page = site ? `the page on <span class="cc-label">${escHtml(site)}</span>` : 'the current page';
         showDangerConfirm('Close browser tab?',
           `This will close ${page}${closesWorkspace ? ' and remove this workspace' : ''}.`,
-          'Close Tab',
+          'Close tab',
           () => removeTerminal(wsId, termId, skipRender, skipPtyClose, true, true),
           () => { },
           'closebrowser');
@@ -5040,7 +5040,7 @@
         showDangerConfirm('Locked terminal',
           `<span class="cc-label">${escHtml(entry.label)}</span> is locked.` +
           (closesWorkspace ? ' Closing it will close the tab and remove the workspace.' : ' Closing it will close the tab.'),
-          'Close Tab',
+          'Close tab',
           () => { _closeLockConfirmed.add(termId); removeTerminal(wsId, termId, skipRender, skipPtyClose, false, false); },
           () => { },
           'closelocked');
@@ -14678,22 +14678,49 @@
   let _sourcesDialog = null;
   function openSourcesDialog(sources) {
     const d = _sourcesDialog ||= document.body.appendChild(Object.assign(document.createElement('dialog'), { className: 'thr-sources-dlg' }));
-    d.setAttribute('aria-labelledby', 'thr-sources-title');
+    // Palette look: "Sources N" chip + filter input, one-line rows (title, host at right), keycap footer.
+    // Focus stays in the filter; ↑/↓ move the .sel row, Enter opens it, Shift flips app tab ↔ system browser.
+    d.setAttribute('aria-label', 'Sources');
     const host = href => { try { return new URL(href).hostname.replace(/^www\./, ''); } catch { return href; } };
-    d.innerHTML = `<header><h2 id="thr-sources-title">Sources</h2><span class="thr-sources-count">${sources.length}</span>`
-      + `<button type="button" class="thr-sources-close" aria-label="Close"><i class="ph ph-x" aria-hidden="true"></i></button></header>`
-      + `<div class="thr-sources-list" role="list">${sources.map(s => `<button type="button" class="thr-source" role="listitem" data-href="${escHtml(s.href)}" title="${escHtml(s.href)}">`
-      + `<span class="thr-source-icon">${linkIconHtml(s.href)}</span><span class="thr-source-text"><span class="thr-source-title">${escHtml(s.title || host(s.href))}</span>`
-      + `<span class="thr-source-host">${escHtml(host(s.href))}</span></span><i class="ph ph-arrow-up-right" aria-hidden="true"></i></button>`).join('')}</div>`;
+    const other = terminalLinkTarget === 'external' ? 'In app' : 'Browser';
+    d.innerHTML = `<div class="thr-sources-bar"><span class="thr-sources-chip">Sources ${sources.length}</span>`
+      + `<input type="text" class="thr-sources-filter" placeholder="Filter…" aria-label="Filter sources" spellcheck="false" autocomplete="off"></div>`
+      + `<div class="thr-sources-list" role="listbox" aria-label="Sources">${sources.map((s, i) => `<div class="thr-source" role="option" id="thr-source-${i}" data-href="${escHtml(s.href)}" title="${escHtml(s.href)}">`
+      + `<span class="thr-source-icon">${linkIconHtml(s.href)}</span><span class="thr-source-title">${escHtml(s.title || host(s.href))}</span>`
+      + `<span class="thr-source-host">${escHtml(host(s.href))}</span></div>`).join('')}<div class="thr-sources-empty" hidden>No sources match.</div></div>`
+      + `<div class="thr-sources-foot"><button type="button" data-act="open"><kbd>↵</kbd>Open</button><button type="button" data-act="other"><kbd>⇧↵</kbd>${other}</button>`
+      + `<button type="button" data-act="close"><kbd>Esc</kbd>Close</button></div>`;
     hydrateFavicons(d);
-    d.querySelector('.thr-sources-close').onclick = () => d.close();
+    const input = d.querySelector('.thr-sources-filter'), rows = [...d.querySelectorAll('.thr-source')];
+    const shown = () => rows.filter(r => !r.hidden);
+    const select = r => {
+      rows.forEach(x => { x.classList.toggle('sel', x === r); x.setAttribute('aria-selected', String(x === r)); });
+      if (r) { input.setAttribute('aria-activedescendant', r.id); r.scrollIntoView({ block: 'nearest' }); } else input.removeAttribute('aria-activedescendant');
+    };
+    const open = (r, flip) => { if (!r) return; d.close(); openChatWebLink(r.dataset.href, flip); };
+    input.oninput = () => {
+      const q = input.value.trim().toLowerCase();
+      rows.forEach(r => { r.hidden = !!q && !`${r.textContent} ${r.dataset.href}`.toLowerCase().includes(q); });
+      d.querySelector('.thr-sources-empty').hidden = shown().length > 0;
+      select(shown()[0]);
+    };
+    input.onkeydown = e => {
+      const list = shown(), i = list.indexOf(d.querySelector('.thr-source.sel'));
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); select(list[(i + (e.key === 'ArrowDown' ? 1 : -1) + list.length) % list.length]); }
+      else if (e.key === 'Enter') { e.preventDefault(); open(list[i], e.shiftKey); }
+    };
+    d.onmousemove = e => { const r = e.target.closest('.thr-source'); if (r && !r.classList.contains('sel')) select(r); };
     d.onclick = e => {
       if (e.target === d) { d.close(); return; } // the backdrop
+      const act = e.target.closest('[data-act]')?.dataset.act;
+      if (act === 'close') { d.close(); return; }
+      if (act) { open(d.querySelector('.thr-source.sel'), act === 'other'); return; }
       const row = e.target.closest('.thr-source');
-      if (row) { openChatWebLink(row.dataset.href, e.shiftKey); d.close(); }
+      if (row) open(row, e.shiftKey);
     };
     d.showModal();
-    d.querySelector('.thr-source')?.focus();
+    select(rows[0]);
+    input.focus();
   }
   // mdLite's output (or a copied slice of it) back to markdown source, for copying a selection.
   function mdFromDom(node) {
@@ -16993,6 +17020,9 @@
   const promptLabel = document.getElementById('prompt-label');
   const promptOk = document.getElementById('prompt-ok');
   const promptCancel = document.getElementById('prompt-cancel');
+  const promptOkLabel = document.getElementById('prompt-ok-label');
+  const promptHint = document.getElementById('prompt-hint');
+  const promptModal = document.getElementById('prompt-modal');
   const promptColors = document.getElementById('prompt-colors');
   const promptSwatches = promptColors.querySelectorAll('.prompt-swatch');
   const promptIconBtn = document.getElementById('prompt-icon-btn');
@@ -17057,7 +17087,13 @@
   }
   function showPrompt(label, value, opts, callback) {
     if (typeof opts === 'function') { callback = opts; opts = {}; }
+    // Palette look: the label is a chip in the input row; opts.labelIcon / placeholder / hint / okLabel fill the rest.
     promptLabel.textContent = label;
+    if (opts.labelIcon) { const i = document.createElement('i'); i.className = `ph ${opts.labelIcon}`; i.setAttribute('aria-hidden', 'true'); promptLabel.prepend(i); }
+    promptInput.placeholder = opts.placeholder || '';
+    promptHint.textContent = opts.hint || '';
+    promptHint.title = opts.hint || '';
+    promptOkLabel.textContent = opts.okLabel || 'OK';
     promptInput.value = value;
     // opts.required: OK stays disabled while the field is blank, instead of closing and dropping the input.
     const syncRequired = () => { promptOk.disabled = !!opts.required && !promptInput.value.trim(); };
@@ -17210,7 +17246,9 @@
   function showConfirm(message, callback, onCancel, { okLabel = 'OK', danger = false } = {}) {
     onCancel = onCancel || (() => { });
     promptLabel.textContent = message;
-    promptOk.textContent = okLabel;
+    promptOkLabel.textContent = okLabel;
+    promptHint.textContent = '';
+    promptModal.classList.add('confirm');
     promptOk.classList.toggle('danger', danger);
     promptInput.style.display = 'none';
     promptColors.style.display = 'none';
@@ -17226,7 +17264,7 @@
       promptOverlay.inert = true;
       promptOverlay.classList.remove('open');
       promptInput.style.display = '';
-      promptOk.textContent = 'OK';
+      promptModal.classList.remove('confirm');
       promptOk.classList.remove('danger');
       promptOk.onclick = null;
       promptCancel.onclick = null;
@@ -17274,7 +17312,7 @@
     showDangerConfirm('Close tab?',
       `<span class="cc-label">${escHtml(label)}</span> is running a process.` +
       (closesWorkspace ? ' Closing it will terminate the process and remove the workspace.' : ' Closing it will terminate the process.'),
-      'Close Tab', callback, onCancel);
+      'Close tab', callback, onCancel);
   }
 
   // Shared destructive-style confirmation (red warning icon + red button).
@@ -18049,7 +18087,7 @@
       run: () => {
         // Created next to the current project (its parent folder), or in the home folder.
         const parent = ws?.cwd ? ws.cwd.replace(/[\\/]+$/, '').replace(/[\\/][^\\/]*$/, '') : '';
-        showPrompt(parent ? `New project in ${parent}` : 'New project name', '', { required: true }, async name => {
+        showPrompt('New project', '', { required: true, labelIcon: 'ph-folder-simple-plus', placeholder: 'name', okLabel: 'Create', hint: `in ${parent ? parent.replace(/^\/home\/[^/]+|^\/Users\/[^/]+/, '~') : '~'}` }, async name => {
           if (!name.trim()) return;
           const r = await window.electronAPI.createProject(parent, name).catch(err => ({ ok: false, error: err.message }));
           if (r.ok) start(r.path); else zoomBadge(r.error || 'Could not create the project');

@@ -63,7 +63,7 @@ body #sidebar.expanded .ws-btn { border-radius:6px !important; }
 ```
 
 - Popovers / menus / dropdowns: `var(--ui-radius)` (cards 10px, modals 12px)
-- Items inside them, buttons, inputs: 6px. Keycaps/badges: 4px. Switches, avatars, status icons: `50%` / `9999px`
+- Bordered controls (inputs, dropdown triggers, pickers, toolbar buttons, search boxes, segmented groups): `--control-radius` (10px). Items inside menus, small buttons and short inline fields: 6px. Keycaps/badges: 4px. Switches, avatars, status icons: `50%` / `9999px`
 - The **collapsed** sidebar stays square on purpose. Scope rounding to `#sidebar.expanded`.
 
 ### Typography
@@ -81,7 +81,8 @@ body #sidebar.expanded .ws-btn { border-radius:6px !important; }
 ### Component patterns (copy these)
 
 - **Popover / menu / dropdown**: `background:var(--bg); border:1px solid var(--border); border-radius:var(--ui-radius) !important; padding:4px; box-shadow:0 8px 24px #0005;` Items are rounded 6px. Hover/selected use `var(--ui-hover)`, with no accent tint and no checkmark. Open it detached, 6–8px below the trigger and left-aligned.
-- **Input**: `height:34px; background:var(--bg); border:1px solid var(--border);` hover `border-color:var(--muted-text)`. Focus: `outline:none; border-color:var(--accent); box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 22%,transparent)`. Never stack an outline on top of a border.
+- **Input**: use the `--input-*` tokens (end of `workspace.css`) and add the field to the global input selector list, or to the wrapper list when an icon + bare input sit in a box (`:focus-within`). At rest: a faint fill (`--input-bg`), a soft edge (`--input-border`) and `--input-radius` (10px). Focus: an `--accent` edge plus a 3px accent tint *inside* the field (`--input-ring`, inset). Never use an outer glow ring, and never stack an outline on a border. Dropdown triggers (`.custom-dropdown-btn`) look the same and don't change on hover or while open.
+- **Modal**: `--bg` background, an edge of `color-mix(in srgb,var(--bg) 86%,var(--fg))`, a layered shadow (`0 1px 2px #0006, 0 8px 24px #0006, 0 32px 80px #0008`), 12px corners and a `--ui-surface` footer strip. Prompts, lists and confirms are palette-style (see `.claude/rules/ui-style.md`, "Prompt modal", "List modals", "Danger confirms").
 - **Search field**: wrapper with a 14px `ph-magnifying-glass` icon at left 10–12px, a padded input, and an optional `kbd` hint in mono 10.5px.
 - **Buttons**: secondary is transparent + `--border` with `--ui-hover` on hover. Primary is `--accent` fill, text `#0d1017`, hover `color-mix(in srgb,var(--accent) 85%,#fff)`. Destructive uses `--ui-error`.
 - **Focus ring (buttons/checkboxes)**: `box-shadow:0 0 0 2px <surface>, 0 0 0 4px color-mix(in srgb,var(--accent) 60%,transparent)`.

@@ -740,7 +740,7 @@ body .ts-footer kbd { min-width:20px; margin-right:6px; padding:1px 5px; text-al
 .theme-gallery-description { margin:8px 0 16px; font:400 12px/18px var(--ui-font); color:var(--muted-text); }
 .theme-card-grid { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:10px; }
 #settings-modal .theme-choice { display:flex; flex-direction:column; min-width:0; padding:8px; background:var(--ui-sidebar); border:1px solid var(--ui-line); border-radius:10px !important; color:var(--fg); text-align:left; transition:background-color 150ms,border-color 150ms; }
-#settings-modal .theme-choice:hover { background:var(--ui-hover); border-color:var(--muted-text); }
+#settings-modal .theme-choice:hover { background:var(--ui-hover); border-color:color-mix(in srgb,var(--bg) 84%,var(--fg)); } /* faint gray edge (user pick "3") */
 #settings-modal .theme-choice[aria-pressed="true"] { border-color:var(--accent); box-shadow:0 0 0 1px var(--accent); }
 #settings-modal .theme-choice:focus-visible { outline:none; box-shadow:0 0 0 2px var(--bg), 0 0 0 4px color-mix(in srgb,var(--accent) 60%,transparent); }
 .theme-choice-preview { display:flex; flex-direction:column; align-items:center; justify-content:center; gap:14px; min-height:100px; width:100%; padding:16px; background:var(--preview-bg); border:1px solid color-mix(in srgb,var(--preview-fg) 10%,transparent); border-radius:6px !important; }
@@ -3908,29 +3908,32 @@ body .chat-file-panel .gdv-comment-actions .gdv-comment-add:hover { background:c
 #sbr-thread .thr-sources-icon i { font-size:11px; }
 #sbr-thread .thr-sources-icon .thr-favicon, body dialog.thr-sources-dlg .thr-source-icon .thr-favicon { display:block; width:12px; height:12px; object-fit:contain; border-radius:3px !important; }
 #sbr-thread .thr-sources-icon .thr-favicon.mono, body dialog.thr-sources-dlg .thr-source-icon .thr-favicon.mono { background-color:currentColor; -webkit-mask:var(--icon) center / contain no-repeat; mask:var(--icon) center / contain no-repeat; }
+/* Sources dialog (picked style "3 · Palette"): prompt-modal shell, "Sources N" chip + open filter input,
+   one-line rows (favicon, title, mono host at right), selected row on --ui-hover (no focus ring), keycap footer. */
 body dialog.thr-sources-dlg { width:440px; max-width:calc(100vw - 32px); max-height:min(560px, calc(100vh - 96px)); margin:auto; padding:0; flex-direction:column; overflow:hidden;
-  border:1px solid var(--border); border-radius:12px !important; background:var(--ui-surface); color:var(--fg); box-shadow:0 16px 48px #0006; font:400 13px/20px var(--ui-font); }
+  border:1px solid color-mix(in srgb,var(--bg) 86%,var(--fg)); border-radius:12px !important; background:var(--bg); color:var(--fg); box-shadow:0 1px 2px #0006, 0 8px 24px #0006, 0 32px 80px #0008; font:400 13px/20px var(--ui-font); }
 body dialog.thr-sources-dlg[open] { display:flex; }
 dialog.thr-sources-dlg::backdrop { background:rgba(0,0,0,0.5); backdrop-filter:blur(8px); -webkit-backdrop-filter:blur(8px); }
-body dialog.thr-sources-dlg header { display:flex; align-items:center; gap:8px; padding:16px 16px 12px 20px; border-bottom:1px solid var(--ui-line); }
-body dialog.thr-sources-dlg h2 { margin:0; font:600 15px/20px var(--ui-font); }
-body dialog.thr-sources-dlg .thr-sources-count { padding:0 6px; border-radius:4px !important; background:var(--ui-hover); font-size:11px; line-height:18px; color:var(--dim-text); font-variant-numeric:tabular-nums; }
-body dialog.thr-sources-dlg .thr-sources-close { display:grid; place-items:center; width:28px; height:28px; margin-left:auto; padding:0; background:transparent; border:0; border-radius:6px !important; color:var(--muted-text); cursor:pointer; transition:background-color 140ms, color 140ms; }
-body dialog.thr-sources-dlg .thr-sources-close:hover { background:var(--ui-hover); color:var(--fg); }
-body dialog.thr-sources-dlg .thr-sources-list { display:flex; flex-direction:column; gap:2px; padding:8px; overflow-y:auto; }
-body dialog.thr-sources-dlg .thr-source { display:flex; align-items:center; gap:12px; width:100%; min-height:48px; padding:8px 10px; background:transparent; border:0; border-radius:6px !important;
-  text-align:left; color:var(--fg); font:inherit; cursor:pointer; transition:background-color 140ms, color 140ms; }
-body dialog.thr-sources-dlg .thr-source:hover { background:var(--ui-hover); }
-body dialog.thr-sources-dlg .thr-source:focus-visible, body dialog.thr-sources-dlg .thr-sources-close:focus-visible { outline:none; box-shadow:0 0 0 2px var(--ui-surface), 0 0 0 4px color-mix(in srgb,var(--accent) 60%,transparent); }
-body dialog.thr-sources-dlg .thr-source-icon { display:grid; place-items:center; flex:none; width:28px; height:28px; border:1px solid var(--ui-line); border-radius:6px !important; background:var(--bg); color:var(--muted-text); }
+body dialog.thr-sources-dlg .thr-sources-bar { display:flex; align-items:center; gap:12px; min-height:52px; padding:0 16px; border-bottom:1px solid var(--ui-line); flex:none; }
+body dialog.thr-sources-dlg .thr-sources-chip { flex:none; padding:4px 8px; border-radius:6px !important; background:var(--ui-hover); color:var(--muted-text); font:500 12px/16px var(--ui-font); font-variant-numeric:tabular-nums; user-select:none; }
+body dialog.thr-sources-dlg .thr-sources-filter, body dialog.thr-sources-dlg .thr-sources-filter:focus { flex:1; min-width:0; height:52px; padding:0; border:0; background:transparent; box-shadow:none; outline:none; color:var(--fg); font:400 14px/20px var(--ui-font); }
+body dialog.thr-sources-dlg .thr-sources-filter::placeholder { color:var(--dim-text); }
+body dialog.thr-sources-dlg .thr-sources-list { display:flex; flex-direction:column; padding:4px; overflow-y:auto; scrollbar-width:thin; scrollbar-color:var(--border) transparent; }
+body dialog.thr-sources-dlg .thr-source { display:flex; align-items:center; gap:10px; min-height:32px; padding:6px 10px; border-radius:6px !important; color:var(--fg); cursor:pointer; transition:background-color 120ms; }
+body dialog.thr-sources-dlg .thr-source[hidden] { display:none; }
+body dialog.thr-sources-dlg .thr-source.sel { background:var(--ui-hover); }
+body dialog.thr-sources-dlg .thr-source-icon { display:grid; place-items:center; flex:none; width:16px; height:16px; color:var(--muted-text); }
 body dialog.thr-sources-dlg .thr-source-icon .thr-favicon { width:16px; height:16px; }
 body dialog.thr-sources-dlg .thr-source-icon i { font-size:14px; }
-body dialog.thr-sources-dlg .thr-source-text { display:flex; flex-direction:column; min-width:0; flex:1; }
-body dialog.thr-sources-dlg .thr-source-title { font-weight:500; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-body dialog.thr-sources-dlg .thr-source-host { font:400 11.5px/16px var(--mono-font); color:var(--dim-text); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-body dialog.thr-sources-dlg .thr-source > .ph-arrow-up-right { flex:none; font-size:14px; color:var(--dim-text); transition:color 140ms; }
-body dialog.thr-sources-dlg .thr-source:hover > .ph-arrow-up-right { color:var(--fg); }
-@media (prefers-reduced-motion: reduce) { #sbr-thread .thr-sources, body dialog.thr-sources-dlg .thr-source, body dialog.thr-sources-dlg .thr-sources-close, body dialog.thr-sources-dlg .ph-arrow-up-right { transition:none; } }
+body dialog.thr-sources-dlg .thr-source-title { flex:1; min-width:0; font-weight:500; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+body dialog.thr-sources-dlg .thr-source-host { flex:none; max-width:45%; font:400 11.5px/16px var(--mono-font); color:var(--dim-text); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+body dialog.thr-sources-dlg .thr-sources-empty { padding:16px 10px; color:var(--dim-text); font-size:12px; text-align:center; }
+body dialog.thr-sources-dlg .thr-sources-foot { display:flex; align-items:center; justify-content:flex-end; gap:16px; min-height:40px; padding:8px 16px; background:var(--ui-surface); border-top:1px solid var(--ui-line); flex:none; }
+body dialog.thr-sources-dlg .thr-sources-foot button { display:inline-flex; align-items:center; gap:6px; height:24px; padding:0 4px; margin:0 -4px; border:0; border-radius:6px !important; background:transparent; color:var(--dim-text); font:400 12px/1 var(--ui-font); cursor:pointer; transition:color 120ms; }
+body dialog.thr-sources-dlg .thr-sources-foot button:hover { color:var(--fg); }
+body dialog.thr-sources-dlg .thr-sources-foot button:focus-visible { outline:none; box-shadow:0 0 0 2px var(--ui-surface), 0 0 0 4px color-mix(in srgb,var(--accent) 60%,transparent); }
+body dialog.thr-sources-dlg .thr-sources-foot kbd { min-width:20px; padding:1px 5px; text-align:center; border:1px solid var(--border); border-radius:4px !important; background:var(--ui-hover); color:var(--muted-text); font:500 11px/16px var(--mono-font); }
+@media (prefers-reduced-motion: reduce) { #sbr-thread .thr-sources, body dialog.thr-sources-dlg .thr-source, body dialog.thr-sources-dlg .thr-sources-foot button { transition:none; } }
 /* Sources dialog motion: same as the app's other modals (opt-in via Appearance, off for reduced motion): the backdrop
    fades, the panel fades and scales from .96, on open and on close (display/overlay stay until the fade ends). */
 @media (prefers-reduced-motion: no-preference) {
@@ -4172,3 +4175,182 @@ body .chat-file-panel .cfp-start-btn { display:flex; align-items:center; justify
 }
 .thr-quota-resume .thr-quota-action:disabled { opacity:.5; cursor:default; }
 @media (prefers-reduced-motion: reduce) { :is(#sbr-thread, .thr-snapshot) .thr-quota-resume .thr-quota-action { transition:none; } }
+
+/* Prompt modal, palette look (picked style "A"): open input with a label chip,
+   hairline, --ui-surface footer with the path hint and keycap actions. */
+body #prompt-modal { width:440px; padding:0; background:var(--bg); border:1px solid color-mix(in srgb,var(--bg) 86%,var(--fg)); border-radius:12px !important; overflow:hidden; box-shadow:0 1px 2px #0006, 0 8px 24px #0006, 0 32px 80px #0008; }
+body #prompt-modal #prompt-input-row { display:flex; align-items:center; gap:12px; min-height:52px; padding:0 16px; }
+body #prompt-modal #prompt-label { display:inline-flex; align-items:center; gap:6px; flex:none; max-width:45%; margin:0; padding:4px 8px; border-radius:6px !important; background:var(--ui-hover); color:var(--muted-text); font:500 12px/16px var(--ui-font); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+body #prompt-modal #prompt-label .ph { font-size:13px; }
+body #prompt-modal #prompt-input, body #prompt-modal #prompt-input:hover, body #prompt-modal #prompt-input:focus, body #prompt-modal #prompt-input:focus-visible { flex:1; min-width:0; height:52px; padding:0; border:0; background:transparent; box-shadow:none; outline:none; font:400 14px/20px var(--ui-font); color:var(--fg); }
+body #prompt-modal #prompt-input::placeholder { color:var(--dim-text); }
+body #prompt-modal #prompt-icon-btn { width:30px; height:30px; border:0; background:var(--ui-hover); }
+body #prompt-modal #prompt-colors { margin:0; padding:12px 16px; border-top:1px solid var(--ui-line); }
+body #prompt-modal .prompt-actions { display:flex; align-items:center; gap:16px; margin:0; min-height:44px; padding:8px 16px; background:var(--ui-surface); border-top:1px solid var(--ui-line); }
+#prompt-hint { flex:1; min-width:0; color:var(--dim-text); font:400 12px/20px var(--mono-font); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+body #prompt-modal .prompt-actions button, body #prompt-modal .prompt-actions #prompt-ok { display:inline-flex; align-items:center; gap:6px; height:24px; padding:0 4px; margin:0 -4px; border:0; background:transparent; color:var(--dim-text); font:400 12px/1 var(--ui-font); transition:color 150ms, background-color 150ms; }
+body #prompt-modal .prompt-actions button:hover { background:transparent; color:var(--fg); }
+body #prompt-modal .prompt-actions button:disabled { opacity:.45; cursor:default; color:var(--dim-text); }
+body #prompt-modal .prompt-actions kbd { min-width:20px; padding:1px 5px; text-align:center; border:1px solid var(--border); border-radius:4px !important; background:var(--ui-hover); color:var(--muted-text); font:500 11px/16px var(--mono-font); }
+body #prompt-modal .prompt-actions #prompt-ok.danger { background:transparent; color:var(--ui-error); }
+body #prompt-modal .prompt-actions #prompt-ok.danger kbd { color:var(--ui-error); border-color:color-mix(in srgb,var(--ui-error) 45%,transparent); }
+/* Confirm (showConfirm reuses this modal): message as plain text, no chip. */
+body #prompt-modal.confirm #prompt-label { display:block; max-width:none; flex:1; padding:16px 0; background:transparent; color:var(--fg); font:400 13px/20px var(--ui-font); white-space:normal; }
+@media (prefers-reduced-motion: reduce) { body #prompt-modal .prompt-actions button { transition:none; } }
+
+/* Usage / Pull requests / Issues pages: same shell as the prompt modal (theme --bg, line-strength
+   edge, layered shadow) instead of a hard-coded #0d0d0d and a heavier --border edge. */
+body :is(#usage-modal, #pulls-modal) { --bg:inherit; --usage-bg:var(--bg); background:var(--bg); border:1px solid color-mix(in srgb,var(--bg) 86%,var(--fg)); border-radius:12px !important; box-shadow:0 1px 2px #0006, 0 8px 24px #0006, 0 32px 80px #0008; }
+
+/* Close-confirm dialog (picked style "3 · footer buttons, quiet red"): prompt-modal shell, small red
+   warning icon inline with the title (no round tile), footer strip with "Don't ask again" at left,
+   Cancel + a quiet red Close button (red text on a light red tint) at right. */
+body #close-confirm-modal { width:420px; padding:0; background:var(--bg); border:1px solid color-mix(in srgb,var(--bg) 86%,var(--fg)); border-radius:12px !important; overflow:hidden; box-shadow:0 1px 2px #0006, 0 8px 24px #0006, 0 32px 80px #0008; }
+#close-confirm-modal .cc-body { padding:18px 18px 16px; }
+#close-confirm-modal .cc-head { display:flex; align-items:center; gap:8px; }
+body #close-confirm-modal .cc-icon { width:auto; height:auto; margin:0; background:transparent; border-radius:0 !important; color:var(--ui-error); font-size:16px; line-height:1; }
+body #close-confirm-modal #cc-title { margin:0; font:600 14px/20px var(--ui-font); color:var(--fg); }
+body #close-confirm-modal #cc-message { margin-top:6px; font:400 13px/20px var(--ui-font); color:var(--muted-text); }
+body #close-confirm-modal #cc-message :is(b, strong, .cc-label) { color:var(--fg); font-weight:500; }
+body #close-confirm-modal .prompt-actions { display:flex; align-items:center; gap:8px; margin:0; min-height:44px; padding:8px 12px 8px 18px; background:var(--ui-surface); border-top:1px solid var(--ui-line); }
+body #close-confirm-modal .cc-dont-again { margin:0 auto 0 0; gap:8px; color:var(--dim-text); font:400 12px/20px var(--ui-font); cursor:pointer; }
+body #close-confirm-modal .cc-dont-again input { width:14px; height:14px; }
+body #close-confirm-modal .prompt-actions button { height:24px; min-height:0; padding:0 10px; font:500 13px/1 var(--ui-font); }
+body #close-confirm-modal #cc-close { background:color-mix(in srgb,var(--ui-error) 8%,transparent); border-color:color-mix(in srgb,var(--ui-error) 40%,transparent); color:var(--ui-error); }
+body #close-confirm-modal #cc-close:hover { background:color-mix(in srgb,var(--ui-error) 16%,transparent); border-color:color-mix(in srgb,var(--ui-error) 65%,transparent); }
+body #close-confirm-modal #cc-close:focus-visible { outline:none; box-shadow:0 0 0 2px var(--ui-surface), 0 0 0 4px color-mix(in srgb,var(--ui-error) 60%,transparent); }
+
+/* ── Inputs: one global look for every boxed text field ──────────────────────
+   Change the tokens to restyle all of them. Borderless fields (prompt modal, search
+   palette, chat composer, terminal) are intentionally not in the list. */
+:root {
+  /* Matched from the user's reference: faintly filled field + soft edge; focus = solid accent edge
+     with a 3px accent tint just inside it (no outer glow). */
+  --input-bg: color-mix(in srgb, var(--bg) 97%, var(--fg));
+  --input-border: color-mix(in srgb, var(--bg) 86%, var(--fg));
+  --input-border-hover: color-mix(in srgb, var(--bg) 76%, var(--fg));
+  --input-border-focus: var(--accent);
+  --input-ring: inset 0 0 0 3px color-mix(in srgb, var(--accent) 23%, transparent);
+  --control-radius: 10px; /* every bordered control: inputs, dropdowns, pickers, toolbar buttons, segmented groups */
+  --input-radius: var(--control-radius);
+}
+html body :is(
+  #settings-modal input[type="text"]:not(.theme-color-input):not(.sr-only),
+  #settings-modal input[type="number"],
+  #settings-modal #providers-panel .prov-input[type="password"],
+  .browser-history-drawer .bh-search input,
+  #pulls-modal .pr-search input,
+  .custom-dropdown-search > input,
+  .icon-picker-search > input,
+  #chat-schedule input:not([type="radio"]):not([type="checkbox"]),
+  #sbr-thread .a2ui-input,
+  .chat-file-panel .gdv-comment textarea,
+  .chat-bottom-header .chat-bottom-tab-input,
+  .chat-file-panel .cfp-web-url
+) {
+  background: var(--input-bg); border-color: var(--input-border); box-shadow: none; outline: none;
+  border-radius: var(--input-radius) !important;
+  transition: border-color 150ms, box-shadow 150ms, background-color 150ms;
+}
+html body :is(
+  #settings-modal input[type="text"]:not(.theme-color-input):not(.sr-only),
+  #settings-modal input[type="number"],
+  #settings-modal #providers-panel .prov-input[type="password"],
+  .browser-history-drawer .bh-search input,
+  #pulls-modal .pr-search input,
+  .custom-dropdown-search > input,
+  .icon-picker-search > input,
+  #chat-schedule input:not([type="radio"]):not([type="checkbox"]),
+  #sbr-thread .a2ui-input,
+  .chat-file-panel .gdv-comment textarea,
+  .chat-bottom-header .chat-bottom-tab-input,
+  .chat-file-panel .cfp-web-url
+):hover:not(:focus) { border-color: var(--input-border-hover); }
+html body :is(
+  #settings-modal input[type="text"]:not(.theme-color-input):not(.sr-only),
+  #settings-modal input[type="number"],
+  #settings-modal #providers-panel .prov-input[type="password"],
+  .browser-history-drawer .bh-search input,
+  #pulls-modal .pr-search input,
+  .custom-dropdown-search > input,
+  .icon-picker-search > input,
+  #chat-schedule input:not([type="radio"]):not([type="checkbox"]),
+  #sbr-thread .a2ui-input,
+  .chat-file-panel .gdv-comment textarea,
+  .chat-bottom-header .chat-bottom-tab-input,
+  .chat-file-panel .cfp-web-url
+):focus { background: var(--input-bg); border-color: var(--input-border-focus); box-shadow: var(--input-ring); outline: none; }
+html body :is(#settings-modal #providers-panel .prov-input, #sbr-thread .a2ui-input)[aria-invalid="true"] { border-color: var(--ui-error); }
+@media (prefers-reduced-motion: reduce) {
+  html body :is(#settings-modal input, .bh-search input, #pulls-modal .pr-search input, .custom-dropdown-search > input, .icon-picker-search > input, #chat-schedule input, #sbr-thread .a2ui-input, .gdv-comment textarea, .chat-bottom-tab-input) { transition: none; }
+}
+
+/* ── Controls: one corner radius (--control-radius, same as inputs) for every bordered
+   picker, dropdown trigger, toolbar button, search box and segmented group. Items inside a
+   segmented group sit 2–3px in, so they use the radius minus that inset. */
+html body :is(
+  .custom-dropdown-btn, #settings-modal .custom-dropdown-btn, #settings-modal .custom-dropdown-btn.open,
+  #pulls-modal .pr-tool,
+  #threads-sidebar .ts-search,
+  #sbr-thread .thr-find,
+  #prompt-icon-btn,
+  #settings-modal .bg-upload-area.compact,
+  #settings-modal .inline-flex:has(> .theme-mode-btn),
+  .ts-modes,
+  .browser-history-drawer .bh-clear,
+  #providers-panel .prov-add,
+  #prov-add-dialog button,
+  .chat-file-panel .cfp-empty-btn,
+  .chat-file-panel .gdv-comment-actions button,
+  .skill-pop .skill-pop-view,
+  dialog.gh-login .gh-login-code
+) { border-radius: var(--control-radius) !important; }
+html body :is(#settings-modal .theme-mode-btn, .ts-modes button) { border-radius: calc(var(--control-radius) - 3px) !important; }
+
+/* ── Inputs whose box is a wrapper (icon + bare input inside): same tokens, :focus-within.
+   Found in a full audit; borderless-by-design fields (palettes, menu searches, composer,
+   terminal find bar, image-annotation text) stay as they are. */
+html body :is(
+  #settings-overlay .settings-nav-search,
+  #threads-sidebar .ts-search,
+  #sbr-thread .thr-find,
+  #pick-modal .pk-composer,
+  .browser-content > .browser-find
+) {
+  background: var(--input-bg); border: 1px solid var(--input-border); border-radius: var(--control-radius) !important;
+  box-shadow: none; transition: border-color 150ms, box-shadow 150ms, background-color 150ms;
+}
+html body :is(#settings-overlay .settings-nav-search, #threads-sidebar .ts-search, #sbr-thread .thr-find, #pick-modal .pk-composer, .browser-content > .browser-find):hover:not(:focus-within) { background: var(--input-bg); border-color: var(--input-border-hover); }
+html body :is(#settings-overlay .settings-nav-search, #threads-sidebar .ts-search, #sbr-thread .thr-find, #pick-modal .pk-composer, .browser-content > .browser-find):focus-within { background: var(--input-bg); border-color: var(--input-border-focus); box-shadow: var(--input-ring); }
+/* The floating browser find bar keeps its drop shadow. */
+html body .browser-content > .browser-find { box-shadow: 0 8px 24px #0005; }
+html body .browser-content > .browser-find:focus-within { box-shadow: var(--input-ring), 0 8px 24px #0005; }
+html body #settings-overlay .settings-nav-search { min-height:34px; }
+html body :is(#settings-overlay .settings-nav-search, #threads-sidebar .ts-search, #sbr-thread .thr-find, .browser-find) input { background: transparent; border: 0; box-shadow: none; outline: none; }
+
+/* Plain boxed inputs found in the audit: browser address bar, thread rename. */
+html body :is(.browser-url, #threads-sidebar .ts-rename) { background: var(--input-bg); border: 1px solid var(--input-border); box-shadow: none; outline: none; border-radius: var(--control-radius) !important; }
+html body .browser-url:hover:not(:focus) { border-color: var(--input-border-hover); }
+html body :is(.browser-url, #threads-sidebar .ts-rename):focus, html body .browser-url:focus-visible { background: var(--input-bg); border-color: var(--input-border-focus); box-shadow: var(--input-ring); outline: none; }
+/* Short inline fields (22–24px tall) keep a smaller corner so they don't turn into pills. */
+html body :is(#threads-sidebar .ts-rename, .chat-bottom-header .chat-bottom-tab-input) { border-radius: 6px !important; --input-ring: inset 0 0 0 2px color-mix(in srgb, var(--accent) 23%, transparent); }
+@media (prefers-reduced-motion: reduce) {
+  html body :is(.settings-nav-search, #threads-sidebar .ts-search, #sbr-thread .thr-find, #pick-modal .pk-composer, .browser-find, .browser-url) { transition: none; }
+}
+
+/* Dropdown triggers (initCustomDropdown) look like inputs: same fill, edge, hover; open = focus. */
+html body :is(.custom-dropdown-btn, #settings-modal .custom-dropdown-btn) { background: var(--input-bg); border: 1px solid var(--input-border); box-shadow: none; transition: border-color 150ms, box-shadow 150ms; }
+/* Hover looks exactly like idle (user's choice): no fill or edge change. */
+html body :is(.custom-dropdown-btn, #settings-modal .custom-dropdown-btn):hover:not(.open) { background: var(--input-bg); border-color: var(--input-border); }
+/* Open = rest look (user's reference): no blue edge or tint on the trigger while its menu shows. */
+html body :is(.custom-dropdown-btn, #settings-modal .custom-dropdown-btn).open { background: var(--input-bg); border-color: var(--input-border); box-shadow: none; }
+html body :is(.custom-dropdown-btn, #settings-modal .custom-dropdown-btn).open .dropdown-arrow { color: var(--muted-text); }
+/* The menu matches the trigger: same fill and edge, 8px corners; hover/selected row a step lighter, no accent. */
+html body :is(.custom-dropdown-menu, #settings-modal .custom-dropdown-menu) { background: var(--input-bg); border: 1px solid var(--input-border); border-radius: 8px !important; padding: 4px; box-shadow: 0 8px 24px #0006; }
+html body :is(.custom-dropdown-option, #settings-modal .custom-dropdown-option) { color: var(--fg); background: transparent; border-radius: 6px !important; }
+html body :is(.custom-dropdown-option, #settings-modal .custom-dropdown-option):is(:hover, .selected) { color: var(--fg); background: color-mix(in srgb, var(--bg) 89%, var(--fg)); }
+html body :is(.custom-dropdown-btn, #settings-modal .custom-dropdown-btn):focus-visible:not(.open) { outline: none; border-color: var(--input-border-focus); box-shadow: var(--input-ring); }
+@media (prefers-reduced-motion: reduce) { html body .custom-dropdown-btn { transition: none; } }
+/* Dropdowns, tighter vertically (user: less top/bottom padding). */
+html body :is(.custom-dropdown-btn, #settings-modal .custom-dropdown-btn) { min-height: 32px; padding-top: 4px; padding-bottom: 4px; }
+html body :is(.custom-dropdown-option, #settings-modal .custom-dropdown-option) { min-height: 28px; padding-top: 4px; padding-bottom: 4px; }

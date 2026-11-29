@@ -279,7 +279,6 @@
   <!-- Prompt modal -->
   <div id="prompt-overlay">
     <div id="prompt-modal" role="dialog" aria-modal="true" aria-labelledby="prompt-label">
-      <div id="prompt-label"></div>
       <div id="prompt-input-row">
         <div id="prompt-icon-btn" style="display:none" title="Set workspace icon">
           <i class="ph ph-image" id="prompt-icon-placeholder" aria-hidden="true"></i>
@@ -287,6 +286,7 @@
           <i class="ph" id="prompt-icon-glyph" aria-hidden="true"></i>
           <span id="prompt-icon-clear" title="Remove icon"><i class="ph ph-x" aria-hidden="true"></i></span>
         </div>
+        <div id="prompt-label"></div>
         <input id="prompt-input" type="text" spellcheck="false" aria-labelledby="prompt-label" />
       </div>
       <input type="file" id="prompt-icon-file" accept="image/*" style="display:none" />
@@ -305,22 +305,24 @@
         </div>
       </div>
       <div class="prompt-actions">
-        <button id="prompt-cancel">Cancel</button>
-        <button id="prompt-ok">OK</button>
+        <div id="prompt-hint"></div>
+        <button id="prompt-ok"><kbd aria-hidden="true">↵</kbd><span id="prompt-ok-label">OK</span></button>
+        <button id="prompt-cancel"><kbd aria-hidden="true">Esc</kbd>Cancel</button>
       </div>
     </div>
   </div>
   <!-- Close-tab confirmation modal (running process) -->
   <dialog id="close-confirm-overlay" aria-labelledby="cc-title" aria-describedby="cc-message">
     <div id="close-confirm-modal">
-      <div class="cc-icon"><i class="ph ph-warning-circle"></i></div>
-      <div id="cc-title">Close tab?</div>
-      <div id="cc-message"></div>
-      <label class="cc-dont-again" id="cc-dont-again-row">
-        <input type="checkbox" id="cc-dontagain">
-        <span>Don't ask again</span>
-      </label>
+      <div class="cc-body">
+        <div class="cc-head"><div class="cc-icon"><i class="ph ph-warning-circle"></i></div><div id="cc-title">Close tab?</div></div>
+        <div id="cc-message"></div>
+      </div>
       <div class="prompt-actions">
+        <label class="cc-dont-again" id="cc-dont-again-row">
+          <input type="checkbox" id="cc-dontagain">
+          <span>Don't ask again</span>
+        </label>
         <button id="cc-cancel">Cancel</button>
         <button id="cc-close">Close tab</button>
       </div>
