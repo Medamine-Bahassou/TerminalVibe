@@ -2270,10 +2270,12 @@
         id: node.id,
         activeTermId: node.activeTermId,
         ...(node.size ? { size: node.size } : {}),
+        ...(node.tabGroups?.length ? { tabGroups: node.tabGroups } : {}),
         history: node._history || [],
         terminals: node.terminals.map(t => {
           const o = { id: t.id, label: t.label };
           if (t.color) o.color = t.color;
+          if (t.tabGroupId) o.tabGroupId = t.tabGroupId;
           if (t.type === 'browser') { o.type = 'browser'; o.url = t.url; }
           else if (t.cwd) o.cwd = t.cwd;
           if (t.bgImage) o.bgImage = t.bgImage;
@@ -2311,6 +2313,7 @@
         id: data.id,
         activeTermId: data.activeTermId,
         ...(data.size ? { size: data.size } : {}),
+        ...(Array.isArray(data.tabGroups) ? { tabGroups: data.tabGroups } : {}),
         _history: data.history || [],
         terminals: []
       };
@@ -2327,6 +2330,7 @@
           entry.pending = !tData.dead;
         }
         if (tData.color) entry.color = tData.color;
+        if (tData.tabGroupId) entry.tabGroupId = tData.tabGroupId;
         if (tData.cwd) entry.cwd = tData.cwd;
         if (tData.argv) entry.argv = tData.argv;
         if (typeof tData.shell === 'string') entry.shell = tData.shell;
@@ -4579,6 +4583,7 @@
                   toIdx = targetGroup.terminals.findIndex(x => x.id === entry.id);
                   const insertIdx = e.clientX < tab.getBoundingClientRect().left + tab.getBoundingClientRect().width / 2 ? toIdx : toIdx + 1;
                   targetGroup.terminals.splice(insertIdx, 0, moved);
+                  moved.tabGroupId = entry.tabGroupId;
                   targetGroup.activeTermId = draggedId;
                 }
                 renderPaneArea();
@@ -4741,6 +4746,7 @@
                   toIdx = targetGroup.terminals.findIndex(x => x.id === entry.id);
                   const insertIdx = e.clientX < tab.getBoundingClientRect().left + tab.getBoundingClientRect().width / 2 ? toIdx : toIdx + 1;
                   targetGroup.terminals.splice(insertIdx, 0, moved);
+                  moved.tabGroupId = entry.tabGroupId;
                   targetGroup.activeTermId = draggedId;
                 }
                 renderPaneArea();
@@ -4836,6 +4842,13 @@
       group._history = group._history.filter(id => id !== termId);
       if (group.activeTermId && group.activeTermId !== termId) group._history.push(group.activeTermId);
       group.activeTermId = termId;
+      // Reaching a tab inside a collapsed tab group (keyboard, search, agent) opens the group.
+      const tg = target?.tabGroupId && group.tabGroups?.find(g => g.id === target.tabGroupId);
+      if (tg?.collapsed) {
+        tg.collapsed = false;
+        const lane = document.querySelector(`.tg-lane[data-tabgroup="${tg.id}"]`);
+        if (lane) syncTabLane(lane, tg, group.terminals.filter(x => x.tabGroupId === tg.id).length);
+      }
     }
 
     let activeGroupEl;
@@ -5244,6 +5257,75 @@
 
   function renameTerminal(wsId, termId) {
     renameTerminalInGroup(wsId, termId);
+  }
+
+  /* Browser-style tab groups inside one pane's tab bar. A pane keeps `tabGroups: [{ id, name, color, collapsed }]`
+     and each member tab carries `tabGroupId`. Rendering normalizes: stale ids are dropped, empty groups removed,
+     and members kept together at their first tab's place, so moves and closes never need their own bookkeeping. */
+  const TAB_GROUP_COLORS = ['#89b4fa', '#a6e3a1', '#f38ba8', '#f9e2af', '#cba6f7', '#fab387', '#f5c2e7'];
+  function normalizeTabGroups(node) {
+    const groups = node.tabGroups || [];
+    for (const t of node.terminals) if (t.tabGroupId && !groups.some(g => g.id === t.tabGroupId)) delete t.tabGroupId;
+    node.tabGroups = groups.filter(g => node.terminals.some(t => t.tabGroupId === g.id));
+    const out = [];
+    for (const t of node.terminals) {
+      if (out.includes(t)) continue;
+      out.push(...(t.tabGroupId ? node.terminals.filter(x => x.tabGroupId === t.tabGroupId) : [t]));
+    }
+    node.terminals.splice(0, node.terminals.length, ...out);
+    if (!node.tabGroups.length) delete node.tabGroups;
+  }
+  function syncTabLane(lane, tg, count) {
+    lane.classList.toggle('collapsed', !!tg.collapsed);
+    lane.style.setProperty('--lane', tg.color);
+    const chip = lane.querySelector('.tg-lane-chip');
+    chip.innerHTML = `<i class="ph ${tg.collapsed ? 'ph-folder-simple' : 'ph-folder-open'}" aria-hidden="true"></i>`
+      + (tg.name ? `<span class="tg-lane-name">${escHtml(tg.name)}</span>` : '')
+      + (tg.collapsed ? `<span class="tg-lane-count">${count}</span>` : '');
+    chip.title = `${tg.name || 'Group'} · ${count} tab${count === 1 ? '' : 's'} · click to ${tg.collapsed ? 'expand' : 'collapse'}`;
+    chip.setAttribute('aria-expanded', String(!tg.collapsed));
+  }
+  function toggleTabGroupCollapsed(wsId, node, tg) {
+    const members = node.terminals.filter(t => t.tabGroupId === tg.id);
+    if (!tg.collapsed && members.some(t => t.id === node.activeTermId)) {
+      // Collapsing hides the active tab: move to the nearest tab outside the group (none → stay open).
+      const i = node.terminals.indexOf(members[0]);
+      const other = node.terminals.slice(i + members.length).find(t => !t.tabGroupId || !node.tabGroups.find(g => g.id === t.tabGroupId)?.collapsed)
+        || node.terminals.slice(0, i).reverse().find(t => !t.tabGroupId || !node.tabGroups.find(g => g.id === t.tabGroupId)?.collapsed);
+      if (!other) return;
+      activateTerminal(wsId, other.id);
+    }
+    tg.collapsed = !tg.collapsed;
+    const groupEl = document.getElementById('group-' + node.id);
+    const lane = groupEl?.querySelector(`.tg-lane[data-tabgroup="${tg.id}"]`);
+    if (lane) { syncTabLane(lane, tg, members.length); updateTabBarOverflow(groupEl); }
+    saveState();
+  }
+  function addTabToGroup(wsId, termId, groupId) {
+    const wsp = findWs(wsId);
+    const node = wsp && findGroupContainingTerm(wsp.layout, termId);
+    const t = node?.terminals.find(x => x.id === termId);
+    if (!t) return;
+    if (!groupId) {
+      const used = (node.tabGroups || []).map(g => g.color);
+      const tg = { id: 'tg-' + uuid(), name: '', color: TAB_GROUP_COLORS.find(c => !used.includes(c)) || TAB_GROUP_COLORS[0], collapsed: false };
+      (node.tabGroups ||= []).push(tg);
+      t.tabGroupId = tg.id;
+      renderPaneArea(); saveState();
+      editTabGroup(wsId, node, tg, 'New group');
+      return;
+    }
+    t.tabGroupId = groupId;
+    const tg = node.tabGroups.find(g => g.id === groupId);
+    if (tg) tg.collapsed = false;
+    renderPaneArea(); saveState();
+  }
+  function editTabGroup(wsId, node, tg, title = 'Edit group') {
+    showPrompt(title, tg.name, { color: tg.color, placeholder: 'Group name', labelIcon: 'ph-folder-open' }, (value, color) => {
+      tg.name = value.trim();
+      if (color) tg.color = color;
+      renderPaneArea(); saveState();
+    });
   }
 
   // Lock/unlock a terminal tab: locked panes swallow all keyboard/paste input
@@ -5781,7 +5863,7 @@
       // Unified drop target calculation for the tab bar area
       const getTabBarDropTarget = (cx) => {
         const tabs = Array.from(tabsContainer.querySelectorAll('.tg-tab'))
-          .filter(el => !el.classList.contains('dragging'));
+          .filter(el => !el.classList.contains('dragging') && el.offsetWidth); // collapsed group tabs are hidden
         if (!tabs.length) return null;
         let closest = tabs[0];
         let bestDist = Infinity;
@@ -5795,7 +5877,42 @@
         return { closest, insertBefore };
       };
 
+      // Dragging a tab group's chip moves the whole group. Its targets are the bar's top-level blocks (a lone tab
+      // or another group's lane), so a group never lands inside another group.
+      const tabGroupDropTarget = (cx) => {
+        let best = null, bestDist = Infinity;
+        for (const el of tabsContainer.children) {
+          if (el.classList.contains('dragging')) continue;
+          const r = el.getBoundingClientRect();
+          const dist = Math.abs(cx - (r.left + r.width / 2));
+          if (dist < bestDist) { bestDist = dist; best = { el, before: cx < r.left + r.width / 2 }; }
+        }
+        return best;
+      };
+      const handleTabGroupDrag = (e, drop) => {
+        if (window.draggedTabGroup.nodeId !== node.id) return; // groups move within their own tab bar
+        e.preventDefault();
+        e.stopPropagation();
+        tabsContainer.querySelectorAll('.drop-left, .drop-right').forEach(el => el.classList.remove('drop-left', 'drop-right'));
+        const hit = tabGroupDropTarget(e.clientX);
+        if (!drop) { e.dataTransfer.dropEffect = 'move'; hit?.el.classList.add(hit.before ? 'drop-left' : 'drop-right'); return; }
+        const id = window.draggedTabGroup.id;
+        window.draggedTabGroup = null;
+        if (!hit) return;
+        const members = node.terminals.filter(t => t.tabGroupId === id);
+        const rest = node.terminals.filter(t => t.tabGroupId !== id);
+        const block = hit.el.classList.contains('tg-lane')
+          ? rest.filter(t => t.tabGroupId === hit.el.dataset.tabgroup)
+          : rest.filter(t => t.id === hit.el.dataset.termid);
+        if (!block.length) return;
+        rest.splice(hit.before ? rest.indexOf(block[0]) : rest.indexOf(block.at(-1)) + 1, 0, ...members);
+        node.terminals.splice(0, node.terminals.length, ...rest);
+        renderPaneArea();
+        saveState();
+      };
+
       const handleTabBarDragOver = (e) => {
+        if (window.draggedTabGroup) return handleTabGroupDrag(e, false);
         const hasExternal = (e.dataTransfer && e.dataTransfer.types && e.dataTransfer.types.includes('application/x-terminalvibe-tab'));
         if (!window.draggedTermId && !hasExternal) return;
         e.preventDefault();
@@ -5817,6 +5934,7 @@
       };
 
       const handleTabBarDrop = (e) => {
+        if (window.draggedTabGroup) return handleTabGroupDrag(e, true);
         tabsContainer.querySelectorAll('.drop-left, .drop-right').forEach(el => el.classList.remove('drop-left', 'drop-right'));
 
         if (!window.draggedTermId) return;
@@ -5841,6 +5959,7 @@
           toIdx = node.terminals.findIndex(x => x.id === targetTermId);
           const insertIdx = insertBefore ? toIdx : toIdx + 1;
           node.terminals.splice(insertIdx, 0, moved);
+          moved.tabGroupId = node.terminals.find(x => x.id === targetTermId)?.tabGroupId; // beside a grouped tab = join its group
           node.activeTermId = draggedId;
           renderPaneArea();
           saveState();
@@ -5902,6 +6021,8 @@
         handleTabBarDrop(e);
       });
 
+      normalizeTabGroups(node);
+      let lane = null;
       node.terminals.forEach(t => {
         const tab = document.createElement('div');
         const isActive = t.id === node.activeTermId;
@@ -5990,6 +6111,7 @@
           }
         });
         tab.addEventListener('drop', e => {
+          if (window.draggedTabGroup) return; // the tab bar handles group moves
           e.preventDefault();
           e.stopPropagation();
           tabsContainer.querySelectorAll('.drop-left, .drop-right').forEach(el => {
@@ -6010,6 +6132,7 @@
             toIdx = node.terminals.findIndex(x => x.id === t.id);
             const insertIdx = insertBefore ? toIdx : toIdx + 1;
             node.terminals.splice(insertIdx, 0, moved);
+            moved.tabGroupId = t.tabGroupId; // beside a grouped tab = join its group
             node.activeTermId = draggedId;
             renderPaneArea();
             saveState();
@@ -6023,7 +6146,42 @@
           window.dragSourceGroupId = null;
         });
 
-        tabsContainer.appendChild(tab);
+        const tg = t.tabGroupId && node.tabGroups?.find(g => g.id === t.tabGroupId);
+        if (!tg) { lane = null; tabsContainer.appendChild(tab); return; }
+        if (lane?.dataset.tabgroup !== tg.id) {
+          const laneEl = lane = document.createElement('div');
+          lane.className = 'tg-lane';
+          lane.dataset.tabgroup = tg.id;
+          const chip = document.createElement('div');
+          chip.className = 'tg-lane-chip';
+          chip.setAttribute('role', 'button');
+          makeKeyboardButton(chip);
+          // Drag the chip to move the whole group (its tabs follow it).
+          chip.draggable = true;
+          chip.addEventListener('dragstart', e => {
+            e.dataTransfer.setData('application/x-terminalvibe-tabgroup', tg.id);
+            e.dataTransfer.effectAllowed = 'move';
+            window.draggedTabGroup = { nodeId: node.id, id: tg.id };
+            // The drag picture is the whole lane (chip + open tabs), not just the chip. Fade the lane only after
+            // Chromium has taken that picture, or the ghost comes out faded too.
+            const r = laneEl.getBoundingClientRect();
+            e.dataTransfer.setDragImage(laneEl, e.clientX - r.left, e.clientY - r.top);
+            requestAnimationFrame(() => { if (window.draggedTabGroup) laneEl.classList.add('dragging'); });
+            chip.addEventListener('drag', () => { if (window.draggedTabGroup) startResizing(true); }, { once: true });
+          });
+          chip.addEventListener('dragend', () => {
+            laneEl.classList.remove('dragging');
+            window.draggedTabGroup = null;
+            tabsContainer.querySelectorAll('.drop-left, .drop-right').forEach(el => el.classList.remove('drop-left', 'drop-right'));
+            stopResizing();
+          });
+          chip.addEventListener('click', () => toggleTabGroupCollapsed(wsp.id, node, tg));
+          chip.addEventListener('contextmenu', e => { e.preventDefault(); e.stopPropagation(); showCtxMenu(e, 'tab-group', { wsId: wsp.id, node, tg }); });
+          lane.appendChild(chip);
+          syncTabLane(lane, tg, node.terminals.filter(x => x.tabGroupId === tg.id).length);
+          tabsContainer.appendChild(lane);
+        }
+        lane.appendChild(tab);
       });
 
       // Sync group color from active tab
@@ -16545,6 +16703,17 @@
         item(`<svg class="ctx-shell-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="${shellIconPath(s)}"/></svg>`, escHtml(s.label) + (s.id === defaultShell ? ' (default)' : ''), '',
           () => addTerminal(wsId, groupId, { shell: s.id }));
       }
+    } else if (type === 'tab-group') {
+      const { wsId, node, tg } = data;
+      const ids = () => node.terminals.filter(t => t.tabGroupId === tg.id).map(t => t.id);
+      item(`<i class="ph ${tg.collapsed ? 'ph-folder-open' : 'ph-folder-simple'}"></i>`, tg.collapsed ? 'Expand group' : 'Collapse group', '', () => toggleTabGroupCollapsed(wsId, node, tg));
+      item('<i class="ph ph-pencil-simple"></i>', 'Edit group', '', () => editTabGroup(wsId, node, tg));
+      item('<i class="ph ph-folder-minus"></i>', 'Ungroup', '', () => {
+        node.tabGroups = node.tabGroups.filter(g => g !== tg);
+        renderPaneArea(); saveState();
+      });
+      sep();
+      item('<i class="ph ph-x"></i>', 'Close group', '', () => closeTabs(wsId, ids()), true);
     } else if (type === 'chat-cwd') {
       const tab = data, cur = chatCwd(tab);
       const dirs = chatProjectDirs(cur).slice(0, 12);
@@ -16859,6 +17028,37 @@
       item(isMaximized ? '<i class="ph ph-corners-in"></i>' : '<i class="ph ph-corners-out"></i>', isMaximized ? 'Restore tab' : 'Maximize tab', '', () => toggleMaximizeTerminal(wsId, termId));
       item('<i class="ph ph-plus"></i>', 'New terminal', 'Ctrl+Shift+T', () => addTerminal(wsId));
       item('<i class="ph ph-pencil-simple"></i>', 'Edit tab', '', () => renameTerminal(wsId, termId));
+      {
+        // Browser-style tab groups: new group, join another group of this tab bar, or leave the current one.
+        const node = wsp && findGroupContainingTerm(wsp.layout, termId);
+        const cur = node?.terminals.find(x => x.id === termId)?.tabGroupId;
+        const others = (node?.tabGroups || []).filter(g => g.id !== cur);
+        if (!others.length) item('<i class="ph ph-folder-plus"></i>', 'Add to new group', '', () => addTabToGroup(wsId, termId, null));
+        else {
+          const sub = document.createElement('div');
+          sub.className = 'ctx-sub';
+          item('<i class="ph ph-folder-plus"></i>', 'New group', '', () => addTabToGroup(wsId, termId, null), false, sub);
+          for (const g of others) {
+            const el = item('<i class="ph ph-folder-simple tg-lane-ico"></i>', escHtml(g.name || 'Unnamed group'), '', () => addTabToGroup(wsId, termId, g.id), false, sub);
+            el.style.setProperty('--lane', g.color);
+          }
+          const trigger = document.createElement('div');
+          trigger.className = 'ctx-item has-sub';
+          trigger.innerHTML = '<span><i class="ph ph-folder-plus"></i></span><span>Add to group</span><span class="ci-sub-caret"><i class="ph ph-caret-right"></i></span>';
+          trigger.appendChild(sub);
+          ctxEl.appendChild(trigger);
+        }
+        if (cur) item('<i class="ph ph-folder-minus"></i>', 'Remove from group', '', () => {
+          const t = node.terminals.find(x => x.id === termId);
+          const last = node.terminals.filter(x => x.tabGroupId === cur && x !== t).at(-1);
+          delete t.tabGroupId;
+          if (last) { // leave from the group's end, like a browser
+            node.terminals.splice(node.terminals.indexOf(t), 1);
+            node.terminals.splice(node.terminals.indexOf(last) + 1, 0, t);
+          }
+          renderPaneArea(); saveState();
+        });
+      }
       {
         const termEntry = findTermById(termId)?.term;
         if (termEntry && termEntry.type !== 'browser') {
