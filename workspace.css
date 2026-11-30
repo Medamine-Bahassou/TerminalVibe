@@ -545,19 +545,6 @@ body #sidebar.expanded .ws-btn:has(.ws-icon) .ws-procs { margin-left:-24px; }
 
 
 /* Running servers popover: same popover tokens as menus/dropdowns. */
-body #servers-dropdown { padding:4px; background:var(--bg); border:1px solid var(--border); border-radius:10px !important; box-shadow:0 8px 24px #0005; font:400 13px/20px var(--ui-font); }
-.servers-heading { padding:6px 4px 8px 8px; border-bottom:0; font:600 13px/20px var(--ui-font); }
-body #servers-refresh { width:28px; height:28px; border-radius:6px !important; color:var(--dim-text); transition:background-color 150ms, color 150ms; }
-body #servers-refresh:hover { background:var(--ui-hover); color:var(--fg); }
-body .server-row { gap:10px; padding:8px; border-bottom:0; border-radius:6px !important; transition:background-color 150ms; }
-body .server-row:hover { background:var(--ui-hover); }
-.server-icon { display:grid; place-items:center; width:28px; height:28px; flex-shrink:0; border-radius:6px !important; background:var(--ui-surface); color:var(--muted-text); }
-.server-icon .ws-proc-icon { width:14px; height:14px; font-size:15px; fill:currentColor; }
-.server-name { font-weight:500; }
-.server-address { margin-top:0; font:400 12px/16px var(--mono-font); color:var(--dim-text); }
-.server-port { font:500 12px/1 var(--mono-font); color:var(--muted-text); }
-.servers-message { margin:0 4px 4px; padding:16px 12px; border:1px solid var(--ui-line); border-radius:6px !important; text-align:center; font:400 13px/20px var(--ui-font); color:var(--dim-text); }
-body #servers-dropdown :focus-visible { outline:none; box-shadow:0 0 0 2px color-mix(in srgb,var(--accent) 60%,transparent); }
 
 /* Toast cards share the application's theme and fit narrow panes. */
 .app-toast {
@@ -977,10 +964,6 @@ body #sidebar.expanded .ws-folder-row.drop-below .ws-folder-header { background:
     transition:background-color 150ms ease-out, color 150ms ease-out;
   }
   body.ui-animations.resizing :is(#sidebar,#sidebar-inner) { transition:none; }
-  body.ui-animations #servers-dropdown {
-    opacity:1; transition:opacity 120ms ease-out, display 120ms allow-discrete;
-  }
-  body.ui-animations #servers-dropdown[hidden] { opacity:0; }
   body.ui-animations #ctx {
     opacity:0;
     transition:opacity 120ms ease-out, display 120ms allow-discrete;
@@ -994,12 +977,11 @@ body #sidebar.expanded .ws-folder-row.drop-below .ws-folder-header { background:
     body.ui-animations #close-confirm-overlay.open #close-confirm-modal,
     body.ui-animations #settings-overlay.open #settings-modal,
     body.ui-animations :is(#profile-picker .pp-inner, #tab-search .ts-inner) { transform:scale(.96); }
-    body.ui-animations #servers-dropdown:not([hidden]) { opacity:0; }
     body.ui-animations #ctx.open { opacity:0; }
   }
 }
 /* Closing visuals must immediately stop intercepting input. */
-#ctx:not(.open), #servers-dropdown[hidden] { pointer-events:none; }
+#ctx:not(.open) { pointer-events:none; }
 .ctx-item:focus-visible { outline:none; box-shadow:inset 0 0 0 2px color-mix(in srgb,var(--accent) 60%,transparent); background:var(--ui-hover); }
 .ctx-item.has-sub:focus-within > .ctx-sub { display:block; }
 #ctx .ctx-browser-devtools > .ctx-sub { left:100%; }
@@ -1027,15 +1009,6 @@ body #sidebar .ws-btn .ws-proc > .ws-proc-count { flex-shrink:0; overflow:visibl
 html[data-color-scheme="light"] .titlebar-logo { color:#000; }
 
 /* ── Running servers: stop button, revealed on row hover/focus in place of the port ── */
-#servers-dropdown .server-entry { position:relative; }
-#servers-dropdown .server-entry .server-port { transition:opacity 150ms; }
-body #servers-dropdown .server-kill { position:absolute; right:6px; top:50%; translate:0 -50%; display:grid; place-items:center; width:28px; height:28px; border-radius:6px !important; color:var(--muted-text); font-size:16px; opacity:0; transition:opacity 150ms, background-color 150ms, color 150ms; }
-#servers-dropdown .server-entry:is(:hover,:focus-within) .server-kill { opacity:1; }
-#servers-dropdown .server-entry:is(:hover,:focus-within) .server-port { opacity:0; }
-body #servers-dropdown .server-kill:hover { background:color-mix(in srgb,var(--ui-error) 16%,transparent); color:var(--ui-error); }
-#servers-dropdown .server-kill:disabled { opacity:.5; cursor:default; }
-#servers-dropdown .server-entry.failed .server-address { color:var(--ui-error); }
-@media (prefers-reduced-motion: reduce) { #servers-dropdown .server-entry .server-port, body #servers-dropdown .server-kill { transition:none; } }
 
 
 /* ── Settings → Appearance: global background image picker. Same control
@@ -2279,7 +2252,7 @@ body .ctx-item .ci-key { padding-left:12px; font-size:11px; }
 /* All dropdowns / menus / pickers share the chat composer's surface (a step above --bg), and a hover one step
    above that so selected rows still read. Same selectors with body/ID weight to beat the per-menu rules. */
 :root { --ui-popover:color-mix(in srgb,var(--fg) 5%,var(--bg)); }
-body :is(#ctx, .ctx-sub, .tg-dropdown, #servers-dropdown, .tv-pick-menu, .tv-model-picker, .custom-dropdown-menu, #sbr-thread .thr-complete),
+body :is(#ctx, .ctx-sub, .tg-dropdown, .tv-pick-menu, .tv-model-picker, .custom-dropdown-menu, #sbr-thread .thr-complete),
 body #settings-modal .custom-dropdown-menu {
   background:var(--ui-popover) !important;
   --ui-hover:color-mix(in srgb,var(--fg) 11%,var(--bg));
@@ -3531,11 +3504,6 @@ body #prompt-ok:disabled, body #prompt-ok:disabled:hover { background:var(--acce
 #sbr-thread .thr-skill-ref > i { font-size:13px; align-self:center; }
 
 /* ── Running servers: spinner while a (non-silent) load runs: the refresh icon and the first "Checking…" message ── */
-body #servers-dropdown:has(#servers-list[aria-busy="true"]) #servers-refresh i,
-body #servers-dropdown .servers-spin { display:inline-grid; place-items:center; width:1em; height:1em; animation:ts-spin 900ms linear infinite; }
-body #servers-dropdown .servers-message { display:flex; align-items:center; justify-content:center; gap:8px; }
-body #servers-dropdown .servers-spin { color:var(--muted-text); font-size:14px; }
-@media (prefers-reduced-motion: reduce) { body #servers-dropdown :is(#servers-refresh i, .servers-spin) { animation:none; } }
 
 /* ── JS-built dialogs (GitHub sign-in): same enter/leave as the other modals (fade + .96 → 1 scale, 180ms) ── */
 @media (prefers-reduced-motion: no-preference) {
@@ -4332,9 +4300,10 @@ html body :is(
   .chat-file-panel .cfp-empty-btn,
   .chat-file-panel .gdv-comment-actions button,
   .skill-pop .skill-pop-view,
-  dialog.gh-login .gh-login-code
+  dialog.gh-login .gh-login-code,
+  #task-manager .tm-seg
 ) { border-radius: var(--control-radius) !important; }
-html body :is(#settings-modal .theme-mode-btn, .ts-modes button) { border-radius: calc(var(--control-radius) - 3px) !important; }
+html body :is(#settings-modal .theme-mode-btn, .ts-modes button, #task-manager .tm-seg button) { border-radius: calc(var(--control-radius) - 3px) !important; }
 
 /* ── Inputs whose box is a wrapper (icon + bare input inside): same tokens, :focus-within.
    Found in a full audit; borderless-by-design fields (palettes, menu searches, composer,
@@ -4344,13 +4313,14 @@ html body :is(
   #threads-sidebar .ts-search,
   #sbr-thread .thr-find,
   #pick-modal .pk-composer,
+  #task-manager .tm-search,
   .browser-content > .browser-find
 ) {
   background: var(--input-bg); border: 1px solid var(--input-border); border-radius: var(--control-radius) !important;
   box-shadow: none; transition: border-color 150ms, box-shadow 150ms, background-color 150ms;
 }
-html body :is(#settings-overlay .settings-nav-search, #threads-sidebar .ts-search, #sbr-thread .thr-find, #pick-modal .pk-composer, .browser-content > .browser-find):hover:not(:focus-within) { background: var(--input-bg); border-color: var(--input-border-hover); }
-html body :is(#settings-overlay .settings-nav-search, #threads-sidebar .ts-search, #sbr-thread .thr-find, #pick-modal .pk-composer, .browser-content > .browser-find):focus-within { background: var(--input-bg); border-color: var(--input-border-focus); box-shadow: var(--input-ring); }
+html body :is(#settings-overlay .settings-nav-search, #threads-sidebar .ts-search, #sbr-thread .thr-find, #pick-modal .pk-composer, #task-manager .tm-search, .browser-content > .browser-find):hover:not(:focus-within) { background: var(--input-bg); border-color: var(--input-border-hover); }
+html body :is(#settings-overlay .settings-nav-search, #threads-sidebar .ts-search, #sbr-thread .thr-find, #pick-modal .pk-composer, #task-manager .tm-search, .browser-content > .browser-find):focus-within { background: var(--input-bg); border-color: var(--input-border-focus); box-shadow: var(--input-ring); }
 /* The floating browser find bar keeps its drop shadow. */
 html body .browser-content > .browser-find { box-shadow: 0 8px 24px #0005; }
 html body .browser-content > .browser-find:focus-within { box-shadow: var(--input-ring), 0 8px 24px #0005; }
@@ -4439,3 +4409,105 @@ body :is(#chat-schedule, dialog.gh-login) .prompt-actions button { height:24px; 
 
 /* Button labels never get selected by a drag or double-click (the quit dialog's Cancel/Quit did). */
 button { -webkit-user-select:none; user-select:none; }
+
+/* ── Task manager (titlebar button, setupTaskManager): processes per terminal, grouped by workspace.
+   Page-modal shell (prompt-modal edge + shadow, --bg body, --ui-surface footer); rows like the Sources palette. */
+#task-manager { position:fixed; inset:0; z-index:10000; display:flex; align-items:center; justify-content:center; padding:32px; background:rgba(0,0,0,.5); backdrop-filter:blur(8px); -webkit-backdrop-filter:blur(8px); }
+#task-manager .tm-dlg { display:flex; flex-direction:column; width:min(1280px, 100%); height:min(840px, 100%); background:var(--bg); color:var(--fg); border:1px solid color-mix(in srgb,var(--bg) 86%,var(--fg)); border-radius:12px !important; box-shadow:0 1px 2px #0006, 0 8px 24px #0006, 0 32px 80px #0008; overflow:hidden; font:400 13px/20px var(--ui-font); }
+#task-manager .tm-bar { display:flex; align-items:center; gap:12px; min-height:56px; padding:0 12px 0 20px; border-bottom:1px solid var(--ui-line); flex:none; }
+#task-manager .tm-bar h2 { margin:0; font:600 15px/20px var(--ui-font); flex:none; }
+#task-manager .tm-search { display:flex; align-items:center; gap:8px; flex:0 1 280px; min-width:120px; height:32px; padding:0 10px; cursor:text; }
+#task-manager .tm-search > i { font-size:14px; color:var(--dim-text); }
+#task-manager .tm-search input { flex:1; min-width:0; height:100%; padding:0; background:transparent; border:0; outline:none; box-shadow:none; color:var(--fg); font:400 13px/20px var(--ui-font); }
+#task-manager .tm-search input::placeholder { color:var(--dim-text); }
+#task-manager .tm-seg { display:flex; gap:2px; padding:2px; height:32px; border:1px solid var(--border); flex:none; }
+#task-manager .tm-seg button { padding:0 10px; border:0; background:transparent; color:var(--muted-text); font:500 12.5px/1 var(--ui-font); cursor:pointer; transition:background-color 150ms, color 150ms; }
+#task-manager .tm-seg button:hover { color:var(--fg); }
+#task-manager .tm-seg button[aria-checked="true"] { background:var(--ui-hover); color:var(--fg); }
+#task-manager .tm-totals { display:flex; gap:16px; margin-left:auto; color:var(--muted-text); font-size:12px; white-space:nowrap; }
+#task-manager .tm-totals b { margin-left:4px; color:var(--fg); font-weight:500; font-variant-numeric:tabular-nums; }
+#task-manager :is(.tm-close, .tm-acts button) { display:grid; place-items:center; width:28px; height:28px; padding:0; border:0; background:transparent; color:var(--muted-text); font-size:15px; border-radius:6px !important; cursor:pointer; transition:background-color 150ms, color 150ms; }
+#task-manager :is(.tm-close, .tm-acts button):hover { background:var(--ui-hover); color:var(--fg); }
+#task-manager .tm-acts .tm-end:hover { background:color-mix(in srgb,var(--ui-error) 14%,transparent); color:var(--ui-error); }
+/* Shared column grid: name | CPU | memory (meter + value) | port | actions. */
+#task-manager :is(.tm-cols, .tm-row) { display:grid; grid-template-columns:minmax(0,1fr) 64px 168px 88px 92px; align-items:center; column-gap:12px; }
+#task-manager .tm-cols { height:32px; padding:0 16px 0 44px; border-bottom:1px solid var(--ui-line); color:var(--dim-text); font-size:11.5px; flex:none; }
+#task-manager .tm-cols button { padding:0; border:0; background:transparent; color:inherit; font:inherit; text-align:right; cursor:pointer; transition:color 150ms; }
+#task-manager .tm-cols button:hover, #task-manager .tm-cols button.on { color:var(--fg); }
+#task-manager :is(.tm-c-cpu, .tm-c-mem, .tm-cpu, .tm-mem) { text-align:right; justify-content:flex-end; }
+#task-manager .tm-list { flex:1; min-height:0; overflow-y:auto; padding:4px 8px 8px; scrollbar-width:thin; scrollbar-color:var(--border) transparent; }
+#task-manager .tm-group { display:flex; align-items:center; gap:8px; width:100%; height:32px; margin-top:4px; padding:0 8px 0 10px; border:0; background:transparent; color:var(--fg); font:500 13px/20px var(--ui-font); text-align:left; border-radius:6px !important; cursor:pointer; transition:background-color 150ms; }
+#task-manager .tm-group:hover { background:var(--ui-hover); }
+#task-manager .tm-group > i { font-size:14px; color:var(--muted-text); }
+#task-manager .tm-group-name { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+#task-manager .tm-group-mem { width:168px; margin-right:204px; text-align:right; color:var(--muted-text); font-size:12px; font-weight:400; font-variant-numeric:tabular-nums; }
+#task-manager .tm-row { position:relative; min-height:40px; padding:0 8px 0 36px; border-radius:6px !important; cursor:pointer; transition:background-color 120ms; }
+#task-manager .tm-row.sel { background:var(--ui-hover); }
+#task-manager .tm-icon { position:absolute; left:12px; top:50%; translate:0 -50%; display:grid; place-items:center; width:16px; height:16px; color:var(--muted-text); }
+#task-manager .tm-icon .ws-proc-icon { width:16px; height:16px; font-size:16px; fill:currentColor; }
+#task-manager .tm-name { display:flex; align-items:baseline; gap:8px; min-width:0; white-space:nowrap; }
+#task-manager .tm-name > span:first-child { font-weight:500; overflow:hidden; text-overflow:ellipsis; flex:none; max-width:60%; }
+#task-manager .tm-sub { color:var(--muted-text); font-size:12px; overflow:hidden; text-overflow:ellipsis; }
+#task-manager :is(.tm-cpu, .tm-mem) { font-variant-numeric:tabular-nums; }
+#task-manager .tm-mem { display:flex; align-items:center; gap:10px; }
+#task-manager .tm-meter { flex:1; height:4px; background:var(--ui-hover); border-radius:9999px !important; overflow:hidden; }
+#task-manager .tm-meter > span { display:block; height:100%; background:color-mix(in srgb,var(--accent) 70%,var(--bg)); border-radius:9999px !important; }
+#task-manager .tm-port { font:400 12px/16px var(--mono-font); color:var(--muted-text); }
+/* Row actions show on the selected row only (hover or keyboard). */
+#task-manager .tm-acts { display:flex; justify-content:flex-end; gap:2px; visibility:hidden; }
+#task-manager .tm-row.sel .tm-acts { visibility:visible; }
+#task-manager .tm-empty { display:flex; align-items:center; justify-content:center; gap:8px; margin:0; padding:48px 16px; color:var(--dim-text); font-size:12px; }
+#task-manager .tm-spin { position:relative; display:grid; place-items:center; width:14px; height:14px; color:var(--muted-text); }
+#task-manager .tm-spin::before { content:""; position:absolute; inset:1px; border:1.5px solid var(--border); border-top-color:currentColor; border-radius:50% !important; animation:ts-spin 900ms linear infinite; }
+#task-manager .tm-foot { display:flex; align-items:center; gap:12px; min-height:44px; padding:0 12px 0 20px; background:var(--ui-surface); border-top:1px solid var(--ui-line); flex:none; }
+#task-manager .tm-keys { display:flex; align-items:center; gap:6px; color:var(--muted-text); font-size:12px; white-space:nowrap; }
+#task-manager .tm-keys kbd { margin-left:10px; padding:1px 5px; background:var(--ui-hover); color:var(--muted-text); font:400 10.5px/16px var(--mono-font); border-radius:4px !important; }
+#task-manager .tm-keys kbd:first-child { margin-left:0; }
+#task-manager .tm-note { flex:1; min-width:0; color:var(--ui-error); font-size:12px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+#task-manager .tm-done { height:24px; min-height:0; padding:0 10px; margin-left:auto; background:transparent; color:var(--fg); border:1px solid var(--border); font:500 13px/1 var(--ui-font); border-radius:var(--control-radius) !important; cursor:pointer; transition:background-color 150ms; }
+#task-manager .tm-done:hover { background:var(--ui-hover); }
+#task-manager button:focus-visible { outline:none; box-shadow:0 0 0 2px var(--bg), 0 0 0 4px color-mix(in srgb,var(--accent) 60%,transparent); }
+/* Narrow windows: drop the port column, meters, totals and key hints. */
+@media (max-width: 760px) {
+  #task-manager :is(.tm-cols, .tm-row) { grid-template-columns:minmax(0,1fr) 52px 72px 0 92px; column-gap:8px; }
+  #task-manager :is(.tm-port, .tm-c-port, .tm-meter, .tm-totals, .tm-keys) { display:none; }
+  #task-manager .tm-group-mem { width:auto; margin-right:108px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  #task-manager :is(button, .tm-row) { transition:none; }
+  #task-manager .tm-spin::before { animation:none; }
+}
+
+/* ── Task manager graph view (List / Memory map toggle): squarified treemap of memory, stacked CPU history
+   and a legend. Each process keeps one unique color (its logo's brand color when free), passed as --c. */
+#task-manager .tm-view button { display:grid; place-items:center; width:30px; padding:0; font-size:15px; }
+#task-manager .tm-graph { display:none; }
+#task-manager .tm-dlg.graph :is(.tm-cols, .tm-list) { display:none; }
+#task-manager .tm-dlg.graph .tm-graph { display:grid; grid-template-columns:minmax(0,1fr) 280px; flex:1; min-height:0; }
+#task-manager .tm-graph-main { display:flex; flex-direction:column; min-width:0; padding:12px 20px 12px; }
+#task-manager .tm-graph-head { display:flex; justify-content:space-between; align-items:baseline; margin:4px 0 8px; font-weight:500; }
+#task-manager .tm-graph-hint { color:var(--dim-text); font-size:11.5px; font-weight:400; font-variant-numeric:tabular-nums; }
+#task-manager .tm-map { position:relative; flex:3 1 0; min-height:140px; margin:0 -2px 12px; }
+#task-manager .tm-box { position:absolute; box-sizing:border-box; display:flex; flex-direction:column; gap:2px; padding:10px 12px; overflow:hidden; border:2px solid var(--bg); border-radius:10px !important;
+  background:color-mix(in srgb,var(--c) 28%,var(--bg)); box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--c) 55%,transparent); cursor:pointer;
+  transition:background-color 150ms, box-shadow 150ms; }
+#task-manager .tm-box.sel { background:color-mix(in srgb,var(--c) 40%,var(--bg)); box-shadow:inset 0 0 0 2px var(--c); }
+#task-manager .tm-box-name { font-weight:600; color:var(--fg); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+#task-manager .tm-box-meta { color:color-mix(in srgb,var(--fg) 70%,transparent); font-size:12px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; font-variant-numeric:tabular-nums; }
+#task-manager .tm-box.tiny { padding:4px 6px; }
+#task-manager .tm-box.tiny .tm-box-meta { display:none; }
+#task-manager .tm-chart { width:100%; flex:2 1 0; min-height:96px; height:auto; border-bottom:1px solid var(--ui-line); }
+#task-manager .tm-chart polygon { fill:var(--c); fill-opacity:.55; stroke:var(--c); stroke-width:1; vector-effect:non-scaling-stroke; }
+#task-manager .tm-chart-axis { display:flex; justify-content:space-between; margin-top:4px; color:var(--dim-text); font-size:10.5px; }
+#task-manager .tm-legend { display:flex; flex-direction:column; gap:2px; padding:12px 8px; border-left:1px solid var(--ui-line); overflow-y:auto; scrollbar-width:thin; scrollbar-color:var(--border) transparent; }
+#task-manager .tm-lrow { display:grid; grid-template-columns:10px 16px minmax(0,1fr) auto 64px; column-gap:10px; min-height:32px; padding:0 10px; }
+#task-manager .tm-lrow .tm-icon { position:static; translate:none; }
+#task-manager .tm-swatch { width:10px; height:10px; background:var(--c); border-radius:3px !important; }
+#task-manager .tm-lname { font-weight:500; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+#task-manager .tm-lrow .tm-cpu { color:var(--muted-text); font-size:12px; }
+#task-manager .tm-lmem { text-align:right; font-variant-numeric:tabular-nums; }
+@media (max-width: 760px) {
+  #task-manager .tm-dlg.graph .tm-graph { grid-template-columns:1fr; }
+  #task-manager .tm-legend { display:none; }
+}
+@media (prefers-reduced-motion: reduce) { #task-manager .tm-box { transition:none; } }
