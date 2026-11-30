@@ -54,10 +54,15 @@ app.whenReady().then(async()=>{
         box.style.display='';bg.refresh(0,bg.rows-1);await frame();await frame();
         const els=[...box.querySelectorAll('.term-user-blur')].filter(e=>e.style.display!=='none'&&parseFloat(e.style.width)>0);
         check(els.length===1,(openFirst?'hidden':'unopened')+' tab shown later must blur its username, got '+els.length+' '+[...box.querySelectorAll('.term-user-blur')].map(e=>e.style.cssText));
+        check(!bg.element.classList.contains('privacy-pending'),'shown tab must not stay hidden (privacy-pending)');
         bg.dispose();box.remove();
       }
       await write(PROMPT);
       check((await blurredRows()).join()==='0','prompt username blurred, got '+(await blurredRows()));
+      // ↑ recalls a command from history: the user's own input, not blurred. Ctrl+U clears it again.
+      term._core.coreService.triggerDataEvent('\\x1b[A',true); await write('cd /home/med/x');
+      check((await blurredRows()).join()==='0','history-recalled username not blurred, got '+(await blurredRows()));
+      term._core.coreService.triggerDataEvent('\\x15',true); await write('\\r'+PROMPT+'\\x1b[K');
       await type('claude\\r'); await write('\\r\\n');
       // ConPTY and Claude query the terminal: xterm answers through onData while the cursor sits anywhere.
       await write('\\x1b[6n\\x1b[c\\x1b[?1004h\\x1b[I');

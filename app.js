@@ -4506,6 +4506,9 @@
     })().catch(() => {});
   }
   document.addEventListener('copy', copyPrivateWorkSelection, true);
+  // Terminal replies xterm emits via onData: cursor/status reports, device attributes, focus, mouse,
+  // mode/window reports, OSC and DCS answers. (Shift/Ctrl+F3 is also `ESC[1;nR`: rare, it just isn't typing.)
+  const TERM_REPLY_RE = /\x1b\[(?:\??\d+;\d+R|[?>=][\d;]*c|\??[\d;]*n|[IO]|<[\d;]*[Mm]|M[\s\S]{3}|\??[\d;]*\$y|[\d;]*t)|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1bP[^\x1b]*\x1b\\/g;
   function blurTermEmails(term) {
     const privateCopy = e => {
       const text = term.getSelection();
@@ -4548,7 +4551,8 @@
     term.onData(data => {
       const buf = term.buffer.active;
       // xterm also sends replies (cursor reports, focus, mouse) through onData while a TUI draws: not typing.
-      if (!/[\r\n]/.test(data) && !data.replace(/\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[PX^_][^\x1b]*\x1b\\|[ -/]*[0-~])/g, '')) return;
+      // Keys (arrows recalling history, Home/End) still are, so only reply-shaped sequences are skipped.
+      if (!/[\r\n]/.test(data) && !data.replace(TERM_REPLY_RE, '')) return;
       if (!typing || typing.marker.isDisposed || typing.marker.line !== buf.baseY + buf.cursorY) {
         const marker = term.registerMarker(0);
         // The text before the cursor identifies the row: a TUI or `clear` that later rewrites it frees the cells.
@@ -4563,8 +4567,15 @@
       timer = false;
       // A hidden tab (background tabs at startup) measures cells as 0px, and xterm never resizes a
       // decoration it created then: wait until the terminal renders with a real size.
-      if (!term.element?.clientWidth) { waiting = true; return; }
+      // Its first frame once shown paints rows before these decorations exist, so the screen stays
+      // hidden (privacy-pending) until the frame that draws them.
+      if (!term.element?.clientWidth) {
+        waiting = true;
+        if (hideEmails || threadSettings.usernames === 'blur') term.element?.classList.add('privacy-pending');
+        return;
+      }
       waiting = false;
+      if (term.element.classList.contains('privacy-pending')) requestAnimationFrame(() => term.element?.classList.remove('privacy-pending'));
       const buf = term.buffer.active, top = buf.viewportY, bottom = top + term.rows;
       if (threadSettings.usernames === 'blur') {
         const learned = _termUsers.size;
@@ -4611,7 +4622,8 @@
           deco.onRender(el => {
             el.classList.toggle('shown', d.shown);
             // xterm hides every decoration on the alternate screen (Claude Code, vim); its rows are always in view.
-            if (term.buffer.active.type === 'alternate') el.style.display = 'block';
+            // Rows a shrink pushed off screen stay hidden.
+            if (term.buffer.active.type === 'alternate' && d.marker.line >= 0 && d.marker.line < term.rows) el.style.display = 'block';
             if (el._emailBlur) return;
             el._emailBlur = true;
             if (d.username) {

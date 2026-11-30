@@ -4511,3 +4511,7 @@ button { -webkit-user-select:none; user-select:none; }
   #task-manager .tm-legend { display:none; }
 }
 @media (prefers-reduced-motion: reduce) { #task-manager .tm-box { transition:none; } }
+
+/* ── Terminal privacy: a tab shown for the first time stays blank for the one frame before its
+   username/email blur decorations exist (blurTermEmails sets and clears .privacy-pending) ── */
+.xterm.privacy-pending .xterm-screen { visibility:hidden; }
