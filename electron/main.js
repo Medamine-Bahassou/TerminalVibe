@@ -2060,7 +2060,13 @@ app.whenReady().then(async () => {
     });
     if (wc.getType() === 'webview') {
       browserContextMenu(wc);
+      // Page zoom, as in Chrome: Ctrl+wheel and Ctrl+= / Ctrl+- / Ctrl+0 (level steps of 0.5, factor 1.2^level).
+      const zoomBy = d => wc.setZoomLevel(d ? Math.max(-5, Math.min(5, wc.getZoomLevel() + d)) : 0);
+      wc.on('zoom-changed', (_e, dir) => zoomBy(dir === 'in' ? 0.5 : -0.5));
       wc.on('before-input-event', (event, input) => {
+        const zoomKey = input.type === 'keyDown' && (input.control || input.meta) && !input.alt
+          ? { '=': 0.5, '+': 0.5, '-': -0.5, '0': 0 }[input.key] : undefined;
+        if (zoomKey !== undefined) { event.preventDefault(); zoomBy(zoomKey); return; }
         // F12 / Ctrl+Shift+I in a browser tab, or in its DevTools drawer, toggles that tab's drawer.
         if (input.type === 'keyDown' && (input.key === 'F12' || (input.control && input.shift && input.key.toLowerCase() === 'i'))) {
           event.preventDefault();

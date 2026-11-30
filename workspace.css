@@ -4515,3 +4515,37 @@ button { -webkit-user-select:none; user-select:none; }
 /* ── Terminal privacy: a tab shown for the first time stays blank for the one frame before its
    username/email blur decorations exist (blurTermEmails sets and clears .privacy-pending) ── */
 .xterm.privacy-pending .xterm-screen { visibility:hidden; }
+
+/* ── Floating browser (a chat panel browser's ⋮ → Float): a picture-in-picture window over the chat holding that one
+   page. Its 24px top strip is its title bar: a centered grip to drag it by, Dock and Close at the right. The address
+   bar below is the browser's only (Open as tab moves into ⋮). Picked as layout 4. Resize it from any edge or corner
+   (floatChatBrowser). ── */
+body .chat-file-panel.cfp-floating { right:auto; bottom:auto; border-left:0; min-width:240px; min-height:160px; z-index:20; overflow:hidden; border:1px solid color-mix(in srgb,var(--bg) 86%,var(--fg)); border-radius:10px !important; box-shadow:0 1px 2px #0006, 0 8px 24px #0006, 0 32px 80px #0008; }
+.chat-file-panel.cfp-floating > .chat-panel-sash,
+.chat-file-panel.cfp-floating::before,
+.chat-file-panel.cfp-floating [data-web="tab"] { display:none; } /* no sash, no ✕ cell, Open as tab is in ⋮ */
+.chat-file-panel.cfp-floating .cfp-web-bar { cursor:grab; }
+.chat-file-panel.cfp-floating > .cfp-float-handle { position:relative; flex:none; display:grid; place-items:center; height:24px; background:var(--bg); color:var(--dim-text); cursor:grab; transition:color 140ms; }
+.chat-file-panel.cfp-floating > .cfp-float-handle:hover { color:var(--fg); }
+.chat-file-panel.cfp-floating > .cfp-float-handle > i { font-size:14px; }
+.chat-file-panel .cfp-float-ctl { position:absolute; top:2px; right:4px; z-index:5; /* above the corner resize grip */ display:flex; gap:2px; }
+body .chat-file-panel .cfp-float-btn { display:grid; place-items:center; width:20px; height:20px; padding:0; background:transparent; border:0; border-radius:4px !important; color:var(--muted-text); cursor:pointer; transition:background-color 140ms, color 140ms; }
+.chat-file-panel .cfp-float-btn > i { font-size:13px; }
+.chat-file-panel .cfp-float-btn:hover { background:var(--ui-hover); color:var(--fg); }
+.chat-file-panel .cfp-float-btn:focus-visible { outline:none; box-shadow:0 0 0 2px var(--bg), 0 0 0 4px color-mix(in srgb,var(--accent) 60%,transparent); }
+@media (prefers-reduced-motion: reduce) { .chat-file-panel.cfp-floating > .cfp-float-handle, .chat-file-panel .cfp-float-btn { transition:none; } }
+.chat-file-panel > .cfp-float-grip { display:none; }
+.chat-file-panel.cfp-floating > .cfp-float-grip { display:block; position:absolute; z-index:3; touch-action:none; }
+/* Edges: 6px bands; corners: 12px squares on top of them. */
+.chat-file-panel.cfp-floating > .cfp-float-grip:is([data-dir="n"], [data-dir="s"]) { left:0; right:0; height:6px; cursor:ns-resize; }
+.chat-file-panel.cfp-floating > .cfp-float-grip[data-dir="n"] { height:3px; } /* most of the grip strip stays a drag handle */
+.chat-file-panel.cfp-floating > .cfp-float-grip:is([data-dir="e"], [data-dir="w"]) { top:0; bottom:0; width:6px; cursor:ew-resize; }
+.chat-file-panel.cfp-floating > .cfp-float-grip:is([data-dir="ne"], [data-dir="nw"], [data-dir="se"], [data-dir="sw"]) { width:12px; height:12px; z-index:4; }
+.chat-file-panel.cfp-floating > .cfp-float-grip:is([data-dir="n"], [data-dir="ne"], [data-dir="nw"]) { top:0; }
+.chat-file-panel.cfp-floating > .cfp-float-grip:is([data-dir="s"], [data-dir="se"], [data-dir="sw"]) { bottom:0; }
+.chat-file-panel.cfp-floating > .cfp-float-grip:is([data-dir="e"], [data-dir="ne"], [data-dir="se"]) { right:0; }
+.chat-file-panel.cfp-floating > .cfp-float-grip:is([data-dir="w"], [data-dir="nw"], [data-dir="sw"]) { left:0; }
+.chat-file-panel.cfp-floating > .cfp-float-grip:is([data-dir="ne"], [data-dir="sw"]) { cursor:nesw-resize; }
+.chat-file-panel.cfp-floating > .cfp-float-grip:is([data-dir="nw"], [data-dir="se"]) { cursor:nwse-resize; }
+body.cfp-float-dragging { user-select:none; }
+body.cfp-float-dragging :is(webview, iframe) { pointer-events:none; }
