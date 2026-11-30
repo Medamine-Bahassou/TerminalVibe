@@ -1270,8 +1270,9 @@ body:not(.link-mod-held) .xterm .xterm-cursor-pointer { cursor:inherit; }
 #sbr-thread .thr-tools-time { font-size:11.5px; color:var(--dim-text); font-variant-numeric:tabular-nums; }
 #sbr-thread .thr-tools > summary > :is(.thr-tools-count, .thr-tools-time) { display:none; flex:none; white-space:nowrap; }
 #sbr-thread .thr-tools > summary:is(:hover, :focus-visible) > :is(.thr-tools-count, .thr-tools-time):not(:empty) { display:block; }
-#sbr-thread .thr-tool > summary > .thr-tools-time { flex:none; white-space:nowrap; opacity:0; transition:opacity 140ms ease; }
-#sbr-thread .thr-tool > summary:is(:hover, :focus-visible) > .thr-tools-time { opacity:1; }
+/* The command takes the full row; the time only takes room while the row is hovered (like the group header). */
+#sbr-thread .thr-tool > summary > .thr-tools-time { display:none; flex:none; white-space:nowrap; }
+#sbr-thread .thr-tool > summary:is(:hover, :focus-visible) > .thr-tools-time { display:block; }
 #sbr-thread .thr-tools-caret { color:var(--dim-text); transition:transform 140ms; }
 #sbr-thread .thr-tools[open] .thr-tools-caret { transform:rotate(90deg); }
 #sbr-thread .thr-tool-list {
@@ -2910,7 +2911,7 @@ body #pulls-modal .pr-label { padding:1px 6px; background:var(--ui-hover); borde
 #settings-modal .prov-head { justify-content:flex-end; }
 #settings-modal .prov-head .settings-section-label { position:absolute; width:1px; height:1px; margin:-1px; padding:0; overflow:hidden; clip-path:inset(50%); white-space:nowrap; border:0; }
 
-/* ── Image viewer › Annotate (unsent composer images): canvas + tool bar (box, arrow, pen, colours, undo, cancel/save) ── */
+/* ── Image viewer › Annotate (unsent composer images): canvas + tool bar (select, shapes, pen, highlight, text, colours, stroke, undo/redo) ── */
 body .claude-image-viewer [hidden] { display:none !important; }
 body .claude-image-viewer .civ-edit { display:flex; align-items:center; justify-content:center; width:92vw; height:84vh; cursor:default; }
 body .claude-image-viewer .civ-edit-canvas { max-width:92vw; max-height:78vh; border-radius:10px !important; box-shadow:0 8px 24px #0008; cursor:crosshair; touch-action:none; }
@@ -2924,8 +2925,38 @@ body .claude-image-viewer .civ-bar button.civ-save { background:var(--accent); b
 body .claude-image-viewer .civ-bar button.civ-save:hover:not(:disabled) { background:color-mix(in srgb,var(--accent) 85%,#fff); color:#0d1017; }
 body .claude-image-viewer .civ-bar button.civ-save:disabled { background:transparent; border-color:var(--border); color:var(--muted-text); }
 /* Annotate › text: typed in place (fixed at the click point, scaled like the image), then drawn into it */
-body .claude-image-viewer .civ-text-input { position:fixed; z-index:1; min-width:140px; padding:0 2px; margin:0; background:color-mix(in srgb,#000 35%,transparent);
-  border:1px solid var(--accent); border-radius:4px !important; outline:none; line-height:1.2; caret-color:currentColor; }
+body .claude-image-viewer .civ-text-input { position:fixed; z-index:1; box-sizing:content-box; min-width:0; padding:0 4px; margin:0; resize:none; overflow:hidden;
+  white-space:pre; background:color-mix(in srgb,var(--bg) 35%,transparent); border:1px solid var(--accent); border-radius:4px !important; outline:none;
+  caret-color:currentColor; }
+body .claude-image-viewer .civ-text-input::placeholder { color:currentColor; opacity:.45; }
+/* Annotate › stroke width: a short bar as thick as the stroke */
+body .claude-image-viewer .civ-width { width:14px; height:var(--w); border-radius:9999px !important; background:currentColor; }
+/* Annotate › bar layout: quiet groups on one floating strip (tools | style | history | actions); wraps on narrow windows */
+body .claude-image-viewer .civ-edit-bar { gap:4px; padding:4px; max-width:calc(100vw - 32px); flex-wrap:wrap; justify-content:center; border-radius:var(--control-radius) !important; }
+body .claude-image-viewer .civ-edit-bar .civ-group { position:relative; display:flex; align-items:center; gap:2px; padding:2px;
+  border-radius:calc(var(--control-radius) - 3px) !important; background:color-mix(in srgb,var(--bg) 94%,var(--fg)); }
+body .claude-image-viewer .civ-edit-bar .civ-group .civ-sep { height:14px; margin:0 2px; }
+body .claude-image-viewer .civ-edit-bar .civ-group button { width:28px; height:28px; font-size:15px; border-radius:6px !important; }
+body .claude-image-viewer .civ-edit-bar .civ-group button[aria-pressed="true"] { background:var(--ui-active); color:var(--fg); }
+body .claude-image-viewer .civ-edit-bar button.civ-style-btn { width:auto; gap:8px; padding:0 6px 0 8px; color:var(--fg); }
+body .claude-image-viewer .civ-edit-bar button.civ-style-btn[aria-expanded="true"] { background:var(--ui-hover); }
+body .claude-image-viewer .civ-style-btn .civ-swatch { width:12px; height:12px; }
+body .claude-image-viewer .civ-style-btn i { font-size:12px; color:var(--muted-text); }
+body .claude-image-viewer .civ-edit-bar button.civ-del:hover:not(:disabled) { color:var(--ui-error); background:color-mix(in srgb,var(--ui-error) 12%,transparent); }
+body .claude-image-viewer .civ-edit-bar .civ-actions { display:flex; align-items:center; gap:4px; margin-left:4px; }
+body .claude-image-viewer .civ-edit-bar .civ-actions button.civ-text { height:28px; margin:0; border-radius:calc(var(--control-radius) - 3px) !important; }
+/* Annotate › style popover: the menu recipe, 10px above its trigger, left-aligned */
+body .claude-image-viewer .civ-pop { position:absolute; left:0; bottom:calc(100% + 10px); z-index:1; display:flex; flex-direction:column; gap:4px; padding:4px;
+  background:var(--bg); border:1px solid var(--border); border-radius:var(--ui-radius) !important; box-shadow:0 8px 24px #0005; }
+body .claude-image-viewer .civ-pop[hidden] { display:none !important; }
+body .claude-image-viewer .civ-pop-row { display:flex; gap:2px; }
+body .claude-image-viewer .civ-pop-line { height:1px; margin:0 4px; background:var(--ui-line); }
+body .claude-image-viewer .civ-pop button { display:inline-flex; align-items:center; justify-content:center; width:28px; height:28px; padding:0; border:0;
+  background:transparent; color:var(--muted-text); cursor:pointer; border-radius:6px !important; transition:background-color 140ms, color 140ms; }
+body .claude-image-viewer .civ-pop button:hover, body .claude-image-viewer .civ-pop button[aria-pressed="true"] { background:var(--ui-hover); color:var(--fg); }
+body .claude-image-viewer .civ-pop button.civ-color[aria-pressed="true"] .civ-swatch { box-shadow:0 0 0 2px var(--bg), 0 0 0 3px var(--fg); }
+body .claude-image-viewer .civ-pop button.civ-width-btn { flex:1; }
+@media (prefers-reduced-motion: reduce) { body .claude-image-viewer .civ-pop button { transition:none; } }
 
 /* ── Agent harness logos: transparent PNGs from icons/harness/ (procIconHtml → PROC_ICON_IMAGES).
    One-color logos (PROC_ICON_MONO) are alpha masks painted in currentColor. ── */
@@ -4177,7 +4208,7 @@ body .chat-file-panel .cfp-start-btn { display:flex; align-items:center; justify
 @media (prefers-reduced-motion: reduce) { :is(#sbr-thread, .thr-snapshot) .thr-quota-resume .thr-quota-action { transition:none; } }
 
 /* Prompt modal, palette look (picked style "A"): open input with a label chip,
-   hairline, --ui-surface footer with the path hint and keycap actions. */
+   hairline, --ui-surface footer with the path hint and Cancel/OK buttons. */
 body #prompt-modal { width:440px; padding:0; background:var(--bg); border:1px solid color-mix(in srgb,var(--bg) 86%,var(--fg)); border-radius:12px !important; overflow:hidden; box-shadow:0 1px 2px #0006, 0 8px 24px #0006, 0 32px 80px #0008; }
 body #prompt-modal #prompt-input-row { display:flex; align-items:center; gap:12px; min-height:52px; padding:0 16px; }
 body #prompt-modal #prompt-label { display:inline-flex; align-items:center; gap:6px; flex:none; max-width:45%; margin:0; padding:4px 8px; border-radius:6px !important; background:var(--ui-hover); color:var(--muted-text); font:500 12px/16px var(--ui-font); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
@@ -4186,14 +4217,12 @@ body #prompt-modal #prompt-input, body #prompt-modal #prompt-input:hover, body #
 body #prompt-modal #prompt-input::placeholder { color:var(--dim-text); }
 body #prompt-modal #prompt-icon-btn { width:30px; height:30px; border:0; background:var(--ui-hover); }
 body #prompt-modal #prompt-colors { margin:0; padding:12px 16px; border-top:1px solid var(--ui-line); }
-body #prompt-modal .prompt-actions { display:flex; align-items:center; gap:16px; margin:0; min-height:44px; padding:8px 16px; background:var(--ui-surface); border-top:1px solid var(--ui-line); }
+body #prompt-modal .prompt-actions { display:flex; align-items:center; gap:8px; margin:0; min-height:44px; padding:8px 12px 8px 16px; background:var(--ui-surface); border-top:1px solid var(--ui-line); }
 #prompt-hint { flex:1; min-width:0; color:var(--dim-text); font:400 12px/20px var(--mono-font); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-body #prompt-modal .prompt-actions button, body #prompt-modal .prompt-actions #prompt-ok { display:inline-flex; align-items:center; gap:6px; height:24px; padding:0 4px; margin:0 -4px; border:0; background:transparent; color:var(--dim-text); font:400 12px/1 var(--ui-font); transition:color 150ms, background-color 150ms; }
-body #prompt-modal .prompt-actions button:hover { background:transparent; color:var(--fg); }
-body #prompt-modal .prompt-actions button:disabled { opacity:.45; cursor:default; color:var(--dim-text); }
-body #prompt-modal .prompt-actions kbd { min-width:20px; padding:1px 5px; text-align:center; border:1px solid var(--border); border-radius:4px !important; background:var(--ui-hover); color:var(--muted-text); font:500 11px/16px var(--mono-font); }
-body #prompt-modal .prompt-actions #prompt-ok.danger { background:transparent; color:var(--ui-error); }
-body #prompt-modal .prompt-actions #prompt-ok.danger kbd { color:var(--ui-error); border-color:color-mix(in srgb,var(--ui-error) 45%,transparent); }
+/* Footer buttons: same as the close-tab confirm (compact bordered Cancel, then the action). */
+body #prompt-modal .prompt-actions button { height:24px; min-height:0; padding:0 10px; font:500 13px/1 var(--ui-font); }
+body #prompt-modal .prompt-actions #prompt-ok.danger { background:color-mix(in srgb,var(--ui-error) 8%,transparent); border-color:color-mix(in srgb,var(--ui-error) 40%,transparent); color:var(--ui-error); }
+body #prompt-modal .prompt-actions #prompt-ok.danger:hover { background:color-mix(in srgb,var(--ui-error) 16%,transparent); border-color:color-mix(in srgb,var(--ui-error) 65%,transparent); }
 /* Confirm (showConfirm reuses this modal): message as plain text, no chip. */
 body #prompt-modal.confirm #prompt-label { display:block; max-width:none; flex:1; padding:16px 0; background:transparent; color:var(--fg); font:400 13px/20px var(--ui-font); white-space:normal; }
 @media (prefers-reduced-motion: reduce) { body #prompt-modal .prompt-actions button { transition:none; } }
@@ -4399,3 +4428,14 @@ body .pp-box.current:hover { border-color:var(--accent); }
 body .pp-box:hover .pp-avatar-ph { background:color-mix(in srgb,var(--bg) 84%,var(--fg)); }
 body .pp-add:hover .pp-avatar-ph { background:transparent; }
 body .pp-box .pp-edit:hover { background:color-mix(in srgb,var(--bg) 84%,var(--fg)); }
+
+/* Two-button dialogs (Schedule message, GitHub sign-in): the close-tab confirm's look. Prompt-modal
+   shell, a --ui-surface footer strip at the bottom edge, compact 24px Cancel + action buttons. */
+body :is(#chat-schedule, dialog.gh-login) { overflow:hidden; background:var(--bg); border:1px solid color-mix(in srgb,var(--bg) 86%,var(--fg)); box-shadow:0 1px 2px #0006, 0 8px 24px #0006, 0 32px 80px #0008; }
+body :is(#chat-schedule, dialog.gh-login) .prompt-actions { display:flex; align-items:center; justify-content:flex-end; gap:8px; min-height:44px; padding:8px 12px 8px 20px; background:var(--ui-surface); border-top:1px solid var(--ui-line); }
+body #chat-schedule .prompt-actions { margin:4px -20px -20px; }
+body dialog.gh-login .prompt-actions { margin:20px -20px -20px; }
+body :is(#chat-schedule, dialog.gh-login) .prompt-actions button { height:24px; min-height:0; padding:0 10px; gap:6px; font:500 13px/1 var(--ui-font); }
+
+/* Button labels never get selected by a drag or double-click (the quit dialog's Cancel/Quit did). */
+button { -webkit-user-select:none; user-select:none; }

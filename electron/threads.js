@@ -165,7 +165,9 @@ function parseClaude(list, side = false) {
   for (const row of list) {
     // A message sent while Claude was working (a steer) is recorded only as a queued_command attachment, never as
     // a user row: show it as the user's message. Claude Code's own queued notices (<task-notification>…) stay out.
-    const qc = row.type === 'attachment' && row.attachment?.type === 'queued_command' ? row.attachment : null;
+    let qc = row.type === 'attachment' && row.attachment?.type === 'queued_command' ? row.attachment : null;
+    // A steer with images is saved as content blocks (text + image), not a string: keep its text.
+    if (qc && Array.isArray(qc.prompt)) qc = { ...qc, prompt: qc.prompt.filter(b => b?.type === 'text').map(b => b.text || '').join('\n') };
     if (qc && !row.isSidechain && typeof qc.prompt === 'string' && taskNotification(qc.prompt)) { onNotification(taskNotification(qc.prompt), qc.timestamp || row.timestamp || null); continue; }
     if (qc && (qc.commandMode || 'prompt') === 'prompt' && typeof qc.prompt === 'string' && qc.prompt.trim() && !qc.prompt.trim().startsWith('<') && !row.isSidechain) {
       const text = stripNote(qc.prompt.trim());

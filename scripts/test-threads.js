@@ -185,6 +185,9 @@ const meta = { id: 'thread-1', title: 'Fix the build', projectId: 'p1', cwd, cre
     { type: 'assistant', message: { content: [{ type: 'text', text: 'Done.' }] }, timestamp: 't4' },
   ]);
   assert.deepStrictEqual(steered.map(m => [m.role, m.text, !!m.steered]), [['user', 'build it', false], ['user', 'make it black and white', true], ['assistant', 'Done.', false]]);
+  // A steer with an image is saved as content blocks: its text still shows.
+  const withImage = parseClaude([steer([{ type: 'text', text: 'like this' }, { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'x' } }])]);
+  assert.deepStrictEqual(withImage.map(m => [m.role, m.text, !!m.steered]), [['user', 'like this', true]]);
 
   // Antigravity (ACP) history: the transcript TerminalVibe records; the handoff note is hidden, empty text skipped.
   const { parseAcp } = require('../electron/threads');

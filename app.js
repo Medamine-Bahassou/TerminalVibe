@@ -3794,8 +3794,9 @@
     }
     place();
   }
-  // Annotate an image that hasn't been sent yet: boxes, arrows and freehand marks, drawn at the image's own
-  // resolution, saved as a PNG. Returns { el, keys, undo } for the viewer; save(bytes, dataUrl) stores the result.
+  // Annotate an image that hasn't been sent yet, drawn at the image's own resolution and saved as a PNG.
+  // Tools: select (move, resize, recolour, delete), box, ellipse, arrow, line, pen, highlight, text; undo/redo history.
+  // Returns { el, keys, undo, redo } for the viewer; save(bytes, dataUrl) stores the result.
   function startImageAnnotator(img, save, exit) {
     const W = img.naturalWidth, H = img.naturalHeight;
     const wrap = document.createElement('div'); wrap.className = 'civ-edit';
@@ -3804,21 +3805,36 @@
     const ctx = canvas.getContext('2d');
     // Mark colours are part of the picture, not the UI: fixed, high-contrast on screenshots.
     const COLORS = [['#ef4444', 'Red'], ['#f59e0b', 'Amber'], ['#22c55e', 'Green'], ['#3b82f6', 'Blue'], ['#ffffff', 'White'], ['#111111', 'Black']];
-    const st = { tool: 'rect', color: COLORS[0][0], shapes: [], cur: null };
-    const lw = Math.max(3, Math.round(Math.min(W, H) / 220)); // a stroke that reads at any image size
+    const WIDTHS = [[.6, 'Thin stroke'], [1, 'Medium stroke'], [1.8, 'Thick stroke']];
+    const st = { tool: 'rect', color: COLORS[0][0], w: 1, shapes: [], cur: null, sel: -1, drag: null };
+    const base = Math.max(3, Math.round(Math.min(W, H) / 220)); // a stroke that reads at any image size
+    const lwOf = s => base * (s.w || 1);
     const fs = Math.max(16, Math.round(Math.min(W, H) / 26)); // text size, in image pixels
-    const font = `600 ${fs}px ${getComputedStyle(document.body).getPropertyValue('--ui-font').trim() || 'sans-serif'}`;
+    const family = getComputedStyle(document.body).getPropertyValue('--ui-font').trim() || 'sans-serif';
+    // Text size follows the stroke choice: small, medium, large.
+    const fsOf = s => fs * ({ .6: .75, 1: 1, 1.8: 1.5 }[s.w] || 1), fontOf = s => `600 ${fsOf(s)}px ${family}`;
+    const accent = getComputedStyle(document.body).getPropertyValue('--accent').trim() || '#3b82f6';
+    const LINEAR = new Set(['arrow', 'line']), STROKED = new Set(['rect', 'ellipse', 'arrow', 'line', 'pen', 'text']);
+    // History: snapshots of the shape list, so move, resize, recolour and delete undo too.
+    const past = [], future = [];
+    const snap = () => JSON.stringify(st.shapes);
+    const commit = before => { if (before !== snap()) { past.push(before); future.length = 0; } };
     const drawShape = s => {
+      const lw = lwOf(s);
       ctx.strokeStyle = ctx.fillStyle = s.color; ctx.lineWidth = lw; ctx.lineCap = ctx.lineJoin = 'round';
       if (s.tool === 'text') { // a dark (or, for black text, light) outline keeps it readable on any background
-        ctx.font = font; ctx.textBaseline = 'top';
-        ctx.lineWidth = Math.max(2, fs / 7); ctx.strokeStyle = s.color === '#111111' ? '#ffffffcc' : '#000000aa';
-        s.text.split('\n').forEach((line, i) => { ctx.strokeText(line, s.x0, s.y0 + i * fs * 1.2); ctx.fillText(line, s.x0, s.y0 + i * fs * 1.2); });
+        const sz = fsOf(s); ctx.font = fontOf(s); ctx.textBaseline = 'top';
+        ctx.lineWidth = Math.max(2, sz / 7); ctx.strokeStyle = s.color === '#111111' ? '#ffffffcc' : '#000000aa';
+        s.text.split('\n').forEach((line, i) => { ctx.strokeText(line, s.x0, s.y0 + i * sz * 1.2); ctx.fillText(line, s.x0, s.y0 + i * sz * 1.2); });
         return;
       }
+      const x = Math.min(s.x0, s.x1), y = Math.min(s.y0, s.y1), w = Math.abs(s.x1 - s.x0), h = Math.abs(s.y1 - s.y0);
+      if (s.tool === 'highlight') { ctx.save(); ctx.globalAlpha = .35; ctx.fillRect(x, y, w, h); ctx.restore(); return; }
       ctx.beginPath();
-      if (s.tool === 'rect') ctx.rect(Math.min(s.x0, s.x1), Math.min(s.y0, s.y1), Math.abs(s.x1 - s.x0), Math.abs(s.y1 - s.y0));
-      else if (s.tool === 'pen') s.pts.forEach(([x, y], i) => i ? ctx.lineTo(x, y) : ctx.moveTo(x, y));
+      if (s.tool === 'rect') ctx.rect(x, y, w, h);
+      else if (s.tool === 'ellipse') ctx.ellipse(x + w / 2, y + h / 2, w / 2, h / 2, 0, 0, Math.PI * 2);
+      else if (s.tool === 'line') { ctx.moveTo(s.x0, s.y0); ctx.lineTo(s.x1, s.y1); }
+      else if (s.tool === 'pen') s.pts.forEach(([px, py], i) => i ? ctx.lineTo(px, py) : ctx.moveTo(px, py));
       else { // arrow: a line ending in a filled head
         const a = Math.atan2(s.y1 - s.y0, s.x1 - s.x0), head = lw * 4.5;
         ctx.moveTo(s.x0, s.y0); ctx.lineTo(s.x1 - Math.cos(a) * head * .8, s.y1 - Math.sin(a) * head * .8); ctx.stroke();
@@ -3829,86 +3845,221 @@
       }
       ctx.stroke();
     };
-    const redraw = () => { ctx.clearRect(0, 0, W, H); ctx.drawImage(img, 0, 0, W, H); st.shapes.forEach(drawShape); if (st.cur) drawShape(st.cur); };
+    const bbox = s => {
+      if (s.tool === 'pen') { const xs = s.pts.map(p => p[0]), ys = s.pts.map(p => p[1]); return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)]; }
+      if (s.tool === 'text') {
+        ctx.font = fontOf(s); const lines = s.text.split('\n');
+        return [s.x0, s.y0, s.x0 + Math.max(...lines.map(l => ctx.measureText(l).width)), s.y0 + lines.length * fsOf(s) * 1.2];
+      }
+      return [Math.min(s.x0, s.x1), Math.min(s.y0, s.y1), Math.max(s.x0, s.x1), Math.max(s.y0, s.y1)];
+    };
+    const scale = () => W / canvas.getBoundingClientRect().width; // image px per screen px
+    // Resize handles: both ends of a line/arrow, the four corners of a box/ellipse/highlight; none for pen/text.
+    const handles = s => (LINEAR.has(s.tool) ? [['x0', 'y0'], ['x1', 'y1']]
+      : ['rect', 'ellipse', 'highlight'].includes(s.tool) ? [['x0', 'y0'], ['x1', 'y0'], ['x0', 'y1'], ['x1', 'y1']] : [])
+      .map(([xk, yk]) => ({ xk, yk, x: s[xk], y: s[yk] }));
+    const segDist = (s, x, y) => {
+      const dx = s.x1 - s.x0, dy = s.y1 - s.y0, t = Math.max(0, Math.min(1, ((x - s.x0) * dx + (y - s.y0) * dy) / (dx * dx + dy * dy || 1)));
+      return Math.hypot(x - s.x0 - t * dx, y - s.y0 - t * dy);
+    };
+    const pick = (x, y) => { // topmost mark under the pointer
+      const tol = 8 * scale();
+      for (let i = st.shapes.length - 1; i >= 0; i--) {
+        const s = st.shapes[i];
+        if (LINEAR.has(s.tool)) { if (segDist(s, x, y) <= tol + lwOf(s)) return i; continue; }
+        const [a, b, c, d] = bbox(s);
+        if (x >= a - tol && x <= c + tol && y >= b - tol && y <= d + tol) return i;
+      }
+      return -1;
+    };
+    const drawSelection = () => {
+      const s = st.shapes[st.sel]; if (!s) return;
+      const k = scale(), pad = 6 * k + lwOf(s) / 2, [a, b, c, d] = bbox(s);
+      ctx.save(); ctx.strokeStyle = accent; ctx.lineWidth = 1.5 * k; ctx.setLineDash([5 * k, 4 * k]);
+      if (!LINEAR.has(s.tool)) ctx.strokeRect(a - pad, b - pad, c - a + pad * 2, d - b + pad * 2);
+      ctx.setLineDash([]); ctx.fillStyle = '#fff';
+      for (const hd of handles(s)) { const r = 4.5 * k; ctx.fillRect(hd.x - r, hd.y - r, r * 2, r * 2); ctx.strokeRect(hd.x - r, hd.y - r, r * 2, r * 2); }
+      ctx.restore();
+    };
+    const redraw = (withSel = true) => {
+      ctx.clearRect(0, 0, W, H); ctx.drawImage(img, 0, 0, W, H);
+      st.shapes.forEach(sh => sh !== typing?.shape && drawShape(sh)); if (st.cur) drawShape(st.cur);
+      if (withSel) drawSelection();
+    };
     const at = e => { const r = canvas.getBoundingClientRect(); return [(e.clientX - r.left) * W / r.width, (e.clientY - r.top) * H / r.height]; };
-    // Text: a box typed in place over the image; Enter (or clicking elsewhere) places it, Esc drops it.
+    // Text is typed in place, in a box that grows with it and matches the drawn size. Enter places it, Shift+Enter
+    // adds a line, Esc drops the edit, a click elsewhere places it. Clicking text with the Text tool, or
+    // double-clicking it, edits it; emptying it removes it.
     let typing = null;
     const commitText = (keep = true) => {
       if (!typing) return;
-      const { input, x, y } = typing; typing = null;
-      const text = input.value.trim(); input.remove();
-      if (keep && text) st.shapes.push({ tool: 'text', color: st.color, x0: x, y0: y, text });
-      redraw(); sync();
+      const { input, x, y, shape } = typing; typing = null;
+      const text = input.value.replace(/\s+$/, ''); input.remove();
+      const before = snap();
+      if (keep && shape) { if (text.trim()) Object.assign(shape, { text, color: st.color, w: st.w }); else st.shapes.splice(st.shapes.indexOf(shape), 1); }
+      else if (keep && text.trim()) st.shapes.push({ tool: 'text', color: st.color, w: st.w, x0: x, y0: y, text });
+      commit(before); redraw(); sync();
     };
-    const startText = e => {
-      const [x, y] = at(e), r = canvas.getBoundingClientRect(), scale = r.width / W;
-      const input = document.createElement('input');
-      input.type = 'text'; input.className = 'civ-text-input'; input.setAttribute('aria-label', 'Annotation text');
-      Object.assign(input.style, { left: `${e.clientX}px`, top: `${e.clientY}px`, color: st.color, font: font.replace(`${fs}px`, `${fs * scale}px`) });
+    const fitText = () => {
+      const { input, x, y } = typing, r = canvas.getBoundingClientRect(), k = r.width / W, sz = fsOf(st);
+      ctx.font = fontOf(st);
+      const lines = (input.value || input.placeholder).split('\n');
+      Object.assign(input.style, { left: `${r.left + x * k - 5}px`, top: `${r.top + y * k - 1}px`, color: st.color, font: `600 ${sz * k}px/1.2 ${family}`,
+        width: `${Math.ceil(Math.max(...lines.map(l => ctx.measureText(l).width)) * k) + 12}px`, height: `${Math.ceil(lines.length * sz * k * 1.2)}px` });
+    };
+    const startText = (x, y, shape = null) => {
+      if (shape) { st.color = shape.color; st.w = shape.w || 1; }
+      st.sel = -1;
+      const input = document.createElement('textarea');
+      input.className = 'civ-text-input'; input.rows = 1; input.wrap = 'off'; input.spellcheck = false;
+      input.placeholder = 'Type here'; input.setAttribute('aria-label', 'Annotation text'); input.value = shape?.text || '';
+      typing = { input, x, y, shape };
+      input.addEventListener('input', fitText);
       input.addEventListener('keydown', ev => {
-        if (ev.key === 'Enter') { ev.preventDefault(); commitText(); }
+        if (ev.key === 'Enter' && !ev.shiftKey) { ev.preventDefault(); commitText(); }
         else if (ev.key === 'Escape') { ev.preventDefault(); commitText(false); }
         ev.stopPropagation();
       });
       input.addEventListener('blur', () => commitText());
-      wrap.appendChild(input); typing = { input, x, y };
-      requestAnimationFrame(() => input.focus());
+      wrap.appendChild(input); fitText(); redraw(); sync();
+      requestAnimationFrame(() => { input.focus(); input.select(); });
     };
+    const textAt = (x, y) => { const sh = st.shapes[pick(x, y)]; return sh?.tool === 'text' ? sh : null; };
+    canvas.addEventListener('dblclick', e => {
+      const [x, y] = at(e), sh = textAt(x, y);
+      if (sh && !typing) startText(sh.x0, sh.y0, sh);
+    });
     canvas.addEventListener('pointerdown', e => {
       if (e.button !== 0) return;
       e.preventDefault();
       if (typing) { commitText(); return; } // the first click away places the text
-      if (st.tool === 'text') { startText(e); return; }
+      const [x, y] = at(e);
+      if (st.tool === 'select') {
+        const s = st.shapes[st.sel], tol = 8 * scale();
+        const hd = s && handles(s).find(h => Math.hypot(h.x - x, h.y - y) <= tol);
+        if (!hd) st.sel = pick(x, y);
+        if (st.sel >= 0) { canvas.setPointerCapture(e.pointerId); st.drag = { hd, x, y, before: snap() }; }
+        redraw(); sync(); return;
+      }
+      if (st.tool === 'text') { // on existing text: drag moves it, a plain click edits it
+        const sh = textAt(x, y);
+        if (!sh) { startText(x, y); return; }
+        st.sel = st.shapes.indexOf(sh); canvas.setPointerCapture(e.pointerId);
+        st.drag = { x, y, before: snap(), edit: sh }; redraw(); sync(); return;
+      }
+      st.sel = -1;
       canvas.setPointerCapture(e.pointerId);
-      const [x, y] = at(e); st.cur = { tool: st.tool, color: st.color, x0: x, y0: y, x1: x, y1: y, pts: [[x, y]] };
+      st.cur = { tool: st.tool, color: st.color, w: st.w, x0: x, y0: y, x1: x, y1: y };
+      if (st.tool === 'pen') st.cur.pts = [[x, y]];
     });
     canvas.addEventListener('pointermove', e => {
+      const [x, y] = at(e);
+      if (st.drag) {
+        const s = st.shapes[st.sel], d = st.drag;
+        if (d.hd) { s[d.hd.xk] = x; s[d.hd.yk] = y; }
+        else {
+          const dx = x - d.x, dy = y - d.y; d.x = x; d.y = y;
+          s.x0 += dx; s.y0 += dy; if ('x1' in s) { s.x1 += dx; s.y1 += dy; }
+          s.pts?.forEach(p => { p[0] += dx; p[1] += dy; });
+        }
+        redraw(); return;
+      }
+      if (st.tool === 'select') { canvas.style.cursor = pick(x, y) >= 0 ? 'move' : 'default'; return; }
+      if (st.tool === 'text' && !st.cur) { canvas.style.cursor = textAt(x, y) ? 'move' : 'text'; return; }
       if (!st.cur) return;
-      const [x, y] = at(e); Object.assign(st.cur, { x1: x, y1: y }); if (st.cur.tool === 'pen') st.cur.pts.push([x, y]);
+      Object.assign(st.cur, { x1: x, y1: y }); if (st.cur.tool === 'pen') st.cur.pts.push([x, y]);
       redraw();
     });
     canvas.addEventListener('pointerup', () => {
+      if (st.drag) {
+        const d = st.drag; st.drag = null;
+        if (d.edit && d.before === snap()) { startText(d.edit.x0, d.edit.y0, d.edit); return; } // not moved: edit it
+        commit(d.before); if (d.edit) st.sel = -1; redraw(); sync(); return;
+      }
       const s = st.cur; st.cur = null;
-      if (s && Math.hypot(s.x1 - s.x0, s.y1 - s.y0) > lw * 2) st.shapes.push(s); // a click without a drag adds nothing
+      if (s && Math.hypot(s.x1 - s.x0, s.y1 - s.y0) > base * 2) { const before = snap(); st.shapes.push(s); commit(before); } // a click without a drag adds nothing
       redraw(); sync();
     });
     wrap.addEventListener('click', e => e.stopPropagation());
     const bar = document.createElement('div'); bar.className = 'civ-bar civ-edit-bar'; bar.setAttribute('role', 'toolbar'); bar.setAttribute('aria-label', 'Annotate');
     const button = (html, title, fn, cls = '') => {
       const b = document.createElement('button'); b.type = 'button'; b.title = title; b.setAttribute('aria-label', title);
-      b.className = cls; b.innerHTML = html; b.onclick = fn; bar.appendChild(b); return b;
+      b.className = cls; b.innerHTML = html; b.onclick = fn; into.appendChild(b); return b;
     };
-    const sep = () => bar.appendChild(Object.assign(document.createElement('span'), { className: 'civ-sep' }));
-    const tools = [['rect', 'square', 'Box (B)'], ['arrow', 'arrow-up-right', 'Arrow (A)'], ['pen', 'pencil-simple-line', 'Pen (P)'], ['text', 'text-t', 'Text (T)']]
-      .map(([id, icon, title]) => [id, button(`<i class="ph ph-${icon}"></i>`, title, () => { st.tool = id; sync(); })]);
-    sep();
-    const swatches = COLORS.map(([c, name]) => [c, button(`<span class="civ-swatch" style="--swatch:${c}"></span>`, name, () => { st.color = c; sync(); }, 'civ-color')]);
+    // The bar is a row of groups: tools | style (colour + stroke, in a popover) | history | cancel/save.
+    let into = bar;
+    const group = (cls, label) => {
+      const g = document.createElement('div'); g.className = cls;
+      if (label) { g.setAttribute('role', 'group'); g.setAttribute('aria-label', label); }
+      bar.appendChild(g); into = g; return g;
+    };
+    const sep = () => into.appendChild(Object.assign(document.createElement('span'), { className: 'civ-sep' }));
+    // Colour and stroke apply to the next mark, and to the selected one (as an undoable change).
+    const restyle = (key, val) => {
+      st[key] = val;
+      const s = st.shapes[st.sel];
+      if (s && (key === 'color' || STROKED.has(s.tool))) { const before = snap(); s[key] = val; commit(before); redraw(); }
+      sync();
+    };
+    const setTool = id => { commitText(); st.tool = id; if (id !== 'select') st.sel = -1; canvas.style.cursor = id === 'select' ? 'default' : id === 'text' ? 'text' : 'crosshair'; redraw(); sync(); };
+    const TOOLS = [['select', 'cursor', 'Select, move and resize (V)', 'v'], ['rect', 'square', 'Box (B)', 'b'], ['ellipse', 'circle', 'Ellipse (O)', 'o'],
+      ['arrow', 'arrow-up-right', 'Arrow (A)', 'a'], ['line', 'line-segment', 'Line (L)', 'l'], ['pen', 'pencil-simple-line', 'Pen (P)', 'p'],
+      ['highlight', 'highlighter', 'Highlight (H)', 'h'], ['text', 'text-t', 'Text (T)', 't']];
+    group('civ-group civ-tools', 'Tools');
+    // select | box, ellipse, arrow, line, pen, highlight | text
+    const tools = TOOLS.map(([id, icon, title], i) => { if (i === 1 || i === 7) sep(); return [id, button(`<i class="ph ph-${icon}"></i>`, title, () => setTool(id))]; });
+    // Style: one trigger showing the current colour and stroke; the choices open in a popover above it.
+    group('civ-group civ-style', 'Style');
+    const styleBtn = button('<span class="civ-swatch"></span><span class="civ-width"></span><i class="ph ph-caret-down"></i>', 'Colour and stroke', () => togglePop(), 'civ-style-btn');
+    styleBtn.setAttribute('aria-haspopup', 'true'); styleBtn.setAttribute('aria-expanded', 'false');
+    const pop = document.createElement('div'); pop.className = 'civ-pop'; pop.hidden = true; into.appendChild(pop);
+    const togglePop = (open = pop.hidden) => { pop.hidden = !open; styleBtn.setAttribute('aria-expanded', String(open)); };
+    canvas.addEventListener('pointerdown', () => togglePop(false));
+    const popRow = () => { into = Object.assign(document.createElement('div'), { className: 'civ-pop-row' }); pop.appendChild(into); };
+    popRow();
+    const swatches = COLORS.map(([c, name]) => [c, button(`<span class="civ-swatch" style="--swatch:${c}"></span>`, name, () => restyle('color', c), 'civ-color')]);
     // Picking a colour mid-text keeps the caret in the text box (so the text takes the new colour when placed).
     for (const [, b] of swatches) b.addEventListener('mousedown', e => e.preventDefault());
+    pop.appendChild(Object.assign(document.createElement('div'), { className: 'civ-pop-line' }));
+    popRow();
+    const widths = WIDTHS.map(([w, title]) => [w, button(`<span class="civ-width" style="--w:${Math.round(w * 2.5)}px"></span>`, title, () => restyle('w', w), 'civ-width-btn')]);
+    group('civ-group civ-history', 'History');
+    const undo = () => { if (!past.length) return; future.push(snap()); st.shapes = JSON.parse(past.pop()); st.sel = -1; redraw(); sync(); };
+    const redo = () => { if (!future.length) return; past.push(snap()); st.shapes = JSON.parse(future.pop()); st.sel = -1; redraw(); sync(); };
+    const del = () => { if (st.sel < 0) return; const before = snap(); st.shapes.splice(st.sel, 1); st.sel = -1; commit(before); redraw(); sync(); };
+    const undoBtn = button('<i class="ph ph-arrow-u-up-left"></i>', 'Undo (Ctrl+Z)', undo);
+    const redoBtn = button('<i class="ph ph-arrow-u-up-right"></i>', 'Redo (Ctrl+Shift+Z)', redo);
     sep();
-    const undoBtn = button('<i class="ph ph-arrow-u-up-left"></i>', 'Undo (Ctrl+Z)', () => undo());
-    sep();
+    const delBtn = button('<i class="ph ph-trash"></i>', 'Delete selected mark (Del)', del, 'civ-del');
+    group('civ-actions');
     button('Cancel', 'Cancel (Esc)', () => exit(), 'civ-text');
     const saveBtn = button('<i class="ph ph-check"></i>Save', 'Save the annotated image', async () => {
       commitText(); // text still being typed is part of the save
       saveBtn.disabled = true;
+      redraw(false); // the selection frame is UI, not part of the picture
       try {
         const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
         await save(new Uint8Array(await blob.arrayBuffer()), canvas.toDataURL('image/png'));
-      } catch (err) { zoomBadge(err.message || 'Could not save the image'); saveBtn.disabled = false; }
+      } catch (err) { zoomBadge(err.message || 'Could not save the image'); redraw(); sync(); }
     }, 'civ-text civ-save');
     bar.onclick = e => e.stopPropagation();
-    const undo = () => { st.shapes.pop(); redraw(); sync(); };
     function sync() {
+      const s = st.shapes[st.sel];
       for (const [id, b] of tools) b.setAttribute('aria-pressed', String(st.tool === id));
-      for (const [c, b] of swatches) b.setAttribute('aria-pressed', String(st.color === c));
-      undoBtn.disabled = !st.shapes.length;
+      for (const [c, b] of swatches) b.setAttribute('aria-pressed', String((s?.color ?? st.color) === c));
+      for (const [w, b] of widths) b.setAttribute('aria-pressed', String((s?.w ?? st.w) === w));
+      styleBtn.style.setProperty('--swatch', s?.color ?? st.color);
+      styleBtn.style.setProperty('--w', `${Math.round((s?.w ?? st.w) * 2.5)}px`);
+      undoBtn.disabled = !past.length; redoBtn.disabled = !future.length; delBtn.disabled = !s;
       saveBtn.disabled = !st.shapes.length && !typing;
-      if (typing) typing.input.style.color = st.color; // a colour picked while typing applies to that text
+      if (typing) fitText(); // a colour or size picked while typing applies to that text
     }
     wrap.append(canvas, bar);
+    canvas.style.cursor = 'crosshair';
     redraw(); sync();
-    return { el: wrap, undo, keys: { b: () => { st.tool = 'rect'; sync(); }, a: () => { st.tool = 'arrow'; sync(); }, p: () => { st.tool = 'pen'; sync(); }, t: () => { st.tool = 'text'; sync(); } } };
+    const keys = Object.fromEntries(TOOLS.map(([id, , , k]) => [k, () => setTool(id)]));
+    keys.Delete = keys.Backspace = del;
+    return { el: wrap, undo, redo, keys };
   }
   async function openClaudeRefViewer(entry, ref, prompt, previewSrc, opts = {}) {
     hideClaudeRefPop();
@@ -4008,9 +4159,10 @@
     // Capture on document: xterm refocuses itself after the click, and a stray Esc would interrupt Claude.
     const onKey = e => {
       if (e.target.closest?.('.civ-text-input')) return; // typing annotation text: its own keys (Enter, Esc) handle it
-      // While annotating, Esc leaves the annotator (not the viewer) and Ctrl/Cmd+Z undoes the last mark.
-      const undo = editing && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && editing.undo;
-      const k = undo || (e.key === 'Escape' ? (editing ? () => editing.el.querySelector('.civ-text')?.click() : close)
+      // While annotating, Esc leaves the annotator (not the viewer); Ctrl/Cmd+Z undoes, Ctrl+Shift+Z or Ctrl+Y redoes.
+      const key = e.key.toLowerCase(), mod = editing && (e.ctrlKey || e.metaKey);
+      const hist = mod && (key === 'y' || (key === 'z' && e.shiftKey) ? editing.redo : key === 'z' ? editing.undo : null);
+      const k = hist || (e.key === 'Escape' ? (editing ? () => editing.el.querySelector('.civ-text')?.click() : close)
         : !e.ctrlKey && !e.metaKey && !e.altKey && keys?.[e.key]);
       if (k) { e.preventDefault(); e.stopPropagation(); k(); }
     };
@@ -14412,7 +14564,7 @@
       const end = x.work ? (x.work.wait ? 'Waiting' : fmtSecs(Math.max(0, Math.round((Date.now() - x.work.since) / 1000)))) : ago(x.updated);
       clocks.set(x.w.id, { time: ago(x.updated), status: x.work ? (x.work.wait ? end : `Working ${end}`) : '' });
       const action = shelf === 'project' || shelf === 'sides' || x.draft || x.work ? ''
-        : shelf === 'settled' ? '<button type="button" class="ts-act" data-act="unsettle" aria-label="Un-settle thread"><i class="ph ph-arrow-counter-clockwise" aria-hidden="true"></i><span class="ts-act-label">Un-settle</span></button>'
+        : shelf === 'settled' ? '<button type="button" class="ts-act" data-act="unsettle" aria-label="Un-settle thread"><i class="ph ph-arrow-u-up-left" aria-hidden="true"></i><span class="ts-act-label">Un-settle</span></button>'
         : '<button type="button" class="ts-act" data-act="settle" aria-label="Settle thread"><i class="ph ph-check" aria-hidden="true"></i><span class="ts-act-label">Settle</span></button>';
       const pin = x.w.chat.pinned ? '<button type="button" class="ts-pin" data-act="unpin" aria-label="Unpin thread" data-tip="Unpin thread"><i class="ph ph-push-pin" aria-hidden="true"></i></button>' : '';
       const title = `<span class="ts-title${x.w._titling ? ' titling' : ''}"${x.w._titling ? ' aria-busy="true"' : ''}>${escHtml(x.title)}</span>`;
@@ -15627,6 +15779,7 @@
       resumed.add(ts);
       if (!preview && !entry.ts) { entry.ts = ts; saveState(); }
     }
+    const working = !!chatWorking(ws);
     const remaining = pending.filter(pend => {
       const got = inTranscript(pend.text, pend.at, pend.afterTs);
       if (got && pend.resume) {
@@ -15644,11 +15797,11 @@
       }
       // A steer keeps its label once the transcript has it.
       if (got && pend.steer && t && !t.steered?.includes(got.ts)) { (t.steered ||= []).push(got.ts); saveState(); }
-      return !(got || Date.now() - pend.at > 60000);
+      // A steer waits for Claude to take it in (it can sit behind a long tool step): keep it while the turn runs.
+      return !(got || (Date.now() - pend.at > 60000 && !(pend.steer && working)));
     });
     if (remaining.length) _pendingMsgs.set(ws.id, remaining); else _pendingMsgs.delete(ws.id);
     ws._lastUserTs = Math.max(ws._lastUserTs || 0, ...hist.flatMap(h => h.items).filter(m => m.role === 'user').map(m => Date.parse(m.ts) || 0));
-    const working = !!chatWorking(ws);
     const awaitingTurnPrompt = !!_turns.get(ws.id)?.awaitingPrompt || remaining.some(p => !p.steer);
     const ctx = contextLines(ws);
     const sigP = sig + '|r' + [...resumed].join(',') + '|p' + remaining.length + (working ? '|w' : '') + (awaitingTurnPrompt ? '|awaiting-prompt' : '') + '|c' + ctx.key;
@@ -16691,6 +16844,7 @@
     } else if (type === 'tabbar') {
       const { wsId, groupId } = data;
       item('<i class="ph ph-plus"></i>', 'New terminal', 'Ctrl+Shift+T', () => addTerminal(wsId, groupId));
+      item('<i class="ph ph-globe"></i>', 'New browser tab', '', () => addBrowserTab(wsId, groupId));
       // Chat › one entry per installed agent: opens the Chat tab with that agent picked.
       {
         const sub = document.createElement('div');
@@ -16874,7 +17028,7 @@
       item(`<i class="ph ${tab.chat?.pinned ? 'ph-push-pin-slash' : 'ph-push-pin'}"></i>`, tab.chat?.pinned ? 'Unpin' : 'Pin', '', () => setThreadFlag(tab, 'pinned', !tab.chat?.pinned));
       if (tsLayout.value !== 'project') {
         const isSettled = threadSettledAt(tab.chat, threadInfo(tab).updated) > 0;
-        item(`<i class="ph ${isSettled ? 'ph-arrow-counter-clockwise' : 'ph-check'}"></i>`, isSettled ? 'Un-settle' : 'Settle', '', () => setThreadFlag(tab, 'settledAt', !isSettled));
+        item(`<i class="ph ${isSettled ? 'ph-arrow-u-up-left' : 'ph-check'}"></i>`, isSettled ? 'Un-settle' : 'Settle', '', () => setThreadFlag(tab, 'settledAt', !isSettled));
       }
       if (h) {
         sep();
