@@ -13013,7 +13013,7 @@
           e.stopPropagation(); // the document click handler would close the menu right away
           if (ctxEl.classList.contains('open') && ctxEl._owner === b) { hideCtxMenu(); return; }
           const r = b.getBoundingClientRect();
-          showCtxMenu({ pageX: r.right, pageY: r.bottom + 6, alignRight: true }, 'panel-web-more', { wv, url: () => wv.getURL?.() || input.value });
+          showCtxMenu({ pageX: r.right, pageY: r.bottom + 6, alignRight: true }, 'panel-web-more', { wv, url: () => wv.getURL?.() || input.value, panel: page.parentElement, page });
           ctxEl._owner = b;
         }
       } catch {} // the webview API throws before its page is attached
@@ -13024,6 +13024,106 @@
   function createChatPanel(owner) {
     const panel = document.createElement('section');
     panel.className = 'chat-file-panel';
+  // A browser page floating over its chat, picture-in-picture (its ⋮ → Float): a window of its own holding only that
+  // page, no tab strip: its address bar is the header, with a Dock button after ⋮ that puts it back in the right panel.
+  // Drag it by the grip strip on top or the bar's empty space, resize it from any edge or corner; its box is in % of the slot so it follows window resizes. A moved <webview> gets a new
+  // guest, so the page loads again at its current address. ponytail: one remembered box for every chat, in memory.
+  const _cfpFloatBox = { left: 52, top: 6, width: 45, height: 60 };
+  const CFP_FLOAT_ZOOM = -2; // a floating page's zoom level: factor 1.2^-2 ≈ 69%
+  const placeChatBrowserFloat = win => { for (const k in _cfpFloatBox) win.style[k] = _cfpFloatBox[k] + '%'; };
+  // Moves a browser page into `into` (its tab into `strip`, or out of any strip), reloading it at the address it was showing.
+  function moveChatBrowserPage(page, into, strip) {
+    const wv = page.querySelector('.cfp-webview');
+    let url = ''; try { url = wv.getURL(); } catch {}
+    page.remove();
+    if (url && url !== 'about:blank') wv.src = url;
+    if (strip) strip.append(page._tab); else page._tab.remove(); // floating, the tab is kept aside for docking
+    into.append(page);
+  }
+  function floatChatBrowser(page) {
+    const panel = page.parentElement, owner = panel?._owner;
+    if (!owner?.el) return;
+    const rest = [...panel.querySelectorAll(':scope > .cfp-page')].filter(p => p !== page);
+    const next = !page.hidden ? rest[[...panel.querySelectorAll(':scope > .cfp-page')].indexOf(page)] || rest.at(-1) : null;
+    const win = document.createElement('section');
+    win.className = 'chat-file-panel cfp-floating';
+    win._owner = owner;
+    win.setAttribute('aria-label', 'Floating browser');
+    // Its top strip is its title bar: the grip to drag it by, then Dock and Close at the right (the bar below is the browser's).
+    const ctl = (cls, icon, tip) => `<button type="button" class="cfp-float-btn ${cls}" aria-label="${tip}" data-tip="${tip}"><i class="ph ${icon}" aria-hidden="true"></i></button>`;
+    win.innerHTML = '<div class="cfp-float-handle"><i class="ph ph-dots-six" aria-hidden="true"></i>'
+      + `<span class="cfp-float-ctl">${ctl('cfp-float-dock', 'ph-sidebar-right', 'Dock')}${ctl('cfp-float-close', 'ph-x', 'Close')}</span></div>`
+      + ['n', 's', 'e', 'w', 'ne', 'nw', 'se', 'sw'].map(d => `<div class="cfp-float-grip" data-dir="${d}" aria-hidden="true"></div>`).join('');
+    placeChatBrowserFloat(win);
+    owner.el.append(win);
+    moveChatBrowserPage(page, win, null);
+    page.hidden = false;
+    // Floating, a page opens zoomed out so the small window gets the desktop layout, not the mobile one; docked again,
+    // it goes back to 100%. Applied on each page load (a moved <webview> loads again, and zoom is per site), and only
+    // over the untouched zoom: a level the user picked (Ctrl+= / ⋮) stays.
+    if (!page._floatZoom) {
+      page._floatZoom = true;
+      const wv = page.querySelector('.cfp-webview');
+      wv.addEventListener('did-navigate', () => {
+        try {
+          const floating = page.parentElement?.classList.contains('cfp-floating'), level = wv.getZoomLevel();
+          if (floating && level === 0) wv.setZoomLevel(CFP_FLOAT_ZOOM);
+          else if (!floating && level === CFP_FLOAT_ZOOM) wv.setZoomLevel(0);
+        } catch {}
+      });
+    }
+    // The right panel goes on without it; empty, it closes.
+    if (!rest.some(p => p.dataset.key !== 'start')) closeChatFilePanel(owner);
+    else { if (next) activateChatPanelTab(next); refreshChatPanelStrips(owner); }
+    win.addEventListener('mousedown', e => { e.stopPropagation(); focusSlot(owner); });
+    win.addEventListener('contextmenu', e => e.stopPropagation());
+    win.addEventListener('click', e => {
+      if (e.target.closest('.cfp-float-dock')) dockChatBrowser(win);
+      else if (e.target.closest('.cfp-float-close')) win.remove(); // the page goes with it
+    });
+    bindChatBrowserFloat(win);
+  }
+  function dockChatBrowser(win) {
+    const owner = win._owner, page = win.querySelector(':scope > .cfp-page');
+    if (!page) { win.remove(); return; }
+    const panel = owner._filePanel?.isConnected ? owner._filePanel : createChatPanel(owner);
+    moveChatBrowserPage(page, panel, panel.querySelector('.cfp-tabs'));
+    win.remove();
+    const start = panel.querySelector(':scope > .cfp-page[data-key="start"]');
+    if (start) { start._tab.remove(); start.remove(); } // the New tab page has done its job
+    activateChatPanelTab(page);
+    owner._rightHidden = false; // as openChatPanel: the right panel shows this page now
+    const ws = wsOf(owner);
+    if (ws && owner._panelGuest) { owner._panelGuest = null; activateTerminal(ws.id, owner.id); }
+    else if (ws) syncChatPanels(ws);
+  }
+  function bindChatBrowserFloat(win) {
+    win.addEventListener('pointerdown', e => {
+      const el = e.target, dir = el.classList.contains('cfp-float-grip') && el.dataset.dir; // n s e w ne nw se sw, or a move
+      if (e.button !== 0 || !(dir || (el.closest('.cfp-float-handle, .cfp-web-bar') && !el.closest('button, input')))) return;
+      const slot = win.parentElement.getBoundingClientRect(), b = _cfpFloatBox, start = { ...b }, x0 = e.clientX, y0 = e.clientY;
+      const pct = (px, size) => px * 100 / size, clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+      const minW = pct(240, slot.width), minH = pct(160, slot.height);
+      e.preventDefault();
+      el.setPointerCapture(e.pointerId);
+      document.body.classList.add('cfp-float-dragging'); // webviews stop taking the pointer
+      const move = ev => {
+        const dx = pct(ev.clientX - x0, slot.width), dy = pct(ev.clientY - y0, slot.height);
+        if (dir) { // the edges the handle names follow the pointer; the opposite edges stay put
+          if (dir.includes('e')) b.width = clamp(start.width + dx, minW, 100 - start.left);
+          if (dir.includes('s')) b.height = clamp(start.height + dy, minH, 100 - start.top);
+          if (dir.includes('w')) { b.left = clamp(start.left + dx, 0, start.left + start.width - minW); b.width = start.left + start.width - b.left; }
+          if (dir.includes('n')) { b.top = clamp(start.top + dy, 0, start.top + start.height - minH); b.height = start.top + start.height - b.top; }
+        } else {
+          b.left = clamp(start.left + dx, 0, 100 - b.width);
+          b.top = clamp(start.top + dy, 0, 100 - b.height);
+        }
+        placeChatBrowserFloat(win);
+      };
+      el.addEventListener('pointermove', move);
+      el.addEventListener('lostpointercapture', () => { el.removeEventListener('pointermove', move); document.body.classList.remove('cfp-float-dragging'); }, { once: true });
+    });
+  }
     panel._owner = owner;
     panel.setAttribute('aria-label', 'Files and diffs');
     panel.innerHTML = '<div class="cfp-tabs" role="tablist" aria-label="Open files and diffs"></div>' + CHAT_PANEL_HIDE_BTN;
@@ -13148,6 +13248,7 @@
     owner = panel._owner || owner;
     const all = [...panel.querySelectorAll(':scope > .cfp-page')];
     if (all.length < 2) {
+    if (panel.classList.contains('cfp-floating')) { panel.remove(); return; } // a floating browser is its own window
       // The last tab: the pane stays, on the New tab page (closing that one, or the ✕ / Esc, closes the pane).
       if (page.dataset.key === 'start') { closeChatFilePanel(owner); return; }
       openChatPanelStart(owner);
@@ -17163,7 +17264,21 @@
       if (owner._bottomTerms?.length > 1) item('<i class="ph ph-trash"></i>', 'Close terminal', '', () => closeChatBottomTerm(owner, entry));
       item('<i class="ph ph-x"></i>', 'Hide terminal', 'Ctrl+J', () => toggleChatBottomTerminal(owner));
     } else if (type === 'panel-web-more') { // a chat panel's web page: what the browser tab's menus offer, for this page
-      const { wv, url } = data;
+      const { wv, url, panel, page } = data;
+      if (panel) {
+        const floating = panel.classList.contains('cfp-floating');
+        item(`<i class="ph ${floating ? 'ph-sidebar-right' : 'ph-picture-in-picture'}"></i>`, floating ? 'Dock' : 'Float', '', () => floating ? dockChatBrowser(panel) : floatChatBrowser(page));
+        // Floating, the bar has no Open as tab button (more room for the address): it's here instead.
+        if (floating) item('<i class="ph ph-arrow-square-out"></i>', 'Open as tab', '', () => page.querySelector('[data-web="tab"]')?.click());
+        sep();
+      }
+      // Page zoom, in Chromium's level steps (factor 1.2^level). Ctrl+wheel and Ctrl+= / - / 0 in the page do the same (main.js).
+      let level = 0; try { level = wv.getZoomLevel(); } catch {}
+      const zoom = to => { try { wv.setZoomLevel(to); } catch {} };
+      item('<i class="ph ph-magnifying-glass-plus"></i>', 'Zoom in', 'Ctrl+=', () => zoom(Math.min(level + 0.5, 5)));
+      item('<i class="ph ph-magnifying-glass-minus"></i>', 'Zoom out', 'Ctrl+-', () => zoom(Math.max(level - 0.5, -5)));
+      if (level) item('<i class="ph ph-arrow-counter-clockwise"></i>', `Reset zoom (${Math.round(1.2 ** level * 100)}%)`, 'Ctrl+0', () => zoom(0));
+      sep();
       let id = null; try { id = wv.getWebContentsId(); } catch {}
       if (id != null && window.electronAPI?.browserDevTools) {
         let open = false; try { open = wv.isDevToolsOpened(); } catch {}
