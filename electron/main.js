@@ -599,6 +599,9 @@ ipcMain.handle('shell:open-in-vscode', async (_e, target) => {
 // ── IPC: clipboard (terminal text; navigator.clipboard also works) ──
 ipcMain.handle('servers:list', () => listRunningServers(process.pid));
 ipcMain.handle('servers:kill', (_e, { pid, port } = {}) => killServer(pid, port));
+const taskRoots = () => [...ptys].map(([id, t]) => ({ id, pid: t.pid }));
+ipcMain.handle('tasks:list', () => require('./tasks').listTasks(taskRoots()));
+ipcMain.handle('tasks:end', (_e, pid) => require('./tasks').endTask(pid, taskRoots()));
 // Processes a chat's agent left running (agent-procs.js): its live agent and the tab's terminal are skipped.
 const chatRoots = id => [require('./chat-sdk').sessionPid(id), ptys.get(id)?.pid || null];
 ipcMain.handle('chat:bg-procs', async (_e, id, working) => {

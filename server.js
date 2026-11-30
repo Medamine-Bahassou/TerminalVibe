@@ -102,6 +102,32 @@ const appServer = http.createServer((req, res) => {
     require('./electron/skill-http').handleSkillRequest(req, res, skillManager);
     return;
   }
+  if (parsed.pathname === '/api/tasks' || parsed.pathname === '/api/tasks/end') {
+    res.setHeader('Content-Type', 'application/json');
+    res.setHeader('Cache-Control', 'no-store');
+    const origin = req.headers.origin;
+    if (origin && origin !== `http://${req.headers.host}`) { res.writeHead(403); res.end(JSON.stringify({ error: 'Invalid origin' })); return; }
+    const tasks = require('./electron/tasks');
+    const roots = Object.entries(SESSIONS).map(([id, s]) => ({ id, pid: s?._proc?.pid || 0 }));
+    if (parsed.pathname === '/api/tasks') {
+      if (req.method !== 'GET') { res.writeHead(405); res.end(JSON.stringify({ error: 'Use GET' })); return; }
+      tasks.listTasks(roots).then(list => res.end(JSON.stringify({ tasks: list })), error => {
+        console.error('[tasks]', error.message);
+        res.writeHead(500); res.end(JSON.stringify({ error: 'Could not list processes.' }));
+      });
+      return;
+    }
+    // Same guard as /api/servers/kill: JSON forces a CORS preflight, and the origin must be ours.
+    if (req.method !== 'POST' || !/^application\/json\b/.test(req.headers['content-type'] || '')) { res.writeHead(405); res.end(JSON.stringify({ error: 'Use POST with JSON' })); return; }
+    if (origin !== `http://${req.headers.host}`) { res.writeHead(403); res.end(JSON.stringify({ error: 'Invalid origin' })); return; }
+    let body = '';
+    req.on('data', chunk => { body += chunk; if (body.length > 1024) req.destroy(); });
+    req.on('end', async () => {
+      try { await tasks.endTask(JSON.parse(body || '{}').pid, roots); res.end(JSON.stringify({ ok: true })); }
+      catch (error) { res.writeHead(400); res.end(JSON.stringify({ error: error.message })); }
+    });
+    return;
+  }
   if (parsed.pathname === '/api/servers/kill') {
     res.setHeader('Content-Type', 'application/json');
     res.setHeader('Cache-Control', 'no-store');

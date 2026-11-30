@@ -1271,7 +1271,6 @@
     const overlayOpen = settingsWindowOpen ||
       document.getElementById('agent-updates')?.open ||
       (profilePicker && profilePicker.style.display !== 'none') ||
-      (document.getElementById('servers-dropdown')?.hidden === false || document.getElementById('servers-dropdown')?.classList.contains('closing')) ||
       (document.getElementById('tab-search')?.style.display === 'flex') ||
       (document.getElementById('settings-overlay')?.classList.contains('open') === true);
     if (overlayOpen || document.body.classList.contains('tab-dragging')) {
@@ -1377,7 +1376,7 @@
   }
 
   function watchBrowserModalLayers() {
-    const layers = 'dialog, #prompt-overlay, #settings-overlay, #tab-search, #usage-overlay, #pulls-overlay, #profile-picker, .claude-image-viewer';
+    const layers = 'dialog, #prompt-overlay, #settings-overlay, #tab-search, #usage-overlay, #pulls-overlay, #task-manager, #profile-picker, .claude-image-viewer';
     let previewRequest = null;
     const images = new Set();
     const update = () => {
@@ -16787,6 +16786,18 @@
         el.setAttribute('role', 'menuitemcheckbox');
         el.setAttribute('aria-checked', String(shown()));
       }
+    } else if (type === 'task') {
+      // Task manager row (setupTaskManager): data = { task, open, goToTab, end }.
+      const { task } = data, port = task.ports[0];
+      const copy = text => navigator.clipboard.writeText(text).catch(() => {});
+      if (port) item('<i class="ph ph-arrow-square-out"></i>', 'Open in browser tab', '↵', data.open);
+      item('<i class="ph ph-terminal-window"></i>', 'Go to tab', '⇧↵', data.goToTab);
+      sep();
+      if (port) item('<i class="ph ph-copy"></i>', 'Copy URL', '', () => copy(port.url));
+      item('<i class="ph ph-copy"></i>', 'Copy command', '', () => copy(task.command));
+      item('<i class="ph ph-copy"></i>', 'Copy PID', '', () => copy(String(task.pid)));
+      sep();
+      item('<i class="ph ph-stop-circle"></i>', 'End process', 'Del', data.end, true);
     } else if (type === 'composer') {
       for (const [k, label, icon] of COMPOSER_PARTS) {
         const shown = () => !(threadSettings.composerHidden || []).includes(k);
@@ -20247,150 +20258,296 @@
   // Settings-window bootstrap: skip the entire terminal/browser layer.
   if (SETTINGS_ONLY) { settingsOnlyBoot(); return; }
 
-  function setupServersDropdown() {
+  // Task manager (titlebar button): processes running in each terminal, grouped by workspace, with CPU,
+  // memory and listening ports. Polls while open (CPU % is measured between polls).
+  function setupTaskManager() {
     const button = document.getElementById('btn-servers');
-    const dropdown = document.getElementById('servers-dropdown');
-    const list = document.getElementById('servers-list');
-    const refresh = document.getElementById('servers-refresh');
-    if (!button || !dropdown || !list || !refresh) return;
-    const POLL_MS = 3000;
-    let loading = false, hasResult = false, signature = null, poll = null;
-    const message = (text, busy) => {
-      const el = document.createElement('p');
-      el.className = 'servers-message'; el.textContent = text;
-      if (busy) el.prepend(Object.assign(document.createElement('i'), { className: 'ph ph-circle-notch servers-spin' }));
-      list.replaceChildren(el);
+    if (!button) return;
+    const POLL_MS = 1500;
+    const AGENT_RE = /^(claude|codex|gemini|agy|opencode|cursor-agent|copilot|amp|qwen|aider|zcode|goose|crush)$/i;
+    const overlay = document.body.appendChild(Object.assign(document.createElement('div'), { id: 'task-manager' }));
+    overlay.style.display = 'none';
+    overlay.innerHTML = `<div class="tm-dlg" role="dialog" aria-modal="true" aria-labelledby="tm-title">
+      <div class="tm-bar"><h2 id="tm-title">Processes</h2>
+        <label class="tm-search"><i class="ph ph-magnifying-glass" aria-hidden="true"></i><input type="text" placeholder="Filter by name, port or PID" aria-label="Filter processes" spellcheck="false" autocomplete="off"></label>
+        <div class="tm-seg" role="radiogroup" aria-label="Show">${['All', 'Servers', 'Agents'].map((l, i) => `<button type="button" role="radio" data-kind="${l.toLowerCase()}" aria-checked="${!i}">${l}</button>`).join('')}</div>
+        <div class="tm-seg tm-view" role="radiogroup" aria-label="View"><button type="button" role="radio" data-view="list" aria-checked="true" title="List" aria-label="List"><i class="ph ph-list"></i></button><button type="button" role="radio" data-view="graph" aria-checked="false" title="Memory map" aria-label="Memory map"><i class="ph ph-layout-dashboard"></i></button></div>
+        <div class="tm-totals"><span>CPU <b data-total="cpu">0%</b></span><span>Memory <b data-total="mem">0 MB</b></span></div>
+        <button type="button" class="tm-close" title="Close" aria-label="Close"><i class="ph ph-x"></i></button></div>
+      <div class="tm-cols"><span class="tm-c-name">Name</span><button type="button" class="tm-c-cpu" data-sort="cpu">CPU</button><button type="button" class="tm-c-mem" data-sort="mem">Memory</button><span class="tm-c-port">Port</span><span class="tm-c-act"></span></div>
+      <div class="tm-list" role="listbox" aria-label="Processes" aria-live="polite"></div>
+      <div class="tm-graph"><div class="tm-graph-main"><div class="tm-graph-head"><span>Memory map</span><span class="tm-graph-hint">Area = memory</span></div><div class="tm-map"></div>
+        <div class="tm-graph-head"><span>CPU</span><span class="tm-graph-hint" data-total="cpu2"></span></div><svg class="tm-chart" viewBox="0 0 100 40" preserveAspectRatio="none" aria-hidden="true"></svg>
+        <div class="tm-chart-axis"><span>60 s</span><span>now</span></div></div>
+        <div class="tm-legend" role="listbox" aria-label="Processes"></div></div>
+      <div class="tm-foot"><span class="tm-keys"><kbd>↑↓</kbd>Move<kbd>↵</kbd>Open<kbd>⇧↵</kbd>Go to tab<kbd>Del</kbd>End</span><span class="tm-note" role="status"></span><button type="button" class="tm-done">Close</button></div></div>`;
+    const list = overlay.querySelector('.tm-list'), input = overlay.querySelector('.tm-search input');
+    let tasks = null, error = '', kind = 'all', sort = 'mem', poll = null, loading = false, selPid = null, lastShape = '', view = 'list', legendShape = '';
+    const folded = new Set();
+    const map = overlay.querySelector('.tm-map'), legend = overlay.querySelector('.tm-legend'), chart = overlay.querySelector('.tm-chart');
+    const HISTORY = 40; // 60 s at POLL_MS
+    const history = []; // [{ pid: cpu% }] oldest first; only collected while open
+    // One color per process, never shared: its logo's brand color, else (or if taken/too dark) the next free hue.
+    const colors = new Map();
+    const rgb = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16));
+    const near = (a, b) => { const x = rgb(a), y = rgb(b); return Math.hypot(x[0] - y[0], x[1] - y[1], x[2] - y[2]) < 80; };
+    const vivid = h => { const c = rgb(h); return Math.max(...c) > 90 && Math.max(...c) - Math.min(...c) > 50; };
+    const hue = i => { // golden-angle hues, hsl(h 65% 60%) as hex
+      const h = (i * 137.508) % 360, s = 0.65, l = 0.6 - Math.floor(i / 24) * 0.08, a = s * Math.min(l, 1 - l);
+      const f = n => { const k = (n + h / 30) % 12; return Math.round(255 * (l - a * Math.max(-1, Math.min(k - 3, 9 - k, 1)))).toString(16).padStart(2, '0'); };
+      return '#' + f(0) + f(8) + f(4);
     };
-    const position = () => {
-      const rect = button.getBoundingClientRect();
-      dropdown.style.top = (rect.bottom + 6) + 'px';
-      dropdown.style.right = Math.max(8, window.innerWidth - rect.right) + 'px';
+    const colorFor = task => {
+      if (colors.has(task.pid)) return colors.get(task.pid);
+      const key = String(task.name).toLowerCase().replace(/[\d.]+$/, '');
+      const brand = window.PROC_ICON_COLORS?.[window.PROC_ICON_ALIAS?.[key] || key];
+      const used = [...colors.values()];
+      let c = brand && vivid(brand) && !used.some(u => near(u, brand)) ? brand : null;
+      for (let i = 0; !c && i < 96; i++) if (!used.some(u => near(u, hue(i)))) c = hue(i);
+      for (let i = 96; !c || used.includes(c); i++) c = hue(i); // more processes than distinct hues: still never equal
+      colors.set(task.pid, c);
+      return c;
     };
-    const finishClose = e => {
-      if (e.target !== dropdown || !dropdown.hidden || !dropdown.classList.contains('closing')) return;
-      if (dropdown.getAnimations().some(animation => animation.transitionProperty === 'opacity' && animation.playState === 'running')) return;
-      dropdown.classList.remove('closing');syncBrowserSlots();
+    // Squarified treemap (Bruls et al.): rows of boxes laid along the short side, kept close to square.
+    const squarify = (items, x, y, w, h) => {
+      const out = [], total = items.reduce((s, i) => s + i.value, 0) || 1;
+      let rest = items.map(i => ({ ...i, a: i.value * w * h / total })), row = [];
+      const worst = (r, side) => { const s = r.reduce((a, i) => a + i.a, 0); return Math.max(...r.map(i => Math.max(side * side * i.a / (s * s), (s * s) / (side * side * i.a)))); };
+      const place = () => {
+        const s = row.reduce((a, i) => a + i.a, 0);
+        if (w >= h) { const rw = s / h; let yy = y; for (const i of row) { out.push({ ...i, x, y: yy, w: rw, h: i.a / rw }); yy += i.a / rw; } x += rw; w -= rw; }
+        else { const rh = s / w; let xx = x; for (const i of row) { out.push({ ...i, x: xx, y, w: i.a / rh, h: rh }); xx += i.a / rh; } y += rh; h -= rh; }
+        row = [];
+      };
+      while (rest.length) {
+        const side = Math.min(w, h);
+        if (!row.length || worst([...row, rest[0]], side) <= worst(row, side)) row.push(rest.shift());
+        else place();
+      }
+      if (row.length) place();
+      return out;
     };
-    dropdown.addEventListener('transitionend', finishClose);
-    dropdown.addEventListener('transitioncancel', finishClose);
-    const close = () => {
-      clearInterval(poll); poll = null;
-      const restoreFocus = dropdown.contains(document.activeElement);
-      dropdown.hidden = true;dropdown.inert = true;
-      // Keep native browser views behind the painted dropdown during its fade.
-      const fades = dropdown.getAnimations().filter(animation => animation.transitionProperty === 'opacity');
-      dropdown.classList.toggle('closing', fades.length > 0);
-      if (fades.length) Promise.allSettled(fades.map(animation => animation.finished)).then(() => finishClose({target:dropdown}));
-      button.setAttribute('aria-expanded', 'false');
-      if (restoreFocus) button.focus({preventScroll:true});
-      syncBrowserSlots();
+    const fmtMem = b => b >= 1024 ** 3 ? (b / 1024 ** 3).toFixed(1) + ' GB' : Math.round(b / 1024 ** 2) + ' MB';
+    const fmtCpu = c => (c < 0.1 ? 0 : c < 10 ? c.toFixed(1) : Math.round(c)) + '%';
+    const where = termId => {
+      for (const wsp of workspaces) {
+        const t = getWorkspaceTerminals(wsp).find(x => x.id === termId);
+        if (t) return { wsp, t };
+      }
+      return null;
     };
-    // `silent`: background poll — no busy state; the list only re-renders when it changed.
-    const load = async (silent = false) => {
+    const load = async () => {
       if (loading) return;
       loading = true;
-      if (!silent) { refresh.disabled = true; refresh.title = 'Refresh servers'; list.setAttribute('aria-busy', 'true'); }
-      if (!hasResult) message('Checking listening ports…', true);
       try {
-        let servers;
-        if (window.electronAPI?.listRunningServers) servers = await window.electronAPI.listRunningServers();
+        if (window.electronAPI?.listTasks) tasks = await window.electronAPI.listTasks();
         else {
-          const response = await fetch('/api/servers');
-          if (!response.ok) throw new Error('Server discovery failed');
-          servers = (await response.json()).servers;
+          const response = await fetch('/api/tasks');
+          if (!response.ok) throw new Error('Could not list processes.');
+          tasks = (await response.json()).tasks;
         }
-        if (!Array.isArray(servers)) throw new Error('Invalid server list');
-        const fragment = document.createDocumentFragment();
-        const normalized = [];
-        for (const server of servers) {
-          const url = new URL(server.url);
-          if (!['http:', 'https:'].includes(url.protocol)) continue;
-          normalized.push([url.href, server.process, server.port, server.pid]);
-          const row = document.createElement('a');
-          row.className = 'server-row'; row.href = url.href;
-          row.title = `Open ${url.origin}${server.pid ? ' · PID ' + server.pid : ''}`;
-          const icon = document.createElement('span'); icon.className = 'server-icon'; icon.innerHTML = procIconHtml(server.process || '', 'ph-globe'); icon.setAttribute('aria-hidden', 'true');
-          const details = document.createElement('span'); details.className = 'server-details';
-          const name = document.createElement('span'); name.className = 'server-name'; name.textContent = server.process || 'Listening server';
-          const address = document.createElement('span'); address.className = 'server-address'; address.textContent = url.origin;
-          const port = document.createElement('span'); port.className = 'server-port'; port.textContent = ':' + server.port;
-          details.append(name, address); row.append(icon, details, port);
-          row.addEventListener('click', event => {
-            event.preventDefault(); close();
-            const wsp = activeWs();
-            if (wsp) addBrowserTab(wsp.id, null, url.href);
-            else openExternalUrl(url.href);
-          });
-          const entry = document.createElement('div'); entry.className = 'server-entry';
-          entry.append(row);
-          if (server.pid) {
-            // Sibling of the link, not nested: an <a> must not contain a button.
-            const kill = document.createElement('button');
-            kill.type = 'button'; kill.className = 'server-kill';
-            kill.title = `Stop ${name.textContent} (PID ${server.pid})`;
-            kill.setAttribute('aria-label', kill.title);
-            kill.innerHTML = '<i class="ph ph-stop-circle" aria-hidden="true"></i>';
-            kill.addEventListener('click', () => {
-              showConfirm(`Stop ${name.textContent} on port ${server.port} (PID ${server.pid})?`, async () => {
-                kill.disabled = true;
-                try {
-                  if (window.electronAPI?.killRunningServer) await window.electronAPI.killRunningServer(server.pid, server.port);
-                  else {
-                    const response = await fetch('/api/servers/kill', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ pid: server.pid, port: server.port }) });
-                    if (!response.ok) throw new Error((await response.json().catch(() => ({}))).error || 'Could not stop the server.');
-                  }
-                  // Give the process a moment to release its port before re-listing.
-                  setTimeout(() => load(), 400);
-                } catch (error) {
-                  kill.disabled = false;
-                  address.textContent = String(error.message || error).replace(/^Error invoking remote method '[^']+': (Error: )?/, '');
-                  entry.classList.add('failed');
-                }
-              });
-            });
-            entry.append(kill);
-          }
-          fragment.appendChild(entry);
-        }
-        const nextSignature = JSON.stringify(normalized);
-        if (nextSignature !== signature) {
-          if (normalized.length) list.replaceChildren(fragment);
-          else message('No listening servers found.');
-          signature = nextSignature;
-        }
-        hasResult = true;
-      } catch (error) {
-        console.warn('[servers]', error);
-        if (!hasResult) message('Could not load servers. Refresh to try again.');
-        else if (!silent) refresh.title = 'Could not refresh servers. Showing previous results; click to retry.';
-      } finally {
-        loading = false; refresh.disabled = false; list.setAttribute('aria-busy', 'false');
-      }
+        error = '';
+        history.push(Object.fromEntries(tasks.map(t => [t.pid, t.cpu])));
+        if (history.length > HISTORY) history.shift();
+        for (const pid of colors.keys()) if (!tasks.some(t => t.pid === pid)) colors.delete(pid);
+      } catch (e) {
+        console.warn('[tasks]', e);
+        error = tasks ? '' : 'Could not list processes.';
+      } finally { loading = false; }
+      if (overlay.style.display !== 'none') render();
     };
-    button.addEventListener('click', () => {
-      if (!dropdown.hidden) { close(); return; }
-      dropdown.classList.remove('closing');dropdown.hidden = false;dropdown.inert = false;
-      button.setAttribute('aria-expanded', 'true');
-      position(); syncBrowserSlots(); load(hasResult);
-      poll = setInterval(() => load(true), POLL_MS);
-    });
-    refresh.addEventListener('click', () => load());
-    document.addEventListener('mousedown', event => {
-      if (!dropdown.hidden && !dropdown.contains(event.target) && !button.contains(event.target)) close();
-    });
-    document.addEventListener('keydown', event => {
-      if (dropdown.hidden) return;
-      if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); close(); button.focus(); }
-      if (['ArrowDown', 'ArrowUp'].includes(event.key) && (dropdown.contains(document.activeElement) || document.activeElement === button)) {
-        event.preventDefault();
-        const items = [...dropdown.querySelectorAll('button:not(:disabled), a')];
-        const index = items.indexOf(document.activeElement);
-        items[(index + (event.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length]?.focus();
+    const render = () => {
+      const q = input.value.trim().toLowerCase();
+      const shown = (tasks || []).map(task => ({ task, at: where(task.termId) })).filter(({ task, at }) => at
+        && (kind !== 'servers' || task.ports.length) && (kind !== 'agents' || AGENT_RE.test(task.name))
+        && (!q || `${task.name} ${task.command} ${task.pid} ${task.ports.map(p => p.port).join(' ')} ${at.t.label || ''}`.toLowerCase().includes(q)));
+      const live = (tasks || []).filter(t => where(t.termId));
+      overlay.querySelector('[data-total="cpu"]').textContent = fmtCpu(live.reduce((s, t) => s + t.cpu, 0));
+      overlay.querySelector('[data-total="mem"]').textContent = fmtMem(live.reduce((s, t) => s + t.mem, 0));
+      overlay.querySelectorAll('[data-sort]').forEach(b => b.classList.toggle('on', b.dataset.sort === sort));
+      const maxMem = Math.max(1, ...shown.map(x => x.task.mem));
+      overlay.querySelector('.tm-dlg').classList.toggle('graph', view === 'graph' && shown.length > 0);
+      if (view === 'graph' && shown.length) { renderGraph(shown.map(x => x.task).sort((a, b) => b.mem - a.mem), live); return; }
+      if (!shown.length) {
+        list.innerHTML = `<p class="tm-empty">${tasks ? (q || kind !== 'all' ? 'No processes match.' : 'Nothing is running in your terminals.') : error || '<i class="ph ph-circle-notch tm-spin" aria-hidden="true"></i>Loading processes…'}</p>`;
+        return;
       }
+      const groups = new Map();
+      for (const x of shown) (groups.get(x.at.wsp) || groups.set(x.at.wsp, []).get(x.at.wsp)).push(x);
+      let html = '';
+      for (const [wsp, rows] of groups) {
+        const closed = folded.has(wsp.id) && !q;
+        rows.sort((a, b) => b.task[sort] - a.task[sort]);
+        html += `<button type="button" class="tm-group" data-ws="${escHtml(wsp.id)}" aria-expanded="${!closed}"><i class="ph ph-caret-${closed ? 'right' : 'down'}" aria-hidden="true"></i><span class="tm-group-name">${escHtml(wsp.label || 'Workspace')}</span>`
+          + `<span class="tm-group-mem">${fmtMem(rows.reduce((s, x) => s + x.task.mem, 0))}</span></button>`;
+        if (closed) continue;
+        for (const { task, at } of rows) {
+          const port = task.ports[0];
+          html += `<div class="tm-row${task.pid === selPid ? ' sel' : ''}" role="option" id="tm-row-${task.pid}" data-pid="${task.pid}" aria-selected="${task.pid === selPid}" title="${escHtml(task.command)}">`
+            + `<span class="tm-icon">${procIconHtml(task.name)}</span>`
+            + `<span class="tm-name"><span>${escHtml(task.name)}</span><span class="tm-sub">${escHtml(at.t.label || 'Terminal')}${task.children ? ` · ${task.children} child${task.children > 1 ? 'ren' : ''}` : ''}</span></span>`
+            + `<span class="tm-cpu">${fmtCpu(task.cpu)}</span>`
+            + `<span class="tm-mem"><span class="tm-meter"><span style="width:${(task.mem / maxMem * 100).toFixed(1)}%"></span></span>${fmtMem(task.mem)}</span>`
+            + `<span class="tm-port">${port ? ':' + port.port + (task.ports.length > 1 ? ` +${task.ports.length - 1}` : '') : ''}</span>`
+            + `<span class="tm-acts">${port ? `<button type="button" data-act="open" title="Open in browser tab" aria-label="Open in browser tab"><i class="ph ph-arrow-square-out"></i></button>` : ''}`
+            + `<button type="button" data-act="tab" title="Go to tab" aria-label="Go to tab"><i class="ph ph-terminal-window"></i></button>`
+            + `<button type="button" data-act="end" class="tm-end" title="End process" aria-label="End process"><i class="ph ph-stop-circle"></i></button></span></div>`;
+        }
+      }
+      // Polls only change numbers: patch them in place so the hovered row's buttons and tooltips survive.
+      const shape = html.replace(/<span class="tm-(cpu|group-mem)">[^<]*<\/span>|<span class="tm-mem">.*?<\/span><\/span>[^<]*<\/span>/g, '').replace(/ ?sel(?=")|aria-selected="\w+"/g, '');
+      if (shape !== lastShape || !list.querySelector('.tm-row, .tm-group')) {
+        lastShape = shape;
+        list.innerHTML = html;
+      } else {
+        const fresh = document.createElement('div');
+        fresh.innerHTML = html;
+        const cur = list.querySelectorAll('.tm-cpu, .tm-mem, .tm-group-mem');
+        fresh.querySelectorAll('.tm-cpu, .tm-mem, .tm-group-mem').forEach((el, i) => { if (cur[i].innerHTML !== el.innerHTML) cur[i].innerHTML = el.innerHTML; });
+      }
+      if (!list.querySelector('.tm-row.sel')) select(list.querySelector('.tm-row'));
+    };
+    const renderGraph = (shown, live) => {
+      overlay.querySelector('[data-total="cpu2"]').textContent = fmtCpu(live.reduce((s, t) => s + t.cpu, 0));
+      // Treemap: boxes keyed by pid and moved in place, so hover and tooltips survive polls.
+      const W = map.clientWidth || 600, H = map.clientHeight || 260;
+      const rects = squarify(shown.map(t => ({ t, value: Math.max(t.mem, 1) })), 0, 0, W, H);
+      const keep = new Set(rects.map(r => String(r.t.pid)));
+      map.querySelectorAll('.tm-box').forEach(b => { if (!keep.has(b.dataset.pid)) b.remove(); });
+      for (const { t, x, y, w, h } of rects) {
+        let box = map.querySelector(`.tm-box[data-pid="${t.pid}"]`);
+        if (!box) {
+          box = map.appendChild(Object.assign(document.createElement('div'), { className: 'tm-box' }));
+          box.dataset.pid = t.pid;
+          box.innerHTML = '<span class="tm-box-name"></span><span class="tm-box-meta"></span>';
+        }
+        const at = where(t.termId);
+        box.style.cssText = `--c:${colorFor(t)};left:${x / W * 100}%;top:${y / H * 100}%;width:${w / W * 100}%;height:${h / H * 100}%`;
+        box.classList.toggle('sel', t.pid === selPid);
+        box.classList.toggle('tiny', w < 72 || h < 44);
+        box.title = `${t.name} · ${fmtMem(t.mem)} · ${at?.wsp.label || ''}\n${t.command}`;
+        box.children[0].textContent = t.name;
+        box.children[1].textContent = `${fmtMem(t.mem)} · ${at?.t.label || 'Terminal'}`;
+      }
+      // CPU: stacked areas over the collected history, same order and colors as the map.
+      const n = history.length;
+      const sums = history.map(h => shown.reduce((s, t) => s + (h[t.pid] || 0), 0));
+      const top = Math.max(5, ...sums) * 1.1;
+      const px = i => n < 2 ? 100 : i / (HISTORY - 1) * 100 + (HISTORY - n) / (HISTORY - 1) * 100;
+      const base = new Array(n).fill(0);
+      chart.innerHTML = [...shown].reverse().map(t => {
+        const upper = base.map((b, i) => b + (history[i][t.pid] || 0));
+        const pts = upper.map((v, i) => `${px(i).toFixed(2)},${(40 - v / top * 40).toFixed(2)}`).concat(base.map((v, i) => `${px(i).toFixed(2)},${(40 - v / top * 40).toFixed(2)}`).reverse());
+        base.splice(0, n, ...upper);
+        return n ? `<polygon points="${pts.join(' ')}" style="--c:${colorFor(t)}"/>` : '';
+      }).join('');
+      // Legend rows: rebuilt only when the set/order changes, otherwise numbers are patched.
+      const html = shown.map(t => `<div class="tm-row tm-lrow${t.pid === selPid ? ' sel' : ''}" role="option" id="tm-row-${t.pid}" data-pid="${t.pid}" aria-selected="${t.pid === selPid}" title="${escHtml(t.command)}">`
+        + `<span class="tm-swatch" style="--c:${colorFor(t)}"></span><span class="tm-icon">${procIconHtml(t.name)}</span><span class="tm-lname">${escHtml(t.name)}</span>`
+        + `<span class="tm-cpu">${fmtCpu(t.cpu)}</span><span class="tm-lmem">${fmtMem(t.mem)}</span></div>`).join('');
+      const shape = html.replace(/<span class="tm-(cpu|lmem)">[^<]*<\/span>/g, '').replace(/ ?sel(?=")|aria-selected="\w+"/g, '');
+      if (shape !== legendShape || !legend.querySelector('.tm-row')) { legendShape = shape; legend.innerHTML = html; }
+      else {
+        const fresh = document.createElement('div'); fresh.innerHTML = html;
+        const cur = legend.querySelectorAll('.tm-cpu, .tm-lmem');
+        fresh.querySelectorAll('.tm-cpu, .tm-lmem').forEach((el, i) => { if (cur[i].textContent !== el.textContent) cur[i].textContent = el.textContent; });
+      }
+      if (!legend.querySelector('.tm-row.sel')) select(legend.querySelector('.tm-row'));
+    };
+    const rows = () => [...(view === 'graph' && overlay.querySelector('.tm-dlg.graph') ? legend : list).querySelectorAll('.tm-row')];
+    const select = row => {
+      selPid = row ? Number(row.dataset.pid) : null;
+      map.querySelectorAll('.tm-box').forEach(b => b.classList.toggle('sel', Number(b.dataset.pid) === selPid));
+      rows().forEach(r => { r.classList.toggle('sel', r === row); r.setAttribute('aria-selected', String(r === row)); });
+      if (row) { input.setAttribute('aria-activedescendant', row.id); row.scrollIntoView({ block: 'nearest' }); } else input.removeAttribute('aria-activedescendant');
+    };
+    const taskOf = row => row && tasks?.find(t => t.pid === Number(row.dataset.pid));
+    const goToTab = task => {
+      const at = task && where(task.termId);
+      if (!at) return;
+      close();
+      activateWorkspace(at.wsp.id);
+      activateTerminal(at.wsp.id, at.t.id);
+    };
+    const openTask = task => {
+      const port = task?.ports[0];
+      if (!port) { goToTab(task); return; }
+      close();
+      const wsp = activeWs();
+      if (wsp) addBrowserTab(wsp.id, null, port.url); else openExternalUrl(port.url);
+    };
+    const endTask = task => {
+      if (!task) return;
+      showConfirm(`End ${task.name} (PID ${task.pid})${task.children ? ` and ${task.children} child process${task.children > 1 ? 'es' : ''}` : ''}?`, async () => {
+        try {
+          if (window.electronAPI?.endTask) await window.electronAPI.endTask(task.pid);
+          else {
+            const response = await fetch('/api/tasks/end', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ pid: task.pid }) });
+            if (!response.ok) throw new Error((await response.json().catch(() => ({}))).error || 'Could not end the process.');
+          }
+        } catch (e) { overlay.querySelector('.tm-note').textContent = (String(e.message || e).replace(/^Error invoking remote method '[^']+': (Error: )?/, '')); }
+        setTimeout(load, 400);
+        input.focus();
+      }, () => input.focus(), { okLabel: 'End process', danger: true });
+    };
+    const open = () => {
+      overlay.style.display = '';
+      button.setAttribute('aria-expanded', 'true');
+      input.value = ''; overlay.querySelector('.tm-note').textContent = '';
+      render();
+      input.focus();
+      load();
+      clearInterval(poll); poll = setInterval(load, POLL_MS);
+    };
+    const close = () => {
+      clearInterval(poll); poll = null;
+      overlay.style.display = 'none';
+      button.setAttribute('aria-expanded', 'false');
+    };
+    // A treemap box stands for its legend row.
+    const rowAt = el => { const box = el.closest('.tm-box'); return box ? legend.querySelector(`.tm-row[data-pid="${box.dataset.pid}"]`) : el.closest('.tm-row'); };
+    new ResizeObserver(() => { if (view === 'graph' && overlay.style.display !== 'none') render(); }).observe(map);
+    button.title = 'Task manager'; button.setAttribute('aria-label', 'Task manager');
+    button.addEventListener('click', () => overlay.style.display === 'none' ? open() : close());
+    input.addEventListener('input', render);
+    // On document: clicking a box or legend row leaves focus outside the modal, and Escape must still close it.
+    document.addEventListener('keydown', e => {
+      if (overlay.style.display === 'none' || document.getElementById('prompt-overlay')?.classList.contains('open')) return;
+      if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(); button.focus(); return; }
+      if (e.target !== input) return;
+      const all = rows(), i = all.findIndex(r => r.classList.contains('sel'));
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); select(all[(i + (e.key === 'ArrowDown' ? 1 : -1) + all.length) % all.length]); }
+      else if (e.key === 'Enter') { e.preventDefault(); (e.shiftKey ? goToTab : openTask)(taskOf(all[i])); }
+      else if (e.key === 'Delete') { e.preventDefault(); endTask(taskOf(all[i])); }
     });
-    window.addEventListener('resize', () => { if (!dropdown.hidden) position(); });
+    overlay.addEventListener('mousedown', e => { if (e.target === overlay) close(); });
+    overlay.addEventListener('contextmenu', e => {
+      const row = rowAt(e.target), task = taskOf(row);
+      if (!task) return;
+      e.preventDefault();
+      select(row);
+      showCtxMenu(e, 'task', { task, open: () => openTask(task), goToTab: () => goToTab(task), end: () => endTask(task) });
+    });
+    overlay.addEventListener('mousemove', e => { const r = rowAt(e.target); if (r && !r.classList.contains('sel')) select(r); });
+    overlay.addEventListener('click', e => {
+      if (e.target.closest('.tm-close, .tm-done')) { close(); return; }
+      const viewBtn = e.target.closest('[data-view]');
+      if (viewBtn) { view = viewBtn.dataset.view; overlay.querySelectorAll('[data-view]').forEach(b => b.setAttribute('aria-checked', String(b === viewBtn))); selPid = null; render(); input.focus(); return; }
+      const seg = e.target.closest('.tm-seg button[data-kind]');
+      if (seg) { kind = seg.dataset.kind; overlay.querySelectorAll('.tm-seg button').forEach(b => b.setAttribute('aria-checked', String(b === seg))); render(); input.focus(); return; }
+      const sortBtn = e.target.closest('[data-sort]');
+      if (sortBtn) { sort = sortBtn.dataset.sort; render(); return; }
+      const group = e.target.closest('.tm-group');
+      if (group) { folded.has(group.dataset.ws) ? folded.delete(group.dataset.ws) : folded.add(group.dataset.ws); render(); return; }
+      const row = rowAt(e.target);
+      if (!row) return;
+      const act = e.target.closest('[data-act]')?.dataset.act;
+      if (act === 'end') endTask(taskOf(row));
+      else if (act === 'tab') goToTab(taskOf(row));
+      else openTask(taskOf(row));
+    });
   }
-  setupServersDropdown();
+  setupTaskManager();
 
   // Open/close
   document.getElementById('btn-settings').addEventListener('click', () => openSettingsGlobal());
