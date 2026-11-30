@@ -1046,6 +1046,7 @@
     if (s && typeof s === 'object') threadSettings = { ...threadSettings, ...s };
     document.body.classList.toggle('blur-work-usernames', threadSettings.usernames === 'blur');
     applyWorkUsernamePrivacy(document);
+    refreshTerminalTabLabels(); // open terminals rescan their screen for usernames
     applyComposerParts();
   };
   // Composer controls the user hid from its right-click menu (attach, interactive UI, mode, ctx).
@@ -4517,7 +4518,7 @@
       if (!copyBound && term.element) { term.element.addEventListener('copy', privateCopy, true); copyBound = true; }
     };
     bindPrivateCopy(); term.onRender(bindPrivateCopy); // This terminal may not be opened yet.
-    let decos = [], timer = false;
+    let decos = [], timer = false, waiting = false;
     term._privateSelectionText = text => {
       const position = term.getSelectionPosition?.();
       if (position) {
@@ -4546,18 +4547,24 @@
     let inputs = [], typing = null;
     term.onData(data => {
       const buf = term.buffer.active;
+      // xterm also sends replies (cursor reports, focus, mouse) through onData while a TUI draws: not typing.
+      if (!/[\r\n]/.test(data) && !data.replace(/\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[PX^_][^\x1b]*\x1b\\|[ -/]*[0-~])/g, '')) return;
       if (!typing || typing.marker.isDisposed || typing.marker.line !== buf.baseY + buf.cursorY) {
         const marker = term.registerMarker(0);
-        if (marker) inputs.push(typing = { marker, x: buf.cursorX });
+        // The text before the cursor identifies the row: a TUI or `clear` that later rewrites it frees the cells.
+        if (marker) inputs.push(typing = { marker, x: buf.cursorX, prefix: cellsText(marker.line, 0, buf.cursorX) });
         inputs = inputs.filter(i => !i.marker.isDisposed);
       }
       if (/[\r\n]/.test(data)) typing = null;
     });
-    const typed = (y, x) => inputs.some(i => i.marker.line === y && x >= i.x);
+    const typed = (y, x) => inputs.some(i => i.marker.line === y && x >= i.x && cellsText(y, 0, i.x) === i.prefix);
     const clear = () => { decos.forEach(d => d.marker.dispose()); decos = []; };
     const scan = () => {
       timer = false;
-      if (!term.element) return;
+      // A hidden tab (background tabs at startup) measures cells as 0px, and xterm never resizes a
+      // decoration it created then: wait until the terminal renders with a real size.
+      if (!term.element?.clientWidth) { waiting = true; return; }
+      waiting = false;
       const buf = term.buffer.active, top = buf.viewportY, bottom = top + term.rows;
       if (threadSettings.usernames === 'blur') {
         const learned = _termUsers.size;
@@ -4603,6 +4610,8 @@
           const d = { marker, x, w, text: m[0], username, shown: !username && !!moved, stale: false };
           deco.onRender(el => {
             el.classList.toggle('shown', d.shown);
+            // xterm hides every decoration on the alternate screen (Claude Code, vim); its rows are always in view.
+            if (term.buffer.active.type === 'alternate') el.style.display = 'block';
             if (el._emailBlur) return;
             el._emailBlur = true;
             if (d.username) {
@@ -4625,6 +4634,7 @@
     // animation-frame render, so an address is never painted unblurred.
     const soon = () => { if (!timer) { timer = true; queueMicrotask(scan); } };
     term._refreshPrivacy = soon;
+    term.onRender(() => { if (waiting) soon(); });
     term.onWriteParsed(soon);
     term.onScroll(soon);
     term.onResize(soon);
