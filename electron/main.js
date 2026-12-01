@@ -39,7 +39,7 @@ ipcMain.on('agent:result', (event, { id, result, error }) => {
   if (error) pending.reject(new Error(error)); else pending.resolve(result);
 });
 function dispatchAgentRequest(request) {
-  if (!request || !['list', 'launch', 'read', 'send', 'focus', 'arrange', 'resize', 'place', 'navigate'].includes(request.method)) throw new Error('Unknown method');
+  if (!request || !['list', 'launch', 'read', 'send', 'focus', 'arrange', 'resize', 'place', 'navigate', 'workers'].includes(request.method)) throw new Error('Unknown method');
   if (request.method === 'launch') validateLaunch(request.params);
   if (!mainWindow || mainWindow.isDestroyed() || mainWindow.webContents.isLoading()) throw new Error('Main window is not ready');
   const sender = mainWindow.webContents;

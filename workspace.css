@@ -4586,3 +4586,70 @@ body.cfp-float-dragging :is(webview, iframe) { pointer-events:none; }
 :is(#sbr-thread, .thr-snapshot) .thr-svg-wrap > .thr-svg-preview { overflow:hidden; cursor:grab; touch-action:none; user-select:none; }
 :is(#sbr-thread, .thr-snapshot) .thr-svg-wrap > .thr-svg-preview.dragging { cursor:grabbing; }
 :is(#sbr-thread, .thr-snapshot) .thr-svg-wrap > .thr-svg-preview img { pointer-events:none; transform-origin:center; }
+
+/* ── Orchestrator (Settings > Orchestrator, app.js startWorker): the model picker's Orchestrator switch, the Workers tray on
+   the composer's edge (a copy of the side-chats tray), workers nested under their orchestrator in the threads sidebar. ── */
+/* State icons: a drawn ring while working (never a rotated glyph), status colors otherwise. */
+:is(#sbr-thread, .thr-snapshot, #threads-sidebar) .wk-state { flex:none; font-size:13px; }
+:is(#sbr-thread, .thr-snapshot, #threads-sidebar) .wk-state.waiting { color:var(--ui-warning); }
+:is(#sbr-thread, .thr-snapshot, #threads-sidebar) .wk-state.done { color:var(--ui-success); }
+:is(#sbr-thread, .thr-snapshot, #threads-sidebar) .wk-state.failed { color:var(--ui-error); }
+:is(#sbr-thread, .thr-snapshot, #threads-sidebar) .wk-state:is(.stopped, .closed) { color:var(--dim-text); }
+:is(#sbr-thread, .thr-snapshot, #threads-sidebar) .wk-spin { position:relative; width:13px; height:13px; color:var(--muted-text); }
+:is(#sbr-thread, .thr-snapshot, #threads-sidebar) .wk-spin::before { content:""; position:absolute; inset:1px; border:1.5px solid var(--border); border-top-color:currentColor; border-radius:50% !important; animation:ts-spin 900ms linear infinite; }
+@media (prefers-reduced-motion: reduce) { :is(#sbr-thread, .thr-snapshot, #threads-sidebar) .wk-spin::before { animation:none; } }
+/* Collapsed: a bubble beside the side-chats bubble; a question mark when a worker waits for the user. */
+:is(#sbr-thread, .thr-snapshot) .thr-sides .thr-workers-bubble { align-items:center; margin-right:4px; color:var(--muted-text); cursor:pointer; }
+:is(#sbr-thread, .thr-snapshot) .thr-sides .thr-workers-bubble:hover { color:var(--fg); }
+:is(#sbr-thread, .thr-snapshot) .thr-sides .thr-workers-bubble > i:first-child { font-size:13px; }
+:is(#sbr-thread, .thr-snapshot) .thr-sides .thr-workers-bubble .wk-needs-icon { font-size:12px; color:var(--ui-warning); }
+/* Open: header (Workers · count · N needs you), then one row per worker: state, agent, title, latest step, its action. */
+:is(#sbr-thread, .thr-snapshot) .thr-sides .wk-count { margin-left:2px; color:var(--dim-text); font-weight:400; }
+:is(#sbr-thread, .thr-snapshot) .thr-sides .wk-needs { display:inline-flex; align-items:center; gap:4px; margin-left:8px; color:var(--ui-warning); font-weight:400; }
+:is(#sbr-thread, .thr-snapshot) .thr-sides .wk-needs i { font-size:12px; }
+/* The hover tile is on the whole row (chip + its actions), not only on the chip. */
+#sbr-thread .thr-sides:not(.collapsed) .thr-side-row.thr-worker-row { gap:4px; border-radius:6px !important; transition:background-color 140ms; }
+#sbr-thread .thr-sides:not(.collapsed) .thr-side-row.thr-worker-row:hover { background:var(--ui-hover); }
+#sbr-thread .thr-sides:not(.collapsed) .thr-side-row.thr-worker-row:hover .thr-worker-chip { background:transparent; }
+#sbr-thread .thr-sides:not(.collapsed) .thr-side-row .thr-worker-chip { gap:8px; padding-right:4px; color:var(--fg); }
+:is(#sbr-thread, .thr-snapshot) .thr-worker-chip .wk-agent { display:grid; place-items:center; flex:none; width:14px; height:14px; }
+:is(#sbr-thread, .thr-snapshot) .thr-worker-chip .wk-agent .ws-proc-icon { width:14px; height:14px; font-size:14px; fill:currentColor; }
+:is(#sbr-thread, .thr-snapshot) .thr-worker-chip .wk-title { flex:0 1 auto; max-width:50%; }
+:is(#sbr-thread, .thr-snapshot) .thr-worker-chip .wk-step { flex:1 1 0; min-width:0; color:var(--dim-text); font-weight:400; font-size:11.5px; }
+:is(#sbr-thread, .thr-snapshot) .thr-worker-row.waiting .wk-step { color:var(--ui-warning); }
+#sbr-thread .thr-worker-row .wk-acts { display:flex; align-items:center; gap:4px; flex:none; padding-right:3px; }
+#sbr-thread .thr-worker-row .wk-time { padding-right:5px; color:var(--dim-text); font-size:11px; font-variant-numeric:tabular-nums; }
+#sbr-thread .thr-side-row .thr-side-del.wk-stop { position:static; transform:none; opacity:1; color:var(--muted-text); }
+/* A permission answered from the tray: compact 24px buttons, the refusal quiet, the approval the accent fill. */
+#sbr-thread .thr-worker-row .wk-answer { height:24px; min-height:0; padding:0 10px; background:transparent; border:1px solid var(--border); border-radius:6px !important; color:var(--fg); font:500 12px var(--ui-font); cursor:pointer; transition:background-color 140ms, border-color 140ms, color 140ms; }
+#sbr-thread .thr-worker-row .wk-answer:hover { background:var(--ui-hover); }
+#sbr-thread .thr-worker-row .wk-answer.primary { background:var(--accent); border-color:var(--accent); color:#0d1017; }
+#sbr-thread .thr-worker-row .wk-answer.primary:hover { background:color-mix(in srgb,var(--accent) 85%,#fff); }
+#sbr-thread .thr-worker-row .wk-answer:focus-visible { outline:none; box-shadow:0 0 0 2px var(--bg), 0 0 0 4px color-mix(in srgb,var(--accent) 60%,transparent); }
+@container (max-width: 420px) { #sbr-thread .thr-worker-chip .wk-step { display:none; } #sbr-thread .thr-worker-chip .wk-title { max-width:none; flex:1 1 0; } }
+@media (prefers-reduced-motion: reduce) { #sbr-thread .thr-worker-row, #sbr-thread .thr-worker-row .wk-answer { transition:none; } }
+/* Threads sidebar: an orchestrator's workers under its card, on a hairline guide. */
+#threads-sidebar .ts-workers { display:flex; flex-direction:column; margin:-2px 0 2px 18px; padding-left:6px; border-left:1px solid var(--ui-line); }
+#threads-sidebar .ts-worker { display:flex; align-items:center; gap:8px; height:32px; padding:0 10px 0 8px; border-radius:6px !important; color:var(--muted-text); font:400 12.5px var(--ui-font); cursor:pointer; user-select:none; transition:background-color 140ms, color 140ms; }
+#threads-sidebar .ts-worker:is(.working, .waiting) { color:var(--fg); }
+#threads-sidebar .ts-worker:hover { background:var(--ui-hover); color:var(--fg); }
+#threads-sidebar .ts-worker:focus-visible { outline:none; box-shadow:0 0 0 2px var(--ui-sidebar), 0 0 0 4px color-mix(in srgb,var(--accent) 60%,transparent); }
+#threads-sidebar .ts-worker-title { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+#threads-sidebar .ts-worker-time { flex:none; color:var(--dim-text); font-size:11px; font-variant-numeric:tabular-nums; }
+#threads-sidebar .ts-worker-time:empty { display:none; }
+@media (prefers-reduced-motion: reduce) { #threads-sidebar .ts-worker { transition:none; } }
+/* Settings > Orchestrator: the worker count field and the worker agent toggles. */
+#settings-modal #set-orch-max { width:72px; height:32px; padding:0 10px; border:1px solid; color:var(--fg); font:400 12.5px var(--mono-font); text-align:right; }
+#settings-modal .orch-agents { display:flex; flex-wrap:wrap; justify-content:flex-end; gap:6px; }
+#settings-modal .orch-agent { display:inline-flex; align-items:center; gap:6px; height:28px; padding:0 10px 0 8px; background:transparent; border:1px solid var(--input-border); border-radius:var(--control-radius) !important; color:var(--dim-text); font:500 12px var(--ui-font); cursor:pointer; transition:background-color 140ms, border-color 140ms, color 140ms; }
+#settings-modal .orch-agent .ws-proc-icon { width:14px; height:14px; font-size:14px; fill:currentColor; opacity:.45; }
+#settings-modal .orch-agent:hover { color:var(--fg); }
+#settings-modal .orch-agent[aria-pressed="true"] { background:var(--ui-hover); border-color:transparent; color:var(--fg); }
+#settings-modal .orch-agent[aria-pressed="true"] .ws-proc-icon { opacity:1; }
+#settings-modal .orch-agent:focus-visible { outline:none; box-shadow:0 0 0 2px var(--bg), 0 0 0 4px color-mix(in srgb,var(--accent) 60%,transparent); }
+#settings-modal .orch-agents-none { color:var(--dim-text); font-size:12px; }
+@media (prefers-reduced-motion: reduce) { #settings-modal .orch-agent { transition:none; } }
+/* Model picker: the Orchestrator switch sits at the agent rail's foot; on = the rail's hover tile, never the accent bar (it isn't a tab). */
+.tv-model-picker .mp-rail-btn.mp-orch { margin-top:auto; }
+.tv-model-picker .mp-rail-btn.mp-orch.on { background:var(--ui-hover); color:var(--fg); }
+.tv-model-picker .mp-rail-btn.mp-orch:focus-visible { outline:none; box-shadow:0 0 0 2px var(--bg), 0 0 0 4px color-mix(in srgb,var(--accent) 60%,transparent); }

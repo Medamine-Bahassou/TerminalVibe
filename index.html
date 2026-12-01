@@ -357,6 +357,10 @@
             <i class="ph ph-chats-circle shrink-0"></i>
             <span>Threads</span>
           </div>
+          <div class="settings-cat-btn flex items-center w-full gap-2.5 px-3.5 py-2.5 cursor-pointer text-[12.5px] text-[var(--muted-text)] font-medium transition-all duration-150 select-none" data-cat="orchestrator">
+            <i class="ph ph-tree-structure shrink-0"></i>
+            <span>Orchestrator</span>
+          </div>
           <div
             class="settings-cat-btn flex items-center w-full gap-2.5 px-3.5 py-2.5 cursor-pointer text-[12.5px] text-[var(--muted-text)] font-medium transition-all duration-150 select-none"
             data-cat="appearance">
@@ -636,6 +640,103 @@
                     <option value="off">Plain text</option>
                   </select>
                   <div class="custom-dropdown" data-for="set-thread-markdown"></div>
+                </div>
+              </div>
+            </div>
+          </div>
+          <!-- Orchestrator -->
+          <div class="settings-section select-none" data-cat="orchestrator">
+            <div class="settings-section-label mt-0 mb-1.5 ml-1">Orchestrator</div>
+            <div
+              class="bg-[color-mix(in_srgb,var(--bg)_70%,rgba(255,255,255,0.02))] border border-[var(--border)]  mb-3 flex flex-col">
+              <div data-setting class="flex items-center justify-between px-3 py-2.5 border-b border-[var(--border)] gap-4 hover:bg-white/[0.01]">
+                <div class="flex flex-col gap-1">
+                  <label for="set-orch-tools" class="text-[12.5px] font-medium text-[var(--fg)]">Orchestrator tools</label>
+                  <span class="text-[11px] text-[var(--muted-text)] leading-tight max-w-[280px]">Chat agents can start, message, wait for and stop worker threads. Applies to agent sessions started after the change</span>
+                </div>
+                <div class="flex-1 flex items-center justify-end gap-3">
+                  <label class="inline-flex items-center cursor-pointer">
+                    <input type="checkbox" class="sr-only peer" id="set-orch-tools" role="switch" aria-label="Orchestrator tools">
+                    <div
+                      class="relative w-9 h-5 bg-white/10 rounded-full peer-focus:outline-none peer-focus:ring-4 peer-focus:ring-[color-mix(in_srgb,var(--accent)_40%,transparent)] peer peer-checked:after:translate-x-full rtl:peer-checked:after:-translate-x-full after:content-[''] after:absolute after:top-[2px] after:start-[2px] after:bg-white after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-[var(--accent)]">
+                    </div>
+                  </label>
+                </div>
+              </div>
+              <div data-setting class="flex items-center justify-between px-3 py-2.5 border-b border-[var(--border)] gap-4 hover:bg-white/[0.01]">
+                <div class="flex flex-col gap-1">
+                  <label for="set-orch-default" class="text-[12.5px] font-medium text-[var(--fg)]">New chats start as orchestrator</label>
+                  <span class="text-[11px] text-[var(--muted-text)] leading-tight max-w-[280px]">Otherwise turn it on per chat at the foot of the model picker's agent list</span>
+                </div>
+                <div class="flex-1 flex items-center justify-end gap-3">
+                  <label class="inline-flex items-center cursor-pointer">
+                    <input type="checkbox" class="sr-only peer" id="set-orch-default" role="switch" aria-label="New chats start as orchestrator">
+                    <div
+                      class="relative w-9 h-5 bg-white/10 rounded-full peer-focus:outline-none peer-focus:ring-4 peer-focus:ring-[color-mix(in_srgb,var(--accent)_40%,transparent)] peer peer-checked:after:translate-x-full rtl:peer-checked:after:-translate-x-full after:content-[''] after:absolute after:top-[2px] after:start-[2px] after:bg-white after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-[var(--accent)]">
+                    </div>
+                  </label>
+                </div>
+              </div>
+              <div data-setting class="flex items-center justify-between px-3 py-2.5 border-b border-[var(--border)] gap-4 hover:bg-white/[0.01]">
+                <div class="flex flex-col gap-1">
+                  <span class="text-[12.5px] font-medium text-[var(--fg)]">Orchestrator agent</span>
+                  <span class="text-[11px] text-[var(--muted-text)] leading-tight max-w-[280px]">The agent and model a new orchestrator chat starts with</span>
+                </div>
+                <div class="flex-1 flex items-center justify-end gap-3">
+                  <select id="set-orch-model" class="native-select-hidden"><option value="">Same as new threads</option></select>
+                  <div class="custom-dropdown" data-for="set-orch-model"></div>
+                </div>
+              </div>
+              <div data-setting class="flex items-center justify-between px-3 py-2.5 gap-4 hover:bg-white/[0.01]">
+                <div class="flex flex-col gap-1">
+                  <label for="set-orch-max" class="text-[12.5px] font-medium text-[var(--fg)]">Workers at once</label>
+                  <span class="text-[11px] text-[var(--muted-text)] leading-tight max-w-[280px]">The orchestrator waits for one to finish before starting more</span>
+                </div>
+                <div class="flex-1 flex items-center justify-end gap-3">
+                  <input type="number" id="set-orch-max" min="1" max="16" step="1" aria-label="Workers at once">
+                </div>
+              </div>
+            </div>
+            <div class="settings-section-label mt-4 mb-1.5 ml-1">Workers</div>
+            <div
+              class="bg-[color-mix(in_srgb,var(--bg)_70%,rgba(255,255,255,0.02))] border border-[var(--border)]  mb-3 flex flex-col">
+              <div data-setting class="flex items-center justify-between px-3 py-2.5 border-b border-[var(--border)] gap-4 hover:bg-white/[0.01]">
+                <div class="flex flex-col gap-1">
+                  <span class="text-[12.5px] font-medium text-[var(--fg)]">Worker agents</span>
+                  <span class="text-[11px] text-[var(--muted-text)] leading-tight max-w-[280px]">Agents the orchestrator may start</span>
+                </div>
+                <div class="flex-1 flex items-center justify-end gap-3">
+                  <div class="orch-agents" id="set-orch-agents" role="group" aria-label="Worker agents"></div>
+                </div>
+              </div>
+              <div data-setting class="flex items-center justify-between px-3 py-2.5 border-b border-[var(--border)] gap-4 hover:bg-white/[0.01]">
+                <div class="flex flex-col gap-1">
+                  <span class="text-[12.5px] font-medium text-[var(--fg)]">Default worker</span>
+                  <span class="text-[11px] text-[var(--muted-text)] leading-tight max-w-[280px]">When the orchestrator doesn't pick an agent</span>
+                </div>
+                <div class="flex-1 flex items-center justify-end gap-3">
+                  <select id="set-orch-worker" class="native-select-hidden"><option value="">Same as the orchestrator</option></select>
+                  <div class="custom-dropdown" data-for="set-orch-worker"></div>
+                </div>
+              </div>
+              <div data-setting class="flex items-center justify-between px-3 py-2.5 border-b border-[var(--border)] gap-4 hover:bg-white/[0.01]">
+                <div class="flex flex-col gap-1">
+                  <span class="text-[12.5px] font-medium text-[var(--fg)]">Isolation</span>
+                  <span class="text-[11px] text-[var(--muted-text)] leading-tight max-w-[280px]">A worktree gives each worker its own branch and folder in ~/.terminalvibe/worktrees (git projects only)</span>
+                </div>
+                <div class="flex-1 flex items-center justify-end gap-3">
+                  <select id="set-orch-isolation" class="native-select-hidden"><option value="worktree">Git worktree per worker</option><option value="shared">The orchestrator&#39;s folder</option></select>
+                  <div class="custom-dropdown" data-for="set-orch-isolation"></div>
+                </div>
+              </div>
+              <div data-setting class="flex items-center justify-between px-3 py-2.5 gap-4 hover:bg-white/[0.01]">
+                <div class="flex flex-col gap-1">
+                  <span class="text-[12.5px] font-medium text-[var(--fg)]">Worker permissions</span>
+                  <span class="text-[11px] text-[var(--muted-text)] leading-tight max-w-[280px]">What a worker may do without asking you</span>
+                </div>
+                <div class="flex-1 flex items-center justify-end gap-3">
+                  <select id="set-orch-access" class="native-select-hidden"><option value="">Same as the orchestrator</option><option value="read">Read only</option><option value="edits">Edit files</option><option value="full">Full access</option></select>
+                  <div class="custom-dropdown" data-for="set-orch-access"></div>
                 </div>
               </div>
             </div>

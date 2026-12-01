@@ -1040,7 +1040,10 @@
   const THREAD_SHELVES = [['drafts', 'Drafts', 'ph-note-pencil'], ['pinned', 'Pinned', 'ph-push-pin'], ['working', 'Working', 'ph-circle-notch'],
     ['active', 'Threads', 'ph-chats-circle'], ['sides', 'Side chats', 'ph-chat-circle-dots'], ['settled', 'Settled', 'ph-check-circle']];
   // sideModel ("harness|model") and sideEffort: a new side chat's picks; '' = the same as its thread.
-  let threadSettings = { harness: '', folder: 'scratch', titles: 'agent', usageDisplay: 'consumed', markdown: 'on', usernames: 'show', sideModel: '', sideEffort: '' };
+  // Orchestrator (Settings > Orchestrator): orchModel / orchWorker are "harness|model" ('' = the new-thread agent / the
+  // orchestrator's), orchAgentsOff the agents workers may not use, orchAccess '' (the orchestrator's) | read | edits | full.
+  let threadSettings = { harness: '', folder: 'scratch', titles: 'agent', usageDisplay: 'consumed', markdown: 'on', usernames: 'show', sideModel: '', sideEffort: '',
+    orchTools: true, orchDefault: false, orchModel: '', orchMax: 4, orchAgentsOff: [], orchWorker: '', orchIsolation: 'worktree', orchAccess: '' };
   const _workUsernameRecords = new Map(), _workUsernameMarkup = new WeakMap();
   const loadThreadSettings = s => {
     if (s && typeof s === 'object') threadSettings = { ...threadSettings, ...s };
@@ -9121,8 +9124,11 @@
     tab._chatShellUnused = true;
     const scratch = project === null || (project === undefined && threadSettings.folder !== 'workspace');
     tab.chat = { createdAt: Date.now(), ...(project ? { cwd: project } : scratch ? { scratch: true } : {}) };
+    const asked = !!harness;
     harness ||= CHAT_AGENTS[threadSettings.harness] && !harnessOf(threadSettings.harness)?.retired ? threadSettings.harness : '';
     if (harness) setChatOpts(tab, { harness });
+    // Settings > Orchestrator: a new chat can start as an orchestrator, on its agent unless one was asked for.
+    if (orchOn() && threadSettings.orchDefault) { tab.chat.orchestrator = true; if (!asked) applyOrchestratorModel(tab); }
     _preferChat = tab;
     syncThreadPanel(true);
     if (project !== undefined) saveState();
@@ -9205,6 +9211,7 @@
     if (threadSettings.sideEffort) opts.effort = threadSettings.sideEffort;
     const tab = newChatTab(ws, findGroupContainingTerm(ws.layout, parent.id)?.id, opts.harness);
     if (!tab) return;
+    delete tab.chat.orchestrator;
     const cwd = seg?.cwd || chatCwd(parent); // Claude keeps sessions per folder: fork in the thread's
     if (cwd) { tab.chat.cwd = cwd; delete tab.chat.scratch; } // shares the thread's folder, never owns it
     tab.chat.side = { parentId: threadKey(parent), harness: seg?.harness || null, sessionId: seg?.sessionId || null };
@@ -9216,13 +9223,196 @@
     const text = chatMessageText(question, files);
     if (text) await deliverChatMessage(tab, { id: uuid(), text, typed: question, files, after: Date.now() });
   }
+  // ── Orchestrator (T3 Code's orchestrator, Antigravity's agent manager): an orchestrator chat's agent starts workers
+  // with the start_worker tool (electron/delegate-mcp.js, over the control channel: handleAgentRequest 'workers').
+  // A worker is a chat thread of its own (chat.worker.parentId = its orchestrator's key), opened in the orchestrator's
+  // pane and shown beside it like a side chat. The orchestrator's composer lists them (the Workers tray) and the
+  // threads sidebar nests them under it. ──
+  function orchOn() { return threadSettings.orchTools !== false; }
+  function workersOf(t) {
+    const key = threadKey(t);
+    return allChatTabs().filter(x => x.chat?.worker?.parentId === key).sort((a, b) => (a.chat.createdAt || 0) - (b.chat.createdAt || 0));
+  }
+  // working | waiting (a question or permission for the user) | done | failed | stopped | closed (its tab was closed)
+  function workerState(w) {
+    if (w._closed) return { status: 'closed' };
+    const work = chatWorking(w);
+    if (work) return work.wait ? { status: 'waiting', step: work.ask?.question || work.label } : { status: 'working', step: work.label };
+    if (_chatSending.has(w.id) || _chatStarting.has(w.id) || _turns.has(w.id)) return { status: 'working', step: _chatStarting.get(w.id)?.text || 'Starting' };
+    const sent = w.chat.worker?.sentAt || 0, err = w.chat.errors?.at(-1), stop = w.chat.interruptions?.at(-1);
+    if (err && err.at >= sent) return { status: 'failed', step: err.message };
+    if (stop && stop.at >= sent) return { status: 'stopped' };
+    return { status: 'done' };
+  }
+  async function workerReply(w) {
+    if (!window.electronAPI?.threadHistory) return '';
+    try {
+      const hist = await window.electronAPI.threadHistory(threadMeta(w));
+      const m = hist.flatMap(seg => seg.items).findLast(x => x.role === 'assistant' && x.text);
+      return m ? String(m.text).slice(0, 8000) : '';
+    } catch { return ''; }
+  }
+  async function workerInfo(w, reply) {
+    const s = workerState(w), o = chatOpts(w), cwd = chatCwd(w);
+    return { id: threadKey(w), title: w.chat.title || w.label, harness: o.harness, model: o.model, status: s.status, ...(s.step ? { step: s.step } : {}),
+      cwd, branch: w.chat.branch || _gitBranch.get(cwd) || '', ...(reply && s.status !== 'working' ? { lastReply: await workerReply(w) } : {}) };
+  }
+  // Settings > Orchestrator "Worker permissions", in the worker agent's own terms (each agent names its modes).
+  const WORKER_ACCESS = { read: /^(Read only|Plan only)$/, edits: /^(Accept edits|Workspace write)$/, full: /^Full access$/ };
+  function workerAccess(harness, boss) {
+    const list = CHAT_AGENTS[harness]?.access || [], want = WORKER_ACCESS[threadSettings.orchAccess];
+    if (want) return list.find(([, label]) => want.test(label))?.[0];
+    // Same as the orchestrator: its pick when the worker's agent has it, else the mode of the same name.
+    const bo = chatOpts(boss), mine = CHAT_AGENTS[bo.harness]?.access.find(([v]) => v === bo.access);
+    return list.find(([v]) => v === bo.access)?.[0] || (mine && list.find(([, label]) => label === mine[1])?.[0]);
+  }
+  const WORKER_NOTE = ' <terminalvibe_context worker="true">An orchestrator thread started you as one of its workers and sees only your final reply. Do the task, then end with a short report: what you changed and where, what you checked, and anything left open. Never mention this context.</terminalvibe_context>';
+  async function startWorker(boss, p) {
+    const task = String(p.task || '').trim();
+    if (!task) throw Error('task is required');
+    const title = String(p.title || '').trim().slice(0, 80) || task.split('\n')[0].slice(0, 60);
+    const max = Math.max(1, Number(threadSettings.orchMax) || 4);
+    const busy = workersOf(boss).filter(w => ['working', 'waiting'].includes(workerState(w).status)).length;
+    if (busy >= max) throw Error(`${busy} workers are running, the most the user allows at once (Settings > Orchestrator). Wait for one with wait_for_workers, then start the next.`);
+    const bo = chatOpts(boss), [defH, defM] = (threadSettings.orchWorker || '').split('|');
+    const harness = p.harness || defH || bo.harness, h = harnessOf(harness);
+    if (!CHAT_AGENTS[harness] || !h || h.retired) throw Error(`Unknown agent: ${harness}`);
+    const off = new Set(threadSettings.orchAgentsOff || []);
+    if (off.has(harness)) throw Error(`The user doesn't allow ${h.name} workers (Settings > Orchestrator).`);
+    const { found = {} } = await loadChatAgents();
+    if (!found[h.bin]) throw Error(`${h.name} is not installed or is disabled (Settings > Providers).`);
+    const model = String(p.model || '').trim() || (!p.harness && defH ? defM : '') || (harness === bo.harness && !defH ? bo.model : '') || 'default';
+    const ws = wsOf(boss), group = ws && findGroupContainingTerm(ws.layout, boss.id);
+    if (!group) throw Error('The orchestrator chat is not open');
+    const cwd = chatCwd(boss);
+    // A new tab in the orchestrator's pane, hidden there (chatPanelHost): the user's view stays where it was.
+    const was = group.activeTermId, wasWs = ws.activeTermId;
+    const tab = addTerminal(ws.id, group.id, { label: title, threadHistory: true, cwd });
+    if (!tab) throw Error('Could not open the worker');
+    tab._chatShellUnused = true;
+    // Its own worktree and branch when the project is a git repository (made on its first send, like "New worktree").
+    const worktree = threadSettings.orchIsolation !== 'shared' && !!cwd && !!_gitBranch.get(cwd) && !!window.electronAPI?.gitWorktreeAdd;
+    tab.chat = { createdAt: Date.now(), title, ...(cwd ? { cwd } : { scratch: true }), worker: { parentId: threadKey(boss), sentAt: Date.now() }, ...(worktree ? { worktree: true } : {}) };
+    if (was) {
+      group._history?.pop();
+      if (ws.id === activeWsId) activateTerminal(ws.id, was);
+      else { group.activeTermId = was; ws.activeTermId = wasWs; }
+    }
+    const access = workerAccess(harness, boss);
+    setChatOpts(tab, { harness, model, ...(access ? { access } : {}) });
+    setChatTabLabel(tab);
+    syncChatPanels(ws);
+    saveState(); renderThreadsSidebar();
+    if (curChat() === boss) syncThreadComposer(boss);
+    void deliverChatMessage(tab, { id: uuid(), text: task + WORKER_NOTE, typed: task, files: [], after: Date.now() });
+    return workerInfo(tab, false);
+  }
+  async function handleWorkerRequest(p) {
+    if (!orchOn()) throw Error('Orchestrator tools are off (TerminalVibe Settings > Orchestrator).');
+    const boss = findTermById(p.parent)?.term;
+    if (!boss?.chat) throw Error('This chat is no longer open in TerminalVibe.');
+    if (boss.chat.worker) throw Error('A worker cannot start or manage workers.');
+    const mine = workersOf(boss);
+    const pick = id => mine.find(w => threadKey(w) === id || w.id === id) || (() => { throw Error(`No worker ${id}; call list_workers.`); })();
+    if (p.op === 'list') return { workers: await Promise.all(mine.map(w => workerInfo(w, true))) };
+    if (p.op === 'start') return startWorker(boss, p);
+    if (p.op === 'send') {
+      const w = pick(p.id), text = String(p.text || '').trim();
+      if (!text) throw Error('text is required');
+      if (w._closed) throw Error('The user closed this worker.');
+      const status = workerState(w).status;
+      if (status === 'working' || status === 'waiting') throw Error(`The worker is ${status}; use wait_for_workers first.`);
+      w.chat.worker.sentAt = Date.now();
+      void deliverChatMessage(w, { id: uuid(), text, typed: text, files: [], after: Date.now() });
+      return workerInfo(w, false);
+    }
+    if (p.op === 'stop') {
+      const w = pick(p.id);
+      if (['working', 'waiting'].includes(workerState(w).status)) stopChatTurn(w);
+      return workerInfo(w, false);
+    }
+    throw Error(`Unknown worker request: ${p.op}`);
+  }
+  // A worker opens beside its orchestrator (its tab in the right panel's strip), else as an ordinary tab.
+  function openWorker(w) {
+    const ws = !w._closed && wsOf(w), host = ws && chatPanelHost(w, findGroupContainingTerm(ws.layout, w.id));
+    if (!host) { openChatTab(w); return; }
+    if (activeWsId !== ws.id) activateWorkspace(ws.id);
+    showSideChatTab(host, w.id);
+  }
+  // The tray's inline answer for a permission: its first choice (Yes / Allow) and its refusal. Anything else (a
+  // question, a multi-select) is answered in the worker itself.
+  function workerQuickAnswers(w) {
+    const t = liveThreadAgent(w), ask = t?._sdk?.alive ? t._sdk.ask : null;
+    if (!ask || ask.multi || ask.options.some(o => o.input || o.checked !== undefined)) return null;
+    const no = ask.options.findIndex(o => /^(no|deny|decline)\b/i.test(o.label));
+    return no > 0 ? [[no, ask.options[no].label], [0, ask.options[0].label]] : null;
+  }
+  async function answerWorker(w, i) {
+    const t = liveThreadAgent(w), ask = t?._sdk?.alive ? t._sdk.ask : null;
+    if (!ask?.options[i]) return;
+    t._sdk.ask = null;
+    await window.electronAPI.chatSdkRespond(t.id, ask.id, { index: i });
+    const c = curChat();
+    if (c) syncThreadComposer(c);
+    renderThreadsSidebar();
+  }
+  // A worker's state as an icon: a drawn spinner ring while it works (never a rotated glyph), else a status icon.
+  const WORKER_ICONS = { waiting: 'ph-question', done: 'ph-check-circle', failed: 'ph-warning-circle', stopped: 'ph-x-circle', closed: 'ph-x-circle' };
+  const workerStateIcon = status => status === 'working' ? '<span class="wk-state wk-spin" aria-hidden="true"></span>'
+    : `<i class="ph ${WORKER_ICONS[status]} wk-state ${status}" aria-hidden="true"></i>`;
+  const workerTime = w => ago(w._idleAt || w.chat.updatedAt || w.chat.createdAt);
+  function workersBubbleHtml(workers) {
+    if (!workers.length) return '';
+    const needs = workers.some(w => workerState(w).status === 'waiting');
+    return `<button type="button" class="thr-sides-toggle thr-sides-bubble thr-workers-bubble" data-store="tv-workers-expanded" aria-expanded="false" aria-label="Show ${workers.length} worker${workers.length > 1 ? 's' : ''}" data-tip="Workers">`
+      + `<i class="ph ph-tree-structure" aria-hidden="true"></i><span class="thr-sides-count">${workers.length}</span>`
+      + `${needs ? '<i class="ph ph-question wk-needs-icon" aria-label="Needs you"></i>' : ''}<i class="ph ph-caret-up" aria-hidden="true"></i></button>`;
+  }
+  function workersTrayHtml(workers) {
+    const needs = workers.filter(w => workerState(w).status === 'waiting').length;
+    const rows = workers.map((w, i) => {
+      const s = workerState(w), h = harnessOf(chatOpts(w).harness), title = w.chat.title || w.label || 'Worker';
+      const quick = s.status === 'waiting' && workerQuickAnswers(w);
+      const acts = quick ? quick.map(([k, label], j) => `<button type="button" class="wk-answer${j ? ' primary' : ''}" data-worker="${escHtml(w.id)}" data-worker-ans="${k}">${escHtml(label)}</button>`).join('')
+        : s.status === 'working' ? `<button type="button" class="thr-side-del wk-stop" data-worker="${escHtml(w.id)}" data-worker-stop aria-label="Stop worker" data-tip="Stop worker"><i class="ph ph-stop" aria-hidden="true"></i></button>`
+        : s.status === 'waiting' ? '' : `<span class="wk-time">${escHtml(workerTime(w))}</span>`;
+      return `<div class="thr-side-row thr-worker-row${s.status === 'waiting' ? ' waiting' : ''}${quick ? ' quick' : ''}" style="--i:${i}">`
+        + `<button type="button" class="thr-side-chip thr-worker-chip" data-worker="${escHtml(w.id)}" data-tip="${escHtml(title)}" style="--i:${i}">`
+        + `${workerStateIcon(s.status)}<span class="wk-agent" aria-hidden="true">${procIconHtml(h?.bin, 'ph-robot')}</span><span class="wk-title">${escHtml(title)}</span>`
+        + `${s.step ? `<span class="wk-step">${escHtml(s.step)}</span>` : ''}</button>${acts ? `<span class="wk-acts">${acts}</span>` : ''}</div>`;
+    }).join('');
+    return `<span class="thr-sides-label thr-sides-label-icon"><i class="ph ph-tree-structure" aria-hidden="true"></i>Workers<span class="thr-sides-count wk-count">${workers.length}</span>`
+      + `${needs ? `<span class="wk-needs"><i class="ph ph-question" aria-hidden="true"></i>${needs} need${needs > 1 ? '' : 's'} you</span>` : ''}</span>${rows}`
+      + '<button type="button" class="thr-sides-toggle" data-store="tv-workers-expanded" aria-expanded="true" aria-label="Hide workers"><i class="ph ph-caret-down" aria-hidden="true"></i></button>';
+  }
+  // The threads sidebar: an orchestrator's workers nested under its card, one line each.
+  function workerRowsHtml(t) {
+    const workers = workersOf(t);
+    if (!workers.length) return '';
+    return '<div class="ts-workers" role="group" aria-label="Workers">' + workers.map(w => {
+      const s = workerState(w), h = harnessOf(chatOpts(w).harness), title = w.chat.title || w.label || 'Worker';
+      return `<div role="button" tabindex="0" class="ts-worker ${s.status}" data-worker="${escHtml(w.id)}" aria-label="${escHtml(title)}, ${s.status}" data-tip="${escHtml(title)}">`
+        + `${workerStateIcon(s.status)}<span class="ts-worker-title">${escHtml(title)}</span>`
+        + `<span class="ts-agent" aria-hidden="true">${procIconHtml(h?.bin, 'ph-robot')}</span>`
+        + `<span class="ts-worker-time">${s.status === 'working' || s.status === 'waiting' ? '' : escHtml(workerTime(w))}</span></div>`;
+    }).join('') + '</div>';
+  }
+  // The composer's Orchestrator button: a chat that is fresh switches to Settings > Orchestrator's agent.
+  function applyOrchestratorModel(tab) {
+    const [h, m] = (threadSettings.orchModel || '').split('|');
+    if (h && CHAT_AGENTS[h] && !harnessOf(h)?.retired) setChatOpts(tab, { harness: h, model: m || 'default' });
+  }
   // The thread whose tab shows this side chat as its right panel: the thread is open in the same pane and the side
   // chat wasn't moved out with "Open in tab" (chat.side.panel === false).
   function chatPanelHost(t, group) {
-    if (!t?.chat?.side || t.chat.side.panel === false || !group) return null;
-    const key = t.chat.side.parentId;
+    const link = panelLink(t);
+    if (!link || link.panel === false || !group) return null;
+    const key = link.parentId;
     return group.terminals.find(x => x !== t && x.threadHistory && threadKey(x) === key) || null;
   }
+  // A side chat or a worker rides in its thread's right panel (panelLink: its link to that thread).
+  function panelLink(t) { return t?.chat?.side || t?.chat?.worker; }
   // While a thread or its shown side chat (host._panelGuest, the last one opened) is its pane's selected tab, both
   // slots stay visible side by side (.chat-panel-on beats the inline display:none) and the thread's tab stands for
   // both: the side chats' own tabs are hidden. Returns the chats shown that way (syncThreadPanel keeps them live).
@@ -9362,7 +9552,7 @@
       t.title = g.chat?.title || g.label || 'Side chat';
       t.setAttribute('aria-selected', String(g === guest));
       t.tabIndex = g === guest ? 0 : -1;
-      t.innerHTML = `<i class="ph ph-chat-circle-dots" aria-hidden="true"></i><span class="cfp-tab-name">${escHtml(t.title)}</span>`
+      t.innerHTML = `<i class="ph ${g.chat?.worker ? 'ph-tree-structure' : 'ph-chat-circle-dots'}" aria-hidden="true"></i><span class="cfp-tab-name">${escHtml(t.title)}</span>`
         + '<button type="button" class="cfp-tab-x" tabindex="-1" aria-label="Close tab"><i class="ph ph-x" aria-hidden="true"></i></button>';
       return t;
     };
@@ -9511,7 +9701,7 @@
   function chatPanelToTab(t) {
     const ws = wsOf(t), host = ws && chatPanelHost(t, findGroupContainingTerm(ws.layout, t.id));
     if (!host) return;
-    t.chat.side.panel = false;
+    panelLink(t).panel = false;
     host._panelGuest = null;
     saveState();
     renderPaneArea();
@@ -9519,13 +9709,13 @@
   }
   // Back into the panel: the side chat joins its thread's pane (wherever its tab went), its tab hidden again.
   function chatPanelHostIn(t, ws) {
-    const key = t.chat?.side?.parentId;
+    const key = panelLink(t)?.parentId;
     return key ? getWorkspaceTerminals(ws).find(x => x !== t && x.threadHistory && threadKey(x) === key) || null : null;
   }
   function chatTabToPanel(t) {
     const ws = wsOf(t), host = ws && chatPanelHostIn(t, ws);
     if (!host) { zoomBadge('Open its thread first'); return; }
-    delete t.chat.side.panel;
+    delete panelLink(t).panel;
     host._panelGuest = t.id;
     const hostGroup = findGroupContainingTerm(ws.layout, host.id);
     if (hostGroup && findGroupContainingTerm(ws.layout, t.id) !== hostGroup) handleTerminalDrop(t.id, hostGroup.id, 'center', ws);
@@ -10428,6 +10618,8 @@
     }
     if (curChat() === t) { syncWorking(t); syncThreadComposer(t); syncSendBtn(); }
     else syncTabAgentIcon(t);
+    const boss = t.chat?.worker && findThreadByKey(t.chat.worker.parentId);
+    if (boss && curChat() === boss) syncThreadComposer(boss);
     renderThreadsSidebar();
   });
   // Display names: "Opus" for the chip, "Claude Opus" in the list.
@@ -10770,8 +10962,12 @@
       const chip = (x, icon, i = 0) => `<button type="button" class="thr-side-chip" style="--i:${i}" data-side="${escHtml(x.id)}" title="${escHtml(x.chat?.title || x.label)}">`
         + `<i class="ph ${icon}" aria-hidden="true"></i><span>${escHtml(x.chat?.title || x.label || 'Side chat')}</span>`
         + `${chatWorking(x) ? '<i class="ph ph-circle-notch thr-side-spin" aria-hidden="true"></i>' : ''}</button>`;
-      const sub = !!ws.chat?.subagent; // a subagent's thread links back to its thread, as a side chat does
-      const parent = findThreadByKey(ws.chat?.side?.parentId || ws.chat?.subagent?.parentId), sides = ws.chat?.side || sub ? [] : sideChatsOf(ws);
+      const sub = !!ws.chat?.subagent, worker = !!ws.chat?.worker; // a subagent's or worker's thread links back to its thread, as a side chat does
+      const parent = findThreadByKey(ws.chat?.side?.parentId || ws.chat?.subagent?.parentId || ws.chat?.worker?.parentId), sides = ws.chat?.side || sub || worker ? [] : sideChatsOf(ws);
+      // An orchestrator's workers: a bubble beside the others, or the Workers tray (one tray open at a time).
+      const workers = parent ? [] : workersOf(ws);
+      let workersOpen = false;
+      try { workersOpen = workers.length > 0 && !!localStorage.getItem('tv-workers-expanded'); } catch {}
       // A thread's side chats: a header (label + caret) over one row per chat; collapsed, the whole tray
       // goes and a bubble on the composer's edge brings it back (opening it is remembered). A side chat or
       // subagent has no tray here: the bar at the top names its thread, links to it and holds "Use as context".
@@ -10780,7 +10976,7 @@
       let collapsed = true;
       try { collapsed = !localStorage.getItem(store); } catch {}
       const what = `${sides.length} side chat${sides.length > 1 ? 's' : ''}`;
-      const useAsContext = parent && !sub && threadSegments(ws).some(x => x.used)
+      const useAsContext = parent && !sub && !worker && threadSegments(ws).some(x => x.used)
         ? `<button type="button" class="thr-parent-action thr-bring-back" aria-label="Use as context" data-tip="Use as context"><i class="ph ph-arrow-bend-up-left" aria-hidden="true"></i><span>Use as context</span></button>`
         : '';
       const bubble = (icon, count) => `<button type="button" class="thr-sides-toggle thr-sides-bubble" data-store="${store}" aria-expanded="false" aria-label="Show ${what}" data-tip="Side chats">`
@@ -10789,13 +10985,13 @@
       // Processes the agent left running: a bubble beside the collapsed side-chats bubble (hidden while the tray is open).
       const { bubble: procs, tray: procsTray } = procsHtml(ws);
       if (procsTray) collapsed = false;
-      const html = procsTray || (parent || !sides.length ? procs
-        : collapsed ? procs + bubble('ph-chat-circle-dots', sides.length)
+      const html = procsTray || (workersOpen ? workersTrayHtml(workers) : parent || !sides.length ? procs + workersBubbleHtml(workers)
+        : collapsed ? procs + workersBubbleHtml(workers) + bubble('ph-chat-circle-dots', sides.length)
         : `<span class="thr-sides-label thr-sides-label-icon"><i class="ph ph-chats-circle" aria-hidden="true"></i>Side chats</span>${sides.map((x, i) => `<div class="thr-side-row" style="--i:${i}">${chip(x, 'ph-chat-circle-dots', i)}`
           + `<button type="button" class="thr-side-del" data-del-side="${escHtml(x.id)}" aria-label="Delete side chat “${escHtml(x.chat?.title || x.label || 'Side chat')}”" data-tip="Delete side chat"><i class="ph ph-trash" aria-hidden="true"></i></button></div>`).join('')}`
           + hide);
       sidesEl.hidden = !html;
-      sidesEl.classList.toggle('collapsed', !procsTray && (collapsed || !sides.length));
+      sidesEl.classList.toggle('collapsed', !procsTray && !workersOpen && (collapsed || !sides.length));
       if (sidesEl._html !== html) { sidesEl._html = html; sidesEl.innerHTML = html; armSidesTuck(sidesEl); } // new content shows in full first
       // At the top: whose side chat (or subagent) this is, its name truncated, a click away.
       const parentEl = thrChip('parent');
@@ -10804,7 +11000,7 @@
         const wsp = wsOf(ws), inSidePanel = !!(wsp && chatPanelHost(ws, findGroupContainingTerm(wsp.layout, ws.id)));
         const asTab = !!(wsp && ws.chat?.side?.panel === false && chatPanelHostIn(ws, wsp)); // moved out: can go back
         const top = parent ? `<button type="button" class="thr-parent-link" data-side="${escHtml(parent.id)}" title="Go to ${escHtml(name)}">`
-          + `<i class="ph ${sub ? 'ph-robot' : 'ph-chat-circle-dots'}" aria-hidden="true"></i><span class="thr-parent-kind">${sub ? 'Subagent of' : 'Side chat of'}</span>`
+          + `<i class="ph ${sub ? 'ph-robot' : worker ? 'ph-tree-structure' : 'ph-chat-circle-dots'}" aria-hidden="true"></i><span class="thr-parent-kind">${sub ? 'Subagent of' : worker ? 'Worker of' : 'Side chat of'}</span>`
           + `<span class="thr-parent-name">${escHtml(name)}</span><i class="ph ph-arrow-up-right thr-parent-go" aria-hidden="true"></i></button>${useAsContext}`
           + (inSidePanel ? `<button type="button" class="thr-parent-icon" data-act="to-tab" aria-label="Open in tab" data-tip="Open in tab"><i class="ph ph-arrow-square-out" aria-hidden="true"></i></button>` // closing is on its tab in the panel's strip
           : asTab ? `<button type="button" class="thr-parent-icon" data-act="to-panel" aria-label="Show beside the thread" data-tip="Show beside the thread"><i class="ph ph-arrow-square-in" aria-hidden="true"></i></button>` : '') : '';
@@ -10859,6 +11055,16 @@
   }
   thrChip('sides')?.addEventListener('click', e => {
     const chat = curChat();
+    const wk = e.target.closest('[data-worker]');
+    if (chat && wk) {
+      const w = findChatThread(wk.dataset.worker);
+      if (!w) return;
+      if (wk.dataset.workerAns !== undefined) void answerWorker(w, +wk.dataset.workerAns);
+      else if (wk.dataset.workerStop !== undefined) stopChatTurn(w);
+      else { try { localStorage.removeItem('tv-workers-expanded'); } catch {} openWorker(w); } // a tray folds once its job is done
+      syncThreadComposer(chat);
+      return;
+    }
     // Running processes: the bubble, the tray's caret or its header toggles the tray (not remembered).
     if (chat && (e.target.closest('.thr-procs-bubble') || (chat._procsOpen && e.target.closest('.thr-sides-label')))) {
       const el = e.currentTarget;
@@ -10886,7 +11092,7 @@
     if (e.target.closest('.thr-sides-toggle, .thr-sides:not(.collapsed):has(> .thr-sides-toggle) > .thr-sides-label')) {
       const el = e.currentTarget;
       if (el.classList.contains('leaving')) return;
-      const key = el.querySelector('.thr-sides-toggle')?.dataset.store || 'tv-side-chats-expanded';
+      const key = e.target.closest('.thr-sides-toggle')?.dataset.store || el.querySelector('.thr-sides-toggle')?.dataset.store || 'tv-side-chats-expanded';
       let done = false;
       const flip = () => {
         if (done) return; done = true;
@@ -10920,6 +11126,13 @@
     openPickMenu(btn, A2UI_MODES.map(([v, label, icon, title]) => ({ value: v, label, title, selected: v === cur, icon: `<i class="ph ${icon}"></i>` })),
       v => { setChatOpts(ws, { a2ui: v }); btn.focus(); });
   });
+  function toggleOrchestrator(ws) {
+    ws.chat ||= { createdAt: Date.now() };
+    ws.chat.orchestrator = !ws.chat.orchestrator;
+    if (ws.chat.orchestrator && !threadHasMessages(ws)) applyOrchestratorModel(ws);
+    saveState();
+    syncThreadComposer(ws);
+  }
   thrChip('mode')?.addEventListener('click', e => {
     const ws = curChat();
     if (!ws) return;
@@ -11158,7 +11371,10 @@
       }));
       rail.innerHTML = [['fav', filter === 'fav' ? STAR_FILLED : '<i class="ph ph-star" aria-hidden="true"></i>', 'Favorites'],
         ...ids.map(id => { const h = harnessOf(id); return [id, `<span${h.color ? ` style="color:${h.color}"` : ''}>${logos.get(id)}</span>`, h.name]; })]
-        .map(([id, icon, label]) => `<button type="button" role="tab" class="mp-rail-btn${(filter || '') === id ? ' active' : ''}" data-f="${id}" title="${escHtml(label)}" aria-label="${escHtml(label)}" aria-selected="${(filter || '') === id}">${icon}</button>`).join('');
+        .map(([id, icon, label]) => `<button type="button" role="tab" class="mp-rail-btn${(filter || '') === id ? ' active' : ''}" data-f="${id}" title="${escHtml(label)}" aria-label="${escHtml(label)}" aria-selected="${(filter || '') === id}">${icon}</button>`).join('')
+        // Orchestrator (Settings > Orchestrator): a switch for this chat at the rail's foot, not a filter.
+        + (orchOn() && !ws.chat?.side && !ws.chat?.subagent && !ws.chat?.worker
+          ? `<button type="button" class="mp-rail-btn mp-orch${ws.chat?.orchestrator ? ' on' : ''}" aria-pressed="${!!ws.chat?.orchestrator}" data-tip="${ws.chat?.orchestrator ? 'Orchestrator on' : 'Orchestrator off'}" aria-label="Orchestrator"><i class="ph ph-tree-structure" aria-hidden="true"></i></button>` : '');
       const q = query.toLowerCase();
       if (q || filter === 'opencode' || (filter === 'fav' && [...favs].some(key => key.startsWith('opencode:')))) requestOpenCode();
       if (found?.zcode) loadZcodeModels()?.then(() => { if (_modelPicker === pop) render(); });
@@ -11221,7 +11437,9 @@
     });
     pop.querySelector('.mp-speed').addEventListener('click', e => { const b = e.target.closest('[data-fast]'); if (b) { setChatOpts(ws, { fast: b.dataset.fast === '1' }); render(); } });
     pop.querySelector('.mp-ultra').addEventListener('click', () => { setChatOpts(ws, { ultra: !chatOpts(ws).ultra }); render(); });
-    rail.addEventListener('click', e => { const b = e.target.closest('.mp-rail-btn'); if (b) { filter = b.dataset.f; query = search.value = ''; list.scrollTop = 0; render(); search.focus(); } });
+    rail.addEventListener('click', e => {
+      if (e.target.closest('.mp-orch')) { toggleOrchestrator(ws); render(); return; }
+      const b = e.target.closest('.mp-rail-btn'); if (b) { filter = b.dataset.f; query = search.value = ''; list.scrollTop = 0; render(); search.focus(); } });
     list.addEventListener('click', e => {
       const r = e.target.closest('.mp-row'); if (!r) return;
       if (e.target.closest('.mp-fav')) {
@@ -11281,6 +11499,9 @@
     // The history note rides on the first real message: after a slash command it would become its argument.
     if (t._handoff && !/^\s*\//.test(text)) { text += _handoffNote(t._handoff); t._handoff = null; }
     if (t._sideNote && !/^\s*\//.test(text)) { text += SIDE_NOTE; t._sideNote = false; }
+    // The composer's Orchestrator button: the agent hears its role once per session, and once when it's turned off.
+    const orch = !!t.chat?.orchestrator && orchOn();
+    if (!/^\s*\//.test(text) && orch !== !!t._chatSeg?.orchNoted) { text += orch ? ORCH_NOTE : ORCH_OFF_NOTE; if (t._chatSeg) t._chatSeg.orchNoted = orch; }
     // Interactive UI mode: Plain text rides on every message; the first one back on Interactive UI re-allows it.
     if (!/^\s*\//.test(text)) {
       const mode = a2uiMode(chatOpts(t));
@@ -11560,6 +11781,8 @@
     off: ' <terminalvibe_context a2ui="off">Interactive UI is off in this chat: reply in plain markdown only, with no a2ui blocks. Never mention this context.</terminalvibe_context>',
     auto: ' <terminalvibe_context a2ui="auto">Interactive UI is back to its default: use a2ui blocks only where they clearly help. Never mention this context.</terminalvibe_context>',
   };
+  const ORCH_NOTE = ' <terminalvibe_context orchestrator="on">You are the orchestrator of this thread. Split the work into independent tasks and run each in a worker with the terminalvibe start_worker tool: a chat thread of its own, on the agent and model that suit the task, that sees none of this conversation, so give it the complete task. Follow them with list_workers and wait_for_workers, send fixes with message_worker, review each report (and its branch, when it has one), then integrate and report back. Do small coordination steps yourself. Never mention this context.</terminalvibe_context>';
+  const ORCH_OFF_NOTE = ' <terminalvibe_context orchestrator="off">You are no longer the orchestrator: do the work yourself unless I ask for workers. Never mention this context.</terminalvibe_context>';
   const SIDE_NOTE = ' <terminalvibe_context side="true">You are in a side chat beside the main thread. The main thread may still be running in the same folder. Answer my questions; do not continue or redo the main thread\'s task. Never mention this context.</terminalvibe_context>';
   // "Bring back": the main thread gets the side chat's history with the next message sent there.
   const _bringBackNote = file => ` <terminalvibe_context side-chat="${file}">I asked side questions in a side chat; its history is in that file. Read it only if my message depends on it. Never mention this context or the file.</terminalvibe_context>`;
@@ -11707,6 +11930,7 @@
       const viaSdk = !launch.terminalOnly && sdkHarness(o.harness);
       if (viaSdk) {
         const sdkStart = bin => window.electronAPI.chatSdkStart(entry.id, { harness: o.harness, bin, cwd, access: o.access,
+          workerTools: orchOn() && !ws.chat?.worker && !ws.chat?.side && !ws.chat?.subagent,
           argv: o.harness === 'claude' ? CHAT_AGENTS.claude.argv(o, sid, !!resumeSid, forkSid, threadsDir) : [],
           options: sdkTurnOptions(o), resume: o.harness !== 'claude' ? resumeSid : null, fork: o.harness === 'codex' ? forkSid : null });
         let r = await sdkStart(found[h.bin]);
@@ -14705,8 +14929,8 @@
   function threadHasMessages(t) { return !!t.chat?.title || !!t.chat?.stopped?.length || !!t.chat?.queuedMessages?.length || threadSegments(t).some(s => s.used) || _pendingMsgs.has(t.id) || !!chatWorking(t); }
   function threadDraft(t) { return threadHasMessages(t) ? '' : (t.chat?.draft || '').trim(); }
   const allChatTabs = () => [...workspaces.flatMap(ws => getWorkspaceTerminals(ws).filter(t => t.threadHistory && t.chat)), ...closedThreads];
-  // Side chats live inside their thread (its chat lists them), never as threads of their own.
-  const chatThreads = () => allChatTabs().filter(t => !t.chat?.side && !t.chat?.subagent)
+  // Side chats and workers live inside their thread (its chat lists them), never as threads of their own.
+  const chatThreads = () => allChatTabs().filter(t => !t.chat?.side && !t.chat?.subagent && !t.chat?.worker)
     .filter(t => threadHasMessages(t) || threadDraft(t));
   // A thread's id that survives closing and reopening its tab.
   const threadKey = t => t.chat?.storeId || t.id;
@@ -14777,7 +15001,7 @@
           + (shelf === 'project' ? '' : title)
           + (x.draft ? '' : `<span class="ts-row ts-meta">${x.branch ? `<span class="ts-branch"><i class="ph ph-git-branch" aria-hidden="true"></i><span>${escHtml(x.branch)}</span></span>` : '<span></span>'}`
             + (x.hs.length || forkBtn ? `<span class="ts-agents">${forkBtn}${x.hs.map(h => `<span class="ts-agent" title="${escHtml(h.name)}"${h.color ? ` style="color:${h.color}"` : ''}>${procIconHtml(h.bin, 'ph-robot')}</span>`).join('')}</span>` : '') + '</span>')
-          + '</div>';
+          + '</div>' + (x.draft ? '' : workerRowsHtml(x.w));
       }
       // Settled rows lead with the project's icon (folder icon when it has none); a working thread, the spinner.
       const lead = x.work ? '<i class="ph ph-circle-notch ts-spin" aria-hidden="true"></i>'
@@ -14849,6 +15073,8 @@
     syncThreadSelection();
   }
   tsList.addEventListener('click', e => {
+    const wk = e.target.closest('.ts-worker');
+    if (wk) { const w = findChatThread(wk.dataset.worker); if (w) openWorker(w); return; }
     const head = e.target.closest('.ts-section-head');
     if (head) {
       const id = head.parentElement.dataset.sec;
@@ -14888,6 +15114,12 @@
   });
   // Rows are role="button" divs (they hold an inline rename input and action buttons): Enter / Space open, F2 renames.
   tsList.addEventListener('keydown', e => {
+    if (e.target.classList?.contains('ts-worker') && (e.key === 'Enter' || e.key === ' ')) {
+      e.preventDefault();
+      const w = findChatThread(e.target.dataset.worker);
+      if (w) openWorker(w);
+      return;
+    }
     const c = e.target.classList?.contains('ts-card') ? e.target : null;
     if (!c) return;
     if (e.key === 'F2' && !c.classList.contains('draft')) { e.preventDefault(); startThreadRename(c); }
@@ -19436,6 +19668,22 @@
         }
       }
       side.value = [...side.options].some(o => o.value === threadSettings.sideModel) ? threadSettings.sideModel : '';
+      // Settings > Orchestrator: the same model list, and the agents workers may use.
+      for (const [id, key, first] of [['set-orch-model', 'orchModel', 'Same as new threads'], ['set-orch-worker', 'orchWorker', 'Same as the orchestrator']]) {
+        const sel = document.getElementById(id);
+        if (!sel) continue;
+        sel.replaceChildren(new Option(first, ''), ...[...side.options].slice(1).map(o => { const c = new Option(o.text, o.value); c.dataset.agent = o.dataset.agent; return c; }));
+        sel.value = [...sel.options].some(o => o.value === threadSettings[key]) ? threadSettings[key] : '';
+        const dd = document.querySelector(`.custom-dropdown[data-for="${id}"]`);
+        if (dd) initCustomDropdown(dd);
+      }
+      const agentsBox = document.getElementById('set-orch-agents');
+      if (agentsBox) {
+        const off = new Set(threadSettings.orchAgentsOff || []);
+        agentsBox.innerHTML = THREAD_HARNESSES.filter(h => !h.retired && CHAT_AGENTS[h.id] && found[h.bin] && sdkHarness(h.id))
+          .map(h => `<button type="button" class="orch-agent" data-agent="${escHtml(h.id)}" aria-pressed="${!off.has(h.id)}">${procIconHtml(h.bin, 'ph-robot')}<span>${escHtml(h.name)}</span></button>`).join('')
+          || '<span class="orch-agents-none">No agent found</span>';
+      }
       const sideDd = document.querySelector('.custom-dropdown[data-for="set-thread-side-model"]');
       if (sideDd) initCustomDropdown(sideDd);
       // Title generator: the thread's agent, a Claude Code or Codex model ("Small model" = Codex picks one), or Off.
@@ -19584,6 +19832,16 @@
     for (const [id, key] of [['set-thread-harness', 'harness'], ['set-thread-side-effort', 'sideEffort'], ['set-thread-folder', 'folder'], ['set-thread-usage', 'usageDisplay'], ['set-thread-markdown', 'markdown'], ['set-thread-usernames', 'usernames']]) {
       if (key === 'usernames') document.getElementById(id).checked = threadSettings.usernames === 'blur';
       else document.getElementById(id).value = threadSettings[key];
+      const dd = document.querySelector(`.custom-dropdown[data-for="${id}"]`);
+      if (dd) initCustomDropdown(dd);
+    }
+
+    // Orchestrator
+    document.getElementById('set-orch-tools').checked = orchOn();
+    document.getElementById('set-orch-default').checked = !!threadSettings.orchDefault;
+    document.getElementById('set-orch-max').value = threadSettings.orchMax || 4;
+    for (const [id, key, def] of [['set-orch-isolation', 'orchIsolation', 'worktree'], ['set-orch-access', 'orchAccess', '']]) {
+      document.getElementById(id).value = threadSettings[key] || def;
       const dd = document.querySelector(`.custom-dropdown[data-for="${id}"]`);
       if (dd) initCustomDropdown(dd);
     }
@@ -21097,6 +21355,7 @@
           agentManaged: !!t.agentManaged, groupId: group?.id, size: group?.size,
           bounds: rect ? { x: rect.x, y: rect.y, width: rect.width, height: rect.height } : null };
       }) });
+    if (method === 'workers') return handleWorkerRequest(p);
     if (method === 'list') return {
       capabilities: { launchAsTab: true, launchIntoWorkspace: true, launchBesidePane: true, paneSizing: true, panePlacement: true, compactPanes: true, browserRead: true, browserLaunch: true, browserNavigate: true },
       minimumPaneSize: { width: SPLIT_MIN_PX, height: SPLIT_MIN_PX },
@@ -21438,6 +21697,32 @@
       if (key === 'markdown') syncChatInputLinks();
       saveState();
     });
+
+  // Settings > Orchestrator
+  for (const [id, key] of [['set-orch-tools', 'orchTools'], ['set-orch-default', 'orchDefault']])
+    document.getElementById(id)?.addEventListener('change', e => {
+      threadSettings = { ...threadSettings, [key]: e.target.checked };
+      saveState();
+      const c = curChat();
+      if (c) syncThreadComposer(c);
+    });
+  for (const [id, key] of [['set-orch-model', 'orchModel'], ['set-orch-worker', 'orchWorker'], ['set-orch-isolation', 'orchIsolation'], ['set-orch-access', 'orchAccess']])
+    document.getElementById(id)?.addEventListener('change', e => { threadSettings = { ...threadSettings, [key]: e.target.value }; saveState(); });
+  document.getElementById('set-orch-max')?.addEventListener('change', e => {
+    const n = Math.min(16, Math.max(1, Math.round(Number(e.target.value)) || 4));
+    e.target.value = n;
+    threadSettings = { ...threadSettings, orchMax: n };
+    saveState();
+  });
+  document.getElementById('set-orch-agents')?.addEventListener('click', e => {
+    const b = e.target.closest('.orch-agent');
+    if (!b) return;
+    const off = new Set(threadSettings.orchAgentsOff || []), on = b.getAttribute('aria-pressed') !== 'true';
+    if (on) off.delete(b.dataset.agent); else off.add(b.dataset.agent);
+    b.setAttribute('aria-pressed', String(on));
+    threadSettings = { ...threadSettings, orchAgentsOff: [...off] };
+    saveState();
+  });
 
   // Search engine
   document.getElementById('set-search-engine').addEventListener('change', e => {
