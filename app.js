@@ -8578,7 +8578,7 @@
   const fmtBytes = n => n < 1024 ? `${n} B` : n < 1048576 ? `${Math.round(n / 1024)} KB` : `${(n / 1048576).toFixed(1)} MB`;
   function chatImageLinkHtml(file, attrs = '', extraClass = '') {
     const icon = file.image ? 'ph-image' : typeof linkFileIcon === 'function' ? linkFileIcon(file.name || file.path || '') : 'ph-file';
-    return `<a href="#" class="thr-image-ref ${extraClass}" data-path="${escHtml(file.path || '')}" ${attrs} data-tip="${escHtml(file.name)}" data-tip-wrap><span class="thr-inline-image-icon">${file.image && file.preview ? `<img src="${escHtml(file.preview)}" alt="">` : `<i class="ph ${icon}" aria-hidden="true"></i>`}</span><span>${escHtml(file.name)}</span><small class="thr-img-size" data-size-path="${escHtml(file.path || '')}">${file.size ? escHtml(fmtBytes(file.size).replace(' ', '')) : ''}</small></a>`;
+    return `<a href="#" class="thr-image-ref ${extraClass}" data-path="${escHtml(file.path || '')}" ${attrs} data-tip="${escHtml(file.name)}" data-tip-wrap><span class="thr-inline-image-icon"><i class="ph ${icon}" aria-hidden="true"></i></span><span>${escHtml(file.name)}</span><small class="thr-img-size" data-size-path="${escHtml(file.path || '')}">${file.size ? escHtml(fmtBytes(file.size).replace(' ', '')) : ''}</small></a>`;
   }
   function queuedMessageTextHtml(message) {
     let text = message.typed || '';
@@ -11956,7 +11956,7 @@
     if (file.size) _thrImgSize.set(path, file.size);
     const preview = file.preview || _thrImgCache.get(path), size = file.size || _thrImgSize.get(path);
     const icon = image ? 'ph-image' : linkFileIcon(path);
-    return `<a href="#" class="thr-image-ref thr-img-link" tabindex="${tabIndex}" data-path="${escHtml(path)}" data-tip="${escHtml(name)}" data-tip-wrap><span class="thr-inline-image-icon">${image && preview ? `<img src="${escHtml(preview)}" alt="">` : `<i class="ph ${icon}" aria-hidden="true"></i>`}</span><span class="thr-img-link-name">${escHtml(name)}</span><small class="thr-img-size" data-size-path="${escHtml(path)}">${size ? escHtml(fmtBytes(size).replace(' ', '')) : ''}</small></a>`;
+    return `<a href="#" class="thr-image-ref thr-img-link" tabindex="${tabIndex}" data-path="${escHtml(path)}" data-tip="${escHtml(name)}" data-tip-wrap><span class="thr-inline-image-icon"><i class="ph ${icon}" aria-hidden="true"></i></span><span class="thr-img-link-name">${escHtml(name)}</span><small class="thr-img-size" data-size-path="${escHtml(path)}">${size ? escHtml(fmtBytes(size).replace(' ', '')) : ''}</small></a>`;
   }
   // draftTab: the chat whose composer holds this not-yet-sent file; only then can an image be annotated.
   function openChatAttachment(file, draftTab = null) {
@@ -16425,10 +16425,6 @@
     if (element.matches('img')) element.src = src;
     const size = _thrImgSize.get(p);
     if (size) flow.querySelectorAll('.thr-img-size').forEach(el => { if (pathKey(el.dataset.sizePath) === key) el.textContent = fmtBytes(size).replace(' ', ''); });
-    flow.querySelectorAll('.thr-img-link[data-path]').forEach(link => {
-      if (pathKey(link.dataset.path) !== key) return;
-      link.querySelector('.thr-inline-image-icon').innerHTML = `<img src="${escHtml(src)}" alt="">`;
-    });
   }
   function observeThreadImages(flow) {
     flow._imageObserver?.disconnect();
