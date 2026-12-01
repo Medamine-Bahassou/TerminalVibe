@@ -66,12 +66,22 @@ if (nightly) {
 const targetTag = `v${targetVersion}`;
 const releaseTitle = `TerminalVibe ${targetTag}`;
 
-// 2. Collect commits since the previous release tag for the changelog
-const prevTag = previousTag?.raw;
+// 2. Collect commits since the previous release tag for the changelog.
+// A nightly lists only what's new since the closest earlier release of any kind (usually the last
+// nightly), not everything since the last stable, so its notes don't repeat earlier nightlies.
+// The target tag is excluded so a re-run of this workflow still lists its own commits.
+function closestReleaseTag() {
+  try {
+    return cp.execFileSync('git', ['describe', '--tags', '--abbrev=0', '--match', 'v*', '--exclude', targetTag, 'HEAD'],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+  } catch { return ''; }
+}
+const prevTag = (nightly && closestReleaseTag()) || previousTag?.raw;
 let commits = [];
 try {
   const range = prevTag ? `${prevTag}..HEAD` : 'HEAD~5..HEAD';
-  const out = cp.execSync(`git log ${range} --pretty=format:"%H|%h|%s"`, { encoding: 'utf8' }).trim();
+  // Merge commits only repeat the commits they bring in ("Merge pull request #61 …").
+  const out = cp.execSync(`git log ${range} --no-merges --pretty=format:"%H|%h|%s"`, { encoding: 'utf8' }).trim();
   commits = out.split('\n').filter(Boolean);
 } catch {
   try {
