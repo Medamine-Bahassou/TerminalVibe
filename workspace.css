@@ -4653,3 +4653,24 @@ body.cfp-float-dragging :is(webview, iframe) { pointer-events:none; }
 .tv-model-picker .mp-rail-btn.mp-orch { margin-top:auto; }
 .tv-model-picker .mp-rail-btn.mp-orch.on { background:var(--ui-hover); color:var(--fg); }
 .tv-model-picker .mp-rail-btn.mp-orch:focus-visible { outline:none; box-shadow:0 0 0 2px var(--bg), 0 0 0 4px color-mix(in srgb,var(--accent) 60%,transparent); }
+/* Threads sidebar: a card's workers and side chats (style G). Its count button (a tree icon + workers count, a chat
+   icon + side chats count, no caret) opens them inside the card: the card and its rows share one rounded block, split
+   by an inset hairline. Open/close slides the rows (0fr -> 1fr) and fades them, like a disclosure (user asked). */
+#threads-sidebar .ts-kids-btn { display:inline-flex; align-items:center; gap:4px; height:20px; padding:0 6px; margin-right:2px; background:transparent; border:1px solid var(--border); border-radius:6px !important; color:var(--dim-text); font:400 11px var(--ui-font); font-variant-numeric:tabular-nums; cursor:pointer; transition:background-color 140ms, color 140ms, border-color 140ms; }
+#threads-sidebar .ts-kids-btn i { font-size:13px; }
+#threads-sidebar .ts-kids-btn span + i { margin-left:4px; }
+#threads-sidebar .ts-kids-btn:hover, #threads-sidebar .ts-kids-btn[aria-expanded="true"] { background:color-mix(in srgb,var(--fg) 8%,transparent); color:var(--fg); }
+#threads-sidebar .ts-kids-btn:focus-visible { outline:none; box-shadow:0 0 0 2px var(--ui-sidebar), 0 0 0 4px color-mix(in srgb,var(--accent) 60%,transparent); }
+#threads-sidebar .ts-thread { display:flex; flex-direction:column; background:transparent; border-radius:10px !important; transition:background-color 160ms; }
+#threads-sidebar .ts-thread.open { background:color-mix(in srgb,var(--fg) 4%,var(--ui-sidebar)); }
+#threads-sidebar .ts-thread.open:has(> .ts-card:hover) { background:var(--ui-hover); }
+#threads-sidebar .ts-thread.open:has(> .ts-card.active) { background:color-mix(in srgb,var(--fg) 7%,var(--ui-sidebar)); }
+#threads-sidebar .ts-thread.open > .ts-card:is(*, .draft, .unsent) { background:transparent; }
+#threads-sidebar .ts-kids { display:grid; grid-template-rows:0fr; opacity:0; transition:grid-template-rows 180ms ease, opacity 160ms ease; }
+#threads-sidebar .ts-thread.open > .ts-kids { grid-template-rows:1fr; opacity:1; }
+#threads-sidebar .ts-kids-in { min-height:0; overflow:hidden; }
+#threads-sidebar .ts-kids .ts-workers { margin:0 10px; padding:4px 0 6px; border-left:0; border-top:1px solid var(--ui-line); }
+#threads-sidebar .ts-thread .ts-worker { margin:0 -6px; padding-left:6px; }
+#threads-sidebar .ts-thread .ts-worker:hover { background:color-mix(in srgb,var(--fg) 6%,transparent); }
+#threads-sidebar .ts-worker.side .wk-state { color:var(--dim-text); }
+@media (prefers-reduced-motion: reduce) { #threads-sidebar :is(.ts-kids-btn, .ts-thread, .ts-kids) { transition:none; } }

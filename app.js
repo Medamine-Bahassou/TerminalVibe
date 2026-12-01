@@ -1038,7 +1038,7 @@
   // New threads: harness ('' = last used), folder ('scratch' = No project | 'workspace'), titles ('agent' | 'claude' | 'codex' | 'off').
   // The threads sidebar's shelves (status arrangement), in order; threadSettings.shelvesHidden lists the ones turned off.
   const THREAD_SHELVES = [['drafts', 'Drafts', 'ph-note-pencil'], ['pinned', 'Pinned', 'ph-push-pin'], ['working', 'Working', 'ph-circle-notch'],
-    ['active', 'Threads', 'ph-chats-circle'], ['sides', 'Side chats', 'ph-chat-circle-dots'], ['settled', 'Settled', 'ph-check-circle']];
+    ['active', 'Threads', 'ph-chats-circle'], ['settled', 'Settled', 'ph-check-circle']];
   // sideModel ("harness|model") and sideEffort: a new side chat's picks; '' = the same as its thread.
   // Orchestrator (Settings > Orchestrator): orchModel / orchWorker are "harness|model" ('' = the new-thread agent / the
   // orchestrator's), orchAgentsOff the agents workers may not use, orchAccess '' (the orchestrator's) | read | edits | full.
@@ -9386,14 +9386,16 @@
       + `${needs ? `<span class="wk-needs"><i class="ph ph-question" aria-hidden="true"></i>${needs} need${needs > 1 ? '' : 's'} you</span>` : ''}</span>${rows}`
       + '<button type="button" class="thr-sides-toggle" data-store="tv-workers-expanded" aria-expanded="true" aria-label="Hide workers"><i class="ph ph-caret-down" aria-hidden="true"></i></button>';
   }
-  // The threads sidebar: an orchestrator's workers nested under its card, one line each.
-  function workerRowsHtml(t) {
-    const workers = workersOf(t);
-    if (!workers.length) return '';
-    return '<div class="ts-workers" role="group" aria-label="Workers">' + workers.map(w => {
-      const s = workerState(w), h = harnessOf(chatOpts(w).harness), title = w.chat.title || w.label || 'Worker';
-      return `<div role="button" tabindex="0" class="ts-worker ${s.status}" data-worker="${escHtml(w.id)}" aria-label="${escHtml(title)}, ${s.status}" data-tip="${escHtml(title)}">`
-        + `${workerStateIcon(s.status)}<span class="ts-worker-title">${escHtml(title)}</span>`
+  // The threads sidebar: a thread's workers, then its side chats, one line each inside its card (opened by the
+  // card's count button).
+  function workerRowsHtml(kids) {
+    return '<div class="ts-workers" role="group" aria-label="Workers and side chats">' + kids.map(w => {
+      const s = workerState(w), h = harnessOf(chatOpts(w).harness), side = !!w.chat.side, title = w.chat.title || w.label || (side ? 'Side chat' : 'Worker');
+      const live = s.status === 'working' || s.status === 'waiting';
+      // A side chat has no done/failed outcome: its icon is the side chat one unless it is working or asking.
+      const icon = side && !live ? '<i class="ph ph-chat-circle-dots wk-state" aria-hidden="true"></i>' : workerStateIcon(s.status);
+      return `<div role="button" tabindex="0" class="ts-worker ${side && !live ? 'side' : s.status}" data-worker="${escHtml(w.id)}" aria-label="${escHtml(title)}${side && !live ? ', side chat' : `, ${s.status}`}" data-tip="${escHtml(title)}">`
+        + `${icon}<span class="ts-worker-title">${escHtml(title)}</span>`
         + `<span class="ts-agent" aria-hidden="true">${procIconHtml(h?.bin, 'ph-robot')}</span>`
         + `<span class="ts-worker-time">${s.status === 'working' || s.status === 'waiting' ? '' : escHtml(workerTime(w))}</span></div>`;
     }).join('') + '</div>';
@@ -14960,9 +14962,6 @@
     const matches = x => (!q || `${x.title} ${x.folder} ${x.branch} ${x.openIn?.label || ''}`.toLowerCase().includes(q))
       && (tsProject == null || tsProjectKey(x) === tsProject);
     const all = chatThreads().map(threadInfo).filter(matches).sort((a, b) => b.updated - a.updated);
-    // Side chats get a shelf of their own in the status arrangement only (by project, they stay inside their thread).
-    const sideChats = tsLayout.value === 'project' ? []
-      : allChatTabs().filter(t => t.chat?.side && threadHasMessages(t)).map(threadInfo).filter(matches).sort((a, b) => b.updated - a.updated);
     // T3 Code's sidebar logic: one-line rows ([agent] title [pin] · time, the time giving way to a Settle /
     // Un-settle action on hover); shelves Pinned · Working · the active list · Settled (10, then 25 more per click).
     // Settling is the user's "done": new activity after it brings the thread back to the active list.
@@ -14973,13 +14972,12 @@
       const quotaStatus = quota ? '<span class="ts-status quota"><i class="ph ph-warning-circle" aria-hidden="true"></i>Quota</span>' : '';
       const tipRows = [...(quota ? [{ icon: 'ph-warning-circle', text: quota }] : []), { icon: 'ph-folder', text: x.cwd || 'No project' }, ...(x.openIn ? [{ icon: 'ph-squares-four', text: x.openIn.label }] : []),
         ...(x.branch ? [{ icon: 'ph-git-branch', text: x.branch }] : []), ...x.models.map(m => ({ proc: m.h.bin, text: m.text })),
-        ...(x.w.chat.forkOf ? [{ icon: 'ph-git-fork', text: `Forked from ${findThreadByKey(x.w.chat.forkOf)?.chat?.title || 'a deleted thread'}` }] : []),
-        ...(x.w.chat.side ? [{ icon: 'ph-chats-circle', text: `Side chat of ${findThreadByKey(x.w.chat.side.parentId)?.chat?.title || 'a deleted thread'}` }] : [])];
+        ...(x.w.chat.forkOf ? [{ icon: 'ph-git-fork', text: `Forked from ${findThreadByKey(x.w.chat.forkOf)?.chat?.title || 'a deleted thread'}` }] : [])];
       const parent = x.w.chat.forkOf && findThreadByKey(x.w.chat.forkOf);
       const forkBtn = parent ? `<button type="button" class="ts-pin ts-fork" data-act="parent" aria-label="Open parent thread" data-tip="Open parent: ${escHtml(parent.chat?.title || parent.label || 'thread')}"><i class="ph ph-git-fork" aria-hidden="true"></i></button>` : '';
       const end = x.work ? (x.work.wait ? 'Waiting' : fmtSecs(Math.max(0, Math.round((Date.now() - x.work.since) / 1000)))) : ago(x.updated);
       clocks.set(x.w.id, { time: ago(x.updated), status: x.work ? (x.work.wait ? end : `Working ${end}`) : '' });
-      const action = shelf === 'project' || shelf === 'sides' || x.draft || x.work ? ''
+      const action = shelf === 'project' || x.draft || x.work ? ''
         : shelf === 'settled' ? '<button type="button" class="ts-act" data-act="unsettle" aria-label="Un-settle thread"><i class="ph ph-arrow-u-up-left" aria-hidden="true"></i><span class="ts-act-label">Un-settle</span></button>'
         : '<button type="button" class="ts-act" data-act="settle" aria-label="Settle thread"><i class="ph ph-check" aria-hidden="true"></i><span class="ts-act-label">Settle</span></button>';
       const pin = x.w.chat.pinned ? '<button type="button" class="ts-pin" data-act="unpin" aria-label="Unpin thread" data-tip="Unpin thread"><i class="ph ph-push-pin" aria-hidden="true"></i></button>' : '';
@@ -14995,13 +14993,20 @@
         const heading = shelf === 'project' ? draftIcon + title
           : `<span class="ts-folder">${draftIcon}${projectIconHtml(x.cwd, x.folder === 'No project' ? 'ph-selection' : 'ph-folder')}<span>${escHtml(x.folder)}</span></span>`;
         const status = x.work ? '<span class="ts-status working"><i class="ph ph-circle-notch ts-spin" aria-hidden="true"></i></span>' : '';
-        return `<div role="button" tabindex="0" class="ts-card${x.draft ? ' draft' : ''}${unsent}${x.work ? ' working' : ''}" draggable="${!x.draft}" data-tab="${x.w.id}"`
+        // Its workers and side chats show inside the card only after its count button opens them (remembered per thread).
+        // The open state isn't in the markup (syncThreadKids sets it), so a toggle changes the DOM in place and animates.
+        const workers = x.draft ? [] : workersOf(x.w), sides = x.draft ? [] : sideChatsOf(x.w), kids = [...workers, ...sides];
+        const what = [workers.length && 'workers', sides.length && 'side chats'].filter(Boolean).join(' and ');
+        const kidsBtn = kids.length ? `<button type="button" class="ts-kids-btn" data-act="kids" aria-expanded="false" aria-label="Show ${what}" data-what="${what}" data-tip="${what[0]?.toUpperCase()}${what.slice(1)}">`
+          + (workers.length ? `<i class="ph ph-tree-structure" aria-hidden="true"></i><span>${workers.length}</span>` : '')
+          + (sides.length ? `<i class="ph ph-chat-circle-dots" aria-hidden="true"></i><span>${sides.length}</span>` : '') + '</button>' : '';
+        return (kids.length ? '<div class="ts-thread">' : '') + `<div role="button" tabindex="0" class="ts-card${x.draft ? ' draft' : ''}${unsent}${x.work ? ' working' : ''}" draggable="${!x.draft}" data-tab="${x.w.id}"`
           + ` aria-label="${escHtml(x.title)}${statusLabel}" data-tip="${escHtml(x.draft ? 'Draft' : x.title)}" data-tip-rows="${escHtml(JSON.stringify(tipRows))}">`
           + `<span class="ts-row">${heading}${pin}${quotaStatus}<span class="ts-end">${done}${x.draft || x.work ? '' : '<span class="ts-time"></span>'}${action}</span>${status}</span>`
           + (shelf === 'project' ? '' : title)
           + (x.draft ? '' : `<span class="ts-row ts-meta">${x.branch ? `<span class="ts-branch"><i class="ph ph-git-branch" aria-hidden="true"></i><span>${escHtml(x.branch)}</span></span>` : '<span></span>'}`
-            + (x.hs.length || forkBtn ? `<span class="ts-agents">${forkBtn}${x.hs.map(h => `<span class="ts-agent" title="${escHtml(h.name)}"${h.color ? ` style="color:${h.color}"` : ''}>${procIconHtml(h.bin, 'ph-robot')}</span>`).join('')}</span>` : '') + '</span>')
-          + '</div>' + (x.draft ? '' : workerRowsHtml(x.w));
+            + (x.hs.length || forkBtn || kidsBtn ? `<span class="ts-agents">${kidsBtn}${forkBtn}${x.hs.map(h => `<span class="ts-agent" title="${escHtml(h.name)}"${h.color ? ` style="color:${h.color}"` : ''}>${procIconHtml(h.bin, 'ph-robot')}</span>`).join('')}</span>` : '') + '</span>')
+          + '</div>' + (kids.length ? `<div class="ts-kids" inert><div class="ts-kids-in">${workerRowsHtml(kids)}</div></div></div>` : '');
       }
       // Settled rows lead with the project's icon (folder icon when it has none); a working thread, the spinner.
       const lead = x.work ? '<i class="ph ph-circle-notch ts-spin" aria-hidden="true"></i>'
@@ -15032,7 +15037,6 @@
         + shelf('pinned', 'Pinned', list.filter(x => !x.draft && x.w.chat.pinned))
         + shelf('working', 'Working', rest.filter(x => x.work))
         + shelf('active', 'Threads', rest.filter(x => !x.work && !settled(x)))
-        + shelf('sides', 'Side chats', sideChats)
         + shelf('settled', 'Settled', rest.filter(settled).sort((a, b) => threadSettledAt(b.w.chat, b.updated) - threadSettledAt(a.w.chat, a.updated)));
     };
     const byProject = () => {
@@ -15051,12 +15055,19 @@
         return section(id, label, list.length, () => list.map(x => row(x, 'project')).join(''));
       }).join('');
     };
-    const html = all.length || sideChats.length
+    const html = all.length
       ? (tsLayout.value === 'project' ? byProject() : shelves(all)
         || '<div class="ts-empty">All sections are hidden. Right-click here to choose which ones show.</div>')
       : `<div class="ts-empty">${q ? 'No threads match' : tsProject != null ? `No threads in ${escHtml(tsProject === '' ? 'No project' : chatFolderName(tsProject))}` : 'No threads yet. Open a Chat tab in a workspace and send a message.'}</div>`;
     if (tsList.querySelector('.ts-rename')) return; // an inline rename is open: don't rebuild under it
     if (tsList._html !== html) { tsList._html = html; tsList.innerHTML = html; } // rebuild only on change (keeps hover and focus)
+    // Set in the same task as a rebuild, so fresh cards start in place; only a toggle on live DOM transitions.
+    tsList.querySelectorAll('.ts-thread').forEach(el => {
+      const open = !!findChatThread(el.querySelector('.ts-card')?.dataset.tab)?.chat?.kidsOpen, btn = el.querySelector('.ts-kids-btn');
+      el.classList.toggle('open', open);
+      el.querySelector('.ts-kids').inert = !open;
+      if (btn) { btn.setAttribute('aria-expanded', open); btn.setAttribute('aria-label', `${open ? 'Hide' : 'Show'} ${btn.dataset.what}`); }
+    });
     // Countdown ticks must preserve cards, tooltip anchors, focus, and spinner animations.
     tsList.querySelectorAll('.ts-card').forEach(card => {
       const clock = clocks.get(card.dataset.tab);
@@ -15095,6 +15106,7 @@
     const act = e.target.closest('[data-act]')?.dataset.act;
     if (act === 'settle' || act === 'unsettle') { setThreadFlag(tab, 'settledAt', act === 'settle'); return; }
     if (act === 'unpin') { setThreadFlag(tab, 'pinned', false); return; }
+    if (act === 'kids') { setThreadFlag(tab, 'kidsOpen', !tab.chat?.kidsOpen); return; }
     if (act === 'parent') { const p = findThreadByKey(tab.chat?.forkOf); if (p) openChatTab(p); return; }
     openChatTab(tab);
   });

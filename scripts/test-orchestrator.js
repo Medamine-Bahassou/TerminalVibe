@@ -222,7 +222,12 @@ async function rendererTests() {
   const question = { alive: true, ask: { id: 'q2', question: 'Which plan?', options: [{ label: 'Monthly' }, { label: 'Yearly' }] } };
   assert.equal(ctx.workerQuickAnswers({ ...t1, _sdk: question }), null, 'a question opens the worker instead');
   tabs[1].chat.title = '<b>x</b>';
-  assert(!ctx.workerRowsHtml(boss).includes('<b>'), 'titles are escaped');
+  assert(!ctx.workerRowsHtml(ctx.workersOf(boss)).includes('<b>'), 'titles are escaped');
+  // A side chat row (inside its thread's card): the side chat icon at rest, the spinner while it works.
+  const side = { id: 's1', chat: { title: 'Why?', side: { parentId: 'boss' }, errors: [{ at: 5, message: 'x' }], opts: { harness: 'claude' } } };
+  assert.match(ctx.workerRowsHtml([side]), /class="ts-worker side"[^>]*aria-label="Why\?, side chat"[\s\S]*ph-chat-circle-dots/, 'no failed state for a side chat');
+  side._work = { label: 'Thinking' };
+  assert.match(ctx.workerRowsHtml([side]), /class="ts-worker working"[\s\S]*wk-spin/);
 }
 
 (async () => {
