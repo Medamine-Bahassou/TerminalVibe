@@ -1279,8 +1279,10 @@ function stop(key) { sessions.get(key)?.stop(); sessions.delete(key); }
 // The live agent process of a chat (agent-procs.js skips its tree).
 // The agent's own process, skipped by the leftover-process scan: OpenCode's is its `opencode serve` (this.server).
 function sessionPid(key) { const s = sessions.get(key); return s?.alive ? s.proc?.pid || s.server?.pid || null : null; }
+// Task manager roots: each live chat agent, keyed like a terminal (its chat tab / thread id).
+const sessionRoots = () => [...sessions.keys()].map(id => ({ id, pid: sessionPid(id) })).filter(r => r.pid);
 
-module.exports = { register, stopAll, stop, sessionPid, resolveLaunch, zcodeModels, zcodeProviderFile, ZCodeSession, claudePermissionAsk, claudeQuestionAsk, codexAsk, codexAccess, codexTurnParams, acpModels, acpPermissionAsk, AcpSession, OpenCodeSession, openCodeModels, openCodeModel, openCodePermissionAsk, openCodeAccessReply };
+module.exports = { register, stopAll, stop, sessionPid, sessionRoots, resolveLaunch, zcodeModels, zcodeProviderFile, ZCodeSession, claudePermissionAsk, claudeQuestionAsk, codexAsk, codexAccess, codexTurnParams, acpModels, acpPermissionAsk, AcpSession, OpenCodeSession, openCodeModels, openCodeModel, openCodePermissionAsk, openCodeAccessReply };
 
 if (require.main === module) {
   const assert = require('assert');

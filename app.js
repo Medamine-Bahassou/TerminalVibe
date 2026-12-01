@@ -4109,15 +4109,18 @@
       img.addEventListener('click', e => { e.stopPropagation(); });
       img.addEventListener('dblclick', e => { if (dragged) return; v.s > fitScale() + .01 ? fit() : zoomAt(2 * fitScale(), e.clientX, e.clientY); });
 
-      const bar = document.createElement('div'); bar.className = 'civ-bar'; bar.setAttribute('role', 'toolbar');
+      const bar = document.createElement('div'); bar.className = 'civ-bar civ-view-bar'; bar.setAttribute('role', 'toolbar');
       bar.onclick = e => e.stopPropagation();
+      // Buttons sit in quiet tinted groups (like the annotate bar); sep() starts the next group.
+      let grp;
+      const sep = () => { grp = bar.appendChild(Object.assign(document.createElement('span'), { className: 'civ-group' })); };
+      sep();
       const btn = (icon, title, fn) => {
         const b = document.createElement('button'); b.type = 'button'; b.title = title; b.setAttribute('aria-label', title);
-        b.innerHTML = `<i class="ph ph-${icon}"></i>`; b.onclick = fn; bar.appendChild(b);
+        b.innerHTML = `<i class="ph ph-${icon}"></i>`; b.onclick = fn; grp.appendChild(b);
       };
-      const sep = () => bar.appendChild(Object.assign(document.createElement('span'), { className: 'civ-sep' }));
       btn('magnifying-glass-minus', 'Zoom out (−)', () => zoomAt(v.s / 1.25));
-      bar.appendChild(pct);
+      grp.appendChild(pct);
       btn('magnifying-glass-plus', 'Zoom in (+)', () => zoomAt(v.s * 1.25));
       btn('corners-in', 'Fit to screen (0)', fit);
       sep();
@@ -4142,7 +4145,7 @@
       if (gal?.length > 1) {
         const go = d => { const i = (at + d + gal.length) % gal.length, n = gal[i]; close(); openClaudeRefViewer(null, n.ref, '', n.src, { ...n.opts, gallery: gal, index: i }); };
         btn('caret-left', 'Previous image (←)', () => go(-1));
-        bar.appendChild(Object.assign(document.createElement('span'), { className: 'civ-zoom', textContent: `${at + 1}/${gal.length}` }));
+        grp.appendChild(Object.assign(document.createElement('span'), { className: 'civ-zoom', textContent: `${at + 1}/${gal.length}` }));
         btn('caret-right', 'Next image (→)', () => go(1));
         viewKeys.ArrowLeft = () => go(-1); viewKeys.ArrowRight = () => go(1);
         sep();
@@ -13317,9 +13320,6 @@
     });
     return page;
   }
-  function createChatPanel(owner) {
-    const panel = document.createElement('section');
-    panel.className = 'chat-file-panel';
   // A browser page floating over its chat, picture-in-picture (its ⋮ → Float): a window of its own holding only that
   // page, no tab strip: its address bar is the header, with a Dock button after ⋮ that puts it back in the right panel.
   // Drag it by the grip strip on top or the bar's empty space, resize it from any edge or corner; its box is in % of the slot so it follows window resizes. A moved <webview> gets a new
@@ -13420,6 +13420,9 @@
       el.addEventListener('lostpointercapture', () => { el.removeEventListener('pointermove', move); document.body.classList.remove('cfp-float-dragging'); }, { once: true });
     });
   }
+  function createChatPanel(owner) {
+    const panel = document.createElement('section');
+    panel.className = 'chat-file-panel';
     panel._owner = owner;
     panel.setAttribute('aria-label', 'Files and diffs');
     panel.innerHTML = '<div class="cfp-tabs" role="tablist" aria-label="Open files and diffs"></div>' + CHAT_PANEL_HIDE_BTN;
@@ -13541,10 +13544,10 @@
   function closeChatPanelTab(owner, page) {
     const panel = page?.parentElement;
     if (!panel) return;
+    if (panel.classList.contains('cfp-floating')) { panel.remove(); return; } // a floating browser is its own window
     owner = panel._owner || owner;
     const all = [...panel.querySelectorAll(':scope > .cfp-page')];
     if (all.length < 2) {
-    if (panel.classList.contains('cfp-floating')) { panel.remove(); return; } // a floating browser is its own window
       // The last tab: the pane stays, on the New tab page (closing that one, or the ✕ / Esc, closes the pane).
       if (page.dataset.key === 'start') { closeChatFilePanel(owner); return; }
       openChatPanelStart(owner);
@@ -20874,7 +20877,9 @@
         const t = getWorkspaceTerminals(wsp).find(x => x.id === termId);
         if (t) return { wsp, t };
       }
-      return null;
+      // A thread's chat agent is keyed by the thread (workspace) itself.
+      const wsp = workspaces.find(w => w.id === termId);
+      return wsp ? { wsp, t: { id: termId, label: 'Chat' } } : null;
     };
     const load = async () => {
       if (loading) return;
@@ -21007,7 +21012,7 @@
       if (!at) return;
       close();
       activateWorkspace(at.wsp.id);
-      activateTerminal(at.wsp.id, at.t.id);
+      if (at.t.id !== at.wsp.id) activateTerminal(at.wsp.id, at.t.id);
     };
     const openTask = task => {
       const port = task?.ports[0];
@@ -21130,7 +21135,7 @@
       agentUpdatesButton.title = checking ? 'Checking for agent updates…' : label;
       agentUpdatesButton.setAttribute('aria-label', label);
       agentUpdatesButton.setAttribute('aria-busy', String(checking || !!updating));
-      icon.className = checking || updating ? 'ph ph-arrows-clockwise' : 'ph ph-arrow-circle-up';
+      icon.className = checking || updating ? 'ph ph-arrows-clockwise' : 'ph ph-download-simple';
       updateAll.hidden = updates.filter(row => !row.managed).length < 2;
       updateAll.disabled = checking || !!updating;
       statusText.textContent = updating ? '' : checking ? 'Checking for updates…' : notice

@@ -2011,6 +2011,8 @@ body.ui-animations #sbr-thread .thr-sides.anim.collapsed .thr-sides-bubble { tra
 #sidebar .sb-foot-btns { display:flex; gap:4px; margin-left:auto; }
 #sidebar:not(.expanded) .sb-foot-btns { flex-direction:column; gap:2px; margin-left:0; }
 #threads-sidebar > .sb-foot-btns { display:flex; justify-content:flex-end; gap:4px; width:var(--ts-w, 284px); padding:8px 6px 6px; flex-shrink:0; border-top:1px solid var(--ui-line); }
+/* Agent updates sits alone at the row's left; the other footer buttons stay right */
+#threads-sidebar > .sb-foot-btns > #btn-agent-updates { margin-right:auto; }
 :is(#sidebar, #threads-sidebar) .sb-foot-btns[hidden] { display:none; }
 body :is(#sidebar, #threads-sidebar) .sb-foot-btns > button { display:grid; place-items:center; width:34px; height:34px; padding:0; background:transparent; border:0; border-radius:6px !important; color:var(--muted-text); cursor:pointer; transition:background-color 150ms, color 150ms; }
 :is(#sidebar, #threads-sidebar) .sb-foot-btns > button:hover { background:var(--ui-hover); color:var(--fg); }
@@ -2904,12 +2906,12 @@ body .claude-image-viewer .civ-text-input { position:fixed; z-index:1; box-sizin
 body .claude-image-viewer .civ-text-input::placeholder { color:currentColor; opacity:.45; }
 /* Annotate › stroke width: a short bar as thick as the stroke */
 body .claude-image-viewer .civ-width { width:14px; height:var(--w); border-radius:9999px !important; background:currentColor; }
-/* Annotate › bar layout: quiet groups on one floating strip (tools | style | history | actions); wraps on narrow windows */
-body .claude-image-viewer .civ-edit-bar { gap:4px; padding:4px; max-width:calc(100vw - 32px); flex-wrap:wrap; justify-content:center; border-radius:var(--control-radius) !important; }
-body .claude-image-viewer .civ-edit-bar .civ-group { position:relative; display:flex; align-items:center; gap:2px; padding:2px;
+/* Annotate and view bars › layout: quiet groups on one floating strip (tools | style | history | actions); wraps on narrow windows */
+body .claude-image-viewer :is(.civ-edit-bar, .civ-view-bar) { gap:4px; padding:4px; width:max-content; max-width:calc(100vw - 32px); flex-wrap:wrap; justify-content:center; border-radius:var(--control-radius) !important; }
+body .claude-image-viewer :is(.civ-edit-bar, .civ-view-bar) .civ-group { position:relative; display:flex; align-items:center; gap:2px; padding:2px;
   border-radius:calc(var(--control-radius) - 3px) !important; background:color-mix(in srgb,var(--bg) 94%,var(--fg)); }
 body .claude-image-viewer .civ-edit-bar .civ-group .civ-sep { height:14px; margin:0 2px; }
-body .claude-image-viewer .civ-edit-bar .civ-group button { width:28px; height:28px; font-size:15px; border-radius:6px !important; }
+body .claude-image-viewer :is(.civ-edit-bar, .civ-view-bar) .civ-group button { width:28px; height:28px; font-size:15px; border-radius:6px !important; }
 body .claude-image-viewer .civ-edit-bar .civ-group button[aria-pressed="true"] { background:var(--ui-active); color:var(--fg); }
 body .claude-image-viewer .civ-edit-bar button.civ-style-btn { width:auto; gap:8px; padding:0 6px 0 8px; color:var(--fg); }
 body .claude-image-viewer .civ-edit-bar button.civ-style-btn[aria-expanded="true"] { background:var(--ui-hover); }
@@ -4173,6 +4175,10 @@ body .chat-file-panel .cfp-start-btn { display:flex; align-items:center; justify
   background:color-mix(in srgb,var(--ansi-yellow) 14%,transparent); border-color:color-mix(in srgb,var(--ansi-yellow) 65%,transparent);
 }
 .thr-quota-resume .thr-quota-action:disabled { opacity:.5; cursor:default; }
+/* A tucked composer bubble sinks into whichever panel sits under it: that panel must paint over it like the composer
+   does (positioned, later in the DOM), and the bubble keeps clear of its rounded corner. */
+#sbr-thread .thr-composer-wrap > :is(.thr-ask, .thr-quota-resume) { position:relative; }
+#sbr-thread .thr-sides.collapsed:has(~ .thr-quota-resume:not([hidden])) .thr-sides-bubble { margin-right:16px; }
 @media (prefers-reduced-motion: reduce) { :is(#sbr-thread, .thr-snapshot) .thr-quota-resume .thr-quota-action { transition:none; } }
 
 /* Prompt modal, palette look (picked style "A"): open input with a label chip,
