@@ -1572,7 +1572,7 @@ body.show-emails .xterm .xterm-decoration.term-email-blur { display:none !import
 #threads-sidebar .ts-icon-btn:hover { background:var(--ui-hover); color:var(--fg); }
 #threads-sidebar .ts-icon-btn:focus-visible { outline:none; color:var(--fg); box-shadow:0 0 0 2px var(--ui-sidebar), 0 0 0 4px color-mix(in srgb,var(--accent) 60%,transparent); }
 #threads-sidebar .ts-icon-btn i { font-size:16px; }
-#threads-sidebar .ts-list { flex:1; min-height:0; overflow-y:auto; padding:4px 8px 12px; scrollbar-width:thin; scrollbar-color:var(--border) transparent; }
+#threads-sidebar .ts-list { flex:1; min-height:0; overflow-x:hidden; overflow-y:auto; padding:4px 8px 12px; scrollbar-width:thin; scrollbar-color:var(--border) transparent; }
 #threads-sidebar .ts-section + .ts-section { margin-top:8px; }
 #threads-sidebar .ts-section-head { display:flex; align-items:center; gap:8px; width:100%; height:32px; padding:0 8px; background:transparent; border:0; border-radius:6px !important; color:var(--muted-text); font:500 12.5px var(--ui-font); text-align:left; cursor:pointer; transition:color 140ms; }
 #threads-sidebar .ts-section-head:hover { color:var(--fg); }
@@ -4677,7 +4677,7 @@ body.cfp-float-dragging :is(webview, iframe) { pointer-events:none; }
 #threads-sidebar .ts-kids-in { min-height:0; overflow:hidden; }
 #threads-sidebar .ts-kids .ts-workers { margin:0 10px; padding:4px 0 6px; border-left:0; border-top:1px solid var(--ui-line); }
 /* Many workers / side chats: about 5 rows show, the rest scroll inside the card. */
-#threads-sidebar .ts-kids .ts-workers { max-height:178px; overflow-y:auto; overscroll-behavior:contain; scrollbar-width:thin; }
+#threads-sidebar .ts-kids .ts-workers { max-height:178px; overflow-x:hidden; overflow-y:auto; overscroll-behavior:contain; scrollbar-width:thin; }
 #threads-sidebar .ts-thread .ts-worker { margin:0 -6px; padding-left:6px; }
 #threads-sidebar .ts-thread .ts-worker:hover { background:color-mix(in srgb,var(--fg) 6%,transparent); }
 #threads-sidebar .ts-worker.side .wk-state { color:var(--dim-text); }
