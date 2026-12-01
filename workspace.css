@@ -4549,3 +4549,35 @@ body .chat-file-panel .cfp-float-btn { display:grid; place-items:center; width:2
 .chat-file-panel.cfp-floating > .cfp-float-grip:is([data-dir="nw"], [data-dir="se"]) { cursor:nwse-resize; }
 body.cfp-float-dragging { user-select:none; }
 body.cfp-float-dragging :is(webview, iframe) { pointer-events:none; }
+
+/* ── Chat right panel: Files tab (tree of the chat's folder) ── */
+.chat-file-panel .cfx-head .cfp-title { flex:none; font-weight:500; }
+.chat-file-panel .cfx-head .cfp-path { flex:1; min-width:0; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; direction:rtl; text-align:left; font:400 11px var(--mono-font); color:var(--dim-text); }
+.chat-file-panel .cfx-body { padding:6px 6px 24px; cursor:default; user-select:none; -webkit-user-select:none; }
+.chat-file-panel .cfx-item { display:flex; align-items:center; gap:6px; height:28px; padding:0 10px 0 calc(6px + var(--d) * 16px); border-radius:6px !important; color:var(--fg); font:400 13px var(--ui-font); cursor:pointer; transition:background-color 140ms; }
+.chat-file-panel .cfx-item:hover, .chat-file-panel .cfx-item.sel { background:var(--ui-hover); }
+.chat-file-panel .cfx-item > i { flex:none; width:16px; font-size:14px; color:var(--muted-text); text-align:center; }
+.chat-file-panel .cfx-item > .cfx-caret { width:14px; font-size:12px; color:var(--dim-text); }
+.chat-file-panel .cfx-name { flex:1; min-width:0; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+.chat-file-panel .cfx-git { flex:none; font:500 11px var(--mono-font); color:var(--ansi-yellow, var(--muted-text)); }
+.chat-file-panel .cfx-git:is([data-git="A"], [data-git="U"]) { color:var(--ansi-green, var(--ui-success)); }
+.chat-file-panel .cfx-git[data-git="D"] { color:var(--ui-error); }
+.chat-file-panel .cfx-group { position:relative; }
+
+/* ── Chat right panel: Changes (diff) list styled like the Files tab ── */
+.chat-file-panel .cfp-diff .cfp-head .cfp-title { flex:none; font-weight:500; }
+.chat-file-panel .cfp-diff .cfp-head :is(.cdx-add, .cdx-del) { flex:none; font:500 11px var(--mono-font); color:var(--ui-success); }
+.chat-file-panel .cfp-diff .cfp-head .cdx-del { color:var(--ui-error); }
+.chat-file-panel .cfp-diff .cfp-head .cdx-count { flex:1; min-width:0; font-size:11px; color:var(--dim-text); }
+.chat-file-panel .cfp-diff .cfp-body { padding-top:6px; }
+.chat-file-panel .cfp-diff .gdv-file-head { gap:6px; height:28px; margin:0 6px; padding:0 10px 0 6px; background:var(--bg); border-bottom:0; border-radius:6px !important; font:400 13px var(--ui-font); color:var(--fg); }
+.chat-file-panel .cfp-diff .gdv-file-head:hover, .chat-file-panel .cfp-diff .gdv-file:not(.cfp-collapsed) > .gdv-file-head { background:var(--ui-hover); }
+.chat-file-panel .cfp-diff .cfp-fold { width:14px; font-size:12px; color:var(--dim-text); }
+.chat-file-panel .cfp-diff .cdx-icon { flex:none; width:16px; font-size:14px; color:var(--muted-text); text-align:center; }
+.chat-file-panel .cfp-diff .gdv-file-name { display:flex; align-items:baseline; gap:8px; direction:ltr; }
+.chat-file-panel .cfp-diff .cdx-name { flex:none; max-width:100%; overflow:hidden; text-overflow:ellipsis; }
+.chat-file-panel .cfp-diff .cdx-dir { flex:1; min-width:0; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; direction:rtl; text-align:left; font:400 11px var(--mono-font); color:var(--dim-text); }
+.chat-file-panel .cfp-diff .cdx-counts { flex:none; font:400 11px var(--mono-font); color:var(--dim-text); font-variant-numeric:tabular-nums; }
+.chat-file-panel .cfp-diff .cfx-git { flex:none; font:500 11px var(--mono-font); color:var(--ansi-yellow, var(--muted-text)); }
+.chat-file-panel .cfp-diff .cfx-git[data-git="A"] { color:var(--ansi-green, var(--ui-success)); }
+.chat-file-panel .cfp-diff .gdv-file:not(.cfp-collapsed) > .gdv-file-diff { margin:2px 0 6px; border-top:1px solid var(--ui-line); border-bottom:1px solid var(--ui-line); }

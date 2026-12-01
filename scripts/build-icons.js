@@ -24,7 +24,7 @@ const PH_TO_LUCIDE = {
   'arrow-up': 'arrow-up', 'arrow-up-right': 'arrow-up-right', 'arrow-u-up-left': 'undo-2', 'arrow-u-up-right': 'redo-2',
   'cursor': 'mouse-pointer-2', 'highlighter': 'highlighter', 'line-segment': 'slash',
   'brackets-curly': 'braces', 'brain': 'brain', 'browser': 'app-window', 'browsers': 'app-window',
-  'caret-double-down': 'chevrons-down', 'caret-double-up': 'chevrons-up', 'caret-down': 'chevron-down',
+  'caret-double-down': 'chevrons-down', 'caret-double-up': 'chevrons-up', 'caret-down': 'chevron-down', 'arrows-in-line-vertical': 'chevrons-down-up',
   'caret-right': 'chevron-right', 'caret-up': 'chevron-up', 'caret-left': 'chevron-left',
   'chart-bar': 'chart-column', 'chat-circle-dots': 'message-circle-more', 'chat-circle-plus': 'message-circle-plus', 'git-diff': 'file-diff', 'chat-circle-text': 'message-circle',
   'chats-circle': 'messages-square', 'check': 'check', 'check-circle': 'circle-check', 'circle': 'circle',

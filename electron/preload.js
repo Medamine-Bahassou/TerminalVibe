@@ -58,6 +58,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   openExternal: (url) => ipcRenderer.invoke('shell:open-external', url),
   showInFolder: (file) => ipcRenderer.invoke('shell:show-in-folder', file),
   pathKind: (file) => ipcRenderer.invoke('fs:path-kind', file),
+  listDir: (dir) => ipcRenderer.invoke('fs:list-dir', dir),
+  gitStatus: (cwd) => ipcRenderer.invoke('git:status', cwd),
   openInVSCode: (target) => ipcRenderer.invoke('shell:open-in-vscode', target),
   agentSettings: (id, harness) => ipcRenderer.invoke('terminal:agent-settings', id, harness),
   chatFiles: (cwd) => ipcRenderer.invoke('chat:files', cwd),

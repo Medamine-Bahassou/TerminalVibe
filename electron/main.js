@@ -568,6 +568,35 @@ ipcMain.handle('fs:path-kind', async (_e, file) => {
   const st = await fs.promises.stat(path.normalize(file)).catch(() => null);
   return st ? (st.isDirectory() ? 'dir' : 'file') : null;
 });
+// A folder's entries for the chat's Files tab: folders first, then files, by name; full paths. .git is left out.
+ipcMain.handle('fs:list-dir', async (_e, dir) => {
+  if (typeof dir !== 'string' || !path.isAbsolute(dir)) return null;
+  const entries = await fs.promises.readdir(path.normalize(dir), { withFileTypes: true }).catch(() => null);
+  if (!entries) return null;
+  return entries.filter(e => e.name !== '.git')
+    .map(e => ({ name: e.name, path: path.join(dir, e.name), dir: e.isDirectory() }))
+    .sort((a, b) => b.dir - a.dir || a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
+});
+// { absolute path: 'M' | 'A' | 'D' | 'U' } for changed files in the repo holding cwd; {} outside a repo or without git.
+ipcMain.handle('git:status', (_e, cwd) => new Promise(resolve => {
+  if (typeof cwd !== 'string' || !path.isAbsolute(cwd)) return resolve({});
+  const opts = { cwd, timeout: 5000, maxBuffer: 8 << 20, windowsHide: true };
+  const cp = require('child_process');
+  cp.execFile('git', ['rev-parse', '--show-toplevel'], opts, (err, top) => {
+    if (err) return resolve({});
+    cp.execFile('git', ['status', '--porcelain', '-z', '--untracked-files=all'], opts, (err2, out) => {
+      if (err2) return resolve({});
+      const map = {}, parts = out.split('\0');
+      for (let i = 0; i < parts.length; i++) {
+        const xy = parts[i].slice(0, 2), rel = parts[i].slice(3);
+        if (!rel) continue;
+        if (xy[0] === 'R' || xy[0] === 'C') i++; // a rename's old path follows it
+        map[path.join(top.trim(), rel)] = xy === '??' ? 'U' : /A/.test(xy) ? 'A' : /D/.test(xy) ? 'D' : 'M';
+      }
+      resolve(map);
+    });
+  });
+}));
 ipcMain.handle('shell:show-in-folder', (_e, file) => {
   if (typeof file === 'string') file = expandHome(file);
   if (typeof file === 'string' && path.isAbsolute(file)) shell.showItemInFolder(path.normalize(file));

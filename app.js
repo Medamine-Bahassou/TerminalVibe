@@ -9311,6 +9311,7 @@
     }
     const actions = [
       ['side', 'ph-chat-circle-dots', 'Side chat'],
+      ...(window.electronAPI?.listDir && chatCwd(host) ? [['files', 'ph-folder', 'Files']] : []),
       ...(isDesktop() ? [['web', 'ph-globe', 'Web page']] : []),
       ...(diff ? [['diff', 'ph-git-diff', 'Changes']] : []),
     ];
@@ -9325,6 +9326,7 @@
       if (!act) return;
       if (act === 'side') void openSideChat(host, '');
       else if (act === 'web') openChatBrowserPanel(host, '');
+      else if (act === 'files') openChatFilesPanel(host);
       else if (act === 'diff') openChatDiffPanel(host, [...diff.files.values()], diff.cwd, host.id + '|all');
       if (page.isConnected) closeChatPanelTab(host, page); // the start page has done its job
     });
@@ -12737,6 +12739,12 @@
     const { texts, unnumbered, maxLn } = unifiedDiff(files, cwd);
     const panel = openChatPanel(owner, { key, title: `${files.length} changed file${files.length > 1 ? 's' : ''}`, sub: `+${add} -${del}`, icon: 'ph-file-diff', rows: '', diff: true, maxLn });
     if (!panel || !window.GitDiffViewCore) return;
+    panel.querySelector('.cfp-head').innerHTML = `<span class="cfp-title">Changes</span><span class="cdx-add">+${add}</span><span class="cdx-del">−${del}</span>`
+      + `<span class="cdx-count">${files.length} file${files.length > 1 ? 's' : ''}</span>`
+      + '<button type="button" class="cfp-icon cdx-collapse" aria-label="Collapse files" data-tip="Collapse files"><i class="ph ph-arrows-in-line-vertical" aria-hidden="true"></i></button>';
+    panel.querySelector('.cdx-collapse').addEventListener('click', () => panel.querySelectorAll('.gdv-file').forEach(f => {
+      f.classList.add('cfp-collapsed'); f.querySelector('.gdv-file-head').setAttribute('aria-expanded', 'false'); }));
+    const base = (cwd || '').replace(/[\\/]$/, '');
     // Drawn like @git-diff-view's unified view: old and new line-number columns, an operator column, word-level changes.
     const { DiffFile, diffChanges } = GitDiffViewCore;
     const STATE = { 0: 'gdv-plain', 1: 'gdv-add', 2: 'gdv-del' }, OP = { 0: ' ', 1: '+', 2: '-' };
@@ -12775,7 +12783,13 @@
           + `${it.l.oldLineNumber ?? ''}</td><td class="gdv-num">${it.l.newLineNumber ?? ''}</td>`
           + `<td class="gdv-op"><button type="button" class="gdv-comment-btn" aria-label="Comment on this line" data-tip="Comment"><i class="ph ph-plus" aria-hidden="true"></i></button>${OP[it.l.diff.type]}</td><td class="gdv-code">${code(it)}</td></tr>`).join('');
       return `<div class="gdv-file cfp-collapsed${unnumbered[fi] ? ' cfp-no-ln' : ''}" data-path="${escHtml(p)}"><div class="gdv-file-head" role="button" tabindex="0" aria-expanded="false">`
-        + `<i class="ph ph-caret-down cfp-fold" aria-hidden="true"></i><span class="gdv-file-name" title="${escHtml(p)}"><bdi>${escHtml(p)}</bdi></span></div>` // ltr path inside the rtl ellipsis
+        + `<i class="ph ph-caret-down cfp-fold" aria-hidden="true"></i>${(() => {
+          const rel = base && p.toLowerCase().startsWith(base.toLowerCase()) && /[\\/]/.test(p[base.length] || '') ? p.slice(base.length + 1) : p;
+          const cut = Math.max(rel.lastIndexOf('/'), rel.lastIndexOf('\\')), name = rel.slice(cut + 1), dir = cut > 0 ? rel.slice(0, cut) : '';
+          const git = /\n--- \/dev\/null/.test(t) ? 'A' : 'M';
+          return `<i class="ph ${linkFileIcon(name)} cdx-icon" aria-hidden="true"></i><span class="gdv-file-name" title="${escHtml(p)}"><span class="cdx-name">${escHtml(name)}</span>`
+            + `<span class="cdx-dir"><bdi>${escHtml(dir)}</bdi></span></span><span class="cdx-counts">+${files[fi].add} −${files[fi].del}</span><span class="cfx-git" data-git="${git}">${git}</span>`;
+        })()}</div>`
         + `<div class="gdv-file-diff"><table class="gdv-table"><colgroup><col class="gdv-c-num"><col class="gdv-c-num"><col class="gdv-c-op"><col></colgroup>${rows}</table></div></div>`;
     }).join('');
     // Each file header folds its diff like a dropdown (collapsed by default).
@@ -12930,6 +12944,58 @@
       body.scrollTop += tr.top - br.top - (body.clientHeight - tr.height) / 2; // only the panel scrolls, never the chat
     }
     return page;
+  }
+  // Files: the chat's folder as a tree in its right panel. Folders load when opened; a file opens as a read-only tab.
+  // Git status letters (M/A/D/U) sit on the right of changed files.
+  function openChatFilesPanel(owner) {
+    const root = chatCwd(owner);
+    if (!root || !window.electronAPI?.listDir) return;
+    const name = root.split(/[\\/]/).filter(Boolean).pop() || root;
+    const page = openChatPanel(owner, { key: 'files', title: 'Files', icon: 'ph-folder', sub: root,
+      html: `<div class="cfp-head cfx-head"><span class="cfp-title">${escHtml(name)}</span><span class="cfp-path" title="${escHtml(root)}"><bdi>${escHtml(root)}</bdi></span>`
+        + '<button type="button" class="cfp-icon" data-fx="collapse" aria-label="Collapse folders" data-tip="Collapse folders"><i class="ph ph-arrows-in-line-vertical" aria-hidden="true"></i></button>'
+        + '<button type="button" class="cfp-icon" data-fx="refresh" aria-label="Refresh" data-tip="Refresh"><i class="ph ph-arrow-clockwise" aria-hidden="true"></i></button></div>'
+        + '<div class="cfp-body cfx-body" tabindex="0" role="tree" aria-label="Files"></div>' });
+    if (!page) return;
+    const body = page.querySelector('.cfx-body');
+    let status = {};
+    const rowHtml = (e, depth) => `<div class="cfx-item" role="treeitem"${e.dir ? ' aria-expanded="false"' : ''} data-path="${escHtml(e.path)}" style="--d:${depth}" title="${escHtml(e.path)}">`
+      + `<i class="ph ${e.dir ? 'ph-caret-right' : ''} cfx-caret" aria-hidden="true"></i><i class="ph ${e.dir ? 'ph-folder' : linkFileIcon(e.name)}" aria-hidden="true"></i>`
+      + `<span class="cfx-name">${escHtml(e.name)}</span>${status[e.path] ? `<span class="cfx-git" data-git="${status[e.path]}">${status[e.path]}</span>` : ''}</div>`;
+    const load = async (dir, after, depth) => {
+      const list = await window.electronAPI.listDir(dir).catch(() => null);
+      if (!list) { if (!after) body.innerHTML = '<div class="cfp-empty"><i class="ph ph-warning-circle" aria-hidden="true"></i><span>Couldn’t read this folder</span></div>'; return; }
+      const html = `<div class="cfx-group">${list.map(e => rowHtml(e, depth)).join('')}</div>`;
+      after ? after.insertAdjacentHTML('afterend', html) : (body.innerHTML = html);
+    };
+    const toggle = async item => {
+      const open = item.getAttribute('aria-expanded') === 'true';
+      item.setAttribute('aria-expanded', String(!open));
+      item.querySelector('.cfx-caret').className = `ph ${open ? 'ph-caret-right' : 'ph-caret-down'} cfx-caret`;
+      item.querySelector('.cfx-caret + i').className = `ph ${open ? 'ph-folder' : 'ph-folder-open'}`;
+      if (open) item.nextElementSibling?.classList.contains('cfx-group') && item.nextElementSibling.remove();
+      else await load(item.dataset.path, item, +item.style.getPropertyValue('--d') + 1);
+    };
+    const refresh = async () => {
+      const opened = [...body.querySelectorAll('.cfx-item[aria-expanded="true"]')].map(i => i.dataset.path);
+      status = await window.electronAPI.gitStatus?.(root).catch(() => ({})) || {};
+      await load(root, null, 0);
+      for (const p of opened) { const it = [...body.querySelectorAll('.cfx-item')].find(i => i.dataset.path === p); if (it) await toggle(it); }
+    };
+    page.querySelector('.cfx-head').addEventListener('click', e => {
+      const act = e.target.closest('[data-fx]')?.dataset.fx;
+      if (act === 'refresh') void refresh();
+      else if (act === 'collapse') body.querySelectorAll('.cfx-item[aria-expanded="true"]').forEach(i => { if (i.isConnected) void toggle(i); });
+    });
+    body.addEventListener('click', e => {
+      const item = e.target.closest('.cfx-item');
+      if (!item) return;
+      body.querySelector('.cfx-item.sel')?.classList.remove('sel');
+      item.classList.add('sel');
+      if (item.hasAttribute('aria-expanded')) void toggle(item);
+      else void openChatFileLink(owner, item.dataset.path, 0, true);
+    });
+    void refresh();
   }
   // A web page in the chat's right panel, a tab in its strip beside side chats and files (desktop: a <webview>).
   // Its bar: back, forward, reload, the address, and "Open as tab" to move it to a full browser tab.
@@ -17346,9 +17412,10 @@
       const wsp = findWs(wsId);
       const isMaximized = wsp && wsp._maximizedGroupId && findGroupContainingTerm(wsp.layout, termId)?.id === wsp._maximizedGroupId;
       item(isMaximized ? '<i class="ph ph-corners-in"></i>' : '<i class="ph ph-corners-out"></i>', isMaximized ? 'Restore tab' : 'Maximize tab', '', () => toggleMaximizeTerminal(wsId, termId));
-      item('<i class="ph ph-plus"></i>', 'New terminal', 'Ctrl+Shift+T', () => addTerminal(wsId));
-      item('<i class="ph ph-pencil-simple"></i>', 'Edit tab', '', () => renameTerminal(wsId, termId));
-      {
+      // Tab-management items belong to the tab bar, not the terminal body.
+      if (!data._fromBody) item('<i class="ph ph-plus"></i>', 'New terminal', 'Ctrl+Shift+T', () => addTerminal(wsId));
+      if (!data._fromBody) item('<i class="ph ph-pencil-simple"></i>', 'Edit tab', '', () => renameTerminal(wsId, termId));
+      if (!data._fromBody) {
         // Browser-style tab groups: new group, join another group of this tab bar, or leave the current one.
         const node = wsp && findGroupContainingTerm(wsp.layout, termId);
         const cur = node?.terminals.find(x => x.id === termId)?.tabGroupId;
@@ -17444,7 +17511,12 @@
             void copyPrivateTerminal(t.term.term).catch(() => {});
           }
         });
+        item('<i class="ph ph-clipboard-text"></i>', 'Paste', 'Ctrl+Shift+V', () => {
+          const t = findTermById(termId)?.term;
+          if (t && t.type !== 'browser') { doPaste(t); t.term.focus(); }
+        });
       }
+      if (!data._fromBody) {
       sep();
       // Bulk close, scoped to this tab bar; closing this one stays last.
       const tabs = (wsp && findGroupContainingTerm(wsp.layout, termId)?.terminals.map(t => t.id)) || [];
@@ -17455,6 +17527,7 @@
         item('<i class="ph ph-x-circle"></i>', 'Delete all tabs', '', () => closeTabs(wsId, tabs));
       }
       item('<i class="ph ph-trash"></i>', 'Delete terminal', 'Ctrl+Shift+W', () => removeTerminal(wsId, termId), true);
+      }
     }
 
     // Keep menus in the DOM so motion follows the appearance preference.
