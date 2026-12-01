@@ -34,6 +34,8 @@
     const tip = document.createElement('div');
     tip.className = 'ui-tooltip'; tip.id = 'app-ui-tooltip'; tip.setAttribute('role', 'tooltip');
     document.body.append(tip);
+    // A manual popover lives in the top layer, so tips show over modal <dialog>s too (re-opened to stack above a newer one).
+    tip.popover = 'manual'; tip.showPopover?.();
     let target = null, timer = null, warmUntil = 0, dismissed = false;
     const close = () => {
       clearTimeout(timer);
@@ -44,6 +46,7 @@
     const release = () => { close(); target = null; dismissed = false; };
     const show = () => {
       if (!target?.isConnected || dismissed || !target.dataset.tip) return;
+      if (target.closest('dialog:modal') && tip.showPopover) { tip.hidePopover(); tip.showPopover(); }
       const processes = target.dataset.tipProcesses ? JSON.parse(target.dataset.tipProcesses) : null;
       // data-tip-rows: a heading (data-tip) over rows [{ icon: 'ph-…' | proc: '<process name>', text }].
       const rows = target.dataset.tipRows ? JSON.parse(target.dataset.tipRows) : null;
@@ -6792,16 +6795,13 @@
           }
           pageView.innerHTML = `
           <div class="browser-error-page">
-          <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.3">
-          <circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/>
-          <circle cx="12" cy="16" r="0.5" fill="currentColor" stroke-width="2"/>
-          </svg>
+          <i class="ph ph-warning-circle browser-error-icon" aria-hidden="true"></i>
           <h2>Can't reach this page</h2>
           <p class="browser-error-url">${escHtml(url)}</p>
           <p class="browser-error-msg">${escHtml(friendlyMsg)}</p>
           <div class="browser-error-actions">
-          <button class="browser-error-btn" id="err-retry">Try again</button>
-          <button class="browser-error-btn browser-error-btn-ext" id="err-ext">Open in browser ↗</button>
+          <button class="browser-error-btn" id="err-ext">Open in browser<i class="ph ph-arrow-square-out" aria-hidden="true"></i></button>
+          <button class="browser-error-btn primary" id="err-retry">Try again</button>
           </div>
           </div>`;
           pageView.querySelector('#err-retry')?.addEventListener('click', () => loadUrl(entry.url));
@@ -9337,9 +9337,10 @@
     throw Error(`Unknown worker request: ${p.op}`);
   }
   // A worker opens beside its orchestrator (its tab in the right panel's strip), else as an ordinary tab.
-  function openWorker(w) {
+  function openWorker(w, sideAsTab = false) {
     const ws = !w._closed && wsOf(w), host = ws && chatPanelHost(w, findGroupContainingTerm(ws.layout, w.id));
     if (!host) { openChatTab(w); return; }
+    if (sideAsTab && w.chat?.side) { if (activeWsId !== ws.id) activateWorkspace(ws.id); chatPanelToTab(w); return; } // from the threads sidebar: a side chat opens as its own tab
     if (activeWsId !== ws.id) activateWorkspace(ws.id);
     showSideChatTab(host, w.id);
   }
@@ -15001,14 +15002,14 @@
         const workers = x.draft ? [] : workersOf(x.w), sides = x.draft ? [] : sideChatsOf(x.w), kids = [...workers, ...sides];
         const what = [workers.length && 'workers', sides.length && 'side chats'].filter(Boolean).join(' and ');
         const kidsBtn = kids.length ? `<button type="button" class="ts-kids-btn" data-act="kids" aria-expanded="false" aria-label="Show ${what}" data-what="${what}" data-tip="${what[0]?.toUpperCase()}${what.slice(1)}">`
-          + (workers.length ? `<i class="ph ph-tree-structure" aria-hidden="true"></i><span>${workers.length}</span>` : '')
-          + (sides.length ? `<i class="ph ph-chat-circle-dots" aria-hidden="true"></i><span>${sides.length}</span>` : '') + '</button>' : '';
+          + (workers.length ? `<i class="ph ph-tree-structure" aria-hidden="true"></i>` : '')
+          + (sides.length ? `<i class="ph ph-chat-circle-dots" aria-hidden="true"></i>` : '') + '</button>' : '';
         return (kids.length ? '<div class="ts-thread">' : '') + `<div role="button" tabindex="0" class="ts-card${x.draft ? ' draft' : ''}${unsent}${x.work ? ' working' : ''}" draggable="${!x.draft}" data-tab="${x.w.id}"`
           + ` aria-label="${escHtml(x.title)}${statusLabel}" data-tip="${escHtml(x.draft ? 'Draft' : x.title)}" data-tip-rows="${escHtml(JSON.stringify(tipRows))}">`
           + `<span class="ts-row">${heading}${pin}${quotaStatus}<span class="ts-end">${done}${x.draft || x.work ? '' : '<span class="ts-time"></span>'}${action}</span>${status}</span>`
           + (shelf === 'project' ? '' : title)
           + (x.draft ? '' : `<span class="ts-row ts-meta">${x.branch ? `<span class="ts-branch"><i class="ph ph-git-branch" aria-hidden="true"></i><span>${escHtml(x.branch)}</span></span>` : '<span></span>'}`
-            + (x.hs.length || forkBtn || kidsBtn ? `<span class="ts-agents">${kidsBtn}${forkBtn}${x.hs.map(h => `<span class="ts-agent" title="${escHtml(h.name)}"${h.color ? ` style="color:${h.color}"` : ''}>${procIconHtml(h.bin, 'ph-robot')}</span>`).join('')}</span>` : '') + '</span>')
+            + (x.hs.length || forkBtn || kidsBtn ? `<span class="ts-agents">${forkBtn}${x.hs.map(h => `<span class="ts-agent" title="${escHtml(h.name)}"${h.color ? ` style="color:${h.color}"` : ''}>${procIconHtml(h.bin, 'ph-robot')}</span>`).join('')}${kidsBtn}</span>` : '') + '</span>')
           + '</div>' + (kids.length ? `<div class="ts-kids" inert><div class="ts-kids-in">${workerRowsHtml(kids)}</div></div></div>` : '');
       }
       // Settled rows lead with the project's icon (folder icon when it has none); a working thread, the spinner.
@@ -15088,7 +15089,7 @@
   }
   tsList.addEventListener('click', e => {
     const wk = e.target.closest('.ts-worker');
-    if (wk) { const w = findChatThread(wk.dataset.worker); if (w) openWorker(w); return; }
+    if (wk) { const w = findChatThread(wk.dataset.worker); if (w) openWorker(w, true); return; }
     const head = e.target.closest('.ts-section-head');
     if (head) {
       const id = head.parentElement.dataset.sec;
@@ -15132,7 +15133,7 @@
     if (e.target.classList?.contains('ts-worker') && (e.key === 'Enter' || e.key === ' ')) {
       e.preventDefault();
       const w = findChatThread(e.target.dataset.worker);
-      if (w) openWorker(w);
+      if (w) openWorker(w, true);
       return;
     }
     const c = e.target.classList?.contains('ts-card') ? e.target : null;
@@ -16069,7 +16070,10 @@
     const img = e.target.closest?.('img.thr-rimg');
     if (!img || img.classList.contains('failed') || !img.complete || !img.naturalWidth) return;
     e.preventDefault();
-    openClaudeRefViewer(null, { kind: 'file', path: img.currentSrc || img.src, label: img.alt || 'Image' }, '', img.currentSrc || img.src);
+    const imgs = [...(img.closest('.thr-msg-text') || img.parentElement).querySelectorAll('img.thr-rimg')].filter(x => !x.classList.contains('failed') && x.naturalWidth);
+    const gallery = imgs.map(x => ({ ref: { kind: 'file', path: x.currentSrc || x.src, label: x.alt || 'Image' }, src: x.currentSrc || x.src }));
+    const index = Math.max(0, imgs.indexOf(img));
+    openClaudeRefViewer(null, gallery[index].ref, '', gallery[index].src, { gallery, index });
   });
   function syncContextRing(el, ctx) {
     if (!el) return;
@@ -16759,7 +16763,13 @@
 
   function bindThreadImage(img, defer = false) {
     const wrap = img.closest('.thr-img-wrap');
-    const open = () => openClaudeRefViewer(null, { kind: 'file', path: img.dataset.path, label: img.dataset.path.split(/[\\/]/).pop() }, '', _thrImgCache.get(img.dataset.path));
+    const open = () => {
+      // Sibling images in the same message/group: step through them with the viewer's arrows.
+      const imgs = [...(img.closest('.thr-msg-text, .thr-images') || wrap?.parentElement || img.parentElement).querySelectorAll('img.thr-img[data-path]')];
+      const gallery = imgs.map(x => ({ ref: { kind: 'file', path: x.dataset.path, label: x.dataset.path.split(/[\\/]/).pop() }, src: _thrImgCache.get(x.dataset.path) }));
+      const index = Math.max(0, imgs.indexOf(img));
+      openClaudeRefViewer(null, gallery[index].ref, '', gallery[index].src, { gallery, index });
+    };
     img.addEventListener('click', open);
     const copy = wrap.querySelector('[data-act="copy"]');
     copy?.addEventListener('click', async () => {
@@ -21138,6 +21148,7 @@
       icon.className = checking || updating ? 'ph ph-arrows-clockwise' : 'ph ph-download-simple';
       updateAll.hidden = updates.filter(row => !row.managed).length < 2;
       updateAll.disabled = checking || !!updating;
+      updateAll.previousElementSibling.textContent = `${updates.length} updates`;
       statusText.textContent = updating ? '' : checking ? 'Checking for updates…' : notice
         || (unavailable.length ? `Could not check ${unavailable.join(', ')}.` : updates.length ? '' : 'No updates available.');
       status.hidden = !statusText.textContent;
@@ -21150,8 +21161,9 @@
             <i class="ph ph-arrow-right" role="img" aria-label="to"></i><span>${escHtml(row.latest)}</span>
             ${row.managed ? `<span class="agent-update-source">· ${row.command ? escHtml(row.managed) : row.managed === 'AUR' ? 'AUR · rebuild to update' : 'update the way you installed it'}</span>` : ''}</div>`}
         </div>
-        ${!row.managed ? `<button type="button" data-update-agent="${escHtml(row.id)}" aria-label="${row.id === updating ? 'Updating' : 'Update'} ${escHtml(row.name)}"${checking || updating ? ' disabled' : ''}>${row.id === updating ? '<i class="ph ph-circle-notch" aria-hidden="true"></i>Updating' : queued.has(row.id) ? 'Queued' : 'Update'}</button>`
-          : row.command ? `<button type="button" data-terminal-update="${escHtml(row.id)}" title="${escHtml(`Type ${row.command} in a terminal`)}" aria-label="Open in terminal to update ${escHtml(row.name)}"><i class="ph ph-terminal-window" aria-hidden="true"></i>Terminal</button>` : ''}
+        ${!row.managed ? (() => { const st = row.id === updating ? 'Updating' : queued.has(row.id) ? 'Queued' : 'Update';
+          return `<button type="button" class="agent-update-act" data-update-agent="${escHtml(row.id)}" title="${st}" aria-label="${st} ${escHtml(row.name)}"${checking || updating ? ' disabled' : ''}><i class="ph ${row.id === updating ? 'ph-circle-notch' : queued.has(row.id) ? 'ph-clock' : 'ph-download-simple'}" aria-hidden="true"></i></button>`; })()
+          : row.command ? `<button type="button" class="agent-update-act" data-terminal-update="${escHtml(row.id)}" title="${escHtml(`Type ${row.command} in a terminal`)}" aria-label="Open in terminal to update ${escHtml(row.name)}"><i class="ph ph-terminal-window" aria-hidden="true"></i></button>` : ''}
       </li>`).join('');
     }
     async function checkAgentUpdates() {

@@ -645,6 +645,7 @@ body .pp-add .pp-avatar-ph { background:transparent; border:1px solid var(--bord
   opacity:0; transition:opacity 120ms;
 }
 .ui-tooltip.show { opacity:1; }
+.ui-tooltip:popover-open { inset:0 auto auto 0; margin:0; overflow:visible; }
 .ui-tooltip.ui-tooltip-wrap { max-width:min(360px, calc(100vw - 8px)); box-sizing:border-box; white-space:normal; overflow-wrap:anywhere; text-overflow:clip; }
 
 /* Icon button rows: 28px buttons with an even 4px gap (title bar + tab bar). */
@@ -3694,8 +3695,8 @@ body .chat-file-panel .cfp-tab { flex:none; }
 /* ── Agent updates dialog ── */
 #agent-updates {
   width:min(420px, calc(100% - 32px)); max-height:calc(100% - 32px);
-  margin:auto; padding:20px; border:1px solid var(--border); border-radius:12px !important;
-  background:var(--ui-surface); color:var(--fg); box-shadow:0 8px 24px #0005; font:13px/1.4 var(--ui-font);
+  margin:auto; padding:20px; border:1px solid color-mix(in srgb,var(--bg) 86%,var(--fg)); border-radius:12px !important;
+  background:var(--bg); color:var(--fg); box-shadow:0 1px 2px #0006, 0 8px 24px #0006, 0 32px 80px #0008; font:13px/1.4 var(--ui-font);
 }
 #agent-updates::backdrop { background:rgba(0,0,0,.5); backdrop-filter:blur(8px); }
 #agent-updates header { display:flex; align-items:center; justify-content:space-between; gap:12px; margin-bottom:12px; }
@@ -3727,8 +3728,10 @@ body .chat-file-panel .cfp-tab { flex:none; }
 #agent-updates .agent-update-state { color:var(--fg); font:11px/16px var(--mono-font); font-variant-numeric:tabular-nums; }
 #agent-updates .agent-update-row > button { display:flex; align-items:center; justify-content:center; gap:6px; min-width:104px; }
 #agent-updates .agent-update-row > button > i { font-size:14px; color:var(--muted-text); }
-#agent-updates footer:not(:has(> [hidden])) { display:flex; justify-content:flex-end; padding-top:16px; border-top:1px solid var(--ui-line); }
-#agent-updates #btn-update-all-agents { min-width:104px; border-color:var(--accent); background:var(--accent); color:#0d1017; }
+#agent-updates footer:not(:has(> [hidden])) { display:flex; align-items:center; justify-content:space-between; margin:0 -20px -20px; padding:10px 16px; background:var(--ui-surface); border-top:1px solid var(--ui-line); border-radius:0 0 12px 12px !important; }
+#agent-updates footer:has(> [hidden]) { display:none; }
+#agent-updates .agent-update-count { color:var(--dim-text); font-size:12px; font-variant-numeric:tabular-nums; }
+#agent-updates #btn-update-all-agents { height:24px; min-height:0; padding:0 10px; border-color:var(--accent); background:var(--accent); color:#0d1017; }
 #agent-updates #btn-update-all-agents:enabled:hover { background:color-mix(in srgb,var(--accent) 85%,#fff); color:#0d1017; }
 #agent-updates .agent-update-status:not([hidden]) { display:flex; align-items:flex-start; gap:8px; padding:4px 0 12px; color:var(--muted-text); }
 #agent-updates .agent-update-status > i { display:grid; place-items:center; flex:none; width:16px; height:16px; font-size:14px; }
@@ -4166,13 +4169,11 @@ body .chat-file-panel .cfp-start-btn { display:flex; align-items:center; justify
 .thr-quota-title { font-weight:500; }
 /* A small yellow secondary button. Beats the side-chat rows' padding-right:34px (room for their delete button). */
 :is(#sbr-thread, .thr-snapshot) .thr-sides.thr-quota-resume:not(.collapsed) .thr-side-row .thr-quota-action {
-  flex:none; width:auto; height:24px; margin:0; padding:0 10px;
-  border:1px solid color-mix(in srgb,var(--ansi-yellow) 40%,transparent); border-radius:6px !important;
-  background:transparent; color:var(--ansi-yellow); font:500 12px var(--ui-font);
-  transition:background-color 140ms, border-color 140ms, color 140ms;
+  flex:none; width:auto; height:24px; margin:0; padding:0 4px;
+  border:0; background:transparent; color:var(--ansi-yellow); font:500 12px var(--ui-font); cursor:pointer;
 }
 :is(#sbr-thread, .thr-snapshot) .thr-sides.thr-quota-resume:not(.collapsed) .thr-side-row .thr-quota-action:not(:disabled):hover {
-  background:color-mix(in srgb,var(--ansi-yellow) 14%,transparent); border-color:color-mix(in srgb,var(--ansi-yellow) 65%,transparent);
+  background:transparent; text-decoration:underline; text-underline-offset:3px;
 }
 .thr-quota-resume .thr-quota-action:disabled { opacity:.5; cursor:default; }
 /* A tucked composer bubble sinks into whichever panel sits under it: that panel must paint over it like the composer
@@ -4662,10 +4663,9 @@ body.cfp-float-dragging :is(webview, iframe) { pointer-events:none; }
 /* Threads sidebar: a card's workers and side chats (style G). Its count button (a tree icon + workers count, a chat
    icon + side chats count, no caret) opens them inside the card: the card and its rows share one rounded block, split
    by an inset hairline. Open/close slides the rows (0fr -> 1fr) and fades them, like a disclosure (user asked). */
-#threads-sidebar .ts-kids-btn { display:inline-flex; align-items:center; gap:4px; height:20px; padding:0 6px; margin-right:2px; background:transparent; border:1px solid var(--border); border-radius:6px !important; color:var(--dim-text); font:400 11px var(--ui-font); font-variant-numeric:tabular-nums; cursor:pointer; transition:background-color 140ms, color 140ms, border-color 140ms; }
-#threads-sidebar .ts-kids-btn i { font-size:13px; }
-#threads-sidebar .ts-kids-btn span + i { margin-left:4px; }
-#threads-sidebar .ts-kids-btn:hover, #threads-sidebar .ts-kids-btn[aria-expanded="true"] { background:color-mix(in srgb,var(--fg) 8%,transparent); color:var(--fg); }
+#threads-sidebar .ts-kids-btn { display:inline-flex; align-items:center; gap:6px; height:18px; padding:0 2px; margin:0 0 0 2px; line-height:1; background:transparent; border:0; border-radius:6px !important; color:var(--dim-text); font:400 11px var(--ui-font); font-variant-numeric:tabular-nums; cursor:pointer; transition:background-color 140ms, color 140ms, border-color 140ms; }
+#threads-sidebar .ts-kids-btn i { display:block; font-size:14px; line-height:1; }
+#threads-sidebar .ts-kids-btn:hover, #threads-sidebar .ts-kids-btn[aria-expanded="true"] { background:transparent; color:var(--fg); }
 #threads-sidebar .ts-kids-btn:focus-visible { outline:none; box-shadow:0 0 0 2px var(--ui-sidebar), 0 0 0 4px color-mix(in srgb,var(--accent) 60%,transparent); }
 #threads-sidebar .ts-thread { display:flex; flex-direction:column; background:transparent; border-radius:10px !important; transition:background-color 160ms; }
 #threads-sidebar .ts-thread.open { background:color-mix(in srgb,var(--fg) 4%,var(--ui-sidebar)); }
@@ -4676,7 +4676,47 @@ body.cfp-float-dragging :is(webview, iframe) { pointer-events:none; }
 #threads-sidebar .ts-thread.open > .ts-kids { grid-template-rows:1fr; opacity:1; }
 #threads-sidebar .ts-kids-in { min-height:0; overflow:hidden; }
 #threads-sidebar .ts-kids .ts-workers { margin:0 10px; padding:4px 0 6px; border-left:0; border-top:1px solid var(--ui-line); }
+/* Many workers / side chats: about 5 rows show, the rest scroll inside the card. */
+#threads-sidebar .ts-kids .ts-workers { max-height:178px; overflow-y:auto; overscroll-behavior:contain; scrollbar-width:thin; }
 #threads-sidebar .ts-thread .ts-worker { margin:0 -6px; padding-left:6px; }
 #threads-sidebar .ts-thread .ts-worker:hover { background:color-mix(in srgb,var(--fg) 6%,transparent); }
 #threads-sidebar .ts-worker.side .wk-state { color:var(--dim-text); }
 @media (prefers-reduced-motion: reduce) { #threads-sidebar :is(.ts-kids-btn, .ts-thread, .ts-kids) { transition:none; } }
+
+/* Browser tab: "Can't reach this page" — quiet empty state, Try again primary. */
+body .browser-error-page { gap:8px; font-family:var(--ui-font); }
+body .browser-error-page .browser-error-icon { font-size:32px; color:var(--dim-text); margin-bottom:4px; }
+body .browser-error-page h2 { font-size:15px; font-weight:600; }
+body .browser-error-page .browser-error-url { max-width:420px; font:400 12px var(--mono-font) !important; color:var(--muted-text) !important; }
+body .browser-error-page .browser-error-msg { font-size:12px !important; color:var(--dim-text); opacity:1; }
+body .browser-error-page .browser-error-actions { gap:8px; margin-top:12px; }
+body .browser-error-page .browser-error-btn { display:inline-flex; align-items:center; gap:6px; height:32px; padding:0 14px; background:transparent; border:1px solid var(--border); border-radius:var(--control-radius) !important; color:var(--fg); font:500 13px var(--ui-font); cursor:pointer; transition:background-color 140ms, border-color 140ms, color 140ms; }
+body .browser-error-page .browser-error-btn i { font-size:14px; color:var(--muted-text); }
+body .browser-error-page .browser-error-btn:hover { background:var(--ui-hover); }
+body .browser-error-page .browser-error-btn.primary { background:var(--accent); border-color:var(--accent); color:#0d1017; }
+body .browser-error-page .browser-error-btn.primary:hover { background:color-mix(in srgb,var(--accent) 85%,#fff); }
+body .browser-error-page .browser-error-btn:focus-visible { outline:none; box-shadow:0 0 0 2px var(--bg), 0 0 0 4px color-mix(in srgb,var(--accent) 60%,transparent); }
+@media (prefers-reduced-motion: reduce) { body .browser-error-page .browser-error-btn { transition:none; } }
+
+/* Modal motion for Processes (#task-manager, toggled by display) and Agent updates (native <dialog>): same fade + .96 scale as the other modals. */
+@media (prefers-reduced-motion: no-preference) {
+  body.ui-animations #task-manager { opacity:1; transition:opacity 180ms ease-out, display 180ms allow-discrete; }
+  body.ui-animations #task-manager .tm-dlg { transform:scale(1); transition:transform 180ms cubic-bezier(.2,.8,.2,1); }
+  body.ui-animations #task-manager:is([style*="display: none"], [style*="display:none"]) { opacity:0; pointer-events:none; }
+  body.ui-animations #task-manager:is([style*="display: none"], [style*="display:none"]) .tm-dlg { transform:scale(.96); }
+  body.ui-animations #agent-updates { opacity:0; transform:scale(.96); transition:opacity 180ms ease-out, transform 180ms cubic-bezier(.2,.8,.2,1), display 180ms allow-discrete, overlay 180ms allow-discrete; }
+  body.ui-animations #agent-updates[open] { opacity:1; transform:scale(1); }
+  body.ui-animations #agent-updates::backdrop { opacity:0; transition:opacity 180ms ease-out, display 180ms allow-discrete, overlay 180ms allow-discrete; }
+  body.ui-animations #agent-updates[open]::backdrop { opacity:1; }
+  @starting-style {
+    body.ui-animations #task-manager { opacity:0; }
+    body.ui-animations #task-manager .tm-dlg { transform:scale(.96); }
+    body.ui-animations #agent-updates[open] { opacity:0; transform:scale(.96); }
+    body.ui-animations #agent-updates[open]::backdrop { opacity:0; }
+  }
+}
+
+/* Agent updates rows: borderless 28px icon actions, --ui-hover on hover (picked C1). */
+#agent-updates .agent-update-row > button.agent-update-act { min-width:0; width:28px; height:28px; padding:0; border:0; border-radius:6px !important; }
+#agent-updates .agent-update-row > button.agent-update-act > i { font-size:16px; color:var(--muted-text); transition:color 140ms; }
+#agent-updates .agent-update-row > button.agent-update-act:enabled:hover > i { color:var(--fg); }

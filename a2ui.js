@@ -285,7 +285,12 @@
       });
       if (!/^(icon|avatar)$/.test(p.variant)) { // pictures open in the app's image viewer
         img.classList.add('a2ui-zoomable');
-        img.addEventListener('click', () => { if (img.naturalWidth) c.s.opts.openImage?.([{ src: img.currentSrc || img.src, label: img.alt }], 0); });
+        // Every loaded picture on the surface goes to the viewer, so its arrows step between them.
+        img.addEventListener('click', () => {
+          if (!img.naturalWidth) return;
+          const shown = [...(img.closest('.a2ui-surface') || img.parentElement).querySelectorAll('img.a2ui-zoomable')].filter(m => m.naturalWidth);
+          c.s.opts.openImage?.(shown.map(m => ({ src: m.currentSrc || m.src, label: m.alt })), Math.max(0, shown.indexOf(img)));
+        });
       }
       // A dead or made-up URL shows a quiet placeholder instead of nothing.
       img.addEventListener('error', () => { if (img.getAttribute('src')) img.replaceWith(brokenImage(img.alt)); });
