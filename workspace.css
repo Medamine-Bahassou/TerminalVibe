@@ -4581,3 +4581,8 @@ body.cfp-float-dragging :is(webview, iframe) { pointer-events:none; }
 .chat-file-panel .cfp-diff .cfx-git { flex:none; font:500 11px var(--mono-font); color:var(--ansi-yellow, var(--muted-text)); }
 .chat-file-panel .cfp-diff .cfx-git[data-git="A"] { color:var(--ansi-green, var(--ui-success)); }
 .chat-file-panel .cfp-diff .gdv-file:not(.cfp-collapsed) > .gdv-file-diff { margin:2px 0 6px; border-top:1px solid var(--ui-line); border-bottom:1px solid var(--ui-line); }
+
+/* Chat: SVG / Mermaid previews pan (drag) and zoom (wheel); the picture stays inside its tile. */
+:is(#sbr-thread, .thr-snapshot) .thr-svg-wrap > .thr-svg-preview { overflow:hidden; cursor:grab; touch-action:none; user-select:none; }
+:is(#sbr-thread, .thr-snapshot) .thr-svg-wrap > .thr-svg-preview.dragging { cursor:grabbing; }
+:is(#sbr-thread, .thr-snapshot) .thr-svg-wrap > .thr-svg-preview img { pointer-events:none; transform-origin:center; }

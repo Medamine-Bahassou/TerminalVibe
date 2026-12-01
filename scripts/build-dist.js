@@ -36,6 +36,8 @@ for (const addon of ['fit', 'web-links', 'search', 'unicode11', 'webgl', 'canvas
 ensureVendorFile('split.min.js', path.join('node_modules', 'split.js', 'dist', 'split.min.js'));
 ensureVendorFile('coloris.min.js', path.join('node_modules', '@melloware', 'coloris', 'dist', 'umd', 'coloris.min.js'));
 ensureVendorFile('coloris.min.css', path.join('node_modules', '@melloware', 'coloris', 'dist', 'coloris.min.css'));
+// Mermaid diagrams in chat replies; loaded on demand by app.js (renderMermaidBlocks), not from index.html.
+ensureVendorFile('mermaid.min.js', path.join('node_modules', 'mermaid', 'dist', 'mermaid.min.js'));
 ensureVendorFile('highlight.min.js', path.join('node_modules', '@highlightjs', 'cdn-assets', 'highlight.min.js'));
 // @git-diff-view/core parses the chat's diff panel; it ships ESM only, so it is bundled into a global (GitDiffViewCore).
 // Its lowlight highlighter (~1MB with highlight.js) is stubbed out: the app colors lines with the hljs above.

@@ -8622,8 +8622,12 @@
     });
     // Each “title” of a dropped thread shows as a link to it (its history file sits in the thread's folder).
     const markedRefs = refs.reduce((out, r, n) => out.split(`“${r.title}”`).join(`\u0000T${n}\u0000`), marked);
-    let slash = /^\/[a-z]/.test(markedRefs.trimStart());
-    const html = mdLite(markedRefs).replace(/\u0000T(\d+)\u0000/g, (_, n) => {
+    // A $skill is sent as "/skill <message with $skill>": drop the leading /skill so its chip shows once.
+    const lead = markedRefs.trimStart().match(/^\/([a-z][\w:.-]*\w)\s+/);
+    const body = lead && markedRefs.trimStart().slice(lead[0].length).split(/[\s,;!?()[\]{}]+/).includes('$' + lead[1])
+      ? markedRefs.trimStart().slice(lead[0].length) : markedRefs;
+    let slash = /^\/[a-z]/.test(body.trimStart());
+    const html = mdLite(body).replace(/\u0000T(\d+)\u0000/g, (_, n) => {
       const r = refs[n], key = r.path.split(/[\\/]/).slice(-2, -1)[0] || '';
       return `<a href="#" class="thr-thread-mention" data-thread-key="${escHtml(key)}" title="Thread: ${escHtml(r.title)}"><i class="ph ph-chats-circle" aria-hidden="true"></i><span>${escHtml(r.title)}</span></a>`;
     }).replace(/\u0000I(\d+)\u0000/g, (_, n) => {
@@ -15288,6 +15292,37 @@
   }
   // A complete ```svg block (or an <svg> in an xml/html/untagged fence) also renders as an image. An <img> never runs the
   // SVG's scripts or loads its external resources, so the markup is safe to show.
+  // Mermaid is ~3.5MB: loaded the first time a reply has a diagram. Drawn SVGs are cached by source, since the flow re-renders often.
+  // Shown as an <img> (scripts and links in the SVG never run); htmlLabels off so labels are plain SVG text an <img> can draw.
+  const _mermaidSvg = new Map();
+  let _mermaidLib = null;
+  function loadMermaid() {
+    return _mermaidLib ||= new Promise((resolve, reject) => {
+      const s = Object.assign(document.createElement('script'), { src: 'vendor/mermaid.min.js' });
+      s.onload = () => {
+        window.mermaid.initialize({ startOnLoad: false, securityLevel: 'strict', theme: 'dark', htmlLabels: false, flowchart: { htmlLabels: false },
+          fontFamily: getComputedStyle(document.body).getPropertyValue('--ui-font') || 'sans-serif' });
+        resolve(window.mermaid);
+      };
+      s.onerror = () => { _mermaidLib = null; reject(new Error('mermaid failed to load')); };
+      document.head.appendChild(s);
+    });
+  }
+  let _mermaidSeq = 0;
+  function renderMermaidBlocks(root) {
+    for (const el of root.querySelectorAll('.thr-mermaid[data-src]:not([data-drawn])')) {
+      el.setAttribute('data-drawn', '');
+      const src = el.dataset.src;
+      const show = svg => { el.innerHTML = `<img class="thr-rimg" src="data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}" alt="Mermaid diagram">`; };
+      if (_mermaidSvg.has(src)) { show(_mermaidSvg.get(src)); continue; }
+      loadMermaid().then(m => m.render(`thr-mermaid-${++_mermaidSeq}`, src)).then(({ svg }) => { _mermaidSvg.set(src, svg); show(svg); })
+        .catch(() => { // invalid diagram: fall back to the code, with no toggle to a broken picture
+          const wrap = el.closest('.thr-svg-wrap');
+          if (wrap) { wrap.dataset.view = 'code'; wrap.querySelector('.thr-svg-toggle')?.remove(); }
+          el.remove();
+        });
+    }
+  }
   function svgPreviewHtml(lang, code) {
     if (!/^(svg|xml|html|)$/i.test(lang) || code.length > 200000) return '';
     const svg = code.trim();
@@ -15408,7 +15443,8 @@
         last = end;
         continue;
       }
-      const svg = svgPreviewHtml(m[1].trim(), m[2]);
+      // A complete ```mermaid block shows its diagram first (renderMermaidBlocks draws it after render), like an SVG block.
+      const svg = /^mermaid$/i.test(m[1].trim()) && closed && m[2].trim() ? `<div class="thr-svg-preview thr-mermaid" data-src="${escHtml(m[2])}"></div>` : svgPreviewHtml(m[1].trim(), m[2]);
       out += inline(text.slice(last, m.index)) + `<div class="thr-code-wrap${svg ? ' thr-svg-wrap' : ''}"${svg ? ' data-view="preview"' : ''}>${svg}<pre class="thr-code" data-lang="${escHtml(m[1].trim())}" data-label="${escHtml(m[1].trim().split(/[\s{]/)[0].toLowerCase())}"><code class="hljs">${hlFence(m[2].replace(/\n$/, ''), m[1].trim())}</code></pre>`
         + '<button type="button" class="thr-code-copy" title="Copy code" aria-label="Copy code"><i class="ph ph-copy" aria-hidden="true"></i></button>'
         + (SHELL_FENCE.test(m[1].trim().split(/[\s{]/)[0]) && m[2].trim() ? '<button type="button" class="thr-code-run" title="Run in terminal" aria-label="Run in terminal"><i class="ph ph-play" aria-hidden="true"></i></button>' : '')
@@ -16346,8 +16382,32 @@
       wrap.dataset.view = code ? 'code' : 'preview';
       const label = code ? 'Preview' : 'Show code';
       b.title = label; b.setAttribute('aria-label', label);
-      b.innerHTML = `<i class="ph ${code ? 'ph-play' : 'ph-code'}" aria-hidden="true"></i>`;
+      b.innerHTML = `<i class="ph ${code ? 'ph-eye' : 'ph-code'}" aria-hidden="true"></i>`;
     }));
+    renderMermaidBlocks(content);
+    // A diagram/SVG preview pans by dragging, zooms with the wheel (toward the cursor), and resets on double-click.
+    content.querySelectorAll('.thr-svg-wrap > .thr-svg-preview').forEach(box => {
+      let x = 0, y = 0, z = 1;
+      const apply = () => { const img = box.querySelector('img'); if (img) img.style.transform = `translate(${x}px, ${y}px) scale(${z})`; };
+      box.addEventListener('pointerdown', e => {
+        if (e.button !== 0) return;
+        e.preventDefault();
+        const sx = e.clientX - x, sy = e.clientY - y;
+        box.setPointerCapture(e.pointerId);
+        box.classList.add('dragging');
+        const move = ev => { x = ev.clientX - sx; y = ev.clientY - sy; apply(); };
+        box.addEventListener('pointermove', move);
+        box.addEventListener('pointerup', () => { box.removeEventListener('pointermove', move); box.classList.remove('dragging'); }, { once: true });
+      });
+      box.addEventListener('wheel', e => {
+        e.preventDefault();
+        const r = box.getBoundingClientRect(), cx = e.clientX - r.left - r.width / 2, cy = e.clientY - r.top - r.height / 2;
+        const nz = Math.min(8, Math.max(0.25, z * Math.exp(-e.deltaY * 0.002)));
+        x = cx - (cx - x) * nz / z; y = cy - (cy - y) * nz / z; z = nz;
+        apply();
+      }, { passive: false });
+      box.addEventListener('dblclick', () => { x = y = 0; z = 1; apply(); });
+    });
     content.querySelectorAll('.thr-code-run').forEach(b => b.addEventListener('click', () => {
       runInChatTerminal(ws, b.parentElement.querySelector(':scope > .thr-code').textContent);
     }));
