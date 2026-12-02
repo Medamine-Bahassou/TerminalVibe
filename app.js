@@ -34,6 +34,8 @@
     const tip = document.createElement('div');
     tip.className = 'ui-tooltip'; tip.id = 'app-ui-tooltip'; tip.setAttribute('role', 'tooltip');
     document.body.append(tip);
+    // A manual popover lives in the top layer, so tips show over modal <dialog>s too (re-opened to stack above a newer one).
+    tip.popover = 'manual'; tip.showPopover?.();
     let target = null, timer = null, warmUntil = 0, dismissed = false;
     const close = () => {
       clearTimeout(timer);
@@ -44,6 +46,7 @@
     const release = () => { close(); target = null; dismissed = false; };
     const show = () => {
       if (!target?.isConnected || dismissed || !target.dataset.tip) return;
+      if (target.closest('dialog:modal') && tip.showPopover) { tip.hidePopover(); tip.showPopover(); }
       const processes = target.dataset.tipProcesses ? JSON.parse(target.dataset.tipProcesses) : null;
       // data-tip-rows: a heading (data-tip) over rows [{ icon: 'ph-…' | proc: '<process name>', text }].
       const rows = target.dataset.tipRows ? JSON.parse(target.dataset.tipRows) : null;
@@ -67,23 +70,6 @@
       if (rows) {
         for (const r of rows) {
           const row = document.createElement('div'); row.className = 'ws-process-tooltip-row';
-          // { bar: 0-100, text }: a meter with its caption. { label, text }: an aligned key/value row.
-          if (r.bar != null) {
-            row.className = 'ui-tip-meter';
-            const track = document.createElement('div'); track.className = 'ui-tip-track';
-            track.setAttribute('role', 'img'); track.setAttribute('aria-label', r.text || `${r.bar}%`);
-            const fill = document.createElement('div'); fill.className = 'ui-tip-fill'; fill.style.width = `${Math.max(0, Math.min(100, r.bar))}%`;
-            if (r.bar >= 90) fill.classList.add('high'); else if (r.bar >= 75) fill.classList.add('warn');
-            track.append(fill);
-            const caption = document.createElement('span'); caption.textContent = r.text || '';
-            row.append(track, caption); tip.append(row); continue;
-          }
-          if (r.label) {
-            row.className = 'ui-tip-kv';
-            const k = document.createElement('span'); k.textContent = r.label;
-            const v = document.createElement('span'); v.textContent = r.text;
-            row.append(k, v); tip.append(row); continue;
-          }
           row.innerHTML = r.proc ? procIconHtml(r.proc, 'ph-robot') : `<i class="ph ${/^ph-[\w-]+$/.test(r.icon || '') ? r.icon : 'ph-dot'}" aria-hidden="true"></i>`;
           const text = document.createElement('span'); text.textContent = r.text; row.append(text);
           tip.append(row);
@@ -120,7 +106,8 @@
         const floor = target.closest('#titlebar') ? 4 : (document.getElementById('titlebar')?.getBoundingClientRect().bottom || 0) + 4;
         if (top < floor) top = r.bottom + 6;
       }
-      const preferredLeft = sideTarget ? r.right + 6 : r.left + r.width / 2 - w / 2;
+      // Beside a workspace: to its right, or to its left when the workspaces sidebar sits on the right.
+      const preferredLeft = sideTarget ? (r.right + 6 + w > innerWidth - 4 ? r.left - w - 6 : r.right + 6) : r.left + r.width / 2 - w / 2;
       const left = Math.max(4, Math.min(preferredLeft, innerWidth - w - 4));
       tip.style.transform = `translate(${Math.round(left)}px, ${Math.round(Math.max(4, top))}px)`;
       tip.classList.add('show');
@@ -280,10 +267,17 @@
     profiles: { ctrl: true, shift: true, key: 'P', label: 'Ctrl+Shift+P' },
     toggleSidebar: { ctrl: true, shift: true, key: 'S', label: 'Ctrl+Shift+S' },
     quitApp: { ctrl: true, shift: true, key: 'Q', label: 'Ctrl+Shift+Q' },
+    taskManager: { ctrl: true, shift: true, key: 'X', label: 'Ctrl+Shift+X' },
+    threads: { ctrl: true, shift: true, key: 'H', label: 'Ctrl+Shift+H' },
+    pullRequests: { ctrl: true, shift: true, key: 'G', label: 'Ctrl+Shift+G' },
+    issues: { ctrl: true, shift: true, key: 'L', label: 'Ctrl+Shift+L' },
+    usageLimits: { ctrl: true, shift: true, key: 'U', label: 'Ctrl+Shift+U' },
   };
+  // Shortcut → the button it clicks (also drives the tooltips).
+  const BUTTON_SHORTCUTS = { taskManager: 'btn-servers', threads: 'btn-threads', pullRequests: 'ts-pulls', issues: 'ts-issues', usageLimits: 'ts-usage' };
 
   const SHORTCUT_LABELS = {
-    newTerminal: 'New terminal', closeTerminal: 'Delete terminal',
+    newTerminal: 'New terminal', closeTerminal: 'Close terminal',
     splitH: 'Split horizontal', splitV: 'Split vertical',
     search: 'Search', tabSearch: 'Search tabs', commandPalette: 'Command palette', snippets: 'Snippets', browserTab: 'New browser tab',
     copy: 'Copy selection', paste: 'Paste',
@@ -292,6 +286,7 @@
     focusUp: 'Focus up pane', focusRight: 'Focus right pane',
     nextWorkspace: 'Next workspace', prevWorkspace: 'Previous workspace',
     maximizeTab: 'Maximize / restore tab', profiles: 'Profiles', toggleSidebar: 'Toggle sidebar', quitApp: 'Quit application (press twice to quit)',
+    taskManager: 'Task manager', threads: 'Threads sidebar', pullRequests: 'Pull requests', issues: 'Issues', usageLimits: 'Usage limits',
   };
 
   // Alt+N → jump to the workspace at sidebar position N (top-to-bottom order,
@@ -348,6 +343,7 @@
   // Keep tooltips in step with rebinds.
   function refreshShortcutHints() {
     const tips = { 'btn-sidebar-toggle': ['Toggle sidebar', 'toggleSidebar'], 'btn-profiles': ['Profiles', 'profiles'] };
+    for (const [a, id] of Object.entries(BUTTON_SHORTCUTS)) tips[id] = [SHORTCUT_LABELS[a], a];
     for (const [id, [text, action]] of Object.entries(tips)) {
       const el = document.getElementById(id), tip = withKey(text, action);
       if (el && el.dataset.tip !== tip) el.title = tip;
@@ -840,6 +836,8 @@
       }
       if (plainPaths.length) target.paste(plainPaths.join(' ') + ' ');
       target.focus();
+      // A chat shows the file as a chip in its composer, so no toast is needed there.
+      if (entry.threadHistory) { notice.remove(); return; }
       show('success', 'ph-check-circle', files.length === 1 ? 'File added to draft' : files.length + ' files added to draft');
     } catch(error) {
       show('error', 'ph-warning-circle', error.message);
@@ -900,11 +898,14 @@
     try {
       const api = window.electronAPI;
       if (isDesktop() && api?.clipboardPasteImage) {
+        // A copied chat prompt holds its text and its image: the text already names the image's file, so paste the text.
+        const text = unmaskPrivateText(clipboardData?.getData('text/plain') || await api.clipboardRead());
+        if (new RegExp(ATTACHMENT_PATH_RE.source, 'i').test(text || '')) { pasteText(text); return; }
         // Do not let an image-read failure swallow a normal text paste.
         let path = null;
         try { path = await api.clipboardPasteImage(); } catch { }
         if (path) { await pasteImage(path); return; }
-        pasteText(clipboardData?.getData('text/plain') || await api.clipboardRead());
+        pasteText(text);
         return;
       }
       // Native paste events can supply image bytes even when clipboard.readText
@@ -914,7 +915,7 @@
         const path = await api.saveTempFile(image.name || 'clipboard.png', new Uint8Array(await image.arrayBuffer()));
         if (path) { await pasteImage(path); return; }
       }
-      pasteText(clipboardData?.getData('text/plain') || await navigator.clipboard.readText());
+      pasteText(unmaskPrivateText(clipboardData?.getData('text/plain') || await navigator.clipboard.readText()));
     } catch (error) {
       console.warn('[clipboard] Paste failed:', error);
     }
@@ -1038,7 +1039,7 @@
   // New threads: harness ('' = last used), folder ('scratch' = No project | 'workspace'), titles ('agent' | 'claude' | 'codex' | 'off').
   // The threads sidebar's shelves (status arrangement), in order; threadSettings.shelvesHidden lists the ones turned off.
   const THREAD_SHELVES = [['drafts', 'Drafts', 'ph-note-pencil'], ['pinned', 'Pinned', 'ph-push-pin'], ['working', 'Working', 'ph-circle-notch'],
-    ['active', 'Threads', 'ph-chats-circle'], ['sides', 'Side chats', 'ph-chat-circle-dots'], ['settled', 'Settled', 'ph-check-circle']];
+    ['active', 'Threads', 'ph-chats-circle'], ['settled', 'Settled', 'ph-check-circle']];
   // sideModel ("harness|model") and sideEffort: a new side chat's picks; '' = the same as its thread.
   let threadSettings = { harness: '', folder: 'scratch', titles: 'agent', usageDisplay: 'consumed', markdown: 'on', usernames: 'show', sideModel: '', sideEffort: '' };
   const _workUsernameRecords = new Map(), _workUsernameMarkup = new WeakMap();
@@ -1050,7 +1051,7 @@
     applyComposerParts();
   };
   // Composer controls the user hid from its right-click menu (attach, interactive UI, mode, ctx).
-  const COMPOSER_PARTS = [['attach', 'File upload', 'ph-paperclip'], ['a2ui', 'Interactive UI', 'ph-squares-four'], ['mode', 'Access mode', 'ph-shield'], ['ctx', 'Context usage', 'ph-circle-half']];
+  const COMPOSER_PARTS = [['attach', 'File upload', 'ph-paperclip'], ['a2ui', 'Interactive UI', 'ph-squares-four'], ['mode', 'Access mode', 'ph-shield'], ['ctx', 'Context and plan usage', 'ph-circle-half']];
   function applyComposerParts() {
     const hidden = threadSettings.composerHidden || [];
     for (const [k] of COMPOSER_PARTS) document.body.classList.toggle('thr-hide-' + k, hidden.includes(k));
@@ -2670,7 +2671,7 @@
         savedSidebarWidth = Math.max(state.sidebarWidth, SB_EXPANDED_MIN);
         if (state.sidebarExpanded && sidebarSplit) {
           const pct = Math.max(5, (savedSidebarWidth / sbPairWidth()) * 100);
-          sidebarSplit.setSizes([pct, 100 - pct]);
+          sidebarSplit.setSizes(sbSizes(pct));
         }
       }
 
@@ -3463,11 +3464,11 @@
     _closingWs.add(id);
     const termCount = getWorkspaceTerminals(ws).length;
     const msg = termCount > 0
-      ? `Delete "${ws.label}" and its ${termCount} terminal${termCount > 1 ? 's' : ''}?`
-      : `Delete "${ws.label}"?`;
+      ? `Close "${ws.label}" and its ${termCount} terminal${termCount > 1 ? 's' : ''}?`
+      : `Close "${ws.label}"?`;
     showConfirm(msg,
       () => { try { _removeWorkspace(id); } finally { _closingWs.delete(id); } },
-      () => _closingWs.delete(id), { okLabel: 'Delete workspace', danger: true });
+      () => _closingWs.delete(id), { okLabel: 'Close workspace', danger: true });
   }
 
   function _removeWorkspace(id) {
@@ -4106,15 +4107,18 @@
       img.addEventListener('click', e => { e.stopPropagation(); });
       img.addEventListener('dblclick', e => { if (dragged) return; v.s > fitScale() + .01 ? fit() : zoomAt(2 * fitScale(), e.clientX, e.clientY); });
 
-      const bar = document.createElement('div'); bar.className = 'civ-bar'; bar.setAttribute('role', 'toolbar');
+      const bar = document.createElement('div'); bar.className = 'civ-bar civ-view-bar'; bar.setAttribute('role', 'toolbar');
       bar.onclick = e => e.stopPropagation();
+      // Buttons sit in quiet tinted groups (like the annotate bar); sep() starts the next group.
+      let grp;
+      const sep = () => { grp = bar.appendChild(Object.assign(document.createElement('span'), { className: 'civ-group' })); };
+      sep();
       const btn = (icon, title, fn) => {
         const b = document.createElement('button'); b.type = 'button'; b.title = title; b.setAttribute('aria-label', title);
-        b.innerHTML = `<i class="ph ph-${icon}"></i>`; b.onclick = fn; bar.appendChild(b);
+        b.innerHTML = `<i class="ph ph-${icon}"></i>`; b.onclick = fn; grp.appendChild(b);
       };
-      const sep = () => bar.appendChild(Object.assign(document.createElement('span'), { className: 'civ-sep' }));
       btn('magnifying-glass-minus', 'Zoom out (−)', () => zoomAt(v.s / 1.25));
-      bar.appendChild(pct);
+      grp.appendChild(pct);
       btn('magnifying-glass-plus', 'Zoom in (+)', () => zoomAt(v.s * 1.25));
       btn('corners-in', 'Fit to screen (0)', fit);
       sep();
@@ -4139,7 +4143,7 @@
       if (gal?.length > 1) {
         const go = d => { const i = (at + d + gal.length) % gal.length, n = gal[i]; close(); openClaudeRefViewer(null, n.ref, '', n.src, { ...n.opts, gallery: gal, index: i }); };
         btn('caret-left', 'Previous image (←)', () => go(-1));
-        bar.appendChild(Object.assign(document.createElement('span'), { className: 'civ-zoom', textContent: `${at + 1}/${gal.length}` }));
+        grp.appendChild(Object.assign(document.createElement('span'), { className: 'civ-zoom', textContent: `${at + 1}/${gal.length}` }));
         btn('caret-right', 'Next image (→)', () => go(1));
         viewKeys.ArrowLeft = () => go(-1); viewKeys.ArrowRight = () => go(1);
         sep();
@@ -4471,9 +4475,14 @@
     for (const r of values.sort((a, b) => b.at - a.at)) {
       if (r.at + r.length > boundary) continue;
       text = text.slice(0, r.at) + r.token + text.slice(r.at + r.length); boundary = r.at;
+      _privateTokens.set(r.token, r.value);
     }
     return text;
   }
+  // Tokens this session put on the clipboard, in memory only: pasted back into the app they turn into the real
+  // value again (a copied prompt's image path still points at its file). Other apps only ever see the token.
+  const _privateTokens = new Map();
+  const unmaskPrivateText = text => String(text || '').replace(/\[(?:user|email)-[0-9a-f]{12}\]/g, t => _privateTokens.get(t) ?? t);
   // The terminal keys act on: a chat's Ctrl+J shell when it has focus, else the active tab.
   function keyTerminal() {
     const active = activeTerminal(), bottom = active?._bottomTerminal;
@@ -4790,6 +4799,7 @@
         }
         // Sync group color from active tab's color
         if (groupEl) {
+          syncGroupChatButton(groupEl, entry); // drop the previous tab's chat-only buttons now
           const act = groupEl.querySelector('.tg-tab.active');
           if (act && act.dataset.color) groupEl.style.setProperty('--group-tab-color', act.dataset.color);
           else groupEl.style.removeProperty('--group-tab-color');
@@ -4957,6 +4967,7 @@
         }
         // Sync group color from active tab's color
         if (groupEl) {
+          syncGroupChatButton(groupEl, entry); // drop the previous tab's chat-only buttons now
           const act = groupEl.querySelector('.tg-tab.active');
           if (act && act.dataset.color) groupEl.style.setProperty('--group-tab-color', act.dataset.color);
           else groupEl.style.removeProperty('--group-tab-color');
@@ -5183,9 +5194,9 @@
     const running = await Promise.all(entries.map(t => runningTabProcess(t).catch(() => 'unknown')));
     const busy = entries.filter((t, i) => running[i] || t.locked || browserHasContent(t));
     if (!busy.length) return go();
-    showDangerConfirm(`Delete ${ids.length} tab${ids.length > 1 ? 's' : ''}?`,
+    showDangerConfirm(`Close ${ids.length} tab${ids.length > 1 ? 's' : ''}?`,
       `${busy.map(t => `<span class="cc-label">${escHtml(t.label || 'Tab')}</span>`).join(', ')} ${busy.length > 1 ? 'are' : 'is'} still running, locked or showing a page.`,
-      'Delete tabs', go);
+      'Close tabs', go);
   }
 
   function removeTerminal(wsId, termId, skipRender, skipPtyClose, confirmed, checked) {
@@ -5265,10 +5276,10 @@
         if (confirmed) { closeWs(); return; }
         _closingWs.add(wsId);
         const label = wsp.label;
-        showConfirm(`Delete "${label}"? It's the workspace's last tab.`,
+        showConfirm(`Close "${label}"? It's the workspace's last tab.`,
           () => { try { closeWs(); } finally { _closingWs.delete(wsId); } },
           () => { _closingWs.delete(wsId); getWorkspaceTerminals(wsp).find(t => t.id === termId)?._cancelClose?.(); },
-          { okLabel: 'Delete workspace', danger: true });
+          { okLabel: 'Close workspace', danger: true });
         return;
       }
     }
@@ -6451,6 +6462,30 @@
         else if (t && harnessOf(_tabAgent.get(t.id))) openTerminalAsChat(t); // a terminal running an agent
       };
       actions.appendChild(chatBackBtn);
+      // Chat tabs only (CSS): buttons floating at the chat's top right (in the body), not in the tab bar.
+      const chatFloat = document.createElement('div');
+      chatFloat.className = 'tg-float';
+      const bottomTermBtn = document.createElement('div');
+      bottomTermBtn.className = 'tg-btn';
+      bottomTermBtn.title = 'Toggle terminal (Ctrl+J)';
+      bottomTermBtn.innerHTML = '<i class="ph ph-panel-bottom"></i>';
+      makeKeyboardButton(bottomTermBtn);
+      bottomTermBtn.onclick = () => {
+        const t = node.terminals.find(x => x.id === node.activeTermId);
+        if (t?.threadHistory) toggleChatBottomTerminal(t);
+      };
+      chatFloat.appendChild(bottomTermBtn);
+      // Open/close the chat's right panel, like Ctrl+Alt+B.
+      const sidePanelBtn = document.createElement('div');
+      sidePanelBtn.className = 'tg-btn tg-side-panel';
+      sidePanelBtn.title = 'Toggle side panel (Ctrl+Alt+B)';
+      sidePanelBtn.innerHTML = '<i class="ph ph-panel-right-open"></i>';
+      makeKeyboardButton(sidePanelBtn);
+      sidePanelBtn.onclick = () => {
+        const t = node.terminals.find(x => x.id === node.activeTermId);
+        if (t?.threadHistory) toggleChatRightPanel(t);
+      };
+      chatFloat.appendChild(sidePanelBtn);
 
       // Dropdown menu for compact mode
       const dropdownWrap = document.createElement('div');
@@ -6508,6 +6543,7 @@
       const dragShield = document.createElement('div');
       dragShield.className = 'drag-shield';
       body.appendChild(dragShield);
+      body.appendChild(chatFloat);
 
       node.terminals.forEach(t => {
         const isAct = t.id === node.activeTermId;
@@ -6774,7 +6810,7 @@
 
         function showError(url, msg) {
           if (window.electronAPI) window.electronAPI.browserHide(entry.id);
-          contentWrap.style.background = '#fff';
+          contentWrap.style.background = 'var(--bg)';
           pageView.style.display = '';
           var friendlyMsg = msg;
           if (msg.includes('connect') || msg.includes('ECONNREFUSED') || msg.includes('timed out')) {
@@ -6786,16 +6822,13 @@
           }
           pageView.innerHTML = `
           <div class="browser-error-page">
-          <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.3">
-          <circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/>
-          <circle cx="12" cy="16" r="0.5" fill="currentColor" stroke-width="2"/>
-          </svg>
+          <i class="ph ph-warning-circle browser-error-icon" aria-hidden="true"></i>
           <h2>Can't reach this page</h2>
           <p class="browser-error-url">${escHtml(url)}</p>
           <p class="browser-error-msg">${escHtml(friendlyMsg)}</p>
           <div class="browser-error-actions">
-          <button class="browser-error-btn" id="err-retry">Try again</button>
-          <button class="browser-error-btn browser-error-btn-ext" id="err-ext">Open in browser ↗</button>
+          <button class="browser-error-btn" id="err-ext">Open in browser<i class="ph ph-arrow-square-out" aria-hidden="true"></i></button>
+          <button class="browser-error-btn primary" id="err-retry">Try again</button>
           </div>
           </div>`;
           pageView.querySelector('#err-retry')?.addEventListener('click', () => loadUrl(entry.url));
@@ -6804,7 +6837,7 @@
 
         function showStartPage() {
           if (window.electronAPI) window.electronAPI.browserHide(entry.id);
-          contentWrap.style.background = '#fff';
+          contentWrap.style.background = 'var(--bg)';
           pageView.style.display = '';
           pageView.innerHTML = `
           <div class="browser-start-page">
@@ -8622,8 +8655,15 @@
     });
     // Each “title” of a dropped thread shows as a link to it (its history file sits in the thread's folder).
     const markedRefs = refs.reduce((out, r, n) => out.split(`“${r.title}”`).join(`\u0000T${n}\u0000`), marked);
-    let slash = /^\/[a-z]/.test(markedRefs.trimStart());
-    const html = mdLite(markedRefs).replace(/\u0000T(\d+)\u0000/g, (_, n) => {
+    // A $skill is sent as "/skill <message with $skill>": drop the leading /skill so its chip shows once.
+    const lead = markedRefs.trimStart().match(/^\/([a-z][\w:.-]*\w)\s+/);
+    const body = lead && markedRefs.trimStart().slice(lead[0].length).split(/[\s,;!?()[\]{}]+/).includes('$' + lead[1])
+      ? markedRefs.trimStart().slice(lead[0].length) : markedRefs;
+    let slash = /^\/[a-z]/.test(body.trimStart());
+    // Once any skill catalog has loaded, a $word that names no skill or command stays plain text.
+    const loaded = [...chatCatalogs.values()].filter(c => Array.isArray(c.items));
+    const known = loaded.some(c => c.items.length) ? new Set(loaded.flatMap(c => c.items.map(it => it.name))) : null;
+    const html = mdLite(body).replace(/\u0000T(\d+)\u0000/g, (_, n) => {
       const r = refs[n], key = r.path.split(/[\\/]/).slice(-2, -1)[0] || '';
       return `<a href="#" class="thr-thread-mention" data-thread-key="${escHtml(key)}" title="Thread: ${escHtml(r.title)}"><i class="ph ph-chats-circle" aria-hidden="true"></i><span>${escHtml(r.title)}</span></a>`;
     }).replace(/\u0000I(\d+)\u0000/g, (_, n) => {
@@ -8634,6 +8674,7 @@
       .split(/(<(?:pre|code)\b[\s\S]*?<\/(?:pre|code)>|<[^>]+>)/).map((part, n) => n % 2 ? part
         : part.replace(/(^|\s)([/$])([a-z][\w:.-]*\w)(?=$|[\s,;!?)])/g, (all, pre, sigil, name) => {
           if (sigil === '/') { if (!slash) return all; slash = false; } // only the message's first word
+          else if (known && !known.has(name)) return all;
           // Same link as the composer's chip (hover, focus); a click shows the skill's details (showChatSkillInfo).
           return `${pre}<span class="thr-inline-ref"><a href="#" class="thr-at-ref thr-skill-ref" data-skill-ref="${sigil}${name}"><i class="ph ${sigil === '$' ? 'ph-lightning' : 'ph-terminal'}" aria-hidden="true"></i><span>${sigil === '$' ? '' : sigil}${name}</span></a></span>`;
         })
@@ -8970,16 +9011,14 @@
     if (!e.repeat) toggleChatBottomTerminal(owner);
   }, true);
   // Ctrl+Alt+B: hide or bring back the thread's right panel (toggleChatRightPanel).
-  let _rightPanelShortcutAt = -Infinity;
+  // Every press toggles at once (the user wants it instant): the state it reads is set synchronously. Held-key
+  // repeats are ignored so holding the keys doesn't flicker the panel.
   document.addEventListener('keydown', e => {
     if (!e.ctrlKey || !e.altKey || e.shiftKey || e.metaKey || e.code !== 'KeyB') return;
     const t = activeTerminal();
     if (!chatRightPanelHost(t) || !t.el?.offsetParent) return;
     e.preventDefault(); e.stopImmediatePropagation();
-    const now = performance.now();
-    // Let the surface switch and deferred focus settle before accepting another press.
-    if (e.repeat || now - _rightPanelShortcutAt < 180) return;
-    _rightPanelShortcutAt = now;
+    if (e.repeat) return;
     toggleChatRightPanel(t);
   }, true);
   // An agent finished its turn: update the chat now, not on the next poll.
@@ -9212,6 +9251,32 @@
     const text = chatMessageText(question, files);
     if (text) await deliverChatMessage(tab, { id: uuid(), text, typed: question, files, after: Date.now() });
   }
+  // A side chat's row state in the threads sidebar: working | waiting (a question or permission for the user) | idle.
+  function sideChatState(w) {
+    const work = chatWorking(w);
+    if (work) return work.wait ? 'waiting' : 'working';
+    return _chatSending.has(w.id) || _chatStarting.has(w.id) || _turns.has(w.id) ? 'working' : 'idle';
+  }
+  // From the threads sidebar a side chat opens as its own tab (out of its thread's right panel), else as an ordinary tab.
+  function openSideChat(w) {
+    const ws = !w._closed && wsOf(w), host = ws && chatPanelHost(w, findGroupContainingTerm(ws.layout, w.id));
+    if (!host) { openChatTab(w); return; }
+    if (activeWsId !== ws.id) activateWorkspace(ws.id);
+    chatPanelToTab(w);
+  }
+  // The threads sidebar: a thread's side chats, one line each inside its card (opened by the card's count button).
+  // Working: a drawn spinner ring (never a rotated glyph); asking: a question mark; else the side chat icon and its time.
+  function sideRowsHtml(sides) {
+    return '<div class="ts-workers" role="group" aria-label="Side chats">' + sides.map(w => {
+      const state = sideChatState(w), h = harnessOf(chatOpts(w).harness), title = w.chat.title || w.label || 'Side chat';
+      const icon = state === 'working' ? '<span class="wk-state wk-spin" aria-hidden="true"></span>'
+        : `<i class="ph ${state === 'waiting' ? 'ph-question wk-state waiting' : 'ph-chat-circle-dots wk-state'}" aria-hidden="true"></i>`;
+      return `<div role="button" tabindex="0" class="ts-worker ${state === 'idle' ? 'side' : state}" data-worker="${escHtml(w.id)}" aria-label="${escHtml(title)}${state === 'idle' ? ', side chat' : `, ${state}`}" data-tip="${escHtml(title)}">`
+        + `${icon}<span class="ts-worker-title">${escHtml(title)}</span>`
+        + `<span class="ts-agent" aria-hidden="true">${procIconHtml(h?.bin, 'ph-robot')}</span>`
+        + `<span class="ts-worker-time">${state === 'idle' ? escHtml(ago(w._idleAt || w.chat.updatedAt || w.chat.createdAt)) : ''}</span></div>`;
+    }).join('') + '</div>';
+  }
   // The thread whose tab shows this side chat as its right panel: the thread is open in the same pane and the side
   // chat wasn't moved out with "Open in tab" (chat.side.panel === false).
   function chatPanelHost(t, group) {
@@ -9288,13 +9353,14 @@
       host._rightHidden = true;
       host._panelGuest = null;
       activateTerminal(ws.id, host.id);
+      syncChatPanels(ws);
       return;
     }
     host._rightHidden = false;
     // Never jumps into a side chat by itself: the panel comes back as it was (its strip lists the side chats too),
     // else the New tab page with what it can hold.
     if (host._filePanel?.isConnected) syncChatPanels(ws);
-    else openChatPanelStart(host);
+    else { openChatPanelStart(host); syncChatPanels(ws); }
   }
   // Ctrl+Alt+B with nothing in the right panel: a "New tab" page listing what it can hold. Picking one replaces it.
   function openChatPanelStart(host) {
@@ -9331,7 +9397,6 @@
       if (page.isConnected) closeChatPanelTab(host, page); // the start page has done its job
     });
   }
-  const CHAT_PANEL_HIDE_BTN = '<button type="button" class="cfp-icon cfp-hide" data-act="hide" aria-label="Hide panel (Ctrl+Alt+B)" data-tip="Hide panel (Ctrl+Alt+B)"><i class="ph ph-x" aria-hidden="true"></i></button>';
   function chatPanelSides(host, group) {
     const sides = group.terminals.filter(g => g !== host && chatPanelHost(g, group) === host && host._sideOpen?.has(g.id)); // only side chats opened here (the strip starts empty)
     const order = host._sideOrder || [];
@@ -9377,7 +9442,7 @@
       wrap = document.createElement('section');
       wrap.className = 'chat-file-panel cmb-strip';
       wrap.setAttribute('aria-label', 'Side chats and files');
-      wrap.innerHTML = '<div class="cfp-tabs" role="tablist" aria-label="Side chats and files"></div>' + CHAT_PANEL_HIDE_BTN;
+      wrap.innerHTML = '<div class="cfp-tabs" role="tablist" aria-label="Side chats and files"></div>';
       wrap.lastElementChild.addEventListener('click', () => toggleChatRightPanel(wrap._host));
       bindCombinedStrip(wrap.firstElementChild, () => wrap._host);
       wrap.addEventListener('mousedown', e => e.stopPropagation()); // a tab click, not a click into the side chat
@@ -9493,6 +9558,11 @@
         if (guest.el && !guest.el.querySelector(':scope > .chat-panel-sash')) guest.el.append(chatPanelSash());
       }
       if (host?.threadHistory) syncCombinedPanel(host, guest, group, ws);
+      // The header's side panel button shows close while the right panel is open.
+      const sideIcon = groupEl?.querySelector('.tg-side-panel i');
+      const panelOpen = !!(host?.threadHistory && (host._panelGuest || (host._filePanel?.isConnected && !host._rightHidden)));
+      if (sideIcon) sideIcon.className = 'ph ' + (panelOpen ? 'ph-panel-right-close' : 'ph-panel-right-open');
+      groupEl?.querySelector('.tg-float')?.classList.toggle('panel-open', panelOpen); // sits left of the open panel
     };
     (function walk(n) { if (n?.type === 'group') syncGroup(n); else n?.children?.forEach(walk); })(ws?.layout);
     return on;
@@ -9636,6 +9706,21 @@
   // The agent running in a tab, as a logo before its name.
   function syncTabAgentIcon(t, el = document.querySelector(`.tg-tab[data-termid="${t.id}"]`)) {
     if (!el) return;
+    // A finished reply nobody has seen yet: a green check on the agent logo's bottom-right (before the close button without a logo).
+    // The agent waiting on a question/permission (blue) shows while it waits; quota (yellow) lasts until it recovers,
+    // a failed last response (red) until the next turn starts; a finished reply (green) until the tab is seen.
+    const work = t.threadHistory ? chatWorking(t) : null;
+    const asking = !!(t.threadHistory ? work?.ask : agentQuestion(t));
+    const state = asking ? 'ask' : !t.chat ? '' : threadQuotaError(t.chat) ? 'quota' : t.chat.lastFailed || t.chat.unseenError ? 'error' : t.chat.unseenCompletion ? 'done' : '';
+    const placeBadge = icon => {
+      let done = el.querySelector('.tg-tab-done');
+      if (done && (done.dataset.state !== state || done.parentElement !== (icon || el))) { done.remove(); done = null; }
+      if (!state || done) return;
+      done = document.createElement('span');
+      done.className = 'tg-tab-done'; done.dataset.state = state; done.setAttribute('aria-hidden', 'true');
+      done.innerHTML = `<i class="ph ${state === 'done' ? 'ph-check-circle' : state === 'ask' ? 'ph-question' : 'ph-warning-circle'}"></i>`;
+      if (icon) icon.append(done); else el.insertBefore(done, el.querySelector('.tg-tab-close'));
+    };
     // A plain terminal running an agent shows the tab bar's chat button (see openTerminalAsChat).
     t.el?.classList.toggle('agent-tab', !t.threadHistory && !!harnessOf(_tabAgent.get(t.id)));
     // A Chat tab whose agent quit while its terminal shows: no chat button there (it's a plain shell now).
@@ -9651,6 +9736,7 @@
       icon?.remove(); icon = null;
       if (!h) {
         el.classList.remove('agent-working');
+        placeBadge(null);
         return;
       }
       icon = document.createElement('span');
@@ -9661,8 +9747,9 @@
     }
     // Gray until the agent is actually running in the tab (a new chat, or one not resumed yet).
     icon?.classList.toggle('idle', !(isLiveTerminal(t) && harnessOf(_tabAgent.get(t.id))));
-    const status = icon && (t.threadHistory ? chatWorking(t) : t._agentWorking && !agentQuestion(t) && !agentLocked(t));
+    const status = icon && (t.threadHistory ? work : t._agentWorking && !agentQuestion(t) && !agentLocked(t));
     el.classList.toggle('agent-working', !!status && !status.wait);
+    placeBadge(icon);
   }
   function setChatTabLabel(tab) {
     const title = (tab.chat?.title || 'Chat').replace(/\s+/g, ' ');
@@ -9697,6 +9784,9 @@
   setInterval(() => {
     const ws = activeWs();
     if (!ws?.layout || SETTINGS_ONLY || document.hidden) return;
+    // Self-heal: a chat with no parent never shows the "Side chat of …" bar (a stale one can survive a tab switch).
+    const bar = thrChip('parent');
+    if (bar && !bar.hidden && _curChat && !(_curChat.chat?.side || _curChat.chat?.subagent)) { bar.hidden = true; bar.innerHTML = ''; bar._html = ''; }
     if (_curChat && thrPage.parentElement === _curChat.el && _curChat.el.style.display !== 'none' &&
         findGroupContainingTerm(ws.layout, _curChat.id)?.activeTermId === _curChat.id) return;
     const shown = getWorkspaceTerminals(ws).find(t => t.threadHistory && t.el?.offsetParent && findGroupContainingTerm(ws.layout, t.id)?.activeTermId === t.id);
@@ -9836,8 +9926,10 @@
     if (ws && document.hasFocus()) {
       let changed = false;
       for (const tab of tabs) {
-        if (!tab.chat?.unseenCompletion || !isTermOnScreen(ws, tab.id)) continue;
+        if (!(tab.chat?.unseenCompletion || tab.chat?.unseenError) || !isTermEntered(ws, tab.id)) continue;
         delete tab.chat.unseenCompletion;
+        delete tab.chat.unseenError;
+        syncTabAgentIcon(tab);
         changed = true;
       }
       if (changed) { saveState(); renderThreadsSidebar(); }
@@ -10233,7 +10325,7 @@
   function probeOpenCode(bin, cwd, retry = true) {
     return window.electronAPI.chatSdkModels('opencode', bin, cwd)
       .catch(err => {
-        const why = err?.message || String(err || 'unknown error');
+        const why = (err?.message || String(err || 'unknown error')).replace(/^Error invoking remote method '[^']+': (Error: )?/, '');
         openCodeModelErrors.set(cwd, why);
         console.error('[OpenCode models] probe failed:', why);
         if (retry) {
@@ -10252,8 +10344,8 @@
     if (!openCodeModelRequests.has(cwd)) openCodeModelRequests.set(cwd,
       probeOpenCode(bin, cwd).then(models => {
         openCodeModelRequests.delete(cwd);
-        openCodeModelErrors.delete(cwd);
         if (Array.isArray(models) && models.length) {
+          openCodeModelErrors.delete(cwd);
           openCodeCatalogs.delete(cwd); // re-insert as newest; keep the 5 newest folders
           openCodeCatalogs.set(cwd, models);
           openCodeFetchedAt.set(cwd, Date.now());
@@ -10387,6 +10479,7 @@
       if (t._chatSeg && !t._chatSeg.sessionId) { t._chatSeg.sessionId = ev.sessionId; saveState(); }
     } else if (ev.type === 'busy') { s.busy = true; t._agentWorking = true; }
     else if (ev.type === 'idle') {
+      const wasBusy = s.busy; // _turns can be gone by now (queued messages); a run that was busy still finished
       s.busy = false; s.idleAt = t._idleAt = Date.now(); t._agentWorking = false;
       if (ev.error) noteChatError(t, `${name}: ${ev.error}`, s.harness);
       if (s.harness === 'claude' && claudeSignInRequired(ev.error)) {
@@ -10396,9 +10489,10 @@
         void window.electronAPI.chatSdkStop(t.id).catch(() => {});
         refreshWorkspaceProcsSoon();
       }
-      const completed = !ev.error && _turns.has(t.id);
+      const completed = !ev.error && (_turns.has(t.id) || !!wasBusy);
       if (completed && threadQuotaError(t.chat)) {
         t.chat.quotaRecoveredAt = Date.now();
+        syncTabAgentIcon(t);
         saveState();
       }
       onTerminalFinished({ id: t.id, kind: 'agent', name: s.harness, completed });
@@ -10411,6 +10505,7 @@
       }
     }
     else if (ev.type === 'ask-done') { if (s.ask?.id === ev.id) s.ask = null; }
+    else if (ev.type === 'tasks') { s.bgTasks = ev.tasks || []; syncThreadComposer(t); }
     else if (ev.type === 'mode') { if (t._chatCfg) t._chatCfg.access = ev.mode; setChatOpts(t, { access: ev.mode }); }
     else if (ev.type === 'models' && s.harness === 'antigravity') setAgyModels(ev.models);
     else if (ev.type === 'exit') {
@@ -10784,15 +10879,16 @@
       const hide = `<button type="button" class="thr-sides-toggle" data-store="${store}" aria-expanded="true" aria-label="Hide ${what}"><i class="ph ph-caret-down" aria-hidden="true"></i></button>`;
       // Processes the agent left running: a bubble beside the collapsed side-chats bubble (hidden while the tray is open).
       const { bubble: procs, tray: procsTray } = procsHtml(ws);
-      if (procsTray) collapsed = false;
-      const html = procsTray || (parent || !sides.length ? procs
-        : collapsed ? procs + bubble('ph-chat-circle-dots', sides.length)
+      const { bubble: bg, tray: bgTray } = bgTasksHtml(ws); // the agent's background tasks; it resumes when they end
+      if (procsTray || bgTray) collapsed = false;
+      const html = procsTray || bgTray || (parent || !sides.length ? procs + bg
+        : collapsed ? procs + bg + bubble('ph-chat-circle-dots', sides.length)
         : `<span class="thr-sides-label thr-sides-label-icon"><i class="ph ph-chats-circle" aria-hidden="true"></i>Side chats</span>${sides.map((x, i) => `<div class="thr-side-row" style="--i:${i}">${chip(x, 'ph-chat-circle-dots', i)}`
           + `<button type="button" class="thr-side-del" data-del-side="${escHtml(x.id)}" aria-label="Delete side chat “${escHtml(x.chat?.title || x.label || 'Side chat')}”" data-tip="Delete side chat"><i class="ph ph-trash" aria-hidden="true"></i></button></div>`).join('')}`
           + hide);
       sidesEl.hidden = !html;
-      sidesEl.classList.toggle('collapsed', !procsTray && (collapsed || !sides.length));
-      if (sidesEl._html !== html) { sidesEl._html = html; sidesEl.innerHTML = html; armSidesTuck(sidesEl); } // new content shows in full first
+      sidesEl.classList.toggle('collapsed', !procsTray && !bgTray && (collapsed || !sides.length));
+      if (sidesEl._html !== html) { sidesEl._html = html; sidesEl.innerHTML = html; tickBgTimes(sidesEl); armSidesTuck(sidesEl); } // new content shows in full first
       // At the top: whose side chat (or subagent) this is, its name truncated, a click away.
       const parentEl = thrChip('parent');
       if (parentEl) {
@@ -10864,6 +10960,20 @@
       void el.offsetWidth; // restart the entry animation, as the side-chats tray does
       el.classList.add('anim');
       clearTimeout(el._animEnd); el._animEnd = setTimeout(() => el.classList.remove('anim'), 500);
+      return;
+    }
+    // Background tasks: the bubble, the tray's caret or its header toggles the tray (not remembered).
+    if (chat && (e.target.closest('.thr-bg-bubble') || (chat._bgOpen && e.target.closest('.thr-bg-label')))) {
+      chat._bgOpen = !chat._bgOpen;
+      syncThreadComposer(chat);
+      return;
+    }
+    const bgAct = e.target.closest('.thr-bg-act');
+    if (chat && bgAct) {
+      const task = (chat._sdk?.bgTasks || []).find(x => x.id === bgAct.dataset.task);
+      if (!task) return;
+      if (bgAct.dataset.act === 'stop') { bgAct.disabled = true; window.electronAPI?.chatSdkStopTask?.(chat.id, task.id).catch(() => {}); }
+      else if (task.output) openChatFileLink(chat, task.output, 0, true);
       return;
     }
     const stop = e.target.closest('.thr-procs-stop');
@@ -11174,9 +11284,13 @@
       renderModel = ({ h, m }, index) => {
         const key = favKey(h.id, m.id), n = favOrder.get(key), favorite = favs.has(key);
         const sel = o.harness === h.id && (o.model === m.id || (m.id === 'default' && o.model === 'default'));
+        // "Model · Provider" (OpenCode, ZCode): the provider moves to a dim label at right.
+        const at = m.name.lastIndexOf(' · '), name = at > 0 ? m.name.slice(0, at) : m.name, provider = at > 0 ? m.name.slice(at + 3) : '';
+        const logo = `<span class="mp-logo"${h.color ? ` style="color:${h.color}"` : ''}>${logos.get(h.id)}</span>`;
         return `<button type="button" role="option" class="mp-row${sel ? ' selected' : ''}" data-index="${index}" data-h="${h.id}" data-m="${escHtml(m.id)}" aria-selected="${sel}" aria-posinset="${index + 1}" aria-setsize="${rows.length}" title="${escHtml(m.name)}">`
-          + `<span class="mp-logo"${h.color ? ` style="color:${h.color}"` : ''}>${logos.get(h.id)}</span><span class="mp-name">${escHtml(m.name)}</span>`
-          + (sel ? '<i class="ph ph-check mp-check" aria-hidden="true"></i>' : '') + (!found || found[h.bin] ? '' : '<span class="mp-hint">not installed</span>')
+          + logo + `<span class="mp-name">${escHtml(name)}</span>`
+          + (sel ? '<i class="ph ph-check mp-check" aria-hidden="true"></i>' : '') + (provider ? `<span class="mp-hint mp-provider">${escHtml(provider)}</span>` : '')
+          + (!found || found[h.bin] ? '' : '<span class="mp-hint">not installed</span>')
           + `<span class="mp-fav${favorite ? ' on' : ''}" title="${favorite ? 'Remove from favorites' : 'Add to favorites'}">${favorite ? STAR_FILLED : '<i class="ph ph-star" aria-hidden="true"></i>'}</span>`
           + (n ? `<kbd class="mp-kbd" title="Quick switch shortcut">Ctrl+${n}</kbd>` : '') + '</button>';
       };
@@ -12260,8 +12374,9 @@
   const thrFileInput = thrPage.querySelector('#sbr-thread-file');
   thrPage.querySelector('#sbr-thread-attach')?.addEventListener('click', () => thrFileInput.click());
   thrFileInput?.addEventListener('change', () => { addChatFiles([...thrFileInput.files]); thrFileInput.value = ''; });
+  const pasteHasAttachmentText = e => new RegExp(ATTACHMENT_PATH_RE.source, 'i').test(unmaskPrivateText(e.clipboardData?.getData('text/plain')));
   thrInput?.addEventListener('paste', e => {
-    const files = [...(e.clipboardData?.files || [])];
+    const files = pasteHasAttachmentText(e) ? [] : [...(e.clipboardData?.files || [])];
     if (files.length) { e.preventDefault(); addChatFiles(files); }
   });
   // Right-click on a composer chip (image, file, folder, link, citation, thread): its own actions, not the text menu.
@@ -12417,13 +12532,14 @@
       });
       editor.addEventListener('paste', e => {
         e.preventDefault();
-        const files = [...(e.clipboardData?.files || [])];
+        // A copied prompt carries its image too; its text already names the attachment, so paste the text.
+        const files = pasteHasAttachmentText(e) ? [] : [...(e.clipboardData?.files || [])];
         if (files.length) { rememberChatEditorSelection(editor); addChatFiles(files); }
         else {
           // Into the draft text itself: execCommand('insertText') splits lines into <div>s and blank lines
           // (paragraph breaks) got lost reading them back.
           rememberChatEditorSelection(editor);
-          const text = (e.clipboardData?.getData('text/plain') || '').replace(/\r\n?/g, '\n');
+          const text = unmaskPrivateText(e.clipboardData?.getData('text/plain')).replace(/\r\n?/g, '\n');
           if (!text) return;
           // The element picker's copied prompt: its instruction as text plus an element chip, not the whole block.
           if (_lastPick && text.trim() === _lastPick.text) {
@@ -12665,19 +12781,19 @@
     // The photo opens in the chat's image viewer, like the picker dialog's thumbnail.
     pop.querySelector('.el-pop-thumb')?.addEventListener('click', () => { _skillPop?.close(); openClaudeRefViewer(null, { kind: 'file', path: '', label: `<${tag}> ${el.selector}` }, '', el.shot); });
   }
-  // A chip's info card (skills, picked elements): centered above the chip, fades in; closes on a second click on the
-  // same chip, Escape, an outside click or a scroll. → the card element.
-  function openChipPop(anchor, label, html) {
+  // A chip's info card (skills, picked elements, the usage meter): centered above the chip, fades in; closes on a second
+  // click on the same chip, Escape, an outside click or a scroll (unless stay: the composer doesn't move). → the card element.
+  function openChipPop(anchor, label, html, { cls = '', stay = false } = {}) {
     const pop = document.createElement('div');
-    pop.className = 'skill-pop';
+    pop.className = 'skill-pop' + (cls ? ' ' + cls : '');
     pop.setAttribute('role', 'dialog');
     pop.setAttribute('aria-label', label);
     pop.tabIndex = -1;
     pop.innerHTML = html;
     const outside = e => { if (!pop.contains(e.target) && !anchor.contains(e.target)) _skillPop?.close(); };
     const onKey = e => { if (e.key === 'Escape') { e.preventDefault(); _skillPop?.close(); anchor.focus(); } };
-    const onScroll = e => { if (!pop.contains(e.target)) _skillPop?.close(); }; // the chat moved away from it
-    _skillPop = { anchor, close: () => { document.removeEventListener('pointerdown', outside, true); document.removeEventListener('keydown', onKey, true);
+    const onScroll = e => { if (!stay && !pop.contains(e.target)) _skillPop?.close(); }; // the chat moved away from it
+    _skillPop = { anchor, pop, close: () => { document.removeEventListener('pointerdown', outside, true); document.removeEventListener('keydown', onKey, true);
       removeEventListener('scroll', onScroll, true); _skillPop = null;
       pop.classList.remove('open'); setTimeout(() => pop.remove(), 160); } }; // fades out (CSS), then goes
     document.addEventListener('pointerdown', outside, true);
@@ -12995,6 +13111,15 @@
       if (item.hasAttribute('aria-expanded')) void toggle(item);
       else void openChatFileLink(owner, item.dataset.path, 0, true);
     });
+    body.addEventListener('contextmenu', e => {
+      const item = e.target.closest('.cfx-item');
+      if (!item) return;
+      e.preventDefault();
+      body.querySelector('.cfx-item.sel')?.classList.remove('sel');
+      item.classList.add('sel');
+      showCtxMenu(e, 'files-item', { path: item.dataset.path, dir: item.hasAttribute('aria-expanded'), root,
+        open: () => item.click(), refresh });
+    });
     void refresh();
   }
   // A web page in the chat's right panel, a tab in its strip beside side chats and files (desktop: a <webview>).
@@ -13087,9 +13212,6 @@
     });
     return page;
   }
-  function createChatPanel(owner) {
-    const panel = document.createElement('section');
-    panel.className = 'chat-file-panel';
   // A browser page floating over its chat, picture-in-picture (its ⋮ → Float): a window of its own holding only that
   // page, no tab strip: its address bar is the header, with a Dock button after ⋮ that puts it back in the right panel.
   // Drag it by the grip strip on top or the bar's empty space, resize it from any edge or corner; its box is in % of the slot so it follows window resizes. A moved <webview> gets a new
@@ -13190,9 +13312,12 @@
       el.addEventListener('lostpointercapture', () => { el.removeEventListener('pointermove', move); document.body.classList.remove('cfp-float-dragging'); }, { once: true });
     });
   }
+  function createChatPanel(owner) {
+    const panel = document.createElement('section');
+    panel.className = 'chat-file-panel';
     panel._owner = owner;
     panel.setAttribute('aria-label', 'Files and diffs');
-    panel.innerHTML = '<div class="cfp-tabs" role="tablist" aria-label="Open files and diffs"></div>' + CHAT_PANEL_HIDE_BTN;
+    panel.innerHTML = '<div class="cfp-tabs" role="tablist" aria-label="Open files and diffs"></div>';
     const sash = chatPanelSash();
     sash.setAttribute('aria-label', 'Resize panel');
     panel.prepend(sash);
@@ -13311,10 +13436,10 @@
   function closeChatPanelTab(owner, page) {
     const panel = page?.parentElement;
     if (!panel) return;
+    if (panel.classList.contains('cfp-floating')) { panel.remove(); return; } // a floating browser is its own window
     owner = panel._owner || owner;
     const all = [...panel.querySelectorAll(':scope > .cfp-page')];
     if (all.length < 2) {
-    if (panel.classList.contains('cfp-floating')) { panel.remove(); return; } // a floating browser is its own window
       // The last tab: the pane stays, on the New tab page (closing that one, or the ✕ / Esc, closes the pane).
       if (page.dataset.key === 'start') { closeChatFilePanel(owner); return; }
       openChatPanelStart(owner);
@@ -14203,8 +14328,8 @@
     // A pending question with a free-text choice: the composer is where the answer is typed.
     const askTray = threadPart(thrPage, 'ask'), askAgent = liveThreadAgent(ws), pending = askAgent && agentQuestion(askAgent);
     const textI = pending ? pending.options.findIndex(o => o.input) : -1;
-    if (textI >= 0 && !askTray.hidden && !files.length && !/^\//.test(typed)) {
-      clearChatDraft(ws); void answerAgentQuestion(askTray, textI, typed); return;
+    if (textI >= 0 && !askTray.hidden && !/^\//.test(typed)) {
+      clearChatDraft(ws); void answerAgentQuestion(askTray, textI, text); return; // text carries attached files' paths
     }
     ws.chat ||= { createdAt: Date.now() };
     const sideAsk =/^\/(?:side|btw)(?:\s+([\s\S]*))?$/i.exec(typed);
@@ -14389,7 +14514,7 @@
       for (const stopped of ws.chat.stopped || []) stopped.nextAt ??= pending.at;
       _pendingMsgs.set(ws.id, [...pendingMessages(ws), pending]);
       const newTurn = !steer || !_turns.has(ws.id);
-      if (newTurn) _turns.set(ws.id, { since: Date.now(), awaitingPrompt: true });
+      if (newTurn) { _turns.set(ws.id, { since: Date.now(), awaitingPrompt: true }); if (ws.chat.lastFailed) { delete ws.chat.lastFailed; syncTabAgentIcon(ws); } }
       if (curChat() === ws) {
         const atBottom = flow.scrollHeight - flow.scrollTop - flow.clientHeight <= 1;
         flow.querySelector('.thr-empty')?.remove();
@@ -14732,9 +14857,6 @@
     const matches = x => (!q || `${x.title} ${x.folder} ${x.branch} ${x.openIn?.label || ''}`.toLowerCase().includes(q))
       && (tsProject == null || tsProjectKey(x) === tsProject);
     const all = chatThreads().map(threadInfo).filter(matches).sort((a, b) => b.updated - a.updated);
-    // Side chats get a shelf of their own in the status arrangement only (by project, they stay inside their thread).
-    const sideChats = tsLayout.value === 'project' ? []
-      : allChatTabs().filter(t => t.chat?.side && threadHasMessages(t)).map(threadInfo).filter(matches).sort((a, b) => b.updated - a.updated);
     // T3 Code's sidebar logic: one-line rows ([agent] title [pin] · time, the time giving way to a Settle /
     // Un-settle action on hover); shelves Pinned · Working · the active list · Settled (10, then 25 more per click).
     // Settling is the user's "done": new activity after it brings the thread back to the active list.
@@ -14745,13 +14867,12 @@
       const quotaStatus = quota ? '<span class="ts-status quota"><i class="ph ph-warning-circle" aria-hidden="true"></i>Quota</span>' : '';
       const tipRows = [...(quota ? [{ icon: 'ph-warning-circle', text: quota }] : []), { icon: 'ph-folder', text: x.cwd || 'No project' }, ...(x.openIn ? [{ icon: 'ph-squares-four', text: x.openIn.label }] : []),
         ...(x.branch ? [{ icon: 'ph-git-branch', text: x.branch }] : []), ...x.models.map(m => ({ proc: m.h.bin, text: m.text })),
-        ...(x.w.chat.forkOf ? [{ icon: 'ph-git-fork', text: `Forked from ${findThreadByKey(x.w.chat.forkOf)?.chat?.title || 'a deleted thread'}` }] : []),
-        ...(x.w.chat.side ? [{ icon: 'ph-chats-circle', text: `Side chat of ${findThreadByKey(x.w.chat.side.parentId)?.chat?.title || 'a deleted thread'}` }] : [])];
+        ...(x.w.chat.forkOf ? [{ icon: 'ph-git-fork', text: `Forked from ${findThreadByKey(x.w.chat.forkOf)?.chat?.title || 'a deleted thread'}` }] : [])];
       const parent = x.w.chat.forkOf && findThreadByKey(x.w.chat.forkOf);
       const forkBtn = parent ? `<button type="button" class="ts-pin ts-fork" data-act="parent" aria-label="Open parent thread" data-tip="Open parent: ${escHtml(parent.chat?.title || parent.label || 'thread')}"><i class="ph ph-git-fork" aria-hidden="true"></i></button>` : '';
       const end = x.work ? (x.work.wait ? 'Waiting' : fmtSecs(Math.max(0, Math.round((Date.now() - x.work.since) / 1000)))) : ago(x.updated);
       clocks.set(x.w.id, { time: ago(x.updated), status: x.work ? (x.work.wait ? end : `Working ${end}`) : '' });
-      const action = shelf === 'project' || shelf === 'sides' || x.draft || x.work ? ''
+      const action = shelf === 'project' || x.draft || x.work ? ''
         : shelf === 'settled' ? '<button type="button" class="ts-act" data-act="unsettle" aria-label="Un-settle thread"><i class="ph ph-arrow-u-up-left" aria-hidden="true"></i><span class="ts-act-label">Un-settle</span></button>'
         : '<button type="button" class="ts-act" data-act="settle" aria-label="Settle thread"><i class="ph ph-check" aria-hidden="true"></i><span class="ts-act-label">Settle</span></button>';
       const pin = x.w.chat.pinned ? '<button type="button" class="ts-pin" data-act="unpin" aria-label="Unpin thread" data-tip="Unpin thread"><i class="ph ph-push-pin" aria-hidden="true"></i></button>' : '';
@@ -14767,13 +14888,18 @@
         const heading = shelf === 'project' ? draftIcon + title
           : `<span class="ts-folder">${draftIcon}${projectIconHtml(x.cwd, x.folder === 'No project' ? 'ph-selection' : 'ph-folder')}<span>${escHtml(x.folder)}</span></span>`;
         const status = x.work ? '<span class="ts-status working"><i class="ph ph-circle-notch ts-spin" aria-hidden="true"></i></span>' : '';
-        return `<div role="button" tabindex="0" class="ts-card${x.draft ? ' draft' : ''}${unsent}${x.work ? ' working' : ''}" draggable="${!x.draft}" data-tab="${x.w.id}"`
+        // Its side chats show inside the card only after its count button opens them (remembered per thread).
+        // The open state isn't in the markup (syncThreadKids sets it), so a toggle changes the DOM in place and animates.
+        const sides = x.draft ? [] : sideChatsOf(x.w);
+        const kidsBtn = sides.length ? '<button type="button" class="ts-kids-btn" data-act="kids" aria-expanded="false" aria-label="Show side chats" data-what="side chats" data-tip="Side chats">'
+          + '<i class="ph ph-chat-circle-dots" aria-hidden="true"></i></button>' : '';
+        return (sides.length ? '<div class="ts-thread">' : '') + `<div role="button" tabindex="0" class="ts-card${x.draft ? ' draft' : ''}${unsent}${x.work ? ' working' : ''}" draggable="${!x.draft}" data-tab="${x.w.id}"`
           + ` aria-label="${escHtml(x.title)}${statusLabel}" data-tip="${escHtml(x.draft ? 'Draft' : x.title)}" data-tip-rows="${escHtml(JSON.stringify(tipRows))}">`
           + `<span class="ts-row">${heading}${pin}${quotaStatus}<span class="ts-end">${done}${x.draft || x.work ? '' : '<span class="ts-time"></span>'}${action}</span>${status}</span>`
           + (shelf === 'project' ? '' : title)
           + (x.draft ? '' : `<span class="ts-row ts-meta">${x.branch ? `<span class="ts-branch"><i class="ph ph-git-branch" aria-hidden="true"></i><span>${escHtml(x.branch)}</span></span>` : '<span></span>'}`
-            + (x.hs.length || forkBtn ? `<span class="ts-agents">${forkBtn}${x.hs.map(h => `<span class="ts-agent" title="${escHtml(h.name)}"${h.color ? ` style="color:${h.color}"` : ''}>${procIconHtml(h.bin, 'ph-robot')}</span>`).join('')}</span>` : '') + '</span>')
-          + '</div>';
+            + (x.hs.length || forkBtn || kidsBtn ? `<span class="ts-agents">${forkBtn}${x.hs.map(h => `<span class="ts-agent" title="${escHtml(h.name)}"${h.color ? ` style="color:${h.color}"` : ''}>${procIconHtml(h.bin, 'ph-robot')}</span>`).join('')}${kidsBtn}</span>` : '') + '</span>')
+          + '</div>' + (sides.length ? `<div class="ts-kids" inert><div class="ts-kids-in">${sideRowsHtml(sides)}</div></div></div>` : '');
       }
       // Settled rows lead with the project's icon (folder icon when it has none); a working thread, the spinner.
       const lead = x.work ? '<i class="ph ph-circle-notch ts-spin" aria-hidden="true"></i>'
@@ -14804,7 +14930,6 @@
         + shelf('pinned', 'Pinned', list.filter(x => !x.draft && x.w.chat.pinned))
         + shelf('working', 'Working', rest.filter(x => x.work))
         + shelf('active', 'Threads', rest.filter(x => !x.work && !settled(x)))
-        + shelf('sides', 'Side chats', sideChats)
         + shelf('settled', 'Settled', rest.filter(settled).sort((a, b) => threadSettledAt(b.w.chat, b.updated) - threadSettledAt(a.w.chat, a.updated)));
     };
     const byProject = () => {
@@ -14823,12 +14948,19 @@
         return section(id, label, list.length, () => list.map(x => row(x, 'project')).join(''));
       }).join('');
     };
-    const html = all.length || sideChats.length
+    const html = all.length
       ? (tsLayout.value === 'project' ? byProject() : shelves(all)
         || '<div class="ts-empty">All sections are hidden. Right-click here to choose which ones show.</div>')
       : `<div class="ts-empty">${q ? 'No threads match' : tsProject != null ? `No threads in ${escHtml(tsProject === '' ? 'No project' : chatFolderName(tsProject))}` : 'No threads yet. Open a Chat tab in a workspace and send a message.'}</div>`;
     if (tsList.querySelector('.ts-rename')) return; // an inline rename is open: don't rebuild under it
     if (tsList._html !== html) { tsList._html = html; tsList.innerHTML = html; } // rebuild only on change (keeps hover and focus)
+    // Set in the same task as a rebuild, so fresh cards start in place; only a toggle on live DOM transitions.
+    tsList.querySelectorAll('.ts-thread').forEach(el => {
+      const open = !!findChatThread(el.querySelector('.ts-card')?.dataset.tab)?.chat?.kidsOpen, btn = el.querySelector('.ts-kids-btn');
+      el.classList.toggle('open', open);
+      el.querySelector('.ts-kids').inert = !open;
+      if (btn) { btn.setAttribute('aria-expanded', open); btn.setAttribute('aria-label', `${open ? 'Hide' : 'Show'} ${btn.dataset.what}`); }
+    });
     // Countdown ticks must preserve cards, tooltip anchors, focus, and spinner animations.
     tsList.querySelectorAll('.ts-card').forEach(card => {
       const clock = clocks.get(card.dataset.tab);
@@ -14845,6 +14977,8 @@
     syncThreadSelection();
   }
   tsList.addEventListener('click', e => {
+    const wk = e.target.closest('.ts-worker');
+    if (wk) { const w = findChatThread(wk.dataset.worker); if (w) openSideChat(w); return; }
     const head = e.target.closest('.ts-section-head');
     if (head) {
       const id = head.parentElement.dataset.sec;
@@ -14865,6 +14999,7 @@
     const act = e.target.closest('[data-act]')?.dataset.act;
     if (act === 'settle' || act === 'unsettle') { setThreadFlag(tab, 'settledAt', act === 'settle'); return; }
     if (act === 'unpin') { setThreadFlag(tab, 'pinned', false); return; }
+    if (act === 'kids') { setThreadFlag(tab, 'kidsOpen', !tab.chat?.kidsOpen); return; }
     if (act === 'parent') { const p = findThreadByKey(tab.chat?.forkOf); if (p) openChatTab(p); return; }
     openChatTab(tab);
   });
@@ -14884,6 +15019,12 @@
   });
   // Rows are role="button" divs (they hold an inline rename input and action buttons): Enter / Space open, F2 renames.
   tsList.addEventListener('keydown', e => {
+    if (e.target.classList?.contains('ts-worker') && (e.key === 'Enter' || e.key === ' ')) {
+      e.preventDefault();
+      const w = findChatThread(e.target.dataset.worker);
+      if (w) openSideChat(w);
+      return;
+    }
     const c = e.target.classList?.contains('ts-card') ? e.target : null;
     if (!c) return;
     if (e.key === 'F2' && !c.classList.contains('draft')) { e.preventDefault(); startThreadRename(c); }
@@ -14931,15 +15072,24 @@
   // Open/closed animates its width (like the left sidebar); the terminals refit once it settles.
   let tsOpen = false;
   const tsSettle = () => { const w = activeWs(); if (w) getWorkspaceTerminals(w).forEach(t => fitTerm(t)); syncBrowserSlots(); };
-  // Position setting: 'left' moves the whole aside into the left sidebar, always open there.
+  // Position setting: 'right' (its own sidebar), 'left' (moved into the workspaces sidebar, always open there) or
+  // 'swap' (its own sidebar on the left, the workspaces sidebar on the right: #app becomes threads | main | workspaces).
   const tsPlace = document.getElementById('set-threads-place');
   const tsHome = tsAside.parentNode;
   let tsLeft = false;
-  function placeThreads(left) {
+  function placeThreads(place) {
+    const left = place === 'left', swap = place === 'swap';
     tsLeft = left;
     const sb = document.getElementById('sidebar-inner');
     if (left) sb.insertBefore(tsAside, sb.querySelector('.sidebar-actions'));
+    else if (swap) tsHome.prepend(tsAside);
     else tsHome.appendChild(tsAside);
+    if (swap !== document.body.classList.contains('sidebars-swapped')) {
+      document.body.classList.toggle('sidebars-swapped', swap);
+      const nav = document.getElementById('sidebar');
+      if (swap) tsHome.append(nav); else tsHome.prepend(nav);
+      window.__resplitSidebar?.(); // set once the workspaces split exists; at startup it's built in this order anyway
+    }
     // PRs / issues / usage / agent updates: the threads sidebar's footer, or beside Settings when threads sit on the left.
     const footBtns = document.querySelector('.sb-foot-btns');
     if (footBtns) (left ? sb.querySelector('.sidebar-actions') : tsAside).appendChild(footBtns);
@@ -14948,7 +15098,7 @@
   }
   tsPlace?.addEventListener('change', () => {
     try { localStorage.setItem('tv-threads-place', tsPlace.value); } catch {}
-    placeThreads(tsPlace.value === 'left');
+    placeThreads(tsPlace.value);
   });
   function setThreadsSidebar(open) {
     tsOpen = !!open || tsLeft;
@@ -14984,7 +15134,8 @@
     const sash = e.currentTarget, startX = e.clientX, startW = tsAside.offsetWidth;
     sash.setPointerCapture(e.pointerId); sash.classList.add('dragging');
     _suppressResize = true; startResizing();
-    const move = ev => tsAside.style.setProperty('--ts-w', Math.max(TS_MIN, Math.min(TS_MAX, startW + startX - ev.clientX)) + 'px');
+    const dir = document.body.classList.contains('sidebars-swapped') ? -1 : 1; // on the left it grows to the right
+    const move = ev => tsAside.style.setProperty('--ts-w', Math.max(TS_MIN, Math.min(TS_MAX, startW + (startX - ev.clientX) * dir)) + 'px');
     const up = () => {
       sash.removeEventListener('pointermove', move); sash.removeEventListener('pointerup', up); sash.classList.remove('dragging');
       _suppressResize = false; stopResizing(); tsSettle();
@@ -14994,12 +15145,12 @@
   });
   document.getElementById('btn-threads')?.addEventListener('click', () => setThreadsSidebar(!tsOpen));
   try { if (!SETTINGS_ONLY && localStorage.getItem('tv-threads-sidebar')) setThreadsSidebar(true); } catch {}
-  try { if (localStorage.getItem('tv-threads-place') === 'left') { tsPlace.value = 'left'; if (!SETTINGS_ONLY) placeThreads(true); } } catch {}
+  try { const place = localStorage.getItem('tv-threads-place'); if (place === 'left' || place === 'swap') { tsPlace.value = place; if (!SETTINGS_ONLY) placeThreads(place); } } catch {}
   // The Settings window shares localStorage; follow its change here.
   if (!SETTINGS_ONLY) window.addEventListener('storage', e => {
     if (e.key !== 'tv-threads-place') return;
     tsPlace.value = e.newValue || 'right';
-    placeThreads(tsPlace.value === 'left');
+    placeThreads(tsPlace.value);
   });
   setInterval(renderThreadsSidebar, 1000); // working timers and statuses; selection updates on activation
 
@@ -15288,6 +15439,37 @@
   }
   // A complete ```svg block (or an <svg> in an xml/html/untagged fence) also renders as an image. An <img> never runs the
   // SVG's scripts or loads its external resources, so the markup is safe to show.
+  // Mermaid is ~3.5MB: loaded the first time a reply has a diagram. Drawn SVGs are cached by source, since the flow re-renders often.
+  // Shown as an <img> (scripts and links in the SVG never run); htmlLabels off so labels are plain SVG text an <img> can draw.
+  const _mermaidSvg = new Map();
+  let _mermaidLib = null;
+  function loadMermaid() {
+    return _mermaidLib ||= new Promise((resolve, reject) => {
+      const s = Object.assign(document.createElement('script'), { src: 'vendor/mermaid.min.js' });
+      s.onload = () => {
+        window.mermaid.initialize({ startOnLoad: false, securityLevel: 'strict', theme: 'dark', htmlLabels: false, flowchart: { htmlLabels: false },
+          fontFamily: getComputedStyle(document.body).getPropertyValue('--ui-font') || 'sans-serif' });
+        resolve(window.mermaid);
+      };
+      s.onerror = () => { _mermaidLib = null; reject(new Error('mermaid failed to load')); };
+      document.head.appendChild(s);
+    });
+  }
+  let _mermaidSeq = 0;
+  function renderMermaidBlocks(root) {
+    for (const el of root.querySelectorAll('.thr-mermaid[data-src]:not([data-drawn])')) {
+      el.setAttribute('data-drawn', '');
+      const src = el.dataset.src;
+      const show = svg => { el.innerHTML = `<img class="thr-rimg" src="data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}" alt="Mermaid diagram">`; };
+      if (_mermaidSvg.has(src)) { show(_mermaidSvg.get(src)); continue; }
+      loadMermaid().then(m => m.render(`thr-mermaid-${++_mermaidSeq}`, src)).then(({ svg }) => { _mermaidSvg.set(src, svg); show(svg); })
+        .catch(() => { // invalid diagram: fall back to the code, with no toggle to a broken picture
+          const wrap = el.closest('.thr-svg-wrap');
+          if (wrap) { wrap.dataset.view = 'code'; wrap.querySelector('.thr-svg-toggle')?.remove(); }
+          el.remove();
+        });
+    }
+  }
   function svgPreviewHtml(lang, code) {
     if (!/^(svg|xml|html|)$/i.test(lang) || code.length > 200000) return '';
     const svg = code.trim();
@@ -15408,7 +15590,8 @@
         last = end;
         continue;
       }
-      const svg = svgPreviewHtml(m[1].trim(), m[2]);
+      // A complete ```mermaid block shows its diagram first (renderMermaidBlocks draws it after render), like an SVG block.
+      const svg = /^mermaid$/i.test(m[1].trim()) && closed && m[2].trim() ? `<div class="thr-svg-preview thr-mermaid" data-src="${escHtml(m[2])}"></div>` : svgPreviewHtml(m[1].trim(), m[2]);
       out += inline(text.slice(last, m.index)) + `<div class="thr-code-wrap${svg ? ' thr-svg-wrap' : ''}"${svg ? ' data-view="preview"' : ''}>${svg}<pre class="thr-code" data-lang="${escHtml(m[1].trim())}" data-label="${escHtml(m[1].trim().split(/[\s{]/)[0].toLowerCase())}"><code class="hljs">${hlFence(m[2].replace(/\n$/, ''), m[1].trim())}</code></pre>`
         + '<button type="button" class="thr-code-copy" title="Copy code" aria-label="Copy code"><i class="ph ph-copy" aria-hidden="true"></i></button>'
         + (SHELL_FENCE.test(m[1].trim().split(/[\s{]/)[0]) && m[2].trim() ? '<button type="button" class="thr-code-run" title="Run in terminal" aria-label="Run in terminal"><i class="ph ph-play" aria-hidden="true"></i></button>' : '')
@@ -15746,18 +15929,22 @@
       errors.push(error);
     }
     _flowSig = '';
+    const ws = findTermById(tab.id)?.ws;
+    if (!(document.hasFocus() && ws && isTermEntered(ws, tab.id))) tab.chat.unseenError = true;
+    tab.chat.lastFailed = true; // the tab keeps its red badge, seen or not, until the next turn starts
+    syncTabAgentIcon(tab);
     const surface = curChat() === tab ? thrPage : tab.el?.querySelector('.thr-snapshot');
     const flow = surface?.querySelector('.thr-flow');
     renderQuotaResume(tab, surface);
     if (flow) { const bottom = flow.scrollHeight - flow.scrollTop - flow.clientHeight <= 1; renderChatErrors(tab, flow); if (bottom) flow.scrollTop = flow.scrollHeight; }
     saveState();
   }
-  // The composer's context ring: how full the agent's context window was at its latest reply.
-  // Plan usage of the picked model's agent (its session/weekly windows, from the same cache as the Usage page): the ring
-  // fills with the window closest to its limit, the tooltip shows each window as a bar (a click pins it).
+  // The composer's usage meter: one button, two rows of cells. Top: how full the agent's context window was at its latest
+  // reply. Bottom: the picked model's agent plan window closest to its limit (same cache as the Usage page).
+  // Hover shows the details card, a click pins it.
   let _usageRingAskAt = 0;
   function syncUsageRing(ws, surface = thrPage) {
-    const el = threadPart(surface, 'usage');
+    const el = threadPart(surface, 'ctx');
     if (!el) return;
     const h = harnessOf(chatOpts(ws).harness), u = h && _usageLimits?.[h.id];
     if (window.electronAPI?.usageLimits && h && usageProviderIds.includes(h.id) && Date.now() - _usageRingAskAt > 5 * 60000) {
@@ -15768,43 +15955,116 @@
       });
     }
     const windows = (u?.windows || []).filter(w => Number.isFinite(w.used));
-    el.hidden = !windows.length;
-    if (el.hidden) return;
-    const clamp = v => Math.min(100, Math.max(0, Math.round(v)));
-    const top = windows.reduce((a, b) => (b.used > a.used ? b : a));
-    el.style.setProperty('--p', clamp(top.used));
-    el.classList.toggle('high', top.used >= 90);
-    el.setAttribute('aria-label', `${h.name} usage: ${top.label} ${clamp(top.used)}% used`);
-    el.dataset.tip = `${h.name} usage`;
-    el.dataset.tipPin = '1'; // click keeps the bars open, like the context ring
-    const rows = windows.map(w => ({ bar: clamp(w.used), text: `${w.label} · ${clamp(w.used)}% used${w.resetsAt ? ` · resets in ${fmtLeft(w.resetsAt - Date.now())}` : ''}` }));
-    const sig = JSON.stringify(rows);
-    if (el.dataset.tipRows !== sig) el.dataset.tipRows = sig;
+    setUsageMeter(el, 'meterPlan', windows.length ? { name: h.name, bin: h.bin, plan: u.plan || '', windows } : null);
   }
   // Markdown images and SVG previews open full screen in the image viewer (zoom, pan, rotate), like attached images.
   onThreadPage('click', e => {
     const img = e.target.closest?.('img.thr-rimg');
     if (!img || img.classList.contains('failed') || !img.complete || !img.naturalWidth) return;
     e.preventDefault();
-    openClaudeRefViewer(null, { kind: 'file', path: img.currentSrc || img.src, label: img.alt || 'Image' }, '', img.currentSrc || img.src);
+    const imgs = [...(img.closest('.thr-msg-text') || img.parentElement).querySelectorAll('img.thr-rimg')].filter(x => !x.classList.contains('failed') && x.naturalWidth);
+    const gallery = imgs.map(x => ({ ref: { kind: 'file', path: x.currentSrc || x.src, label: x.alt || 'Image' }, src: x.currentSrc || x.src }));
+    const index = Math.max(0, imgs.indexOf(img));
+    openClaudeRefViewer(null, gallery[index].ref, '', gallery[index].src, { gallery, index });
   });
   function syncContextRing(el, ctx) {
-    if (!el) return;
-    el.hidden = !ctx?.max;
-    if (el.hidden) return;
-    const p = Math.min(100, Math.round(ctx.used / ctx.max * 100));
-    el.style.setProperty('--p', p);
-    const n = v => v >= 1e6 ? `${+(v / 1e6).toFixed(1)}M` : v >= 1e3 ? `${+(v / 1e3).toFixed(1)}k` : String(v);
-    el.setAttribute('aria-label', `Context: ${n(ctx.used)} of ${n(ctx.max)} tokens (${p}%)`);
-    el.dataset.tip = 'Context window';
-    el.dataset.tipPin = '1'; // click to keep the details open
-    const rows = [{ bar: p, text: `${p}% · ${n(ctx.used)} of ${n(ctx.max)} · ${n(Math.max(0, ctx.max - ctx.used))} left` }];
-    const l = ctx.last, s = ctx.session, io = u => `${n(u.input + u.cacheWrite)} new · ${n(u.cacheRead)} cached · ${n(u.output)} out`;
-    if (l) rows.push({ label: 'Last reply', text: io(l) });
-    if (s) rows.push({ label: 'Session', text: io(s) });
-    if (s?.cost != null) rows.push({ label: 'Cost', text: `$${s.cost.toFixed(2)} at API rates` });
-    if (ctx.model) rows.push({ label: 'Model', text: ctx.model });
-    el.dataset.tipRows = JSON.stringify(rows);
+    if (el) setUsageMeter(el, 'meterCtx', ctx?.max ? ctx : null);
+  }
+  // Both halves are kept on the button (data-meter-ctx / data-meter-plan) because each is synced from a different place.
+  const fmtTokens = v => v >= 1e6 ? `${+(v / 1e6).toFixed(1)}M` : v >= 1e3 ? `${+(v / 1e3).toFixed(1)}k` : String(v);
+  // A quota's warning color: 0 below 70% (accent), then yellow → orange → red, reached at 90% and kept.
+  const quotaHeat = used => Math.min(1, Math.max(0, (used - 70) / 20)).toFixed(2);
+  const meterCells = (p, n) => (p > 0 ? Math.max(1, Math.min(n, Math.round(p / 100 * n))) : 0); // any use shows one cell
+  function setUsageMeter(el, key, value) {
+    if (value) el.dataset[key] = JSON.stringify(value); else delete el.dataset[key];
+    const ctx = el.dataset.meterCtx ? JSON.parse(el.dataset.meterCtx) : null, plan = el.dataset.meterPlan ? JSON.parse(el.dataset.meterPlan) : null;
+    el.hidden = !ctx && !plan;
+    if (el.hidden) { if (_skillPop?.anchor === el) _skillPop.close(); return; }
+    const pct = v => Math.min(100, Math.max(0, Math.round(v)));
+    // The plan row shows the shortest window (the session limit); per-model quotas without a length show the fullest one.
+    const cp = ctx && pct(ctx.used / ctx.max * 100), top = plan?.windows.reduce((a, b) => (
+      a.mins && b.mins ? (b.mins < a.mins ? b : a) : a.mins ? a : b.mins ? b : b.used > a.used ? b : a));
+    el.style.setProperty('--ctx-cells', ctx ? meterCells(cp, 8) : 0);
+    el.style.setProperty('--plan-cells', top ? meterCells(top.used, 8) : 0);
+    el.classList.toggle('no-ctx', !ctx);
+    el.classList.toggle('no-plan', !top);
+    el.classList.toggle('warm', top?.used >= 70);
+    el.style.setProperty('--heat', top ? quotaHeat(top.used) : 0);
+    el.setAttribute('aria-label', [ctx && `Context: ${fmtTokens(ctx.used)} of ${fmtTokens(ctx.max)} tokens (${cp}%)`,
+      top && `${plan.name} usage: ${top.label} ${pct(top.used)}% used`].filter(Boolean).join(', '));
+    // Hover: the meter in brief, e.g. "Context 19% · Session 42% · Weekly 85%" (the card has the rest).
+    el.dataset.tip = [ctx && `Context ${cp}%`, ...(plan?.windows || []).map(w => `${w.label} ${pct(w.used)}%`)].filter(Boolean).join(' · ');
+    el._cardHtml = usageCardHtml(ctx, cp, plan);
+    // An open card follows the live data; rebuilt only when its content changed.
+    const pop = _skillPop?.anchor === el && _skillPop.pop;
+    if (pop && pop._html !== el._cardHtml) pop._html = pop.innerHTML = el._cardHtml;
+  }
+  // Click the meter: its card opens as a real popover (select text, refresh, open the Usage page).
+  document.addEventListener('click', e => {
+    const el = e.target.closest?.('.thr-composer .thr-ctx-ring');
+    if (!el || el.hidden) return;
+    if (_skillPop?.anchor === el) { _skillPop.close(); return; }
+    _skillPop?.close();
+    const pop = openChipPop(el, 'Usage', el._cardHtml, { cls: 'uc-pop', stay: true });
+    pop._html = el._cardHtml;
+    el.setAttribute('aria-expanded', 'true');
+    const close = _skillPop.close;
+    _skillPop.close = () => { el.removeAttribute('aria-expanded'); close(); };
+    pop.addEventListener('click', async ev => {
+      const btn = ev.target.closest('[data-act]');
+      if (btn?.dataset.act === 'usage') { _skillPop?.close(); openUsageModal(); }
+      else if (btn?.dataset.act === 'refresh') {
+        btn.disabled = true;
+        await refreshUsageLimits(true, true);
+        btn.disabled = false;
+        const tab = curChat();
+        if (tab) syncUsageRing(tab);
+      }
+    });
+  });
+  // The meter's card: what fills the context window (cells by kind + legend, session, model) | each plan window with
+  // its even-pace mark and reset time. One column when only one side is known.
+  function usageCardHtml(ctx, cp, plan) {
+    const N = 24, cells = (kinds, extra = '') => `<div class="uc-cells">${kinds.map(k => `<i${k ? ` class="${k}"` : ''}></i>`).join('')}${extra}</div>`;
+    const row = (k, v, cls = '') => `<div class="uc-row${cls}"><span>${k}</span><span class="uc-num">${v}</span></div>`;
+    let left = '';
+    if (ctx) {
+      const l = ctx.last, total = meterCells(cp, N);
+      const parts = l ? [['new', l.input + l.cacheWrite], ['out', l.output]] : [];
+      let rest = total;
+      const sized = parts.map(([k, v]) => { const c = Math.min(rest, meterCells(v / ctx.max * 100, N)); rest -= c; return Array(c).fill(k); });
+      const kinds = [...Array(rest).fill('cached'), ...sized.flat(), ...Array(N - total).fill('')];
+      const free = fmtTokens(Math.max(0, ctx.max - ctx.used));
+      const legend = (l ? [['cached', 'Cached', l.cacheRead], ['new', 'New', l.input + l.cacheWrite], ['out', 'Output', l.output]] : [['cached', 'Used', ctx.used]])
+        .map(([k, name, v]) => row(`<b class="uc-key ${k}"></b>${name}`, fmtTokens(v))).join('') + row('<b class="uc-key"></b>Free', free);
+      const s = ctx.session, sTotal = s && s.input + s.cacheRead + s.cacheWrite + s.output;
+      left = `<section class="uc-col"><div class="uc-head"><span class="uc-title">Context window</span><span class="uc-sub">${fmtTokens(ctx.used)} / ${fmtTokens(ctx.max)}</span></div>`
+        + `${cells(kinds)}<div class="uc-rows">${legend}</div>`
+        + (s || ctx.model ? `<div class="uc-rows uc-meta">${s ? row('Session', `${fmtTokens(sTotal)} tokens${s.cost != null ? ` · $${s.cost.toFixed(2)}` : ''}`) : ''}`
+          + (ctx.model ? row('Model', `<span class="uc-mono">${escHtml(ctx.model)}</span>`) : '') + '</div>' : '') + '</section>';
+    }
+    let right = '';
+    if (plan) {
+      const now = Date.now(), today = new Date().toDateString();
+      const at = ms => { const d = new Date(ms), t = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }); return d.toDateString() === today ? t : `${d.toLocaleDateString([], { weekday: 'short' })} ${t}`; };
+      const wins = plan.windows.map(w => {
+        const used = Math.min(100, Math.max(0, Math.round(w.used)));
+        const even = w.resetsAt && w.mins ? Math.min(100, Math.max(0, 100 - (w.resetsAt - now) / (w.mins * 60000) * 100)) : null;
+        const pace = even == null ? '' : used > even + 5 ? 'Ahead of pace' : used < even - 5 ? 'Under pace' : 'On pace';
+        const kinds = Array.from({ length: N }, (_, i) => (i < meterCells(used, N) ? 'on' : ''));
+        return `<div class="uc-win${used >= 70 ? ' warm' : ''}" style="--heat:${quotaHeat(used)}">${row(`<span class="uc-label">${escHtml(w.label)}</span>`, `${used}%`)}`
+          + cells(kinds, even == null ? '' : `<b class="uc-pace" style="left:${even.toFixed(1)}%"></b>`)
+          + (w.resetsAt || pace ? row(w.resetsAt ? `Resets ${at(w.resetsAt)} · in ${fmtLeft(w.resetsAt - now)}` : '', pace, ' uc-dim') : '') + '</div>';
+      }).join('');
+      const planName = plan.plan ? `<span class="uc-plan">${escHtml(plan.plan[0].toUpperCase() + plan.plan.slice(1))}</span>` : '';
+      right = `<section class="uc-col"><div class="uc-head"><span class="uc-logo">${procIconHtml(plan.bin, 'ph-robot')}</span><span class="uc-title">${escHtml(plan.name)}</span>${planName}</div>${wins}</section>`;
+    }
+    // Minutes only, so the pinned card doesn't re-render every second.
+    const ago = plan && _usageAt ? Math.floor((Date.now() - _usageAt) / 60000) : null;
+    const foot = !plan ? '' : `<div class="uc-foot"><span>${ago == null ? '' : `Updated ${ago < 1 ? 'just now' : `${ago} min ago`}`}</span>`
+      + '<button type="button" class="uc-icon" data-act="refresh" aria-label="Refresh"><i class="ph ph-arrows-clockwise" aria-hidden="true"></i></button>'
+      + '<button type="button" class="uc-btn" data-act="usage">Open usage</button></div>';
+    return `<div class="uc-cols">${left}${right}</div>${foot}`;
   }
   // Right-click the composer (outside the text) to pick which controls it shows.
   document.addEventListener('contextmenu', e => {
@@ -16055,6 +16315,8 @@
     const bgIconHtml = bg => { const s = bgState(bg); return `<i class="ph ${BG_ICON[s]} thr-bg-state ${s}" data-tip="${BG_WORD[s]}" aria-label="${BG_WORD[s]}"></i>`; };
     // The line where one ended (its own turn: the agent's reply to it follows).
     const bgEventHtml = m => {
+      if (m.kind === 'compact') return `<div class="thr-status-line thr-compact-line" data-ts="${Date.parse(m.ts) || 0}" role="status"><i class="ph ph-archive" aria-hidden="true"></i>`
+        + `<span class="thr-status-title" title="${escHtml(m.text || '')}">Context compacted</span><span class="thr-status-detail">· earlier messages summarized</span></div>`;
       const what = m.kind === 'agent' ? 'Background subagent' : 'Background command', code = /exit code (-?\d+)/.exec(m.text || '')?.[1];
       const detail = [m.title || m.command, code != null && code !== '0' ? `exit code ${code}` : ''].filter(Boolean).join(' · ');
       return `<div class="thr-status-line thr-bg-line ${m.status}" data-ts="${Date.parse(m.ts) || 0}" role="status"><i class="ph ${BG_ICON[m.status] || BG_ICON.completed}" aria-hidden="true"></i>`
@@ -16063,6 +16325,7 @@
     };
     // At the end of the chat while any run: what, for how long, and (opened) each one's command and latest output.
     const bgNowHtml = () => {
+      if (ws._sdk?.alive && ws._sdk.bgTasks?.length) return ''; // the composer's background-tasks bubble shows them (one control per job)
       const running = hist.flatMap(h => h.items).filter(m => m.bg && bgState(m.bg) === 'running');
       if (!running.length) return '';
       const one = running.length === 1 ? running[0].bg : null;
@@ -16115,10 +16378,10 @@
         const quotaError = m.role === 'assistant' && isChatQuotaError(m.text);
         const signIn = seg.harness === 'claude' && m.role === 'assistant' && claudeSignInRequired(m.text);
         const cls = `thr-msg ${m.role}${quotaError || signIn ? ' thr-msg-error' : ''}`;
-        // A prompt's image paths render as images and its context notes as chips: copy only the typed text.
+        // A prompt copies as sent minus its context notes. Image paths stay: pasted back, they become the image chips
+        // at their spot (and the copy button adds the picture itself for other apps).
         texts.set(key, m.role !== 'user' ? m.text : String(m.text)
           .replace(/\s*<terminalvibe_context\b[\s\S]*?<\/terminalvibe_context>\s*$/, '')
-          .replace(new RegExp(ATTACHMENT_PATH_RE.source, 'gi'), (all, q, quoted, bare) => /\.(png|jpe?g|gif|webp|bmp)$/i.test(quoted || bare) ? '' : all)
           .replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim());
         // Copy + time under the message, shown on hover.
         // A reply can be forked: a new thread with the history up to it. The fork point is the full (untrimmed)
@@ -16281,7 +16544,7 @@
           const at = Math.max(Date.parse(prompt.m.ts) || 0, ...rest.map(x => Date.parse(x.m.interruptedAt || x.m.ts) || 0));
           if (at > (ws.chat.lastContinueAt || 0)) ws.chat.interruptedAt ||= at;
         }
-        if (stopped) html += `<div class="thr-status-line" role="status"><i class="ph ph-stop-circle" aria-hidden="true"></i><span class="thr-status-title">Interrupted</span>`
+        if (stopped) html += `<div class="thr-status-line thr-interruption-status" role="status"><i class="ph ph-stop-circle" aria-hidden="true"></i><span class="thr-status-title">Interrupted</span>`
           + `<span class="thr-status-detail">· ${stopped === 'crash' ? 'The agent exited unexpectedly. Send a message to continue' : stopped === 'tool' ? 'Stopped by you during a tool call' : 'Stopped by you'}</span></div>`;
         finishChunk();
         u = e;
@@ -16325,7 +16588,26 @@
         const r = await window.electronAPI?.readAttachmentPreview?.(path).catch(() => null);
         if (r?.text != null) text = text.replace(all, r.text);
       }
-      void copyPrivateText(text).catch(() => {});
+      // A prompt with an image: its text plus the (first) image, so other apps can paste the picture too.
+      // The picture comes from its file: a thumbnail scrolled out of view may not have loaded yet.
+      const img = b.closest('.thr-msg').querySelector('img.thr-img[data-path]'), path = img?.dataset.path;
+      if (path) {
+        void (async () => {
+          const r = await window.electronAPI?.readImageFile?.(path).catch(() => null);
+          const pic = new Image();
+          pic.src = r?.data ? `data:${r.mediaType};base64,${r.data}` : img.src;
+          await pic.decode();
+          const c = Object.assign(document.createElement('canvas'), { width: pic.naturalWidth, height: pic.naturalHeight });
+          c.getContext('2d').drawImage(pic, 0, 0);
+          const blob = await new Promise(res => c.toBlob(res, 'image/png'));
+          // Rich-text apps take the HTML: the words with the picture in place of its path. Plain ones take text or image.
+          const [before, ...after] = text.split(path), tag = `<img src="${c.toDataURL('image/png')}">`;
+          const html = after.length ? escHtml(await privateClipboardText(before)) + tag + escHtml(await privateClipboardText(after.join(path)))
+            : `${escHtml(await privateClipboardText(text))}<br>${tag}`;
+          await navigator.clipboard.write([new ClipboardItem({ 'text/plain': new Blob([await privateClipboardText(text)], { type: 'text/plain' }),
+            'text/html': new Blob([html], { type: 'text/html' }), 'image/png': blob })]);
+        })().catch(() => copyPrivateText(text).catch(() => {}));
+      } else void copyPrivateText(text).catch(() => {});
       b.innerHTML = '<i class="ph ph-check" aria-hidden="true"></i>';
       b.setAttribute('aria-label', 'Copied');
       setTimeout(() => { b.innerHTML = '<i class="ph ph-copy" aria-hidden="true"></i>'; b.setAttribute('aria-label', 'Copy message'); }, 1200);
@@ -16346,8 +16628,32 @@
       wrap.dataset.view = code ? 'code' : 'preview';
       const label = code ? 'Preview' : 'Show code';
       b.title = label; b.setAttribute('aria-label', label);
-      b.innerHTML = `<i class="ph ${code ? 'ph-play' : 'ph-code'}" aria-hidden="true"></i>`;
+      b.innerHTML = `<i class="ph ${code ? 'ph-eye' : 'ph-code'}" aria-hidden="true"></i>`;
     }));
+    renderMermaidBlocks(content);
+    // A diagram/SVG preview pans by dragging, zooms with the wheel (toward the cursor), and resets on double-click.
+    content.querySelectorAll('.thr-svg-wrap > .thr-svg-preview').forEach(box => {
+      let x = 0, y = 0, z = 1;
+      const apply = () => { const img = box.querySelector('img'); if (img) img.style.transform = `translate(${x}px, ${y}px) scale(${z})`; };
+      box.addEventListener('pointerdown', e => {
+        if (e.button !== 0) return;
+        e.preventDefault();
+        const sx = e.clientX - x, sy = e.clientY - y;
+        box.setPointerCapture(e.pointerId);
+        box.classList.add('dragging');
+        const move = ev => { x = ev.clientX - sx; y = ev.clientY - sy; apply(); };
+        box.addEventListener('pointermove', move);
+        box.addEventListener('pointerup', () => { box.removeEventListener('pointermove', move); box.classList.remove('dragging'); }, { once: true });
+      });
+      box.addEventListener('wheel', e => {
+        e.preventDefault();
+        const r = box.getBoundingClientRect(), cx = e.clientX - r.left - r.width / 2, cy = e.clientY - r.top - r.height / 2;
+        const nz = Math.min(8, Math.max(0.25, z * Math.exp(-e.deltaY * 0.002)));
+        x = cx - (cx - x) * nz / z; y = cy - (cy - y) * nz / z; z = nz;
+        apply();
+      }, { passive: false });
+      box.addEventListener('dblclick', () => { x = y = 0; z = 1; apply(); });
+    });
     content.querySelectorAll('.thr-code-run').forEach(b => b.addEventListener('click', () => {
       runInChatTerminal(ws, b.parentElement.querySelector(':scope > .thr-code').textContent);
     }));
@@ -16356,7 +16662,8 @@
       b.innerHTML = '<i class="ph ph-check" aria-hidden="true"></i>';
       setTimeout(() => { b.innerHTML = '<i class="ph ph-copy" aria-hidden="true"></i>'; }, 1200);
     }));
-    content.querySelectorAll('.a2ui-host').forEach(host => mountA2ui(ws, host));
+    const a2uiClaimed = new Set();
+    content.querySelectorAll('.a2ui-host').forEach(host => mountA2ui(ws, host, a2uiClaimed));
     content.querySelectorAll('.thr-a2ui-answer').forEach(el => fillA2uiAnswer(ws, el)); // after the surfaces it names
     content.querySelectorAll('.thr-msg.assistant').forEach(addSourcesButton); // after the A2UI surfaces: their links count
     content.querySelectorAll('.thr-fork').forEach(b => b.addEventListener('click', () => forkChatAt(ws, Number(b.dataset.seg), Number(b.dataset.item))));
@@ -16452,7 +16759,13 @@
 
   function bindThreadImage(img, defer = false) {
     const wrap = img.closest('.thr-img-wrap');
-    const open = () => openClaudeRefViewer(null, { kind: 'file', path: img.dataset.path, label: img.dataset.path.split(/[\\/]/).pop() }, '', _thrImgCache.get(img.dataset.path));
+    const open = () => {
+      // Sibling images in the same message/group: step through them with the viewer's arrows.
+      const imgs = [...(img.closest('.thr-msg-text, .thr-images') || wrap?.parentElement || img.parentElement).querySelectorAll('img.thr-img[data-path]')];
+      const gallery = imgs.map(x => ({ ref: { kind: 'file', path: x.dataset.path, label: x.dataset.path.split(/[\\/]/).pop() }, src: _thrImgCache.get(x.dataset.path) }));
+      const index = Math.max(0, imgs.indexOf(img));
+      openClaudeRefViewer(null, gallery[index].ref, '', gallery[index].src, { gallery, index });
+    };
     img.addEventListener('click', open);
     const copy = wrap.querySelector('[data-act="copy"]');
     copy?.addEventListener('click', async () => {
@@ -16470,6 +16783,10 @@
     // A selection across messages copies them as a transcript of their original markdown.
     if (!flow._copyBound) {
       flow._copyBound = true;
+      // Chips are user-select:all (selected whole in a drag); a plain click on one must not select it.
+      flow.addEventListener('mousedown', e => {
+        if (e.button === 0 && !e.shiftKey && e.target.closest?.('.thr-msg-text :is(.thr-inline-ref, .thr-image-ref, .thr-thread-mention, .thr-cite)')) e.preventDefault();
+      });
       flow.addEventListener('copy', e => {
         const sel = getSelection();
         if (!sel.rangeCount || sel.isCollapsed) return;
@@ -16539,14 +16856,20 @@
   // surface. A rendered block is cached by message + position + source and moved into the re-rendered host, so a
   // streaming update or a chat switch keeps what the user entered. A button action goes to the agent as a message. ──
   const _a2ui = new Map();
-  function mountA2ui(ws, host) {
+  function mountA2ui(ws, host, claimed = new Set()) {
     const src = host.dataset.src || '', msgs = window.A2UI?.parse(src);
     if (!msgs) return;
     let state = _a2ui.get(ws.id);
     if (!state) _a2ui.set(ws.id, state = window.A2UI.state());
-    const msg = host.closest('[data-key]');
-    const key = `${msg?.dataset.key || ''}:${msg ? [...msg.querySelectorAll('.a2ui-host')].indexOf(host) : 0}\u0000${src}`;
-    let el = state.blocks.get(key);
+    // Keyed by its source, not the message's key: that key can shift while a turn streams in (live items, then the
+    // transcript), and a new key built the surface again, which blinked. Same source twice: the nth copy gets the
+    // nth element; one still shown in an untouched turn, or taken earlier in this render, isn't reused.
+    let key, el;
+    for (let n = 0; ; n++) {
+      key = `${src}\u0000${n}`; el = state.blocks.get(key);
+      if (!el || (!el.isConnected && !claimed.has(el))) break;
+    }
+    if (el) claimed.add(el);
     if (!el) {
       el = window.A2UI.mount(state, msgs, {
         markdown: mdLite,
@@ -16566,6 +16889,7 @@
           + '```a2ui-action\n' + JSON.stringify(message) + (dataModel ? '\n' + JSON.stringify(dataModel) : '') + '\n```'),
       });
       state.blocks.set(key, el);
+      claimed.add(el);
     }
     host.replaceChildren(el);
   }
@@ -16737,6 +17061,15 @@
       const cur = curChat(); if (cur) syncThreadComposer(cur); // its row leaves the side chats tray
     });
   }
+  // A workspace's own icon (image, Lucide or Phosphor glyph) as a small inline mark; a generic glyph when it only has a number.
+  function wsIconMini(wsp) {
+    const icon = wsp?.icon;
+    if (typeof icon === 'string' && icon) return `<img class="ws-mini" src="${escHtml(icon)}" alt="" draggable="false">`;
+    if (isLucideIcon(icon)) return `<i class="ws-mini ph" aria-hidden="true">${String.fromCodePoint(icon.cp)}</i>`;
+    if (icon && typeof icon.phosphor === 'string' && icon.phosphor) return `<i class="ws-mini ph ph-${escHtml(icon.phosphor)}" aria-hidden="true"></i>`;
+    return '<i class="ws-mini ph ph-squares-four" aria-hidden="true"></i>';
+  }
+
   function procIconHtml(name, fallback = 'ph-terminal-window') {
     const key = String(name).toLowerCase().replace(/[\d.]+$/, '');
     const img = window.PROC_ICON_IMAGES?.[key];
@@ -16935,6 +17268,32 @@
     return { bubble, tray };
   }
 
+  // Background tasks the chat's agent started (Claude's run_in_background): one row each on the composer's edge with
+  // its elapsed time, the output and Stop. The agent picks up by itself when one ends, so nothing to click to resume.
+  function bgElapsed(since) { const s = Math.max(0, Math.floor((Date.now() - since) / 1000)); return s < 60 ? `${s}s` : s < 3600 ? `${Math.floor(s / 60)}m ${s % 60}s` : `${Math.floor(s / 3600)}h ${Math.floor(s / 60) % 60}m`; }
+  // Collapsed: a bubble (spinner, count, the oldest one's time) beside the processes bubble. Open: the side-chats tray.
+  function bgTasksHtml(ws) {
+    const tasks = ws?._sdk?.alive ? ws._sdk.bgTasks || [] : [];
+    if (!tasks.length) { if (ws) ws._bgOpen = false; return { bubble: '', tray: '' }; }
+    const label = `${tasks.length} background task${tasks.length === 1 ? '' : 's'}`, since = Math.min(...tasks.map(x => x.startedAt));
+    const bubble = `<button type="button" class="thr-sides-toggle thr-sides-bubble thr-bg-bubble" aria-expanded="false" aria-label="Show ${label}" data-tip="Background tasks">`
+      + `<i class="ph ph-terminal thr-shimmer" aria-hidden="true"></i><span class="thr-sides-count">${tasks.length}</span><span class="thr-bg-time" data-since="${since}"></span>`
+      + `<i class="ph ph-caret-up" aria-hidden="true"></i></button>`;
+    if (!ws._bgOpen) return { bubble, tray: '' };
+    const rows = tasks.map((x, i) => `<div class="thr-side-row thr-bg-row" style="--i:${i}"><i class="ph ph-terminal thr-bg-icon" aria-hidden="true"></i>`
+      + `<span class="thr-bg-desc" title="${escHtml(x.description)}">${escHtml(x.description)}</span>`
+      + `<span class="thr-bg-time" data-since="${x.startedAt}"></span>`
+      + (x.output ? `<button type="button" class="thr-bg-act" data-act="details" data-task="${escHtml(x.id)}" aria-label="Show output" data-tip="Show output"><i class="ph ph-file-text" aria-hidden="true"></i></button>` : '')
+      + `<button type="button" class="thr-bg-act thr-bg-stop" data-act="stop" data-task="${escHtml(x.id)}" aria-label="Stop task" data-tip="Stop task"><i class="ph ph-stop-circle" aria-hidden="true"></i></button></div>`).join('');
+    const tray = `<span class="thr-sides-label thr-bg-label"><i class="ph ph-terminal thr-shimmer" aria-hidden="true"></i><span class="thr-shimmer">Background tasks</span></span>${rows}`
+      + `<button type="button" class="thr-sides-toggle thr-bg-bubble" aria-expanded="true" aria-label="Hide ${label}"><i class="ph ph-caret-down" aria-hidden="true"></i></button>`;
+    return { bubble, tray };
+  }
+  // Times are filled in place, never part of the markup: a changing string would rebuild the tray on every composer
+  // sync, recreating its buttons (hover and tooltips blink).
+  function tickBgTimes(root = document) { for (const el of root.querySelectorAll('.thr-bg-time[data-since]')) el.textContent = bgElapsed(Number(el.dataset.since)); }
+  setInterval(tickBgTimes, 1000);
+
   /* ═══════════════════════════════════════════════════════════════
    C O*NTEXT MENU
    ═══════════════════════════════════════════════════════════════ */
@@ -17040,7 +17399,26 @@
         ctxEl.appendChild(trigger);
       }
       sep();
-      item('<i class="ph ph-trash"></i>', 'Delete workspace', '', () => removeWorkspace(wsId), true);
+      item('<i class="ph ph-x"></i>', 'Close workspace', '', () => removeWorkspace(wsId), true);
+    } else if (type === 'files-item') {
+      // Files tab row: data = { path, dir, root, open, refresh }.
+      const api = window.electronAPI, p = data.path, copy = text => navigator.clipboard.writeText(text).catch(() => {});
+      item(`<i class="ph ${data.dir ? 'ph-folder-open' : 'ph-file-text'}"></i>`, data.dir ? 'Expand / collapse' : 'Open', '', data.open);
+      if (api?.openInVSCode) item('<img class="ctx-logo" src="icons/vscode.svg" alt="">', 'Open in VS Code', '', () => api.openInVSCode(p));
+      if (api?.showInFolder) item('<i class="ph ph-folder-open"></i>', 'Show in folder', '', () => api.showInFolder(p));
+      sep();
+      item('<i class="ph ph-copy"></i>', 'Copy path', '', () => copy(p));
+      item('<i class="ph ph-copy"></i>', 'Copy relative path', '', () => copy(p.startsWith(data.root) ? p.slice(data.root.length).replace(/^[\\/]+/, '') : p));
+      if (api?.renamePath && api?.trashPath) {
+        sep();
+        const base = p.split(/[\\/]/).pop();
+        item('<i class="ph ph-pencil-simple"></i>', 'Rename', '', () => showPrompt('Rename', base, { labelIcon: 'ph-pencil-simple' }, async name => {
+          name = (name || '').trim();
+          if (name && name !== base) await api.renamePath(p, name); // fails silently if the name exists or is invalid
+          data.refresh();
+        }));
+        item('<i class="ph ph-trash"></i>', 'Move to trash', '', () => showConfirm(`Move “${base}” to the trash?`, async () => { await api.trashPath(p); data.refresh(); }, null, { okLabel: 'Move to trash', danger: true }), true);
+      }
     } else if (type === 'tabbar') {
       const { wsId, groupId } = data;
       item('<i class="ph ph-plus"></i>', 'New terminal', 'Ctrl+Shift+T', () => addTerminal(wsId, groupId));
@@ -17200,7 +17578,7 @@
           void write.catch(() => zoomBadge('Could not copy the path'));
         };
         item('<i class="ph ph-file-text"></i>', 'Open in Editor', '', () => openChatFileLink(owner, path, line, true));
-        item('<i class="ph ph-code"></i>', 'Open in VS Code', '', async () => {
+        item('<img class="ctx-logo" src="icons/vscode.svg" alt="">', 'Open in VS Code', '', async () => {
           const target = path + (line ? ':' + line + (column ? ':' + column : '') : '');
           const ok = await window.electronAPI?.openInVSCode?.(target).catch(() => false);
           if (!ok) zoomBadge('Could not open VS Code');
@@ -17327,7 +17705,7 @@
       item('<i class="ph ph-eraser"></i>', 'Clear', '', () => term.clear());
       sep();
       item('<i class="ph ph-plus"></i>', 'New terminal', '', () => newChatBottomTerm(owner));
-      if (owner._bottomTerms?.length > 1) item('<i class="ph ph-trash"></i>', 'Close terminal', '', () => closeChatBottomTerm(owner, entry));
+      if (owner._bottomTerms?.length > 1) item('<i class="ph ph-x"></i>', 'Close terminal', '', () => closeChatBottomTerm(owner, entry));
       item('<i class="ph ph-x"></i>', 'Hide terminal', 'Ctrl+J', () => toggleChatBottomTerminal(owner));
     } else if (type === 'panel-web-more') { // a chat panel's web page: what the browser tab's menus offer, for this page
       const { wv, url, panel, page } = data;
@@ -17522,11 +17900,11 @@
       const tabs = (wsp && findGroupContainingTerm(wsp.layout, termId)?.terminals.map(t => t.id)) || [];
       const at = tabs.indexOf(termId);
       if (tabs.length > 1) {
-        item('<i class="ph ph-x-square"></i>', 'Delete other tabs', '', () => closeTabs(wsId, tabs.filter(id => id !== termId)));
-        if (at < tabs.length - 1) item('<i class="ph ph-arrow-line-right"></i>', 'Delete tabs to the right', '', () => closeTabs(wsId, tabs.slice(at + 1)));
-        item('<i class="ph ph-x-circle"></i>', 'Delete all tabs', '', () => closeTabs(wsId, tabs));
+        item('<i class="ph ph-x-square"></i>', 'Close other tabs', '', () => closeTabs(wsId, tabs.filter(id => id !== termId)));
+        if (at < tabs.length - 1) item('<i class="ph ph-arrow-line-right"></i>', 'Close tabs to the right', '', () => closeTabs(wsId, tabs.slice(at + 1)));
+        item('<i class="ph ph-x-circle"></i>', 'Close all tabs', '', () => closeTabs(wsId, tabs));
       }
-      item('<i class="ph ph-trash"></i>', 'Delete terminal', 'Ctrl+Shift+W', () => removeTerminal(wsId, termId), true);
+      item('<i class="ph ph-x"></i>', 'Close terminal', 'Ctrl+Shift+W', () => removeTerminal(wsId, termId), true);
       }
     }
 
@@ -18014,6 +18392,8 @@
   function notifyAgentQuestion() {
     if (notificationSound) playNotifySound('question.wav');
   }
+  // "Seen" = the user is in that tab (it's the workspace's active one), not merely visible in another split.
+  const isTermEntered = (ws, termId) => ws.activeTermId === termId && isTermOnScreen(ws, termId);
   function isTermOnScreen(ws, termId) {
     if (ws.id !== activeWsId) return false;
     const group = findGroupContainingTerm(ws.layout, termId);
@@ -18039,9 +18419,12 @@
     // On screen = in the layout's visible tab, or a slot shown elsewhere (a chat's Ctrl+J terminal, a side chat panel).
     if (!found) return;
     const slot = document.getElementById('slot-' + id);
-    if (document.hasFocus() && (isTermOnScreen(found.ws, id) || (!!slot && slot.getClientRects().length > 0))) return;
+    // Hidden chat slots keep a layout box (visibility:hidden, workspace.css), so test real visibility, not client rects.
+    if (document.hasFocus() && (isTermEntered(found.ws, id) || (!!slot && slot.checkVisibility({ visibilityProperty: true })))) return;
     if (completed && found.term.threadHistory && found.term.chat && !found.term.chat.unseenCompletion) {
       found.term.chat.unseenCompletion = true;
+      delete found.term.chat.unseenError;
+      syncTabAgentIcon(found.term);
       saveState();
       renderThreadsSidebar();
     }
@@ -18402,7 +18785,6 @@
     const t = activeTerminal();
     if (t && searchInput.value) t.search.findNext(searchInput.value);
   });
-  document.getElementById('search-close').addEventListener('click', closeSearch);
 
   /* ═══════════════════════════════════════════════════════════════
    T A*B SEARCH (Ctrl+Shift+O)
@@ -18456,7 +18838,7 @@
     const split = dir => { const w = wsp(), t = act(); const g = w && t && findGroupContainingTerm(w.layout, t.id); if (g) splitGroupDirectly(w.id, g.id, dir); };
     const cmds = [
       ['New terminal', 'newTerminal', 'ph-plus', () => addTerminal()],
-      ['Delete terminal', 'closeTerminal', 'ph-trash', () => { const w = wsp(); if (w && w.activeTermId) removeTerminal(w.id, w.activeTermId); }],
+      ['Close terminal', 'closeTerminal', 'ph-x', () => { const w = wsp(); if (w && w.activeTermId) removeTerminal(w.id, w.activeTermId); }],
       ['Split horizontal', 'splitH', 'ph-columns', () => split('row')],
       ['Split vertical', 'splitV', 'ph-rows', () => split('column')],
       ['New browser tab', 'browserTab', 'ph-globe-hemisphere-west', () => { const w = wsp(), t = act(); const g = w && (t ? findGroupContainingTerm(w.layout, t.id) : findFirstGroup(w.layout)); if (g) addBrowserTab(w.id, g.id); }],
@@ -20306,6 +20688,10 @@
     }
     if (matchShortcut(e, 'profiles')) { e.preventDefault(); e.stopPropagation(); openProfilePicker(); return; }
     if (matchShortcut(e, 'toggleSidebar')) { e.preventDefault(); e.stopPropagation(); toggleSidebar(); return; }
+    for (const [a, id] of Object.entries(BUTTON_SHORTCUTS)) {
+      const b = matchShortcut(e, a) && document.getElementById(id);
+      if (b && !b.hidden) { e.preventDefault(); e.stopPropagation(); b.click(); return; }
+    }
     // Arrow key tab switching (legacy)
     if (e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey) {
       if (e.code === 'ArrowLeft') { e.preventDefault(); prevTab(); return; }
@@ -20482,7 +20868,7 @@
         <label class="tm-search"><i class="ph ph-magnifying-glass" aria-hidden="true"></i><input type="text" placeholder="Filter by name, port or PID" aria-label="Filter processes" spellcheck="false" autocomplete="off"></label>
         <div class="tm-seg" role="radiogroup" aria-label="Show">${['All', 'Servers', 'Agents'].map((l, i) => `<button type="button" role="radio" data-kind="${l.toLowerCase()}" aria-checked="${!i}">${l}</button>`).join('')}</div>
         <div class="tm-seg tm-view" role="radiogroup" aria-label="View"><button type="button" role="radio" data-view="list" aria-checked="true" title="List" aria-label="List"><i class="ph ph-list"></i></button><button type="button" role="radio" data-view="graph" aria-checked="false" title="Memory map" aria-label="Memory map"><i class="ph ph-layout-dashboard"></i></button></div>
-        <div class="tm-totals"><span>CPU <b data-total="cpu">0%</b></span><span>Memory <b data-total="mem">0 MB</b></span></div>
+        <div class="tm-totals"><span>CPU <b data-total="cpu">–</b></span><span>Memory <b data-total="mem">–</b></span></div>
         <button type="button" class="tm-close" title="Close" aria-label="Close"><i class="ph ph-x"></i></button></div>
       <div class="tm-cols"><span class="tm-c-name">Name</span><button type="button" class="tm-c-cpu" data-sort="cpu">CPU</button><button type="button" class="tm-c-mem" data-sort="mem">Memory</button><span class="tm-c-port">Port</span><span class="tm-c-act"></span></div>
       <div class="tm-list" role="listbox" aria-label="Processes" aria-live="polite"></div>
@@ -20544,7 +20930,9 @@
         const t = getWorkspaceTerminals(wsp).find(x => x.id === termId);
         if (t) return { wsp, t };
       }
-      return null;
+      // A thread's chat agent is keyed by the thread (workspace) itself.
+      const wsp = workspaces.find(w => w.id === termId);
+      return wsp ? { wsp, t: { id: termId, label: 'Chat' } } : null;
     };
     const load = async () => {
       if (loading) return;
@@ -20588,7 +20976,7 @@
       for (const [wsp, rows] of groups) {
         const closed = folded.has(wsp.id) && !q;
         rows.sort((a, b) => b.task[sort] - a.task[sort]);
-        html += `<button type="button" class="tm-group" data-ws="${escHtml(wsp.id)}" aria-expanded="${!closed}"><i class="ph ph-caret-${closed ? 'right' : 'down'}" aria-hidden="true"></i><span class="tm-group-name">${escHtml(wsp.label || 'Workspace')}</span>`
+        html += `<button type="button" class="tm-group" data-ws="${escHtml(wsp.id)}" aria-expanded="${!closed}"><i class="ph ph-caret-${closed ? 'right' : 'down'}" aria-hidden="true"></i>${wsIconMini(wsp)}<span class="tm-group-name">${escHtml(wsp.label || 'Workspace')}</span>`
           + `<span class="tm-group-mem">${fmtMem(rows.reduce((s, x) => s + x.task.mem, 0))}</span></button>`;
         if (closed) continue;
         for (const { task, at } of rows) {
@@ -20677,7 +21065,7 @@
       if (!at) return;
       close();
       activateWorkspace(at.wsp.id);
-      activateTerminal(at.wsp.id, at.t.id);
+      if (at.t.id !== at.wsp.id) activateTerminal(at.wsp.id, at.t.id);
     };
     const openTask = task => {
       const port = task?.ports[0];
@@ -20803,6 +21191,7 @@
       icon.className = checking || updating ? 'ph ph-arrows-clockwise' : 'ph ph-arrow-circle-up';
       updateAll.hidden = updates.filter(row => !row.managed).length < 2;
       updateAll.disabled = checking || !!updating;
+      updateAll.previousElementSibling.textContent = `${updates.length} updates`;
       statusText.textContent = updating ? '' : checking ? 'Checking for updates…' : notice
         || (unavailable.length ? `Could not check ${unavailable.join(', ')}.` : updates.length ? '' : 'No updates available.');
       status.hidden = !statusText.textContent;
@@ -20815,8 +21204,9 @@
             <i class="ph ph-arrow-right" role="img" aria-label="to"></i><span>${escHtml(row.latest)}</span>
             ${row.managed ? `<span class="agent-update-source">· ${row.command ? escHtml(row.managed) : row.managed === 'AUR' ? 'AUR · rebuild to update' : 'update the way you installed it'}</span>` : ''}</div>`}
         </div>
-        ${!row.managed ? `<button type="button" data-update-agent="${escHtml(row.id)}" aria-label="${row.id === updating ? 'Updating' : 'Update'} ${escHtml(row.name)}"${checking || updating ? ' disabled' : ''}>${row.id === updating ? '<i class="ph ph-circle-notch" aria-hidden="true"></i>Updating' : queued.has(row.id) ? 'Queued' : 'Update'}</button>`
-          : row.command ? `<button type="button" data-terminal-update="${escHtml(row.id)}" title="${escHtml(`Type ${row.command} in a terminal`)}" aria-label="Open in terminal to update ${escHtml(row.name)}"><i class="ph ph-terminal-window" aria-hidden="true"></i>Terminal</button>` : ''}
+        ${!row.managed ? (() => { const st = row.id === updating ? 'Updating' : queued.has(row.id) ? 'Queued' : 'Update';
+          return `<button type="button" class="agent-update-act" data-update-agent="${escHtml(row.id)}" title="${st}" aria-label="${st} ${escHtml(row.name)}"${checking || updating ? ' disabled' : ''}><i class="ph ${row.id === updating ? 'ph-circle-notch' : queued.has(row.id) ? 'ph-clock' : 'ph-download-simple'}" aria-hidden="true"></i></button>`; })()
+          : row.command ? `<button type="button" class="agent-update-act" data-terminal-update="${escHtml(row.id)}" title="${escHtml(`Type ${row.command} in a terminal`)}" aria-label="Open in terminal to update ${escHtml(row.name)}"><i class="ph ph-terminal-window" aria-hidden="true"></i></button>` : ''}
       </li>`).join('');
     }
     async function checkAgentUpdates() {
@@ -21548,6 +21938,9 @@
   let savedSidebarWidth = null;
   const SB_EXPANDED_MIN = 200;
   const SB_MAX = 400;
+  // Threads position "Left sidebar" puts the workspaces on the right: Split's pair is then [main, sidebar].
+  const sbSwapped = () => document.body.classList.contains('sidebars-swapped');
+  const sbSizes = pct => (sbSwapped() ? [100 - pct, pct] : [pct, 100 - pct]);
   // Width shared by the left sidebar and #main (Split's sizes are percents of it).
   function sbPairWidth() {
     // #app also holds the right threads sidebar; Split.js measures only the pair.
@@ -21573,10 +21966,12 @@
     const containerW = sbPairWidth();
     const initialPct = savedPx ? Math.max(5, (savedPx / containerW) * 100) : (expanded ? 15 : 0);
 
-    sidebarSplit = Split([sb, main], {
+    const swap = sbSwapped(), pair = list => (swap ? [...list].reverse() : list);
+    sidebarSplit = Split(pair([sb, main]), {
       ...SB_SPLIT_OPTS,
-      sizes: [initialPct, 100 - initialPct],
-      minSize: expanded ? [SB_EXPANDED_MIN, 200] : [0, 200],
+      maxSize: pair(SB_SPLIT_OPTS.maxSize),
+      sizes: sbSizes(initialPct),
+      minSize: pair(expanded ? [SB_EXPANDED_MIN, 200] : [0, 200]),
       onDragStart() {
         _suppressResize = true;
         // Split.js turns off pointer events on both sides, so :hover drops whenever the
@@ -21596,11 +21991,11 @@
         // Remember the resized width so collapse/expand restores it
         if (sb.classList.contains('expanded')) {
           const containerW = sbPairWidth();
-          const sidebarPx = containerW * sizes[0] / 100;
+          const sidebarPx = containerW * sizes[swap ? 1 : 0] / 100;
           if (sidebarPx < SB_EXPANDED_MIN) {
             savedSidebarWidth = SB_EXPANDED_MIN;
             const pct = (SB_EXPANDED_MIN / containerW) * 100;
-            sidebarSplit.setSizes([pct, 100 - pct]);
+            sidebarSplit.setSizes(sbSizes(pct));
           } else {
             savedSidebarWidth = Math.min(sidebarPx, SB_MAX);
           }
@@ -21615,6 +22010,14 @@
   }
 
   initSidebarSplit();
+  // Rebuilt when the threads position setting moves the workspaces sidebar to the other side (placeThreads).
+  window.__resplitSidebar = () => {
+    const sb = document.getElementById('sidebar');
+    if (sb.classList.contains('expanded') && !sb.classList.contains('hover-overlay')) savedSidebarWidth = Math.max(sb.offsetWidth, SB_EXPANDED_MIN);
+    sidebarSplit.destroy();
+    initSidebarSplit();
+    sbFit();
+  };
 
   // ── Sidebar display modes: 'normal' | 'hover' | 'hidden' ──
   let hoverPinned = false;   // expanded via toggle button while in hover mode
@@ -21626,12 +22029,12 @@
     const px = savedSidebarWidth || Math.max(sb.offsetWidth || 0, SB_EXPANDED_MIN);
     savedSidebarWidth = Math.max(px, SB_EXPANDED_MIN);
     const pct = Math.max(5, (savedSidebarWidth / sbPairWidth()) * 100);
-    sidebarSplit.setSizes([pct, 100 - pct]);
+    sidebarSplit.setSizes(sbSizes(pct));
   }
   function sbCollapse() {
     const sb = document.getElementById('sidebar');
     sb.classList.remove('expanded', 'hover-expanded');
-    sidebarSplit.setSizes([0, 100]);
+    sidebarSplit.setSizes(sbSizes(0));
   }
   function sbFit() {
     document.getElementById('sidebar').inert = document.body.classList.contains('sb-hidden');

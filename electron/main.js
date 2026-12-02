@@ -1,6 +1,14 @@
 const { app, BaseWindow, BrowserWindow, WebContentsView, ipcMain, shell, clipboard, screen, dialog, Menu, webContents } = require('electron');
 const fs = require('fs');
 const path = require('path');
+// node-pty forks a helper (conpty_console_list_agent) on every terminal kill without windowsHide: on Windows a
+// console window flashed each time a tab closed. Default every fork to hidden; node-pty reads cp.fork at call time.
+if (process.platform === 'win32') {
+  const cp = require('child_process'), fork = cp.fork;
+  cp.fork = (modulePath, args, options) => Array.isArray(args) || args == null
+    ? fork(modulePath, args || [], { windowsHide: true, ...options })
+    : fork(modulePath, { windowsHide: true, ...args });
+}
 const pty = require('node-pty');
 const yaml = require('js-yaml');
 const { hasRunningProcess, runningProcessInfo, runningProcessInfoFresh, processWorkingDirectory } = require('./proc');
@@ -601,6 +609,17 @@ ipcMain.handle('shell:show-in-folder', (_e, file) => {
   if (typeof file === 'string') file = expandHome(file);
   if (typeof file === 'string' && path.isAbsolute(file)) shell.showItemInFolder(path.normalize(file));
 });
+// Files tab context menu: rename within the same folder (name only, no separators) and move to the trash.
+ipcMain.handle('fs:rename', async (_e, file, name) => {
+  if (typeof file !== 'string' || !path.isAbsolute(file) || typeof name !== 'string' || !name || name !== path.basename(name)) return false;
+  const to = path.join(path.dirname(file), name);
+  if (fs.existsSync(to)) return false;
+  return fs.promises.rename(path.normalize(file), to).then(() => true, () => false);
+});
+ipcMain.handle('fs:trash', (_e, file) => {
+  if (typeof file !== 'string' || !path.isAbsolute(file)) return false;
+  return shell.trashItem(path.normalize(file)).then(() => true, () => false);
+});
 // "path" or "path:line:column"; false when VS Code could not be launched.
 ipcMain.handle('shell:open-in-vscode', async (_e, target) => {
   if (typeof target !== 'string' || !path.isAbsolute(target)) return false;
@@ -628,7 +647,7 @@ ipcMain.handle('shell:open-in-vscode', async (_e, target) => {
 // ── IPC: clipboard (terminal text; navigator.clipboard also works) ──
 ipcMain.handle('servers:list', () => listRunningServers(process.pid));
 ipcMain.handle('servers:kill', (_e, { pid, port } = {}) => killServer(pid, port));
-const taskRoots = () => [...ptys].map(([id, t]) => ({ id, pid: t.pid }));
+const taskRoots = () => [...ptys].map(([id, t]) => ({ id, pid: t.pid })).concat(require('./chat-sdk').sessionRoots());
 ipcMain.handle('tasks:list', () => require('./tasks').listTasks(taskRoots()));
 ipcMain.handle('tasks:end', (_e, pid) => require('./tasks').endTask(pid, taskRoots()));
 // Processes a chat's agent left running (agent-procs.js): its live agent and the tab's terminal are skipped.

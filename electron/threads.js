@@ -198,7 +198,8 @@ function parseClaude(list, side = false) {
         let text = String(b.text || '').trim();
         // A typed /command or /skill is saved as <command-name>/x</command-name><command-args>…</command-args>: show it as typed
         // (the "<" filter below dropped it, so the prompt vanished and its sent copy never matched the transcript).
-        const cmd = row.type === 'user' && text.match(/^<command-message>[\s\S]*?<command-name>([^<]+)<\/command-name>/);
+        // Skills write <command-message> first, built-ins (/autocompact, /context…) <command-name> first.
+        const cmd = row.type === 'user' && /^<command-(message|name)>/.test(text) && text.match(/<command-name>([^<]+)<\/command-name>/);
         if (cmd) {
           const name = cmd[1].trim(), args = text.match(/<command-args>([\s\S]*?)<\/command-args>/)?.[1].trim() || '';
           // A typed $skill is sent as "/skill <whole message>" (chat-sdk expandSlashSkill): show what was typed.
@@ -215,6 +216,10 @@ function parseClaude(list, side = false) {
         }
         // A steer Claude Code also wrote as a user row (when it hosts its own turn): shown once, as the steer.
         if (row.type === 'user' && queued.length && queued[0] === stripNote(text)) { queued.shift(); continue; }
+        // Claude Code's compaction summary is saved as a user row: show it as a status line, not a prompt.
+        if (row.type === 'user' && (row.isCompactSummary || /^This session is being continued from a previous conversation/.test(text))) {
+          items.push({ role: 'event', kind: 'compact', text, ts: row.timestamp || null }); continue;
+        }
         if (row.type === 'user' && taskNotification(text)) { onNotification(taskNotification(text), row.timestamp || null); continue; }
         if (text && !text.startsWith('<') && !(row.type === 'user' && isOldHandoff(text))) items.push({ role: row.type, text: row.type === 'user' ? stripNote(text) : text, ...(row.type === 'user' ? threadRefs(text) : {}), ts: row.timestamp || null });
       } else if (b?.type === 'thinking' && row.type === 'assistant') {

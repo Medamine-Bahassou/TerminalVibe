@@ -579,7 +579,6 @@ body .term-group.maximized { position:relative; }
 body .term-group.maximized::after {
   content:''; position:absolute; inset:0; z-index:61; pointer-events:none;
   border:2px solid color-mix(in srgb,var(--accent) 70%,transparent);
-  box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--accent) 15%,transparent), inset 0 0 24px color-mix(in srgb,var(--accent) 8%,transparent);
 }
 .maximized-tag { display:none; }
 body .term-group.maximized > .maximized-tag,
@@ -645,6 +644,7 @@ body .pp-add .pp-avatar-ph { background:transparent; border:1px solid var(--bord
   opacity:0; transition:opacity 120ms;
 }
 .ui-tooltip.show { opacity:1; }
+.ui-tooltip:popover-open { inset:0 auto auto 0; margin:0; overflow:visible; }
 .ui-tooltip.ui-tooltip-wrap { max-width:min(360px, calc(100vw - 8px)); box-sizing:border-box; white-space:normal; overflow-wrap:anywhere; text-overflow:clip; }
 
 /* Icon button rows: 28px buttons with an even 4px gap (title bar + tab bar). */
@@ -1472,6 +1472,8 @@ body.show-emails .xterm .xterm-decoration.term-email-blur { display:none !import
 /* The active slot's state is mirrored on the group by syncGroupChatButton(). A :has() here forced a
    style recalculation of the entire group (every transcript summary) on each slot display toggle. */
 .term-group .tg-chat-back { display:none; }
+.term-group .tg-side-panel { display:none; }
+.term-group.tg-chat-view .tg-side-panel { display:flex; }
 .term-group.tg-chat-view .tg-chat-back,
 .term-group.tg-cli-view .tg-chat-back,
 .term-group.tg-agent-tab .tg-chat-back { display:flex; }
@@ -1571,7 +1573,7 @@ body.show-emails .xterm .xterm-decoration.term-email-blur { display:none !import
 #threads-sidebar .ts-icon-btn:hover { background:var(--ui-hover); color:var(--fg); }
 #threads-sidebar .ts-icon-btn:focus-visible { outline:none; color:var(--fg); box-shadow:0 0 0 2px var(--ui-sidebar), 0 0 0 4px color-mix(in srgb,var(--accent) 60%,transparent); }
 #threads-sidebar .ts-icon-btn i { font-size:16px; }
-#threads-sidebar .ts-list { flex:1; min-height:0; overflow-y:auto; padding:4px 8px 12px; scrollbar-width:thin; scrollbar-color:var(--border) transparent; }
+#threads-sidebar .ts-list { flex:1; min-height:0; overflow-x:hidden; overflow-y:auto; padding:4px 8px 12px; scrollbar-width:thin; scrollbar-color:var(--border) transparent; }
 #threads-sidebar .ts-section + .ts-section { margin-top:8px; }
 #threads-sidebar .ts-section-head { display:flex; align-items:center; gap:8px; width:100%; height:32px; padding:0 8px; background:transparent; border:0; border-radius:6px !important; color:var(--muted-text); font:500 12.5px var(--ui-font); text-align:left; cursor:pointer; transition:color 140ms; }
 #threads-sidebar .ts-section-head:hover { color:var(--fg); }
@@ -1594,7 +1596,7 @@ body.show-emails .xterm .xterm-decoration.term-email-blur { display:none !import
 #threads-sidebar .ts-time { margin-left:auto; flex-shrink:0; font-size:11.5px; color:var(--dim-text); font-variant-numeric:tabular-nums; }
 #threads-sidebar .ts-status { display:inline-flex; align-items:center; gap:4px; flex-shrink:0; font-size:11.5px; color:var(--muted-text); font-variant-numeric:tabular-nums; }
 #threads-sidebar .ts-status i { font-size:12px; }
-#threads-sidebar .ts-status.quota { margin-left:auto; color:var(--ui-error); }
+#threads-sidebar .ts-status.quota { margin-left:auto; color:var(--ui-warning); }
 #threads-sidebar .ts-status.quota + .ts-end { margin-left:0; }
 #threads-sidebar .ts-status.working { color:var(--accent); }
 #threads-sidebar .ts-status.done { color:var(--ui-success); margin-right:8px; }
@@ -1979,7 +1981,12 @@ body.ui-animations #sbr-thread .thr-sides.anim.collapsed .thr-sides-bubble { tra
 /* ── Model picker (T3 Code style): rail | models | reasoning over a full-width footer (speed,
    Ultracode, permissions). The check follows the name; favorites have an amber star and Ctrl+N. ── */
 .tv-model-picker { grid-template-columns:52px minmax(0,1fr) 190px; grid-template-rows:minmax(0,1fr) auto; width:min(560px, calc(100vw - 16px)); height:min(400px, calc(100vh - 16px)); }
-.tv-model-picker .mp-rail-btn.active::after { right:-10px; }
+/* Rail buttons: 36px, the logo wrapper centered (an inline span sat on the text baseline, off-center). */
+.tv-model-picker .mp-rail { gap:6px; }
+.tv-model-picker .mp-rail-btn { width:36px; height:36px; }
+.tv-model-picker .mp-rail-btn > span { display:grid; place-items:center; width:18px; height:18px; }
+.tv-model-picker .mp-rail-btn :is(i, .ws-proc-icon, .mp-star-fill) { width:18px; height:18px; font-size:18px; line-height:1; }
+.tv-model-picker .mp-rail-btn.active::after { right:-8px; }
 .tv-model-picker .mp-star-fill { display:block; width:16px; height:16px; }
 .tv-model-picker .mp-list .mp-check { margin-left:0; }
 .tv-model-picker .mp-list .mp-check + .mp-fav { margin-left:auto; }
@@ -2011,6 +2018,8 @@ body.ui-animations #sbr-thread .thr-sides.anim.collapsed .thr-sides-bubble { tra
 #sidebar .sb-foot-btns { display:flex; gap:4px; margin-left:auto; }
 #sidebar:not(.expanded) .sb-foot-btns { flex-direction:column; gap:2px; margin-left:0; }
 #threads-sidebar > .sb-foot-btns { display:flex; justify-content:flex-end; gap:4px; width:var(--ts-w, 284px); padding:8px 6px 6px; flex-shrink:0; border-top:1px solid var(--ui-line); }
+/* Agent updates sits alone at the row's left; the other footer buttons stay right */
+#threads-sidebar > .sb-foot-btns > #btn-agent-updates { margin-right:auto; }
 :is(#sidebar, #threads-sidebar) .sb-foot-btns[hidden] { display:none; }
 body :is(#sidebar, #threads-sidebar) .sb-foot-btns > button { display:grid; place-items:center; width:34px; height:34px; padding:0; background:transparent; border:0; border-radius:6px !important; color:var(--muted-text); cursor:pointer; transition:background-color 150ms, color 150ms; }
 :is(#sidebar, #threads-sidebar) .sb-foot-btns > button:hover { background:var(--ui-hover); color:var(--fg); }
@@ -2653,12 +2662,19 @@ body.thr-hide-a2ui .thr-composer .thr-a2ui-toggle,
 body.thr-hide-mode .thr-composer .thr-mode-chip,
 body.thr-hide-ctx .thr-composer .thr-ctx-ring { display:none !important; }
 #ctx :is([role="menuitemcheckbox"], [role="menuitemradio"])[aria-checked="false"] > .ci-key { visibility:hidden; }
-/* A plain 28px icon button (hover background); the ring is drawn by ::before so the mask doesn't cut the button. */
-.thr-composer .thr-ctx-ring { display:grid; place-items:center; flex-shrink:0; width:28px; height:28px; margin:0 2px; padding:0; background:transparent; border:0; border-radius:8px !important; cursor:default; transition:background-color 140ms; }
-.thr-composer .thr-ctx-ring:hover { background:var(--ui-hover); }
-.thr-composer .thr-ctx-ring::before { content:""; width:16px; height:16px; border-radius:50% !important;
-  background:conic-gradient(color-mix(in srgb,var(--fg) 70%,transparent) calc(var(--p, 0) * 1%), color-mix(in srgb,var(--fg) 14%,transparent) 0);
-  -webkit-mask:radial-gradient(farthest-side, transparent calc(100% - 2.5px), #000 calc(100% - 2px)); mask:radial-gradient(farthest-side, transparent calc(100% - 2.5px), #000 calc(100% - 2px)); }
+/* The usage meter: a 28px-tall button holding two rows of 8 cells, ::before = context, ::after = the plan window
+   closest to its limit (red from 90%). The cells are one gradient cut by a repeating mask; --ctx-cells/--plan-cells come from app.js. */
+.thr-composer .thr-ctx-ring { display:flex; flex-direction:column; justify-content:center; gap:2px; flex-shrink:0; height:28px; margin:0 2px; padding:0 7px; background:transparent; border:0; border-radius:8px !important; cursor:pointer; transition:background-color 140ms; }
+.thr-composer .thr-ctx-ring:is(:hover, [aria-expanded="true"]) { background:var(--ui-hover); }
+.thr-composer .thr-ctx-ring::before, .thr-composer .thr-ctx-ring::after { content:""; width:42.5px; height:5px;
+  background:linear-gradient(90deg, var(--fill) calc(var(--n) * 5.5px), color-mix(in srgb,var(--fg) 14%,transparent) 0);
+  -webkit-mask:repeating-linear-gradient(90deg, #000 0 4px, transparent 4px 5.5px); mask:repeating-linear-gradient(90deg, #000 0 4px, transparent 4px 5.5px); }
+.thr-composer .thr-ctx-ring::before { --n:var(--ctx-cells, 0); --fill:color-mix(in srgb,var(--fg) 70%,transparent); }
+.thr-composer .thr-ctx-ring::after { --n:var(--plan-cells, 0); --fill:var(--accent); }
+/* Quota from 70%: --ui-warning blending into --ui-error a little more each percent (--heat 0..1, red from 90%). */
+.thr-composer .thr-ctx-ring.warm::after { --fill:color-mix(in srgb,var(--ui-error) calc(var(--heat, 0) * 100%),var(--ui-warning)); }
+.thr-composer .thr-ctx-ring.no-ctx::before, .thr-composer .thr-ctx-ring.no-plan::after { display:none; }
+@media (prefers-reduced-motion: reduce) { .thr-composer .thr-ctx-ring { transition:none; } }
 .thr-composer .thr-ctx-ring[hidden] { display:none; }
 .thr-composer .thr-ctx-ring:focus-visible { outline:none; box-shadow:0 0 0 2px var(--bg), 0 0 0 4px color-mix(in srgb,var(--accent) 60%,transparent); }
 
@@ -2668,8 +2684,11 @@ body.thr-hide-ctx .thr-composer .thr-ctx-ring { display:none !important; }
 :is(#sbr-thread, .thr-snapshot) :is(.thr-msg-text, .thr-thought-text, .thr-tool-output, .thr-tool-detail, .thr-diff,
   .thr-chat-error, .thr-table, .thr-queued-text, .thr-status-detail, .thr-qa-a, .thr-ask-q, .thr-ask-detail, textarea, input, [contenteditable="true"]) {
   user-select:text; -webkit-user-select:text; }
-:is(#sbr-thread, .thr-snapshot) .thr-msg-text :is(.thr-img-wrap, .thr-img, .thr-image-ref i, .thr-img-size, .thr-inline-image-icon, .thr-table-copy, .ph) {
+:is(#sbr-thread, .thr-snapshot) .thr-msg-text :is(.thr-img-wrap, .thr-img, .thr-table-copy, .ph):not(:is(.thr-inline-ref, .thr-image-ref, .thr-thread-mention, .thr-cite) *) {
   user-select:none; -webkit-user-select:none; }
+/* Chips in a message select as one piece (icon, name and size), never half of one. */
+:is(#sbr-thread, .thr-snapshot) .thr-msg-text :is(.thr-inline-ref, .thr-image-ref, .thr-thread-mention, .thr-cite) {
+  user-select:all; -webkit-user-select:all; }
 
 /* ── Checkpoint rail: fade in/out instead of popping (it toggles as the chat renders). */
 #sbr-thread .thr-prompts { opacity:1; transition:opacity 180ms ease, display 180ms allow-discrete; }
@@ -2868,16 +2887,6 @@ body #pulls-modal .pr-label { padding:1px 6px; background:var(--ui-hover); borde
 .ph.issue-icon { position:relative; }
 .ph.issue-icon::after { content:''; position:absolute; left:50%; top:50%; width:.22em; height:.22em; transform:translate(-50%,-50%); background:currentColor; border-radius:50% !important; }
 
-/* ── Tooltip meter + key/value rows (data-tip-rows { bar } / { label }): the composer's context ring ── */
-.ui-tooltip .ui-tip-meter { display:flex; flex-direction:column; gap:6px; margin:2px 0 8px; padding-bottom:8px; border-bottom:1px solid var(--ui-line); }
-.ui-tooltip .ui-tip-track { height:6px; background:var(--ui-hover); border-radius:9999px !important; overflow:hidden; }
-.ui-tooltip .ui-tip-fill { height:100%; background:var(--accent); border-radius:9999px !important; }
-.ui-tooltip .ui-tip-fill.warn { background:color-mix(in srgb,var(--ui-error) 50%,var(--accent)); }
-.ui-tooltip .ui-tip-fill.high { background:var(--ui-error); }
-.ui-tooltip .ui-tip-meter > span { color:var(--muted-text); font-variant-numeric:tabular-nums; }
-.ui-tooltip .ui-tip-kv { display:grid; grid-template-columns:72px minmax(0,1fr); gap:8px; min-height:20px; align-items:baseline; }
-.ui-tooltip .ui-tip-kv > span:first-child { color:var(--dim-text); }
-.ui-tooltip .ui-tip-kv > span:last-child { color:var(--fg); font-variant-numeric:tabular-nums; overflow-wrap:anywhere; }
 
 /* ── Settings › Providers: no visible "Providers" heading (the breadcrumb already says it). The label stays
    in the page, visually hidden, so settings search still finds and scrolls to this section. ── */
@@ -2904,12 +2913,12 @@ body .claude-image-viewer .civ-text-input { position:fixed; z-index:1; box-sizin
 body .claude-image-viewer .civ-text-input::placeholder { color:currentColor; opacity:.45; }
 /* Annotate › stroke width: a short bar as thick as the stroke */
 body .claude-image-viewer .civ-width { width:14px; height:var(--w); border-radius:9999px !important; background:currentColor; }
-/* Annotate › bar layout: quiet groups on one floating strip (tools | style | history | actions); wraps on narrow windows */
-body .claude-image-viewer .civ-edit-bar { gap:4px; padding:4px; max-width:calc(100vw - 32px); flex-wrap:wrap; justify-content:center; border-radius:var(--control-radius) !important; }
-body .claude-image-viewer .civ-edit-bar .civ-group { position:relative; display:flex; align-items:center; gap:2px; padding:2px;
+/* Annotate and view bars › layout: quiet groups on one floating strip (tools | style | history | actions); wraps on narrow windows */
+body .claude-image-viewer :is(.civ-edit-bar, .civ-view-bar) { gap:4px; padding:4px; width:max-content; max-width:calc(100vw - 32px); flex-wrap:wrap; justify-content:center; border-radius:var(--control-radius) !important; }
+body .claude-image-viewer :is(.civ-edit-bar, .civ-view-bar) .civ-group { position:relative; display:flex; align-items:center; gap:2px; padding:2px;
   border-radius:calc(var(--control-radius) - 3px) !important; background:color-mix(in srgb,var(--bg) 94%,var(--fg)); }
 body .claude-image-viewer .civ-edit-bar .civ-group .civ-sep { height:14px; margin:0 2px; }
-body .claude-image-viewer .civ-edit-bar .civ-group button { width:28px; height:28px; font-size:15px; border-radius:6px !important; }
+body .claude-image-viewer :is(.civ-edit-bar, .civ-view-bar) .civ-group button { width:28px; height:28px; font-size:15px; border-radius:6px !important; }
 body .claude-image-viewer .civ-edit-bar .civ-group button[aria-pressed="true"] { background:var(--ui-active); color:var(--fg); }
 body .claude-image-viewer .civ-edit-bar button.civ-style-btn { width:auto; gap:8px; padding:0 6px 0 8px; color:var(--fg); }
 body .claude-image-viewer .civ-edit-bar button.civ-style-btn[aria-expanded="true"] { background:var(--ui-hover); }
@@ -3244,9 +3253,6 @@ body #sidebar :is(.ws-add, .ws-folder-add-btn) .ph { font-size:16px; }
   font:500 11px/16px var(--ui-font); color:var(--dim-text); user-select:none; -webkit-user-select:none;
 }
 
-/* Composer usage ring: the picked agent's plan usage (same ring as the context one); red near the limit. */
-.thr-composer .thr-usage-ring.high::before { background:conic-gradient(var(--ui-error) calc(var(--p, 0) * 1%), color-mix(in srgb,var(--fg) 14%,transparent) 0); }
-@container chat-composer (max-width: 300px) { #sbr-thread .thr-composer-bar .thr-usage-ring { display:none; } }
 
 /* Markdown images: click for the full-screen viewer; on hover the title (alt text) shows small at the top left. */
 #sbr-thread .thr-rimg-wrap { position:relative; }
@@ -3669,7 +3675,6 @@ body .term-slot.cmb-on > .chat-file-panel.cmb-strip { display:flex; }
 .chat-file-panel > .cfp-tabs { margin-right:40px; padding-right:6px; }
 .chat-file-panel::before { content:''; position:absolute; top:0; right:0; z-index:1; width:40px; height:36px; box-sizing:border-box;
   background:var(--ui-sidebar); border-left:1px solid var(--ui-line); border-bottom:1px solid var(--ui-line); pointer-events:none; }
-body .chat-file-panel > .cfp-hide { position:absolute; top:4px; right:5px; z-index:2; }
 
 /* Chat file panel tabs: keep their width and scroll the strip when there are too many. */
 body .chat-file-panel .cfp-tab { flex:none; }
@@ -3692,8 +3697,8 @@ body .chat-file-panel .cfp-tab { flex:none; }
 /* ── Agent updates dialog ── */
 #agent-updates {
   width:min(420px, calc(100% - 32px)); max-height:calc(100% - 32px);
-  margin:auto; padding:20px; border:1px solid var(--border); border-radius:12px !important;
-  background:var(--ui-surface); color:var(--fg); box-shadow:0 8px 24px #0005; font:13px/1.4 var(--ui-font);
+  margin:auto; padding:20px; border:1px solid color-mix(in srgb,var(--bg) 86%,var(--fg)); border-radius:12px !important;
+  background:var(--bg); color:var(--fg); box-shadow:0 1px 2px #0006, 0 8px 24px #0006, 0 32px 80px #0008; font:13px/1.4 var(--ui-font);
 }
 #agent-updates::backdrop { background:rgba(0,0,0,.5); backdrop-filter:blur(8px); }
 #agent-updates header { display:flex; align-items:center; justify-content:space-between; gap:12px; margin-bottom:12px; }
@@ -3725,8 +3730,10 @@ body .chat-file-panel .cfp-tab { flex:none; }
 #agent-updates .agent-update-state { color:var(--fg); font:11px/16px var(--mono-font); font-variant-numeric:tabular-nums; }
 #agent-updates .agent-update-row > button { display:flex; align-items:center; justify-content:center; gap:6px; min-width:104px; }
 #agent-updates .agent-update-row > button > i { font-size:14px; color:var(--muted-text); }
-#agent-updates footer:not(:has(> [hidden])) { display:flex; justify-content:flex-end; padding-top:16px; border-top:1px solid var(--ui-line); }
-#agent-updates #btn-update-all-agents { min-width:104px; border-color:var(--accent); background:var(--accent); color:#0d1017; }
+#agent-updates footer:not(:has(> [hidden])) { display:flex; align-items:center; justify-content:space-between; margin:0 -20px -20px; padding:10px 16px; background:var(--ui-surface); border-top:1px solid var(--ui-line); border-radius:0 0 12px 12px !important; }
+#agent-updates footer:has(> [hidden]) { display:none; }
+#agent-updates .agent-update-count { color:var(--dim-text); font-size:12px; font-variant-numeric:tabular-nums; }
+#agent-updates #btn-update-all-agents { height:24px; min-height:0; padding:0 10px; border-color:var(--accent); background:var(--accent); color:#0d1017; }
 #agent-updates #btn-update-all-agents:enabled:hover { background:color-mix(in srgb,var(--accent) 85%,#fff); color:#0d1017; }
 #agent-updates .agent-update-status:not([hidden]) { display:flex; align-items:flex-start; gap:8px; padding:4px 0 12px; color:var(--muted-text); }
 #agent-updates .agent-update-status > i { display:grid; place-items:center; flex:none; width:16px; height:16px; font-size:14px; }
@@ -4164,15 +4171,17 @@ body .chat-file-panel .cfp-start-btn { display:flex; align-items:center; justify
 .thr-quota-title { font-weight:500; }
 /* A small yellow secondary button. Beats the side-chat rows' padding-right:34px (room for their delete button). */
 :is(#sbr-thread, .thr-snapshot) .thr-sides.thr-quota-resume:not(.collapsed) .thr-side-row .thr-quota-action {
-  flex:none; width:auto; height:24px; margin:0; padding:0 10px;
-  border:1px solid color-mix(in srgb,var(--ansi-yellow) 40%,transparent); border-radius:6px !important;
-  background:transparent; color:var(--ansi-yellow); font:500 12px var(--ui-font);
-  transition:background-color 140ms, border-color 140ms, color 140ms;
+  flex:none; width:auto; height:24px; margin:0; padding:0 4px;
+  border:0; background:transparent; color:var(--ansi-yellow); font:500 12px var(--ui-font); cursor:pointer;
 }
 :is(#sbr-thread, .thr-snapshot) .thr-sides.thr-quota-resume:not(.collapsed) .thr-side-row .thr-quota-action:not(:disabled):hover {
-  background:color-mix(in srgb,var(--ansi-yellow) 14%,transparent); border-color:color-mix(in srgb,var(--ansi-yellow) 65%,transparent);
+  background:transparent; text-decoration:underline; text-underline-offset:3px;
 }
 .thr-quota-resume .thr-quota-action:disabled { opacity:.5; cursor:default; }
+/* A tucked composer bubble sinks into whichever panel sits under it: that panel must paint over it like the composer
+   does (positioned, later in the DOM), and the bubble keeps clear of its rounded corner. */
+#sbr-thread .thr-composer-wrap > :is(.thr-ask, .thr-quota-resume) { position:relative; }
+#sbr-thread .thr-sides.collapsed:has(~ .thr-quota-resume:not([hidden])) .thr-sides-bubble { margin-right:16px; }
 @media (prefers-reduced-motion: reduce) { :is(#sbr-thread, .thr-snapshot) .thr-quota-resume .thr-quota-action { transition:none; } }
 
 /* Prompt modal, palette look (picked style "A"): open input with a label chip,
@@ -4431,7 +4440,7 @@ button { -webkit-user-select:none; user-select:none; }
 #task-manager .tm-acts .tm-end:hover { background:color-mix(in srgb,var(--ui-error) 14%,transparent); color:var(--ui-error); }
 /* Shared column grid: name | CPU | memory (meter + value) | port | actions. */
 #task-manager :is(.tm-cols, .tm-row) { display:grid; grid-template-columns:minmax(0,1fr) 64px 168px 88px 92px; align-items:center; column-gap:12px; }
-#task-manager .tm-cols { height:32px; padding:0 16px 0 44px; border-bottom:1px solid var(--ui-line); color:var(--dim-text); font-size:11.5px; flex:none; }
+#task-manager .tm-cols { height:32px; padding:0 16px 0 64px; border-bottom:1px solid var(--ui-line); color:var(--dim-text); font-size:11.5px; flex:none; }
 #task-manager .tm-cols button { padding:0; border:0; background:transparent; color:inherit; font:inherit; text-align:right; cursor:pointer; transition:color 150ms; }
 #task-manager .tm-cols button:hover, #task-manager .tm-cols button.on { color:var(--fg); }
 #task-manager :is(.tm-c-cpu, .tm-c-mem, .tm-cpu, .tm-mem) { text-align:right; justify-content:flex-end; }
@@ -4441,7 +4450,7 @@ button { -webkit-user-select:none; user-select:none; }
 #task-manager .tm-group > i { font-size:14px; color:var(--muted-text); }
 #task-manager .tm-group-name { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 #task-manager .tm-group-mem { width:168px; margin-right:204px; text-align:right; color:var(--muted-text); font-size:12px; font-weight:400; font-variant-numeric:tabular-nums; }
-#task-manager .tm-row { position:relative; min-height:40px; padding:0 8px 0 36px; border-radius:6px !important; cursor:pointer; transition:background-color 120ms; }
+#task-manager .tm-row { position:relative; min-height:40px; margin-left:20px; padding:0 8px 0 44px; border-radius:6px !important; cursor:pointer; transition:background-color 120ms; }
 #task-manager .tm-row.sel { background:var(--ui-hover); }
 #task-manager .tm-icon { position:absolute; left:12px; top:50%; translate:0 -50%; display:grid; place-items:center; width:16px; height:16px; color:var(--muted-text); }
 #task-manager .tm-icon .ws-proc-icon { width:16px; height:16px; font-size:16px; fill:currentColor; }
@@ -4581,3 +4590,213 @@ body.cfp-float-dragging :is(webview, iframe) { pointer-events:none; }
 .chat-file-panel .cfp-diff .cfx-git { flex:none; font:500 11px var(--mono-font); color:var(--ansi-yellow, var(--muted-text)); }
 .chat-file-panel .cfp-diff .cfx-git[data-git="A"] { color:var(--ansi-green, var(--ui-success)); }
 .chat-file-panel .cfp-diff .gdv-file:not(.cfp-collapsed) > .gdv-file-diff { margin:2px 0 6px; border-top:1px solid var(--ui-line); border-bottom:1px solid var(--ui-line); }
+
+/* Chat: SVG / Mermaid previews pan (drag) and zoom (wheel); the picture stays inside its tile. */
+:is(#sbr-thread, .thr-snapshot) .thr-svg-wrap > .thr-svg-preview { overflow:hidden; cursor:grab; touch-action:none; user-select:none; }
+:is(#sbr-thread, .thr-snapshot) .thr-svg-wrap > .thr-svg-preview.dragging { cursor:grabbing; }
+:is(#sbr-thread, .thr-snapshot) .thr-svg-wrap > .thr-svg-preview img { pointer-events:none; transform-origin:center; }
+
+/* ── Threads sidebar side chats (app.js sideRowsHtml): a state icon per row, a drawn ring while the chat works. ── */
+:is(#sbr-thread, .thr-snapshot, #threads-sidebar) .wk-state { flex:none; font-size:13px; }
+:is(#sbr-thread, .thr-snapshot, #threads-sidebar) .wk-state.waiting { color:var(--ui-warning); }
+:is(#sbr-thread, .thr-snapshot, #threads-sidebar) .wk-spin { position:relative; width:13px; height:13px; color:var(--muted-text); }
+:is(#sbr-thread, .thr-snapshot, #threads-sidebar) .wk-spin::before { content:""; position:absolute; inset:1px; border:1.5px solid var(--border); border-top-color:currentColor; border-radius:50% !important; animation:ts-spin 900ms linear infinite; }
+@media (prefers-reduced-motion: reduce) { :is(#sbr-thread, .thr-snapshot, #threads-sidebar) .wk-spin::before { animation:none; } }
+/* A thread's side chats under its card, on a hairline guide. */
+#threads-sidebar .ts-workers { display:flex; flex-direction:column; margin:-2px 0 2px 18px; padding-left:6px; border-left:1px solid var(--ui-line); }
+#threads-sidebar .ts-worker { display:flex; align-items:center; gap:8px; height:32px; padding:0 10px 0 8px; border-radius:6px !important; color:var(--muted-text); font:400 12.5px var(--ui-font); cursor:pointer; user-select:none; transition:background-color 140ms, color 140ms; }
+#threads-sidebar .ts-worker:is(.working, .waiting) { color:var(--fg); }
+#threads-sidebar .ts-worker:hover { background:var(--ui-hover); color:var(--fg); }
+#threads-sidebar .ts-worker:focus-visible { outline:none; box-shadow:0 0 0 2px var(--ui-sidebar), 0 0 0 4px color-mix(in srgb,var(--accent) 60%,transparent); }
+#threads-sidebar .ts-worker-title { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+#threads-sidebar .ts-worker-time { flex:none; color:var(--dim-text); font-size:11px; font-variant-numeric:tabular-nums; }
+#threads-sidebar .ts-worker-time:empty { display:none; }
+@media (prefers-reduced-motion: reduce) { #threads-sidebar .ts-worker { transition:none; } }
+/* Threads sidebar: a card's side chats (style G). Its count button (a chat icon, no caret) opens them inside the card: the card and its rows share one rounded block, split
+   by an inset hairline. Open/close slides the rows (0fr -> 1fr) and fades them, like a disclosure (user asked). */
+#threads-sidebar .ts-kids-btn { display:inline-flex; align-items:center; gap:6px; height:18px; padding:0 2px; margin:0 0 0 2px; line-height:1; background:transparent; border:0; border-radius:6px !important; color:var(--dim-text); font:400 11px var(--ui-font); font-variant-numeric:tabular-nums; cursor:pointer; transition:background-color 140ms, color 140ms, border-color 140ms; }
+#threads-sidebar .ts-kids-btn i { display:block; font-size:14px; line-height:1; }
+#threads-sidebar .ts-kids-btn:hover, #threads-sidebar .ts-kids-btn[aria-expanded="true"] { background:transparent; color:var(--fg); }
+#threads-sidebar .ts-kids-btn:focus-visible { outline:none; box-shadow:0 0 0 2px var(--ui-sidebar), 0 0 0 4px color-mix(in srgb,var(--accent) 60%,transparent); }
+#threads-sidebar .ts-thread { display:flex; flex-direction:column; background:transparent; border-radius:10px !important; transition:background-color 160ms; }
+#threads-sidebar .ts-thread.open { background:color-mix(in srgb,var(--fg) 4%,var(--ui-sidebar)); }
+#threads-sidebar .ts-thread.open:has(> .ts-card:hover) { background:var(--ui-hover); }
+#threads-sidebar .ts-thread.open:has(> .ts-card.active) { background:color-mix(in srgb,var(--fg) 7%,var(--ui-sidebar)); }
+#threads-sidebar .ts-thread.open > .ts-card:is(*, .draft, .unsent) { background:transparent; }
+#threads-sidebar .ts-kids { display:grid; grid-template-rows:0fr; opacity:0; transition:grid-template-rows 180ms ease, opacity 160ms ease; }
+#threads-sidebar .ts-thread.open > .ts-kids { grid-template-rows:1fr; opacity:1; }
+#threads-sidebar .ts-kids-in { min-height:0; overflow:hidden; }
+#threads-sidebar .ts-kids .ts-workers { margin:0 10px; padding:4px 0 6px; border-left:0; border-top:1px solid var(--ui-line); }
+/* Many side chats: about 5 rows show, the rest scroll inside the card. */
+#threads-sidebar .ts-kids .ts-workers { max-height:178px; overflow-x:hidden; overflow-y:auto; overscroll-behavior:contain; scrollbar-width:thin; }
+/* Side-chat rows: borderless rounded rows, --ui-hover tile on hover (like .cfp-start-btn). */
+#threads-sidebar .ts-kids .ts-workers { gap:2px; padding-top:4px; }
+#threads-sidebar .ts-thread .ts-worker { flex:none; margin:0; padding:0 8px; border-radius:6px !important; background:transparent; }
+#threads-sidebar .ts-thread .ts-worker:hover { background:var(--ui-hover); }
+#threads-sidebar .ts-worker.side .wk-state { color:var(--dim-text); }
+@media (prefers-reduced-motion: reduce) { #threads-sidebar :is(.ts-kids-btn, .ts-thread, .ts-kids) { transition:none; } }
+
+/* Browser tab: "Can't reach this page" — quiet empty state, Try again primary. */
+body .browser-error-page { gap:8px; font-family:var(--ui-font); }
+body .browser-error-page .browser-error-icon { font-size:32px; color:var(--dim-text); margin-bottom:4px; }
+body .browser-error-page h2 { font-size:15px; font-weight:600; }
+body .browser-error-page .browser-error-url { max-width:420px; font:400 12px var(--mono-font) !important; color:var(--muted-text) !important; }
+body .browser-error-page .browser-error-msg { font-size:12px !important; color:var(--dim-text); opacity:1; }
+body .browser-error-page .browser-error-actions { gap:8px; margin-top:12px; }
+body .browser-error-page .browser-error-btn { display:inline-flex; align-items:center; gap:6px; height:32px; padding:0 14px; background:transparent; border:1px solid var(--border); border-radius:var(--control-radius) !important; color:var(--fg); font:500 13px var(--ui-font); cursor:pointer; transition:background-color 140ms, border-color 140ms, color 140ms; }
+body .browser-error-page .browser-error-btn i { font-size:14px; color:var(--muted-text); }
+body .browser-error-page .browser-error-btn:hover { background:var(--ui-hover); }
+body .browser-error-page .browser-error-btn.primary { background:var(--accent); border-color:var(--accent); color:#0d1017; }
+body .browser-error-page .browser-error-btn.primary:hover { background:color-mix(in srgb,var(--accent) 85%,#fff); }
+body .browser-error-page .browser-error-btn:focus-visible { outline:none; box-shadow:0 0 0 2px var(--bg), 0 0 0 4px color-mix(in srgb,var(--accent) 60%,transparent); }
+@media (prefers-reduced-motion: reduce) { body .browser-error-page .browser-error-btn { transition:none; } }
+
+/* Modal motion for Processes (#task-manager, toggled by display) and Agent updates (native <dialog>): same fade + .96 scale as the other modals. */
+@media (prefers-reduced-motion: no-preference) {
+  body.ui-animations #task-manager { opacity:1; transition:opacity 180ms ease-out, display 180ms allow-discrete; }
+  body.ui-animations #task-manager .tm-dlg { transform:scale(1); transition:transform 180ms cubic-bezier(.2,.8,.2,1); }
+  body.ui-animations #task-manager:is([style*="display: none"], [style*="display:none"]) { opacity:0; pointer-events:none; }
+  body.ui-animations #task-manager:is([style*="display: none"], [style*="display:none"]) .tm-dlg { transform:scale(.96); }
+  body.ui-animations #agent-updates { opacity:0; transform:scale(.96); transition:opacity 180ms ease-out, transform 180ms cubic-bezier(.2,.8,.2,1), display 180ms allow-discrete, overlay 180ms allow-discrete; }
+  body.ui-animations #agent-updates[open] { opacity:1; transform:scale(1); }
+  body.ui-animations #agent-updates::backdrop { opacity:0; transition:opacity 180ms ease-out, display 180ms allow-discrete, overlay 180ms allow-discrete; }
+  body.ui-animations #agent-updates[open]::backdrop { opacity:1; }
+  @starting-style {
+    body.ui-animations #task-manager { opacity:0; }
+    body.ui-animations #task-manager .tm-dlg { transform:scale(.96); }
+    body.ui-animations #agent-updates[open] { opacity:0; transform:scale(.96); }
+    body.ui-animations #agent-updates[open]::backdrop { opacity:0; }
+  }
+}
+
+/* Agent updates rows: borderless 28px icon actions, --ui-hover on hover (picked C1). */
+#agent-updates .agent-update-row > button.agent-update-act { min-width:0; width:28px; height:28px; padding:0; border:0; border-radius:6px !important; }
+#agent-updates .agent-update-row > button.agent-update-act > i { font-size:16px; color:var(--muted-text); transition:color 140ms; }
+#agent-updates .agent-update-row > button.agent-update-act:enabled:hover > i { color:var(--fg); }
+
+/* Chat: "Background command finished", "Interrupted" and "Resumed" lines start at the left edge with no hairlines (user asked);
+   the Interrupted icon is red. */
+#sbr-thread :is(.thr-bg-line, .thr-interruption-status, .thr-resumed)::before,
+#sbr-thread :is(.thr-bg-line, .thr-interruption-status, .thr-resumed)::after { display:none; }
+#sbr-thread .thr-interruption-status > i { color:var(--ui-error); }
+
+/* Chat: the agent's background tasks (picked B). Collapsed: a bubble beside the processes bubble (ring spinner,
+   count, oldest task's time). Open: the side-chats tray, one row per task with output + Stop icon actions. */
+#sbr-thread .thr-sides .thr-bg-bubble.thr-sides-bubble { align-items:center; gap:6px; margin-right:4px; color:var(--muted-text); cursor:pointer; transition:background-color 140ms, color 140ms; }
+#sbr-thread .thr-sides .thr-bg-bubble.thr-sides-bubble:hover { color:var(--fg); }
+#sbr-thread .thr-bg-bubble > i { font-size:13px; line-height:1; }
+#sbr-thread .thr-bg-bubble .thr-bg-time { font:400 11px var(--mono-font); color:var(--dim-text); }
+#sbr-thread .thr-bg-bubble:focus-visible { outline:none; box-shadow:0 0 0 2px var(--bg), 0 0 0 4px color-mix(in srgb,var(--accent) 60%,transparent); }
+#sbr-thread .thr-bg-label { display:inline-flex; align-items:center; gap:8px; cursor:pointer; }
+#sbr-thread .thr-bg-label > i { font-size:13px; line-height:1; }
+#sbr-thread .thr-sides:not(.collapsed) .thr-side-row.thr-bg-row { display:flex; align-items:center; gap:8px; min-height:32px; padding:0 4px 0 10px; }
+#sbr-thread .thr-bg-row .thr-bg-desc { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font:400 12.5px var(--ui-font); color:var(--fg); }
+#sbr-thread .thr-bg-row .thr-bg-time { font-family:var(--mono-font); }
+#sbr-thread .thr-bg-row .thr-bg-act { flex:none; display:grid; place-items:center; width:28px; height:28px; padding:0; background:none; border:0; border-radius:6px !important; color:var(--muted-text); cursor:pointer; transition:background-color 140ms, color 140ms; }
+#sbr-thread .thr-bg-row .thr-bg-act > i { font-size:14px; line-height:1; }
+#sbr-thread .thr-bg-row .thr-bg-act:hover { background:var(--ui-hover); color:var(--fg); }
+#sbr-thread .thr-bg-row .thr-bg-stop:hover { color:var(--ui-error); background:color-mix(in srgb,var(--ui-error) 12%,transparent); }
+#sbr-thread .thr-bg-row .thr-bg-act:disabled { opacity:.5; cursor:default; }
+#sbr-thread .thr-bg-row .thr-bg-act:focus-visible { outline:none; box-shadow:0 0 0 2px var(--bg), 0 0 0 4px color-mix(in srgb,var(--accent) 60%,transparent); }
+@media (prefers-reduced-motion: reduce) {
+  #sbr-thread :is(.thr-bg-bubble, .thr-bg-row .thr-bg-act) { transition:none; }
+}
+
+/* Brand logo (VS Code) in context menus: same 16px slot as the Lucide icons. */
+body .ctx-item img.ctx-logo { width:15px; height:15px; margin:0 0.5px; }
+
+/* Processes modal: the owning workspace icon before the tab name. */
+#task-manager .tm-group .ws-mini { display:inline-block; flex:none; width:14px; height:14px; font-size:14px; line-height:14px; object-fit:cover; border-radius:3px !important; color:var(--muted-text); }
+
+
+/* Tab: a finished agent reply the user hasn't seen yet. */
+.tg-tab .tg-tab-done { display:inline-grid; place-items:center; flex:none; width:14px; height:14px; margin-left:4px; font-size:14px; line-height:1; color:var(--ui-success); }
+.tg-tab .tg-tab-done[data-state="error"] { color:var(--ui-error); }
+.tg-tab .tg-tab-done[data-state="quota"] { color:var(--ui-warning); }
+
+/* Tab: the unseen badge sits on the agent logo's bottom-right corner, cut out of the logo by the tab's own background. */
+.tg-tab { --tab-bg:var(--ui-sidebar); }
+.tg-tab.active { --tab-bg:var(--bg); }
+.tg-tab:hover { --tab-bg:var(--ui-hover); }
+body .tg-lane .tg-tab.active { --tab-bg:color-mix(in srgb,var(--lane) 16%,var(--bg)); }
+body .tg-lane .tg-tab:not(.active):hover { --tab-bg:color-mix(in srgb,var(--lane) 14%,var(--ui-sidebar)); }
+.tg-tab .tg-tab-agent > .tg-tab-done { position:absolute; right:-3px; bottom:-3px; width:11px; height:11px; margin:0; font-size:10px; background:var(--tab-bg); border-radius:50% !important; transition:background-color 150ms; }
+@media (prefers-reduced-motion: reduce) { .tg-tab .tg-tab-agent > .tg-tab-done { transition:none; } }
+.tg-tab .tg-tab-done[data-state="ask"] { color:var(--accent); } /* the agent is waiting on the user (question or permission) */
+
+/* ── Composer usage meter card (style E2): a click on the meter opens it as a popover (openChipPop, class .uc-pop):
+   context window | plan, cells like the meter's. The footer refreshes or opens the Usage page. ── */
+body .skill-pop.uc-pop { width:auto; max-width:calc(100vw - 16px); padding:0; overflow:hidden; font:400 12px/16px var(--ui-font); }
+.uc-pop .uc-cols { display:flex; }
+.uc-pop .uc-col { flex:none; width:264px; box-sizing:border-box; padding:14px 16px 16px; }
+.uc-pop .uc-col + .uc-col { border-left:1px solid var(--ui-line); }
+.uc-pop .uc-head { display:flex; align-items:center; gap:8px; min-height:20px; margin-bottom:10px; }
+.uc-pop .uc-title { flex:none; white-space:nowrap; font-size:13px; font-weight:600; color:var(--fg); }
+.uc-pop .uc-sub { margin-left:auto; color:var(--muted-text); font-variant-numeric:tabular-nums; }
+.uc-pop .uc-logo { display:grid; place-items:center; width:14px; height:14px; }
+.uc-pop .uc-logo :is(img, svg, i) { width:14px; height:14px; font-size:14px; }
+.uc-pop .uc-plan { flex:none; padding:0 6px; background:var(--ui-hover); border-radius:4px !important; color:var(--muted-text); font-size:11px; font-weight:500; }
+.uc-pop .uc-cells { position:relative; display:grid; grid-template-columns:repeat(24, 1fr); gap:2px; height:8px; }
+.uc-pop .uc-cells > i { border-radius:1px !important; background:color-mix(in srgb,var(--fg) 12%,transparent); }
+.uc-pop .uc-cells > i.cached, .uc-pop .uc-key.cached { background:color-mix(in srgb,var(--fg) 70%,transparent); }
+.uc-pop .uc-cells > i.new, .uc-pop .uc-key.new, .uc-pop .uc-cells > i.on { background:var(--accent); }
+.uc-pop .uc-cells > i.out, .uc-pop .uc-key.out { background:var(--ansi-magenta, #bb9af7); }
+.uc-pop .uc-win.warm .uc-cells > i.on { background:color-mix(in srgb,var(--ui-error) calc(var(--heat, 0) * 100%),var(--ui-warning)); }
+/* Where an even burn would be now: a thin --fg tick over the cells. */
+.uc-pop .uc-pace { position:absolute; top:-3px; bottom:-3px; width:2px; margin-left:-1px; background:var(--fg); border-radius:1px !important; }
+.uc-pop .uc-rows { margin-top:10px; }
+.uc-pop .uc-meta { padding-top:8px; border-top:1px solid var(--ui-line); }
+.uc-pop .uc-row { display:flex; align-items:center; gap:8px; min-height:20px; color:var(--muted-text); }
+.uc-pop .uc-row > span:first-child { display:flex; align-items:center; gap:8px; min-width:0; }
+.uc-pop .uc-num { margin-left:auto; color:var(--fg); font-variant-numeric:tabular-nums; white-space:nowrap; }
+.uc-pop .uc-mono { font:400 11.5px var(--mono-font); }
+.uc-pop .uc-key { width:8px; height:8px; border-radius:2px !important; background:color-mix(in srgb,var(--fg) 12%,transparent); }
+.uc-pop .uc-win + .uc-win { margin-top:12px; }
+.uc-pop .uc-win > .uc-row:first-child { margin-bottom:4px; }
+.uc-pop .uc-label { font-weight:500; color:var(--fg); }
+.uc-pop .uc-win.warm > .uc-row:first-child .uc-num { color:color-mix(in srgb,var(--ui-error) calc(var(--heat, 0) * 100%),var(--ui-warning)); }
+.uc-pop .uc-row.uc-dim { margin-top:4px; font-size:11px; color:var(--dim-text); }
+.uc-pop .uc-row.uc-dim .uc-num { color:var(--muted-text); }
+.uc-pop .uc-foot { display:flex; align-items:center; gap:6px; padding:6px 8px 6px 16px; background:var(--ui-sidebar); border-top:1px solid var(--ui-line); color:var(--dim-text); font-size:11px; }
+.uc-pop .uc-foot > span { flex:1; min-width:0; }
+body .uc-pop .uc-icon { display:grid; place-items:center; width:24px; height:24px; min-height:0; padding:0; background:transparent; border:0; border-radius:6px !important; color:var(--muted-text); font-size:14px; cursor:pointer; transition:background-color 150ms, color 150ms; }
+.uc-pop .uc-icon:hover { background:var(--ui-hover); color:var(--fg); }
+.uc-pop .uc-icon:disabled { opacity:.5; cursor:default; }
+body .uc-pop .uc-btn { height:24px; min-height:0; padding:0 10px; background:transparent; border:1px solid var(--border); border-radius:6px !important; color:var(--fg); font:500 13px/1 var(--ui-font); cursor:pointer; transition:background-color 150ms; }
+.uc-pop .uc-btn:hover { background:var(--ui-hover); }
+.uc-pop :is(.uc-icon, .uc-btn):focus-visible { outline:none; box-shadow:0 0 0 2px var(--ui-surface), 0 0 0 4px color-mix(in srgb,var(--accent) 60%,transparent); }
+@media (prefers-reduced-motion: reduce) { .uc-pop :is(.uc-icon, .uc-btn) { transition:none; } }
+/* Too narrow for two columns: stack them. */
+@media (max-width: 560px) {
+  .uc-pop .uc-cols { flex-direction:column; }
+  .uc-pop .uc-col + .uc-col { border-left:0; border-top:1px solid var(--ui-line); }
+}
+
+/* ── Threads position "Left sidebar (workspaces on the right)" (body.sidebars-swapped, app.js placeThreads): #app is
+   threads | main | gutter | workspaces, so edges, sashes, the hover overlay and the titlebar toggles mirror. ── */
+body.sidebars-swapped #threads-sidebar { border-left:0; border-right:1px solid var(--ui-line); }
+body.sidebars-swapped #threads-sidebar.collapsed { border-right-width:0; }
+body.ui-animations.sidebars-swapped #threads-sidebar { transition:width 200ms cubic-bezier(.2,.8,.2,1), border-right-width 200ms; }
+body.ui-animations.resizing.sidebars-swapped #threads-sidebar { transition:none; }
+body.sidebars-swapped #app > #threads-sidebar .ts-sash { left:auto; right:0; }
+body.sidebars-swapped #sidebar-inner { border-right:0; border-left:1px solid var(--ui-line); }
+body.sidebars-swapped #sidebar.hover-overlay #sidebar-inner { left:auto; right:0; border-left:1px solid var(--border); box-shadow:-8px 0 24px rgba(0,0,0,.45); }
+/* The gutter now comes before the sidebar, so style.css's "#sidebar ~ .gutter" rules don't reach it. */
+body.sidebars-swapped .gutter:has(+ #sidebar:not(.expanded)), body.sidebars-swapped .gutter:has(+ #sidebar.hover-overlay) { display:none; pointer-events:none; }
+body.sidebars-swapped.sb-hidden .gutter:has(+ #sidebar) { display:none !important; }
+/* Titlebar: the threads toggle after the logo, the workspaces toggle at the right end; icons mirrored to their side. */
+body.sidebars-swapped #titlebar .titlebar-logo { order:-2; }
+body.sidebars-swapped #btn-threads { order:-1; }
+body.sidebars-swapped #btn-sidebar-toggle { order:1; }
+body.sidebars-swapped #titlebar .titlebar-overlay-gap { order:2; }
+body.sidebars-swapped #btn-threads i { transform:none !important; } /* beats its inline scaleX(-1) */
+body.sidebars-swapped #btn-sidebar-toggle svg { transform:scaleX(-1); }
+@media (prefers-reduced-motion: reduce) { body.ui-animations.sidebars-swapped #threads-sidebar { transition:none; } }
+
+/* ── Chat tab: Ctrl+J terminal + right panel buttons float at the chat's top right (not in the tab bar) ── */
+.term-group .tg-float { display:none; position:absolute; top:8px; right:12px; z-index:6; gap:2px; padding:2px; background:var(--bg); border-radius:8px !important; }
+.term-group.tg-chat-view .tg-float { display:flex; }
+.term-group .tg-float.panel-open { right:calc(var(--chat-panel-width, 40%) + 12px); }
+
+/* ── Sidebar agent-update button: a yellow circle-arrow-up (it only shows while an update waits). ── */
+body :is(#sidebar, #threads-sidebar) .sb-foot-btns > button#btn-agent-updates { color:var(--ui-warning); }

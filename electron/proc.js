@@ -137,20 +137,23 @@ function refreshWindowsProcessTable() {
       done();
       if (!out) return;
       const byParent = new Map();
-      const byPid = new Map();
+      const byPid = new Map(), createdAt = new Map();
       for (const line of out.split(/\r?\n/)) {
         const trimmed = line.trim();
         if (!trimmed) continue;
         if (trimmed.includes(':')) {
-          const m = /^(\d+):(\d+):(.+)$/.exec(trimmed);
+          // pid:ppid[:created]:name (the worker adds creation time; the CIM fallback doesn't)
+          const m = /^(\d+):(\d+):(?:(\d+):)?(.+)$/.exec(trimmed);
           if (!m) continue;
           const pid = parseInt(m[1], 10);
           const ppid = parseInt(m[2], 10);
-          const name = m[3].trim();
+          const created = Number(m[3]) || 0;
+          const name = m[4].trim();
           if (!name || isNaN(pid) || isNaN(ppid)) continue;
           byPid.set(pid, name);
+          if (created) createdAt.set(pid, created);
           if (!byParent.has(ppid)) byParent.set(ppid, []);
-          byParent.get(ppid).push({ pid, name });
+          byParent.get(ppid).push({ pid, name, created });
         } else if (trimmed.includes(',')) {
           const parts = trimmed.split(',');
           if (parts.length >= 4) {
@@ -163,6 +166,11 @@ function refreshWindowsProcessTable() {
             byParent.get(ppid).push({ pid, name });
           }
         }
+      }
+      // Windows keeps a dead parent's pid on its orphans; once a new shell reuses that pid they'd read as its jobs.
+      for (const [ppid, kids] of byParent) {
+        const parent = createdAt.get(ppid);
+        if (parent) byParent.set(ppid, kids.filter(k => !k.created || k.created >= parent));
       }
       _winTable = { ts: Date.now(), byParent, byPid };
     };

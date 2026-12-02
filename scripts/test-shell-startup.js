@@ -295,7 +295,7 @@ function run(shell, command, extraEnv = {}) {
   const startup = prepareShellStartup(shell, env);
   if (startup.tmpDir) generated.push(startup.tmpDir);
   return execFileSync(shell, [...startup.args, '-i', '-c', command], {
-    env: { ...env, ...startup.env }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 10000,
+    env: { ...env, ...startup.env }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], detached: true, timeout: 10000,
   });
 }
 try {
@@ -331,23 +331,23 @@ try {
     delete wslEnv.ZDOTDIR;
     fs.writeFileSync(path.join(home, '.bash_profile'), 'TV_PROFILE=1\n');
     const wslRc = path.join(wslStartup.tmpDir, 'bashrc');
-    const wslBash = execFileSync('/bin/bash', ['--rcfile', wslRc, '-i', '-c', 'printf "profile=%s\\n" "$TV_PROFILE"; __terminal_vibe_cwd'], { env: wslEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 10000 });
+    const wslBash = execFileSync('/bin/bash', ['--rcfile', wslRc, '-i', '-c', 'printf "profile=%s\\n" "$TV_PROFILE"; __terminal_vibe_cwd'], { env: wslEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], detached: true, timeout: 10000 });
     assert.match(wslBash, /profile=1/, 'A WSL tab must read login files, as a plain WSL tab does');
     assert.equal(osc._extractOSC7CwdStr(wslBash), wslFolder);
     assert.match(wslBash, /\x1b\]133;A\x07/);
     fake('wslpath', 'exit 1');
-    const noPath = execFileSync('/bin/bash', ['--rcfile', wslRc, '-i', '-c', '__terminal_vibe_cwd'], { env: wslEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 10000 });
+    const noPath = execFileSync('/bin/bash', ['--rcfile', wslRc, '-i', '-c', '__terminal_vibe_cwd'], { env: wslEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], detached: true, timeout: 10000 });
     assert(!noPath.includes('\x1b]7;'), 'A failed wslpath must not report a folder');
     if (spawnSync('/bin/zsh', ['--version']).status === 0) {
       fake('wslpath', `printf '%s\\n' '${wslFolder}'`);
       fs.writeFileSync(path.join(home, '.zprofile'), 'TV_ZPROFILE=$(( TV_ZPROFILE + 1 ))\n');
       fs.writeFileSync(path.join(home, '.zshrc'), 'TV_ZSHRC=$(( TV_ZSHRC + 1 ))\n');
       const wslZsh = execFileSync('/bin/zsh', ['-l', '-i', '-c', 'printf "zprofile=%s zshrc=%s zdotdir=[%s]\\n" "$TV_ZPROFILE" "$TV_ZSHRC" "$ZDOTDIR"; __terminal_vibe_cwd'],
-        { env: { ...wslEnv, ZDOTDIR: wslStartup.tmpDir }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 10000 });
+        { env: { ...wslEnv, ZDOTDIR: wslStartup.tmpDir }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], detached: true, timeout: 10000 });
       assert(wslZsh.includes('zprofile=1 zshrc=1 zdotdir=[]'), wslZsh);
       assert.equal(osc._extractOSC7CwdStr(wslZsh), wslFolder);
       const hookedZsh = (extraEnv) => execFileSync('/bin/zsh', ['-l', '-i', '-c', 'print -r -- "body=$TV_COMPINIT"'],
-        { env: { ...wslEnv, ZDOTDIR: wslStartup.tmpDir, ...extraEnv }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000 });
+        { env: { ...wslEnv, ZDOTDIR: wslStartup.tmpDir, ...extraEnv }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], detached: true, timeout: 20000 });
       const hookDump = path.join(wslStartup.tmpDir, '.zcompdump');
       // Ubuntu's own compinit, where the distro has one.
       fs.writeFileSync(path.join(home, '.zprofile'), '');
@@ -366,7 +366,7 @@ try {
     }
     const startWith = (login, dir) => {
       fake('getent', `echo "me:x:1:1::/home/me:${login}"`);
-      return execFileSync('sh', ['-c', wslStartup.args[3]], { env: { ...wslEnv, TV_WSL_DIR: dir, ZDOTDIR: '' }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 10000 }).trim();
+      return execFileSync('sh', ['-c', wslStartup.args[3]], { env: { ...wslEnv, TV_WSL_DIR: dir, ZDOTDIR: '' }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], detached: true, timeout: 10000 }).trim();
     };
     for (const name of ['zsh', 'bash', 'fish']) fake(name, `echo "${name} $* zdotdir=$ZDOTDIR"`);
     const hookDir = wslStartup.tmpDir;

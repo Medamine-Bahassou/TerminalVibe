@@ -89,7 +89,7 @@
       <i class="ph ph-users"></i>
     </button>
     <button id="btn-servers" class="titlebar-btn no-drag" title="Task manager" aria-label="Task manager" aria-expanded="false" aria-controls="task-manager">
-      <i class="ph ph-activity"></i>
+      <i class="ph ph-square-activity"></i>
     </button>
     <button id="btn-threads" class="titlebar-btn no-drag" title="Threads" aria-label="Toggle threads sidebar" aria-expanded="false" aria-controls="threads-sidebar">
       <i class="ph ph-sidebar-simple" style="transform:scaleX(-1)"></i>
@@ -127,7 +127,6 @@
           <input id="search-input" aria-label="Find in terminal" placeholder="Search…" spellcheck="false" autocomplete="off">
           <button type="button" class="sb-nav" id="search-prev" title="Previous match (Shift+Enter)" aria-label="Previous match"><i class="ph ph-caret-up" aria-hidden="true"></i></button>
           <button type="button" class="sb-nav" id="search-next" title="Next match (Enter)" aria-label="Next match"><i class="ph ph-caret-down" aria-hidden="true"></i></button>
-          <button type="button" class="sb-close-btn" id="search-close" title="Close search (Esc)" aria-label="Close search"><i class="ph ph-x" aria-hidden="true"></i></button>
         </div>
       </div>
 
@@ -189,8 +188,7 @@
         <div class="thr-composer-bar">
           <button type="button" class="thr-attach" id="sbr-thread-attach" title="Attach files (or drop / paste them)" aria-label="Attach files"><i class="ph ph-paperclip"></i></button>
           <input type="file" id="sbr-thread-file" multiple hidden>
-          <button type="button" class="thr-ctx-ring thr-usage-ring" id="sbr-thread-usage" hidden></button>
-          <button type="button" class="thr-ctx-ring" id="sbr-thread-ctx" hidden></button>
+          <button type="button" class="thr-ctx-ring" id="sbr-thread-ctx" aria-haspopup="dialog" hidden></button>
           <button type="button" class="thr-a2ui-toggle" id="sbr-thread-a2ui" aria-haspopup="menu" data-tip="Interactive UI" aria-label="Interactive UI"><i class="ph ph-squares-four" aria-hidden="true"></i></button>
           <button type="button" class="thr-mode-chip" id="sbr-thread-mode" aria-haspopup="menu" title="Permission mode"></button>
           <button type="button" class="thr-model-chip" id="sbr-thread-model" aria-haspopup="dialog" aria-expanded="false" title="Agent, model and reasoning"></button>
@@ -221,7 +219,7 @@
     </header>
     <p class="agent-update-status" role="status" hidden><i class="ph" aria-hidden="true"></i><span></span></p>
     <ul class="agent-update-list"></ul>
-    <footer><button type="button" id="btn-update-all-agents" hidden>Update all</button></footer>
+    <footer><span class="agent-update-count"></span><button type="button" id="btn-update-all-agents" hidden>Update all</button></footer>
   </dialog>
   <dialog id="chat-schedule" aria-labelledby="chat-schedule-title">
     <form>
@@ -469,7 +467,7 @@
                     query placeholder</span>
                 </div>
                 <div class="flex-1 flex items-center justify-end gap-3">
-                  <input type="text" id="set-custom-search-url" spellcheck="false" autocomplete="off"
+                  <input type="text" id="set-custom-search-url" aria-label="Custom search URL" spellcheck="false" autocomplete="off"
                     placeholder="https://example.com/search?q=%s"
                     class="bg-black/20 border border-[var(--border)] rounded text-[var(--fg)] px-2.5 py-1.5 text-[12px] w-[260px] text-left transition-all duration-200 font-inherit placeholder:text-[var(--dim-text)] focus:border-[var(--accent)] focus:bg-black/30 focus:shadow-[0_0_0_2px_color-mix(in_srgb,var(--accent)_20%,transparent)] focus:outline-none">
                 </div>
@@ -497,12 +495,13 @@
               <div data-setting class="flex items-center justify-between px-3 py-2.5 border-b border-[var(--border)] gap-4 hover:bg-white/[0.01]">
                 <div class="flex flex-col gap-1">
                   <label for="set-threads-place" class="text-[12.5px] font-medium text-[var(--fg)]">Threads position</label>
-                  <span class="text-[11px] text-[var(--muted-text)] leading-tight max-w-[280px]">Show threads in their own right sidebar or under the workspaces</span>
+                  <span class="text-[11px] text-[var(--muted-text)] leading-tight max-w-[280px]">Show threads in their own sidebar (right or left) or under the workspaces</span>
                 </div>
                 <div class="flex-1 flex items-center justify-end gap-3">
                   <select id="set-threads-place" class="native-select-hidden">
                     <option value="right">Right sidebar</option>
-                    <option value="left">Left sidebar</option>
+                    <option value="swap">Left sidebar (workspaces on the right)</option>
+                    <option value="left">Under the workspaces</option>
                   </select>
                   <div class="custom-dropdown" data-for="set-threads-place"></div>
                 </div>
@@ -735,7 +734,7 @@ The quick brown fox jumps over the lazy dog
                   <span class="text-[12.5px] font-medium text-[var(--fg)]">Custom CSS font-family</span>
                 </div>
                 <div class="flex-1 flex items-center justify-end gap-3">
-                  <input type="text" id="set-fontfamily" spellcheck="false" autocomplete="off"
+                  <input type="text" id="set-fontfamily" aria-label="Terminal font family" spellcheck="false" autocomplete="off"
                     placeholder="'JetBrains Mono', monospace"
                     class="bg-black/20 border border-[var(--border)] rounded text-[var(--fg)] px-2.5 py-1.5 text-[12px] w-[200px] text-left transition-all duration-200 font-inherit placeholder:text-[var(--dim-text)] focus:border-[var(--accent)] focus:bg-black/30 focus:shadow-[0_0_0_2px_color-mix(in_srgb,var(--accent)_20%,transparent)] focus:outline-none">
                 </div>
@@ -882,7 +881,7 @@ The quick brown fox jumps over the lazy dog
                   <span class="text-[11px] text-[var(--muted-text)] leading-tight max-w-[280px]">Working directory for new terminals (leave empty to follow current directory)</span>
                 </div>
                 <div class="flex-1 flex items-center justify-end gap-2">
-                  <input type="text" id="set-default-path" spellcheck="false" autocomplete="off" placeholder="e.g. ~ or /home/projects"
+                  <input type="text" id="set-default-path" aria-label="Default path" spellcheck="false" autocomplete="off" placeholder="e.g. ~ or /home/projects"
                     class="bg-black/20 border border-[var(--border)] rounded text-[var(--fg)] px-2.5 py-1.5 text-[12px] w-[210px] text-left transition-all duration-200 font-inherit placeholder:text-[var(--dim-text)] focus:border-[var(--accent)] focus:bg-black/30 focus:shadow-[0_0_0_2px_color-mix(in_srgb,var(--accent)_20%,transparent)] focus:outline-none">
                   <button type="button" id="set-default-path-browse" class="theme-action-btn !py-1.5 !px-2.5 !text-[12px] flex items-center gap-1.5" title="Browse folder">
                     <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>
@@ -986,7 +985,7 @@ The quick brown fox jumps over the lazy dog
                     (requires restart)</span>
                 </div>
                 <div class="flex-1 flex items-center justify-end gap-3">
-                  <input type="text" id="set-shell" spellcheck="false" autocomplete="off" placeholder="e.g. /bin/zsh"
+                  <input type="text" id="set-shell" aria-label="Shell" spellcheck="false" autocomplete="off" placeholder="e.g. /bin/zsh"
                     class="bg-black/20 border border-[var(--border)] rounded text-[var(--fg)] px-2.5 py-1.5 text-[12px] w-[200px] text-left transition-all duration-200 font-inherit placeholder:text-[var(--dim-text)] focus:border-[var(--accent)] focus:bg-black/30 focus:shadow-[0_0_0_2px_color-mix(in_srgb,var(--accent)_20%,transparent)] focus:outline-none">
                 </div>
               </div>
@@ -996,7 +995,7 @@ The quick brown fox jumps over the lazy dog
             <div
               class="bg-[color-mix(in_srgb,var(--bg)_70%,rgba(255,255,255,0.02))] border border-[var(--border)]  mb-3 flex flex-col">
               <div class="px-3 pt-2.5">
-                <input type="text" id="cli-doc-search" placeholder="Search commands…" spellcheck="false"
+                <input type="text" id="cli-doc-search" aria-label="Search commands" placeholder="Search commands…" spellcheck="false"
                   autocomplete="off"
                   class="w-full bg-black/20 border border-[var(--border)] rounded text-[var(--fg)] px-2.5 py-1.5 text-[12px] font-inherit placeholder:text-[var(--dim-text)] focus:border-[var(--accent)] focus:bg-black/30 focus:shadow-[0_0_0_2px_color-mix(in_srgb,var(--accent)_20%,transparent)] focus:outline-none">
               </div>

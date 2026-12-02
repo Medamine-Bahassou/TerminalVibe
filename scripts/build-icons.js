@@ -16,8 +16,8 @@ const src = path.join(root, 'node_modules', 'lucide-static', 'font');
 const out = path.join(root, 'vendor', 'lucide');
 
 const PH_TO_LUCIDE = {
-  'activity': 'activity', 'list': 'list', 'layout-dashboard': 'layout-dashboard', 'arrow-bend-down-right': 'corner-down-right', 'arrow-bend-up-left': 'corner-up-left',
-  'arrow-circle-up': 'circle-arrow-up', 'arrow-clockwise': 'rotate-cw', 'arrow-counter-clockwise': 'rotate-ccw',
+  'activity': 'activity', 'archive': 'archive','square-activity': 'square-activity', 'panel-bottom': 'panel-bottom', 'list': 'list', 'layout-dashboard': 'layout-dashboard', 'arrow-bend-down-right': 'corner-down-right', 'arrow-bend-up-left': 'corner-up-left',
+  'arrow-circle-up': 'circle-arrow-up', 'download-simple': 'download', 'arrow-clockwise': 'rotate-cw', 'arrow-counter-clockwise': 'rotate-ccw',
   'arrow-elbow-up-right': 'corner-up-right', 'arrow-left': 'arrow-left', 'arrow-line-right': 'arrow-right-to-line',
   'arrow-right': 'arrow-right', 'arrows-clockwise': 'refresh-cw', 'arrows-down-up': 'arrow-down-up',
   'arrows-left-right': 'arrow-left-right', 'arrows-out': 'expand', 'arrow-square-out': 'external-link',
@@ -54,11 +54,11 @@ const PH_TO_LUCIDE = {
   'pencil-simple-line': 'pen-line', 'play': 'play', 'plus': 'plus', 'push-pin': 'pin', 'push-pin-simple': 'pin',
   'push-pin-slash': 'pin-off', 'puzzle-piece': 'puzzle', 'quotes': 'quote', 'robot': 'bot', 'rows': 'rows-2',
   'selection': 'square-dashed', 'selection-all': 'square-dashed-mouse-pointer', 'server': 'server', 'shield': 'shield',
-  'shield-slash': 'shield-off', 'sidebar-simple': 'panel-left', 'sidebar-right': 'panel-right', 'picture-in-picture': 'picture-in-picture-2', 'dots-six': 'grip-horizontal','shapes': 'shapes', 'arrow-square-in': 'square-arrow-down-left', 'sign-in': 'log-in',
+  'shield-slash': 'shield-off', 'sidebar-simple': 'panel-left', 'sidebar-right': 'panel-right', 'panel-right-open': 'panel-right-open', 'panel-right-close': 'panel-right-close', 'picture-in-picture': 'picture-in-picture-2', 'dots-six': 'grip-horizontal','shapes': 'shapes', 'arrow-square-in': 'square-arrow-down-left', 'sign-in': 'log-in',
   'sliders-horizontal': 'sliders-horizontal', 'sort-ascending': 'arrow-up-narrow-wide',
   'sort-descending': 'arrow-down-wide-narrow', 'sparkle': 'sparkle', 'square': 'square', 'square-dashed-mouse-pointer': 'square-dashed-mouse-pointer',
   'squares-four': 'layout-grid', 'square-split-horizontal': 'columns-2', 'square-split-vertical': 'rows-2',
-  'stack': 'layers', 'star': 'star', 'stop': 'square', 'stop-circle': 'circle-stop', 'sun': 'sun',
+  'stack': 'layers', 'star': 'star', 'stop': 'square', 'question': 'circle-help', 'stop-circle': 'circle-stop', 'sun': 'sun',
   'terminal': 'terminal', 'terminal-window': 'square-terminal', 'text-aa': 'type', 'text-t': 'type',
   'timer': 'timer', 'trash': 'trash-2', 'trend-down': 'trending-down', 'trend-up': 'trending-up', 'user': 'user',
   'user-circle': 'circle-user', 'users': 'users', 'user-switch': 'user-round-cog', 'warning': 'triangle-alert',

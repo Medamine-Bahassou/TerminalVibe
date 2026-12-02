@@ -102,6 +102,8 @@ body #sidebar.expanded .ws-btn { border-radius:6px !important; }
 
 ## Gotchas
 
+- Git worktrees (for PRs, side branches) go in `~/.terminalvibe/worktrees/<name>`, never next to the repo (`../TerminalVibe-*`).
+
 - Browser tabs are `<webview>` overlays positioned by `syncBrowserSlots()`. Keep resize syncing in the same frame (ResizeObserver callback, not rAF). `settleBrowserSurfaces()` fixes stale guest widths after a resize.
 - Workspace running-process list: `refreshAllWorkspaceProcs()` polls every 1s, and `refreshWorkspaceProcsSoon()` runs on Enter/Ctrl+C/Ctrl+D.
 - Settings dropdowns are custom (`initCustomDropdown`) over a hidden native `<select class="native-select-hidden">`.
