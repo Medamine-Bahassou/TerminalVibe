@@ -4621,8 +4621,10 @@ body.cfp-float-dragging :is(webview, iframe) { pointer-events:none; }
 #threads-sidebar .ts-kids .ts-workers { margin:0 10px; padding:4px 0 6px; border-left:0; border-top:1px solid var(--ui-line); }
 /* Many side chats: about 5 rows show, the rest scroll inside the card. */
 #threads-sidebar .ts-kids .ts-workers { max-height:178px; overflow-x:hidden; overflow-y:auto; overscroll-behavior:contain; scrollbar-width:thin; }
-#threads-sidebar .ts-thread .ts-worker { margin:0 -6px; padding-left:6px; }
-#threads-sidebar .ts-thread .ts-worker:hover { background:color-mix(in srgb,var(--fg) 6%,transparent); }
+/* Side-chat rows: borderless rounded rows, --ui-hover tile on hover (like .cfp-start-btn). */
+#threads-sidebar .ts-kids .ts-workers { gap:2px; padding-top:4px; }
+#threads-sidebar .ts-thread .ts-worker { flex:none; margin:0; padding:0 8px; border-radius:6px !important; background:transparent; }
+#threads-sidebar .ts-thread .ts-worker:hover { background:var(--ui-hover); }
 #threads-sidebar .ts-worker.side .wk-state { color:var(--dim-text); }
 @media (prefers-reduced-motion: reduce) { #threads-sidebar :is(.ts-kids-btn, .ts-thread, .ts-kids) { transition:none; } }
 

@@ -198,7 +198,8 @@ function parseClaude(list, side = false) {
         let text = String(b.text || '').trim();
         // A typed /command or /skill is saved as <command-name>/x</command-name><command-args>…</command-args>: show it as typed
         // (the "<" filter below dropped it, so the prompt vanished and its sent copy never matched the transcript).
-        const cmd = row.type === 'user' && text.match(/^<command-message>[\s\S]*?<command-name>([^<]+)<\/command-name>/);
+        // Skills write <command-message> first, built-ins (/autocompact, /context…) <command-name> first.
+        const cmd = row.type === 'user' && /^<command-(message|name)>/.test(text) && text.match(/<command-name>([^<]+)<\/command-name>/);
         if (cmd) {
           const name = cmd[1].trim(), args = text.match(/<command-args>([\s\S]*?)<\/command-args>/)?.[1].trim() || '';
           // A typed $skill is sent as "/skill <whole message>" (chat-sdk expandSlashSkill): show what was typed.
