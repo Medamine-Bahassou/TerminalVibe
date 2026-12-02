@@ -4761,3 +4761,13 @@ body .ctx-item img.ctx-logo { width:15px; height:15px; margin:0 0.5px; }
 .tg-tab .tg-tab-done { display:inline-grid; place-items:center; flex:none; width:14px; height:14px; margin-left:4px; font-size:14px; line-height:1; color:var(--ui-success); }
 .tg-tab .tg-tab-done[data-state="error"] { color:var(--ui-error); }
 .tg-tab .tg-tab-done[data-state="quota"] { color:var(--ansi-yellow); }
+
+/* Tab: the unseen badge sits on the agent logo's bottom-right corner, cut out of the logo by the tab's own background. */
+.tg-tab { --tab-bg:var(--ui-sidebar); }
+.tg-tab.active { --tab-bg:var(--bg); }
+.tg-tab:hover { --tab-bg:var(--ui-hover); }
+body .tg-lane .tg-tab.active { --tab-bg:color-mix(in srgb,var(--lane) 16%,var(--bg)); }
+body .tg-lane .tg-tab:not(.active):hover { --tab-bg:color-mix(in srgb,var(--lane) 14%,var(--ui-sidebar)); }
+.tg-tab .tg-tab-agent > .tg-tab-done { position:absolute; right:-3px; bottom:-3px; width:11px; height:11px; margin:0; font-size:10px; background:var(--tab-bg); border-radius:50% !important; transition:background-color 150ms; }
+@media (prefers-reduced-motion: reduce) { .tg-tab .tg-tab-agent > .tg-tab-done { transition:none; } }
+.tg-tab .tg-tab-done[data-state="ask"] { color:var(--accent); } /* the agent is waiting on the user (question or permission) */

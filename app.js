@@ -9857,17 +9857,21 @@
   // The agent running in a tab, as a logo before its name.
   function syncTabAgentIcon(t, el = document.querySelector(`.tg-tab[data-termid="${t.id}"]`)) {
     if (!el) return;
-    // A finished reply nobody has seen yet: a green check before the close button.
-    // Quota (yellow) lasts until it recovers; an unseen error (red) or finished reply (green) until the tab is seen.
-    const state = !t.chat ? '' : threadQuotaError(t.chat) ? 'quota' : t.chat.unseenError ? 'error' : t.chat.unseenCompletion ? 'done' : '';
-    let done = el.querySelector('.tg-tab-done');
-    if (done && done.dataset.state !== state) { done.remove(); done = null; }
-    if (state && !done) {
+    // A finished reply nobody has seen yet: a green check on the agent logo's bottom-right (before the close button without a logo).
+    // The agent waiting on a question/permission (blue) shows while it waits; quota (yellow) lasts until it recovers,
+    // a failed last response (red) until the next turn starts; a finished reply (green) until the tab is seen.
+    const work = t.threadHistory ? chatWorking(t) : null;
+    const asking = !!(t.threadHistory ? work?.ask : agentQuestion(t));
+    const state = asking ? 'ask' : !t.chat ? '' : threadQuotaError(t.chat) ? 'quota' : t.chat.lastFailed || t.chat.unseenError ? 'error' : t.chat.unseenCompletion ? 'done' : '';
+    const placeBadge = icon => {
+      let done = el.querySelector('.tg-tab-done');
+      if (done && (done.dataset.state !== state || done.parentElement !== (icon || el))) { done.remove(); done = null; }
+      if (!state || done) return;
       done = document.createElement('span');
       done.className = 'tg-tab-done'; done.dataset.state = state; done.setAttribute('aria-hidden', 'true');
-      done.innerHTML = `<i class="ph ${state === 'done' ? 'ph-check-circle' : 'ph-warning-circle'}"></i>`;
-      el.insertBefore(done, el.querySelector('.tg-tab-close'));
-    }
+      done.innerHTML = `<i class="ph ${state === 'done' ? 'ph-check-circle' : state === 'ask' ? 'ph-question' : 'ph-warning-circle'}"></i>`;
+      if (icon) icon.append(done); else el.insertBefore(done, el.querySelector('.tg-tab-close'));
+    };
     // A plain terminal running an agent shows the tab bar's chat button (see openTerminalAsChat).
     t.el?.classList.toggle('agent-tab', !t.threadHistory && !!harnessOf(_tabAgent.get(t.id)));
     // A Chat tab whose agent quit while its terminal shows: no chat button there (it's a plain shell now).
@@ -9883,6 +9887,7 @@
       icon?.remove(); icon = null;
       if (!h) {
         el.classList.remove('agent-working');
+        placeBadge(null);
         return;
       }
       icon = document.createElement('span');
@@ -9893,8 +9898,9 @@
     }
     // Gray until the agent is actually running in the tab (a new chat, or one not resumed yet).
     icon?.classList.toggle('idle', !(isLiveTerminal(t) && harnessOf(_tabAgent.get(t.id))));
-    const status = icon && (t.threadHistory ? chatWorking(t) : t._agentWorking && !agentQuestion(t) && !agentLocked(t));
+    const status = icon && (t.threadHistory ? work : t._agentWorking && !agentQuestion(t) && !agentLocked(t));
     el.classList.toggle('agent-working', !!status && !status.wait);
+    placeBadge(icon);
   }
   function setChatTabLabel(tab) {
     const title = (tab.chat?.title || 'Chat').replace(/\s+/g, ' ');
@@ -9929,6 +9935,9 @@
   setInterval(() => {
     const ws = activeWs();
     if (!ws?.layout || SETTINGS_ONLY || document.hidden) return;
+    // Self-heal: a chat with no parent never shows the "Side chat of …" bar (a stale one can survive a tab switch).
+    const bar = thrChip('parent');
+    if (bar && !bar.hidden && _curChat && !(_curChat.chat?.side || _curChat.chat?.subagent || _curChat.chat?.worker)) { bar.hidden = true; bar.innerHTML = ''; bar._html = ''; }
     if (_curChat && thrPage.parentElement === _curChat.el && _curChat.el.style.display !== 'none' &&
         findGroupContainingTerm(ws.layout, _curChat.id)?.activeTermId === _curChat.id) return;
     const shown = getWorkspaceTerminals(ws).find(t => t.threadHistory && t.el?.offsetParent && findGroupContainingTerm(ws.layout, t.id)?.activeTermId === t.id);
@@ -10068,7 +10077,7 @@
     if (ws && document.hasFocus()) {
       let changed = false;
       for (const tab of tabs) {
-        if (!(tab.chat?.unseenCompletion || tab.chat?.unseenError) || !isTermOnScreen(ws, tab.id)) continue;
+        if (!(tab.chat?.unseenCompletion || tab.chat?.unseenError) || !isTermEntered(ws, tab.id)) continue;
         delete tab.chat.unseenCompletion;
         delete tab.chat.unseenError;
         syncTabAgentIcon(tab);
@@ -10621,6 +10630,7 @@
       if (t._chatSeg && !t._chatSeg.sessionId) { t._chatSeg.sessionId = ev.sessionId; saveState(); }
     } else if (ev.type === 'busy') { s.busy = true; t._agentWorking = true; }
     else if (ev.type === 'idle') {
+      const wasBusy = s.busy; // _turns can be gone by now (queued messages, workers); a run that was busy still finished
       s.busy = false; s.idleAt = t._idleAt = Date.now(); t._agentWorking = false;
       if (ev.error) noteChatError(t, `${name}: ${ev.error}`, s.harness);
       if (s.harness === 'claude' && claudeSignInRequired(ev.error)) {
@@ -10630,7 +10640,7 @@
         void window.electronAPI.chatSdkStop(t.id).catch(() => {});
         refreshWorkspaceProcsSoon();
       }
-      const completed = !ev.error && _turns.has(t.id);
+      const completed = !ev.error && (_turns.has(t.id) || !!wasBusy);
       if (completed && threadQuotaError(t.chat)) {
         t.chat.quotaRecoveredAt = Date.now();
         syncTabAgentIcon(t);
@@ -14683,7 +14693,7 @@
       for (const stopped of ws.chat.stopped || []) stopped.nextAt ??= pending.at;
       _pendingMsgs.set(ws.id, [...pendingMessages(ws), pending]);
       const newTurn = !steer || !_turns.has(ws.id);
-      if (newTurn) _turns.set(ws.id, { since: Date.now(), awaitingPrompt: true });
+      if (newTurn) { _turns.set(ws.id, { since: Date.now(), awaitingPrompt: true }); if (ws.chat.lastFailed) { delete ws.chat.lastFailed; syncTabAgentIcon(ws); } }
       if (curChat() === ws) {
         const atBottom = flow.scrollHeight - flow.scrollTop - flow.clientHeight <= 1;
         flow.querySelector('.thr-empty')?.remove();
@@ -16091,7 +16101,8 @@
     }
     _flowSig = '';
     const ws = findTermById(tab.id)?.ws;
-    if (!(document.hasFocus() && ws && isTermOnScreen(ws, tab.id))) tab.chat.unseenError = true;
+    if (!(document.hasFocus() && ws && isTermEntered(ws, tab.id))) tab.chat.unseenError = true;
+    tab.chat.lastFailed = true; // the tab keeps its red badge, seen or not, until the next turn starts
     syncTabAgentIcon(tab);
     const surface = curChat() === tab ? thrPage : tab.el?.querySelector('.thr-snapshot');
     const flow = surface?.querySelector('.thr-flow');
@@ -18449,6 +18460,8 @@
   function notifyAgentQuestion() {
     if (notificationSound) playNotifySound('question.wav');
   }
+  // "Seen" = the user is in that tab (it's the workspace's active one), not merely visible in another split.
+  const isTermEntered = (ws, termId) => ws.activeTermId === termId && isTermOnScreen(ws, termId);
   function isTermOnScreen(ws, termId) {
     if (ws.id !== activeWsId) return false;
     const group = findGroupContainingTerm(ws.layout, termId);
@@ -18474,7 +18487,8 @@
     // On screen = in the layout's visible tab, or a slot shown elsewhere (a chat's Ctrl+J terminal, a side chat panel).
     if (!found) return;
     const slot = document.getElementById('slot-' + id);
-    if (document.hasFocus() && (isTermOnScreen(found.ws, id) || (!!slot && slot.getClientRects().length > 0))) return;
+    // Hidden chat slots keep a layout box (visibility:hidden, workspace.css), so test real visibility, not client rects.
+    if (document.hasFocus() && (isTermEntered(found.ws, id) || (!!slot && slot.checkVisibility({ visibilityProperty: true })))) return;
     if (completed && found.term.threadHistory && found.term.chat && !found.term.chat.unseenCompletion) {
       found.term.chat.unseenCompletion = true;
       delete found.term.chat.unseenError;
