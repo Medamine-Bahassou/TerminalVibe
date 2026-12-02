@@ -283,7 +283,14 @@
     profiles: { ctrl: true, shift: true, key: 'P', label: 'Ctrl+Shift+P' },
     toggleSidebar: { ctrl: true, shift: true, key: 'S', label: 'Ctrl+Shift+S' },
     quitApp: { ctrl: true, shift: true, key: 'Q', label: 'Ctrl+Shift+Q' },
+    taskManager: { ctrl: true, shift: true, key: 'X', label: 'Ctrl+Shift+X' },
+    threads: { ctrl: true, shift: true, key: 'H', label: 'Ctrl+Shift+H' },
+    pullRequests: { ctrl: true, shift: true, key: 'G', label: 'Ctrl+Shift+G' },
+    issues: { ctrl: true, shift: true, key: 'L', label: 'Ctrl+Shift+L' },
+    usageLimits: { ctrl: true, shift: true, key: 'U', label: 'Ctrl+Shift+U' },
   };
+  // Shortcut → the button it clicks (also drives the tooltips).
+  const BUTTON_SHORTCUTS = { taskManager: 'btn-servers', threads: 'btn-threads', pullRequests: 'ts-pulls', issues: 'ts-issues', usageLimits: 'ts-usage' };
 
   const SHORTCUT_LABELS = {
     newTerminal: 'New terminal', closeTerminal: 'Delete terminal',
@@ -295,6 +302,7 @@
     focusUp: 'Focus up pane', focusRight: 'Focus right pane',
     nextWorkspace: 'Next workspace', prevWorkspace: 'Previous workspace',
     maximizeTab: 'Maximize / restore tab', profiles: 'Profiles', toggleSidebar: 'Toggle sidebar', quitApp: 'Quit application (press twice to quit)',
+    taskManager: 'Task manager', threads: 'Threads sidebar', pullRequests: 'Pull requests', issues: 'Issues', usageLimits: 'Usage limits',
   };
 
   // Alt+N → jump to the workspace at sidebar position N (top-to-bottom order,
@@ -351,6 +359,7 @@
   // Keep tooltips in step with rebinds.
   function refreshShortcutHints() {
     const tips = { 'btn-sidebar-toggle': ['Toggle sidebar', 'toggleSidebar'], 'btn-profiles': ['Profiles', 'profiles'] };
+    for (const [a, id] of Object.entries(BUTTON_SHORTCUTS)) tips[id] = [SHORTCUT_LABELS[a], a];
     for (const [id, [text, action]] of Object.entries(tips)) {
       const el = document.getElementById(id), tip = withKey(text, action);
       if (el && el.dataset.tip !== tip) el.title = tip;
@@ -843,6 +852,8 @@
       }
       if (plainPaths.length) target.paste(plainPaths.join(' ') + ' ');
       target.focus();
+      // A chat shows the file as a chip in its composer, so no toast is needed there.
+      if (entry.threadHistory) { notice.remove(); return; }
       show('success', 'ph-check-circle', files.length === 1 ? 'File added to draft' : files.length + ' files added to draft');
     } catch(error) {
       show('error', 'ph-warning-circle', error.message);
@@ -6437,11 +6448,9 @@
       actions.appendChild(addTabBtn);
 
       // Collapsible buttons (hidden in compact mode via CSS)
-      addBrowserBtn.classList.add('tg-btn-collapse');
       splitH.classList.add('tg-btn-collapse');
       splitV.classList.add('tg-btn-collapse');
       maxBtn.classList.add('tg-btn-collapse');
-      actions.appendChild(addBrowserBtn);
       actions.appendChild(splitH);
       actions.appendChild(splitV);
       actions.appendChild(maxBtn);
@@ -6460,6 +6469,17 @@
         else if (t && harnessOf(_tabAgent.get(t.id))) openTerminalAsChat(t); // a terminal running an agent
       };
       actions.appendChild(chatBackBtn);
+      // Chat tabs only (CSS): open/close the chat's right panel, like Ctrl+Alt+B.
+      const sidePanelBtn = document.createElement('div');
+      sidePanelBtn.className = 'tg-btn tg-side-panel';
+      sidePanelBtn.title = 'Toggle side panel (Ctrl+Alt+B)';
+      sidePanelBtn.innerHTML = '<i class="ph ph-panel-right-open"></i>';
+      makeKeyboardButton(sidePanelBtn);
+      sidePanelBtn.onclick = () => {
+        const t = node.terminals.find(x => x.id === node.activeTermId);
+        if (t?.threadHistory) toggleChatRightPanel(t);
+      };
+      actions.appendChild(sidePanelBtn);
 
       // Dropdown menu for compact mode
       const dropdownWrap = document.createElement('div');
@@ -8980,16 +9000,14 @@
     if (!e.repeat) toggleChatBottomTerminal(owner);
   }, true);
   // Ctrl+Alt+B: hide or bring back the thread's right panel (toggleChatRightPanel).
-  let _rightPanelShortcutAt = -Infinity;
+  // Every press toggles at once (the user wants it instant): the state it reads is set synchronously. Held-key
+  // repeats are ignored so holding the keys doesn't flicker the panel.
   document.addEventListener('keydown', e => {
     if (!e.ctrlKey || !e.altKey || e.shiftKey || e.metaKey || e.code !== 'KeyB') return;
     const t = activeTerminal();
     if (!chatRightPanelHost(t) || !t.el?.offsetParent) return;
     e.preventDefault(); e.stopImmediatePropagation();
-    const now = performance.now();
-    // Let the surface switch and deferred focus settle before accepting another press.
-    if (e.repeat || now - _rightPanelShortcutAt < 180) return;
-    _rightPanelShortcutAt = now;
+    if (e.repeat) return;
     toggleChatRightPanel(t);
   }, true);
   // An agent finished its turn: update the chat now, not on the next poll.
@@ -9488,13 +9506,14 @@
       host._rightHidden = true;
       host._panelGuest = null;
       activateTerminal(ws.id, host.id);
+      syncChatPanels(ws);
       return;
     }
     host._rightHidden = false;
     // Never jumps into a side chat by itself: the panel comes back as it was (its strip lists the side chats too),
     // else the New tab page with what it can hold.
     if (host._filePanel?.isConnected) syncChatPanels(ws);
-    else openChatPanelStart(host);
+    else { openChatPanelStart(host); syncChatPanels(ws); }
   }
   // Ctrl+Alt+B with nothing in the right panel: a "New tab" page listing what it can hold. Picking one replaces it.
   function openChatPanelStart(host) {
@@ -9531,7 +9550,6 @@
       if (page.isConnected) closeChatPanelTab(host, page); // the start page has done its job
     });
   }
-  const CHAT_PANEL_HIDE_BTN = '<button type="button" class="cfp-icon cfp-hide" data-act="hide" aria-label="Hide panel (Ctrl+Alt+B)" data-tip="Hide panel (Ctrl+Alt+B)"><i class="ph ph-x" aria-hidden="true"></i></button>';
   function chatPanelSides(host, group) {
     const sides = group.terminals.filter(g => g !== host && chatPanelHost(g, group) === host && host._sideOpen?.has(g.id)); // only side chats opened here (the strip starts empty)
     const order = host._sideOrder || [];
@@ -9577,7 +9595,7 @@
       wrap = document.createElement('section');
       wrap.className = 'chat-file-panel cmb-strip';
       wrap.setAttribute('aria-label', 'Side chats and files');
-      wrap.innerHTML = '<div class="cfp-tabs" role="tablist" aria-label="Side chats and files"></div>' + CHAT_PANEL_HIDE_BTN;
+      wrap.innerHTML = '<div class="cfp-tabs" role="tablist" aria-label="Side chats and files"></div>';
       wrap.lastElementChild.addEventListener('click', () => toggleChatRightPanel(wrap._host));
       bindCombinedStrip(wrap.firstElementChild, () => wrap._host);
       wrap.addEventListener('mousedown', e => e.stopPropagation()); // a tab click, not a click into the side chat
@@ -9693,6 +9711,9 @@
         if (guest.el && !guest.el.querySelector(':scope > .chat-panel-sash')) guest.el.append(chatPanelSash());
       }
       if (host?.threadHistory) syncCombinedPanel(host, guest, group, ws);
+      // The header's side panel button shows close while the right panel is open.
+      const sideIcon = groupEl?.querySelector('.tg-side-panel i');
+      if (sideIcon) sideIcon.className = 'ph ' + (host?.threadHistory && (host._panelGuest || (host._filePanel?.isConnected && !host._rightHidden)) ? 'ph-panel-right-close' : 'ph-panel-right-open');
     };
     (function walk(n) { if (n?.type === 'group') syncGroup(n); else n?.children?.forEach(walk); })(ws?.layout);
     return on;
@@ -9836,6 +9857,17 @@
   // The agent running in a tab, as a logo before its name.
   function syncTabAgentIcon(t, el = document.querySelector(`.tg-tab[data-termid="${t.id}"]`)) {
     if (!el) return;
+    // A finished reply nobody has seen yet: a green check before the close button.
+    // Quota (yellow) lasts until it recovers; an unseen error (red) or finished reply (green) until the tab is seen.
+    const state = !t.chat ? '' : threadQuotaError(t.chat) ? 'quota' : t.chat.unseenError ? 'error' : t.chat.unseenCompletion ? 'done' : '';
+    let done = el.querySelector('.tg-tab-done');
+    if (done && done.dataset.state !== state) { done.remove(); done = null; }
+    if (state && !done) {
+      done = document.createElement('span');
+      done.className = 'tg-tab-done'; done.dataset.state = state; done.setAttribute('aria-hidden', 'true');
+      done.innerHTML = `<i class="ph ${state === 'done' ? 'ph-check-circle' : 'ph-warning-circle'}"></i>`;
+      el.insertBefore(done, el.querySelector('.tg-tab-close'));
+    }
     // A plain terminal running an agent shows the tab bar's chat button (see openTerminalAsChat).
     t.el?.classList.toggle('agent-tab', !t.threadHistory && !!harnessOf(_tabAgent.get(t.id)));
     // A Chat tab whose agent quit while its terminal shows: no chat button there (it's a plain shell now).
@@ -10036,8 +10068,10 @@
     if (ws && document.hasFocus()) {
       let changed = false;
       for (const tab of tabs) {
-        if (!tab.chat?.unseenCompletion || !isTermOnScreen(ws, tab.id)) continue;
+        if (!(tab.chat?.unseenCompletion || tab.chat?.unseenError) || !isTermOnScreen(ws, tab.id)) continue;
         delete tab.chat.unseenCompletion;
+        delete tab.chat.unseenError;
+        syncTabAgentIcon(tab);
         changed = true;
       }
       if (changed) { saveState(); renderThreadsSidebar(); }
@@ -10599,6 +10633,7 @@
       const completed = !ev.error && _turns.has(t.id);
       if (completed && threadQuotaError(t.chat)) {
         t.chat.quotaRecoveredAt = Date.now();
+        syncTabAgentIcon(t);
         saveState();
       }
       onTerminalFinished({ id: t.id, kind: 'agent', name: s.harness, completed });
@@ -10611,6 +10646,7 @@
       }
     }
     else if (ev.type === 'ask-done') { if (s.ask?.id === ev.id) s.ask = null; }
+    else if (ev.type === 'tasks') { s.bgTasks = ev.tasks || []; syncThreadComposer(t); }
     else if (ev.type === 'mode') { if (t._chatCfg) t._chatCfg.access = ev.mode; setChatOpts(t, { access: ev.mode }); }
     else if (ev.type === 'models' && s.harness === 'antigravity') setAgyModels(ev.models);
     else if (ev.type === 'exit') {
@@ -10990,15 +11026,16 @@
       const hide = `<button type="button" class="thr-sides-toggle" data-store="${store}" aria-expanded="true" aria-label="Hide ${what}"><i class="ph ph-caret-down" aria-hidden="true"></i></button>`;
       // Processes the agent left running: a bubble beside the collapsed side-chats bubble (hidden while the tray is open).
       const { bubble: procs, tray: procsTray } = procsHtml(ws);
-      if (procsTray) collapsed = false;
-      const html = procsTray || (workersOpen ? workersTrayHtml(workers) : parent || !sides.length ? procs + workersBubbleHtml(workers)
-        : collapsed ? procs + workersBubbleHtml(workers) + bubble('ph-chat-circle-dots', sides.length)
+      const { bubble: bg, tray: bgTray } = bgTasksHtml(ws); // the agent's background tasks; it resumes when they end
+      if (procsTray || bgTray) collapsed = false;
+      const html = procsTray || bgTray || (workersOpen ? workersTrayHtml(workers) : parent || !sides.length ? procs + bg + workersBubbleHtml(workers)
+        : collapsed ? procs + bg + workersBubbleHtml(workers) + bubble('ph-chat-circle-dots', sides.length)
         : `<span class="thr-sides-label thr-sides-label-icon"><i class="ph ph-chats-circle" aria-hidden="true"></i>Side chats</span>${sides.map((x, i) => `<div class="thr-side-row" style="--i:${i}">${chip(x, 'ph-chat-circle-dots', i)}`
           + `<button type="button" class="thr-side-del" data-del-side="${escHtml(x.id)}" aria-label="Delete side chat “${escHtml(x.chat?.title || x.label || 'Side chat')}”" data-tip="Delete side chat"><i class="ph ph-trash" aria-hidden="true"></i></button></div>`).join('')}`
           + hide);
       sidesEl.hidden = !html;
-      sidesEl.classList.toggle('collapsed', !procsTray && !workersOpen && (collapsed || !sides.length));
-      if (sidesEl._html !== html) { sidesEl._html = html; sidesEl.innerHTML = html; armSidesTuck(sidesEl); } // new content shows in full first
+      sidesEl.classList.toggle('collapsed', !procsTray && !bgTray && !workersOpen && (collapsed || !sides.length));
+      if (sidesEl._html !== html) { sidesEl._html = html; sidesEl.innerHTML = html; tickBgTimes(sidesEl); armSidesTuck(sidesEl); } // new content shows in full first
       // At the top: whose side chat (or subagent) this is, its name truncated, a click away.
       const parentEl = thrChip('parent');
       if (parentEl) {
@@ -11080,6 +11117,20 @@
       void el.offsetWidth; // restart the entry animation, as the side-chats tray does
       el.classList.add('anim');
       clearTimeout(el._animEnd); el._animEnd = setTimeout(() => el.classList.remove('anim'), 500);
+      return;
+    }
+    // Background tasks: the bubble, the tray's caret or its header toggles the tray (not remembered).
+    if (chat && (e.target.closest('.thr-bg-bubble') || (chat._bgOpen && e.target.closest('.thr-bg-label')))) {
+      chat._bgOpen = !chat._bgOpen;
+      syncThreadComposer(chat);
+      return;
+    }
+    const bgAct = e.target.closest('.thr-bg-act');
+    if (chat && bgAct) {
+      const task = (chat._sdk?.bgTasks || []).find(x => x.id === bgAct.dataset.task);
+      if (!task) return;
+      if (bgAct.dataset.act === 'stop') { bgAct.disabled = true; window.electronAPI?.chatSdkStopTask?.(chat.id, task.id).catch(() => {}); }
+      else if (task.output) openChatFileLink(chat, task.output, 0, true);
       return;
     }
     const stop = e.target.closest('.thr-procs-stop');
@@ -13229,6 +13280,15 @@
       if (item.hasAttribute('aria-expanded')) void toggle(item);
       else void openChatFileLink(owner, item.dataset.path, 0, true);
     });
+    body.addEventListener('contextmenu', e => {
+      const item = e.target.closest('.cfx-item');
+      if (!item) return;
+      e.preventDefault();
+      body.querySelector('.cfx-item.sel')?.classList.remove('sel');
+      item.classList.add('sel');
+      showCtxMenu(e, 'files-item', { path: item.dataset.path, dir: item.hasAttribute('aria-expanded'), root,
+        open: () => item.click(), refresh });
+    });
     void refresh();
   }
   // A web page in the chat's right panel, a tab in its strip beside side chats and files (desktop: a <webview>).
@@ -13426,7 +13486,7 @@
     panel.className = 'chat-file-panel';
     panel._owner = owner;
     panel.setAttribute('aria-label', 'Files and diffs');
-    panel.innerHTML = '<div class="cfp-tabs" role="tablist" aria-label="Open files and diffs"></div>' + CHAT_PANEL_HIDE_BTN;
+    panel.innerHTML = '<div class="cfp-tabs" role="tablist" aria-label="Open files and diffs"></div>';
     const sash = chatPanelSash();
     sash.setAttribute('aria-label', 'Resize panel');
     panel.prepend(sash);
@@ -14437,8 +14497,8 @@
     // A pending question with a free-text choice: the composer is where the answer is typed.
     const askTray = threadPart(thrPage, 'ask'), askAgent = liveThreadAgent(ws), pending = askAgent && agentQuestion(askAgent);
     const textI = pending ? pending.options.findIndex(o => o.input) : -1;
-    if (textI >= 0 && !askTray.hidden && !files.length && !/^\//.test(typed)) {
-      clearChatDraft(ws); void answerAgentQuestion(askTray, textI, typed); return;
+    if (textI >= 0 && !askTray.hidden && !/^\//.test(typed)) {
+      clearChatDraft(ws); void answerAgentQuestion(askTray, textI, text); return; // text carries attached files' paths
     }
     ws.chat ||= { createdAt: Date.now() };
     const sideAsk =/^\/(?:side|btw)(?:\s+([\s\S]*))?$/i.exec(typed);
@@ -16030,6 +16090,9 @@
       errors.push(error);
     }
     _flowSig = '';
+    const ws = findTermById(tab.id)?.ws;
+    if (!(document.hasFocus() && ws && isTermOnScreen(ws, tab.id))) tab.chat.unseenError = true;
+    syncTabAgentIcon(tab);
     const surface = curChat() === tab ? thrPage : tab.el?.querySelector('.thr-snapshot');
     const flow = surface?.querySelector('.thr-flow');
     renderQuotaResume(tab, surface);
@@ -16350,6 +16413,7 @@
     };
     // At the end of the chat while any run: what, for how long, and (opened) each one's command and latest output.
     const bgNowHtml = () => {
+      if (ws._sdk?.alive && ws._sdk.bgTasks?.length) return ''; // the composer's background-tasks bubble shows them (one control per job)
       const running = hist.flatMap(h => h.items).filter(m => m.bg && bgState(m.bg) === 'running');
       if (!running.length) return '';
       const one = running.length === 1 ? running[0].bg : null;
@@ -16568,7 +16632,7 @@
           const at = Math.max(Date.parse(prompt.m.ts) || 0, ...rest.map(x => Date.parse(x.m.interruptedAt || x.m.ts) || 0));
           if (at > (ws.chat.lastContinueAt || 0)) ws.chat.interruptedAt ||= at;
         }
-        if (stopped) html += `<div class="thr-status-line" role="status"><i class="ph ph-stop-circle" aria-hidden="true"></i><span class="thr-status-title">Interrupted</span>`
+        if (stopped) html += `<div class="thr-status-line thr-interruption-status" role="status"><i class="ph ph-stop-circle" aria-hidden="true"></i><span class="thr-status-title">Interrupted</span>`
           + `<span class="thr-status-detail">· ${stopped === 'crash' ? 'The agent exited unexpectedly. Send a message to continue' : stopped === 'tool' ? 'Stopped by you during a tool call' : 'Stopped by you'}</span></div>`;
         finishChunk();
         u = e;
@@ -17054,6 +17118,15 @@
       const cur = curChat(); if (cur) syncThreadComposer(cur); // its row leaves the side chats tray
     });
   }
+  // A workspace's own icon (image, Lucide or Phosphor glyph) as a small inline mark; a generic glyph when it only has a number.
+  function wsIconMini(wsp) {
+    const icon = wsp?.icon;
+    if (typeof icon === 'string' && icon) return `<img class="ws-mini" src="${escHtml(icon)}" alt="" draggable="false">`;
+    if (isLucideIcon(icon)) return `<i class="ws-mini ph" aria-hidden="true">${String.fromCodePoint(icon.cp)}</i>`;
+    if (icon && typeof icon.phosphor === 'string' && icon.phosphor) return `<i class="ws-mini ph ph-${escHtml(icon.phosphor)}" aria-hidden="true"></i>`;
+    return '<i class="ws-mini ph ph-squares-four" aria-hidden="true"></i>';
+  }
+
   function procIconHtml(name, fallback = 'ph-terminal-window') {
     const key = String(name).toLowerCase().replace(/[\d.]+$/, '');
     const img = window.PROC_ICON_IMAGES?.[key];
@@ -17252,6 +17325,32 @@
     return { bubble, tray };
   }
 
+  // Background tasks the chat's agent started (Claude's run_in_background): one row each on the composer's edge with
+  // its elapsed time, the output and Stop. The agent picks up by itself when one ends, so nothing to click to resume.
+  function bgElapsed(since) { const s = Math.max(0, Math.floor((Date.now() - since) / 1000)); return s < 60 ? `${s}s` : s < 3600 ? `${Math.floor(s / 60)}m ${s % 60}s` : `${Math.floor(s / 3600)}h ${Math.floor(s / 60) % 60}m`; }
+  // Collapsed: a bubble (spinner, count, the oldest one's time) beside the processes bubble. Open: the side-chats tray.
+  function bgTasksHtml(ws) {
+    const tasks = ws?._sdk?.alive ? ws._sdk.bgTasks || [] : [];
+    if (!tasks.length) { if (ws) ws._bgOpen = false; return { bubble: '', tray: '' }; }
+    const label = `${tasks.length} background task${tasks.length === 1 ? '' : 's'}`, since = Math.min(...tasks.map(x => x.startedAt));
+    const bubble = `<button type="button" class="thr-sides-toggle thr-sides-bubble thr-bg-bubble" aria-expanded="false" aria-label="Show ${label}" data-tip="Background tasks">`
+      + `<i class="ph ph-terminal thr-shimmer" aria-hidden="true"></i><span class="thr-sides-count">${tasks.length}</span><span class="thr-bg-time" data-since="${since}"></span>`
+      + `<i class="ph ph-caret-up" aria-hidden="true"></i></button>`;
+    if (!ws._bgOpen) return { bubble, tray: '' };
+    const rows = tasks.map((x, i) => `<div class="thr-side-row thr-bg-row" style="--i:${i}"><i class="ph ph-terminal thr-bg-icon" aria-hidden="true"></i>`
+      + `<span class="thr-bg-desc" title="${escHtml(x.description)}">${escHtml(x.description)}</span>`
+      + `<span class="thr-bg-time" data-since="${x.startedAt}"></span>`
+      + (x.output ? `<button type="button" class="thr-bg-act" data-act="details" data-task="${escHtml(x.id)}" aria-label="Show output" data-tip="Show output"><i class="ph ph-file-text" aria-hidden="true"></i></button>` : '')
+      + `<button type="button" class="thr-bg-act thr-bg-stop" data-act="stop" data-task="${escHtml(x.id)}" aria-label="Stop task" data-tip="Stop task"><i class="ph ph-stop-circle" aria-hidden="true"></i></button></div>`).join('');
+    const tray = `<span class="thr-sides-label thr-bg-label"><i class="ph ph-terminal thr-shimmer" aria-hidden="true"></i><span class="thr-shimmer">Background tasks</span></span>${rows}`
+      + `<button type="button" class="thr-sides-toggle thr-bg-bubble" aria-expanded="true" aria-label="Hide ${label}"><i class="ph ph-caret-down" aria-hidden="true"></i></button>`;
+    return { bubble, tray };
+  }
+  // Times are filled in place, never part of the markup: a changing string would rebuild the tray on every composer
+  // sync, recreating its buttons (hover and tooltips blink).
+  function tickBgTimes(root = document) { for (const el of root.querySelectorAll('.thr-bg-time[data-since]')) el.textContent = bgElapsed(Number(el.dataset.since)); }
+  setInterval(tickBgTimes, 1000);
+
   /* ═══════════════════════════════════════════════════════════════
    C O*NTEXT MENU
    ═══════════════════════════════════════════════════════════════ */
@@ -17358,6 +17457,25 @@
       }
       sep();
       item('<i class="ph ph-trash"></i>', 'Delete workspace', '', () => removeWorkspace(wsId), true);
+    } else if (type === 'files-item') {
+      // Files tab row: data = { path, dir, root, open, refresh }.
+      const api = window.electronAPI, p = data.path, copy = text => navigator.clipboard.writeText(text).catch(() => {});
+      item(`<i class="ph ${data.dir ? 'ph-folder-open' : 'ph-file-text'}"></i>`, data.dir ? 'Expand / collapse' : 'Open', '', data.open);
+      if (api?.openInVSCode) item('<img class="ctx-logo" src="icons/vscode.svg" alt="">', 'Open in VS Code', '', () => api.openInVSCode(p));
+      if (api?.showInFolder) item('<i class="ph ph-folder-open"></i>', 'Show in folder', '', () => api.showInFolder(p));
+      sep();
+      item('<i class="ph ph-copy"></i>', 'Copy path', '', () => copy(p));
+      item('<i class="ph ph-copy"></i>', 'Copy relative path', '', () => copy(p.startsWith(data.root) ? p.slice(data.root.length).replace(/^[\\/]+/, '') : p));
+      if (api?.renamePath && api?.trashPath) {
+        sep();
+        const base = p.split(/[\\/]/).pop();
+        item('<i class="ph ph-pencil-simple"></i>', 'Rename', '', () => showPrompt('Rename', base, { labelIcon: 'ph-pencil-simple' }, async name => {
+          name = (name || '').trim();
+          if (name && name !== base) await api.renamePath(p, name); // fails silently if the name exists or is invalid
+          data.refresh();
+        }));
+        item('<i class="ph ph-trash"></i>', 'Move to trash', '', () => showConfirm(`Move “${base}” to the trash?`, async () => { await api.trashPath(p); data.refresh(); }, null, { okLabel: 'Move to trash', danger: true }), true);
+      }
     } else if (type === 'tabbar') {
       const { wsId, groupId } = data;
       item('<i class="ph ph-plus"></i>', 'New terminal', 'Ctrl+Shift+T', () => addTerminal(wsId, groupId));
@@ -17517,7 +17635,7 @@
           void write.catch(() => zoomBadge('Could not copy the path'));
         };
         item('<i class="ph ph-file-text"></i>', 'Open in Editor', '', () => openChatFileLink(owner, path, line, true));
-        item('<i class="ph ph-code"></i>', 'Open in VS Code', '', async () => {
+        item('<img class="ctx-logo" src="icons/vscode.svg" alt="">', 'Open in VS Code', '', async () => {
           const target = path + (line ? ':' + line + (column ? ':' + column : '') : '');
           const ok = await window.electronAPI?.openInVSCode?.(target).catch(() => false);
           if (!ok) zoomBadge('Could not open VS Code');
@@ -18359,6 +18477,8 @@
     if (document.hasFocus() && (isTermOnScreen(found.ws, id) || (!!slot && slot.getClientRects().length > 0))) return;
     if (completed && found.term.threadHistory && found.term.chat && !found.term.chat.unseenCompletion) {
       found.term.chat.unseenCompletion = true;
+      delete found.term.chat.unseenError;
+      syncTabAgentIcon(found.term);
       saveState();
       renderThreadsSidebar();
     }
@@ -18719,7 +18839,6 @@
     const t = activeTerminal();
     if (t && searchInput.value) t.search.findNext(searchInput.value);
   });
-  document.getElementById('search-close').addEventListener('click', closeSearch);
 
   /* ═══════════════════════════════════════════════════════════════
    T A*B SEARCH (Ctrl+Shift+O)
@@ -20649,6 +20768,10 @@
     }
     if (matchShortcut(e, 'profiles')) { e.preventDefault(); e.stopPropagation(); openProfilePicker(); return; }
     if (matchShortcut(e, 'toggleSidebar')) { e.preventDefault(); e.stopPropagation(); toggleSidebar(); return; }
+    for (const [a, id] of Object.entries(BUTTON_SHORTCUTS)) {
+      const b = matchShortcut(e, a) && document.getElementById(id);
+      if (b && !b.hidden) { e.preventDefault(); e.stopPropagation(); b.click(); return; }
+    }
     // Arrow key tab switching (legacy)
     if (e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey) {
       if (e.code === 'ArrowLeft') { e.preventDefault(); prevTab(); return; }
@@ -20940,7 +21063,7 @@
           const port = task.ports[0];
           html += `<div class="tm-row${task.pid === selPid ? ' sel' : ''}" role="option" id="tm-row-${task.pid}" data-pid="${task.pid}" aria-selected="${task.pid === selPid}" title="${escHtml(task.command)}">`
             + `<span class="tm-icon">${procIconHtml(task.name)}</span>`
-            + `<span class="tm-name"><span>${escHtml(task.name)}</span><span class="tm-sub">${escHtml(at.t.label || 'Terminal')}${task.children ? ` · ${task.children} child${task.children > 1 ? 'ren' : ''}` : ''}</span></span>`
+            + `<span class="tm-name"><span>${escHtml(task.name)}</span><span class="tm-sub">${wsIconMini(at.wsp)}${escHtml(at.t.label || 'Terminal')}${task.children ? ` · ${task.children} child${task.children > 1 ? 'ren' : ''}` : ''}</span></span>`
             + `<span class="tm-cpu">${fmtCpu(task.cpu)}</span>`
             + `<span class="tm-mem"><span class="tm-meter"><span style="width:${(task.mem / maxMem * 100).toFixed(1)}%"></span></span>${fmtMem(task.mem)}</span>`
             + `<span class="tm-port">${port ? ':' + port.port + (task.ports.length > 1 ? ` +${task.ports.length - 1}` : '') : ''}</span>`

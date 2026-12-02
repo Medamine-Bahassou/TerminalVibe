@@ -207,8 +207,34 @@ class ClaudeSession extends Session {
     const stopped = m.type === 'result' && this.stopping;
     if (m.type === 'result') this.stopping = false;
     if (m.type === 'result' && !this.steers.size) this.setBusy(false, m.is_error && !stopped ? { error: String(m.result || (m.errors || []).join('\n') || m.subtype) } : {});
+    this.trackTasks(m);
     if (m.type === 'control_request') this.onControl(m);
   }
+  // Background tasks Claude started (run_in_background, Monitor…). Claude itself starts a new turn when one ends; the
+  // chat shows them meanwhile (description, elapsed, output, Stop).
+  tasks = new Map();
+  trackTasks(m) {
+    let changed = false;
+    if (m.type === 'system' && m.subtype === 'task_started' && m.is_backgrounded !== false && m.task_id) {
+      this.tasks.set(m.task_id, { id: m.task_id, description: String(m.description || 'Background task'), startedAt: Date.now(), toolUseId: m.tool_use_id || null, output: null });
+      changed = true;
+    } else if (m.type === 'user' && Array.isArray(m.message?.content)) {
+      // The task's output file is only named in its tool result ("Output is being written to: <path>").
+      for (const c of m.message.content) {
+        const task = c?.type === 'tool_result' && [...this.tasks.values()].find(t => t.toolUseId === c.tool_use_id);
+        const text = typeof c?.content === 'string' ? c.content : Array.isArray(c?.content) ? c.content.map(x => x?.text || '').join('') : '';
+        const file = task && /Output is being written to: (.+?)(?:\.\s|\s*$)/m.exec(text)?.[1];
+        if (file) { task.output = file; changed = true; }
+      }
+    } else if (m.type === 'system' && m.subtype === 'task_notification' && this.tasks.delete(m.task_id)) changed = true;
+    else if (m.type === 'system' && m.subtype === 'task_updated' && m.patch?.status && m.patch.status !== 'running' && this.tasks.delete(m.task_id)) changed = true;
+    else if (m.type === 'system' && m.subtype === 'background_tasks_changed') {
+      const live = new Set((m.tasks || []).map(t => t.task_id));
+      for (const id of this.tasks.keys()) if (!live.has(id)) { this.tasks.delete(id); changed = true; }
+    }
+    if (changed) this.emit('tasks', { tasks: [...this.tasks.values()] });
+  }
+  stopTask(id) { if (this.tasks.has(id)) this.control({ subtype: 'stop_task', task_id: id }); }
   onControl(m) {
     const reply = response => this.write({ type: 'control_response', response: { subtype: 'success', request_id: m.request_id, response } });
     // Stop pressed while this request is open: refuse it and end the turn, so Claude Code stops waiting on it.
@@ -1269,6 +1295,7 @@ function register(ipcMain, { send, env: makeEnv, args: launchArgs = () => [], ve
     try { await s.send(String(text), opts || {}); return { ok: true }; } catch (err) { return { ok: false, error: err.message }; }
   });
   ipcMain.handle('chat-sdk:interrupt', (_e, key) => { get(key)?.interrupt(); return true; });
+  ipcMain.handle('chat-sdk:stop-task', (_e, key, id) => { get(key)?.stopTask?.(String(id)); return true; });
   ipcMain.handle('chat-sdk:respond', (_e, key, id, answer) => !!get(key)?.respond(String(id), answer));
   ipcMain.handle('chat-sdk:set-access', (_e, key, access) => { const s = get(key); s?.setAccess(access); writeDelegateAccess(s?.delegateAccessFile, s?.harness, access); return true; });
   ipcMain.handle('chat-sdk:stop', (_e, key) => { sessions.get(key)?.stop(); sessions.delete(key); return true; });
@@ -1380,6 +1407,18 @@ if (require.main === module) {
   steerer.onMessage({ type: 'user', isReplay: true, uuid: inputs[2] });
   steerer.onMessage({ type: 'result' });
   assert.ok(!steerer.busy && events.at(-1) === 'idle');
+  // Background tasks: listed with their output file while they run, gone when Claude reports them done; Stop asks Claude.
+  const bgLists = [], bgWrites = [], bg = new ClaudeSession('test', 'claude', (_k, e) => { if (e.type === 'tasks') bgLists.push(e.tasks); });
+  bg.write = msg => bgWrites.push(msg);
+  bg.onMessage({ type: 'system', subtype: 'task_started', task_id: 'b1', tool_use_id: 'tu1', description: 'Run tests', is_backgrounded: true });
+  bg.onMessage({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'tu1', content: 'Command running in background with ID: b1. Output is being written to: C:\\tmp\\tasks\\b1.output. You will be notified.' }] } });
+  assert.deepStrictEqual(bgLists.at(-1).map(t => [t.id, t.description, t.output]), [['b1', 'Run tests', 'C:\\tmp\\tasks\\b1.output']]);
+  bg.onMessage({ type: 'result' });
+  assert.strictEqual(bgLists.at(-1).length, 1, 'the turn ending does not drop a running task');
+  bg.stopTask('b1'); bg.stopTask('nope');
+  assert.deepStrictEqual(bgWrites.filter(w => w.request?.subtype === 'stop_task').map(w => w.request.task_id), ['b1']);
+  bg.onMessage({ type: 'system', subtype: 'task_notification', task_id: 'b1', status: 'stopped' });
+  assert.deepStrictEqual(bgLists.at(-1), [], 'a finished task leaves the list');
   // Stop: the turn's closing error result is the stop, not an error to show; the next turn's real error still is.
   const idles = [], stopper = new ClaudeSession('test', 'claude', (_k, e) => { if (e.type === 'idle') idles.push(e.error); });
   stopper.write = () => {};

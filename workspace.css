@@ -1473,6 +1473,8 @@ body.show-emails .xterm .xterm-decoration.term-email-blur { display:none !import
 /* The active slot's state is mirrored on the group by syncGroupChatButton(). A :has() here forced a
    style recalculation of the entire group (every transcript summary) on each slot display toggle. */
 .term-group .tg-chat-back { display:none; }
+.term-group .tg-side-panel { display:none; }
+.term-group.tg-chat-view .tg-side-panel { display:flex; }
 .term-group.tg-chat-view .tg-chat-back,
 .term-group.tg-cli-view .tg-chat-back,
 .term-group.tg-agent-tab .tg-chat-back { display:flex; }
@@ -3672,7 +3674,6 @@ body .term-slot.cmb-on > .chat-file-panel.cmb-strip { display:flex; }
 .chat-file-panel > .cfp-tabs { margin-right:40px; padding-right:6px; }
 .chat-file-panel::before { content:''; position:absolute; top:0; right:0; z-index:1; width:40px; height:36px; box-sizing:border-box;
   background:var(--ui-sidebar); border-left:1px solid var(--ui-line); border-bottom:1px solid var(--ui-line); pointer-events:none; }
-body .chat-file-panel > .cfp-hide { position:absolute; top:4px; right:5px; z-index:2; }
 
 /* Chat file panel tabs: keep their width and scroll the strip when there are too many. */
 body .chat-file-panel .cfp-tab { flex:none; }
@@ -4448,7 +4449,7 @@ button { -webkit-user-select:none; user-select:none; }
 #task-manager .tm-group > i { font-size:14px; color:var(--muted-text); }
 #task-manager .tm-group-name { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 #task-manager .tm-group-mem { width:168px; margin-right:204px; text-align:right; color:var(--muted-text); font-size:12px; font-weight:400; font-variant-numeric:tabular-nums; }
-#task-manager .tm-row { position:relative; min-height:40px; padding:0 8px 0 36px; border-radius:6px !important; cursor:pointer; transition:background-color 120ms; }
+#task-manager .tm-row { position:relative; min-height:40px; padding:0 8px 0 44px; border-radius:6px !important; cursor:pointer; transition:background-color 120ms; }
 #task-manager .tm-row.sel { background:var(--ui-hover); }
 #task-manager .tm-icon { position:absolute; left:12px; top:50%; translate:0 -50%; display:grid; place-items:center; width:16px; height:16px; color:var(--muted-text); }
 #task-manager .tm-icon .ws-proc-icon { width:16px; height:16px; font-size:16px; fill:currentColor; }
@@ -4720,3 +4721,43 @@ body .browser-error-page .browser-error-btn:focus-visible { outline:none; box-sh
 #agent-updates .agent-update-row > button.agent-update-act { min-width:0; width:28px; height:28px; padding:0; border:0; border-radius:6px !important; }
 #agent-updates .agent-update-row > button.agent-update-act > i { font-size:16px; color:var(--muted-text); transition:color 140ms; }
 #agent-updates .agent-update-row > button.agent-update-act:enabled:hover > i { color:var(--fg); }
+
+/* Chat: "Background command finished", "Interrupted" and "Resumed" lines start at the left edge with no hairlines (user asked);
+   the Interrupted icon is red. */
+#sbr-thread :is(.thr-bg-line, .thr-interruption-status, .thr-resumed)::before,
+#sbr-thread :is(.thr-bg-line, .thr-interruption-status, .thr-resumed)::after { display:none; }
+#sbr-thread .thr-interruption-status > i { color:var(--ui-error); }
+
+/* Chat: the agent's background tasks (picked B). Collapsed: a bubble beside the processes bubble (ring spinner,
+   count, oldest task's time). Open: the side-chats tray, one row per task with output + Stop icon actions. */
+#sbr-thread .thr-sides .thr-bg-bubble.thr-sides-bubble { align-items:center; gap:6px; margin-right:4px; color:var(--muted-text); cursor:pointer; transition:background-color 140ms, color 140ms; }
+#sbr-thread .thr-sides .thr-bg-bubble.thr-sides-bubble:hover { color:var(--fg); }
+#sbr-thread .thr-bg-bubble > i { font-size:13px; line-height:1; }
+#sbr-thread .thr-bg-bubble .thr-bg-time { font:400 11px var(--mono-font); color:var(--dim-text); }
+#sbr-thread .thr-bg-bubble:focus-visible { outline:none; box-shadow:0 0 0 2px var(--bg), 0 0 0 4px color-mix(in srgb,var(--accent) 60%,transparent); }
+#sbr-thread .thr-bg-label { display:inline-flex; align-items:center; gap:8px; cursor:pointer; }
+#sbr-thread .thr-bg-label > i { font-size:13px; line-height:1; }
+#sbr-thread .thr-sides:not(.collapsed) .thr-side-row.thr-bg-row { display:flex; align-items:center; gap:8px; min-height:32px; padding:0 4px 0 10px; }
+#sbr-thread .thr-bg-row .thr-bg-desc { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font:400 12.5px var(--ui-font); color:var(--fg); }
+#sbr-thread .thr-bg-row .thr-bg-time { font-family:var(--mono-font); }
+#sbr-thread .thr-bg-row .thr-bg-act { flex:none; display:grid; place-items:center; width:28px; height:28px; padding:0; background:none; border:0; border-radius:6px !important; color:var(--muted-text); cursor:pointer; transition:background-color 140ms, color 140ms; }
+#sbr-thread .thr-bg-row .thr-bg-act > i { font-size:14px; line-height:1; }
+#sbr-thread .thr-bg-row .thr-bg-act:hover { background:var(--ui-hover); color:var(--fg); }
+#sbr-thread .thr-bg-row .thr-bg-stop:hover { color:var(--ui-error); background:color-mix(in srgb,var(--ui-error) 12%,transparent); }
+#sbr-thread .thr-bg-row .thr-bg-act:disabled { opacity:.5; cursor:default; }
+#sbr-thread .thr-bg-row .thr-bg-act:focus-visible { outline:none; box-shadow:0 0 0 2px var(--bg), 0 0 0 4px color-mix(in srgb,var(--accent) 60%,transparent); }
+@media (prefers-reduced-motion: reduce) {
+  #sbr-thread :is(.thr-bg-bubble, .thr-bg-row .thr-bg-act) { transition:none; }
+}
+
+/* Brand logo (VS Code) in context menus: same 16px slot as the Lucide icons. */
+body .ctx-item img.ctx-logo { width:15px; height:15px; margin:0 0.5px; }
+
+/* Processes modal: the owning workspace icon before the tab name. */
+#task-manager .tm-sub .ws-mini { display:inline-block; vertical-align:-2px; width:14px; height:14px; margin-right:6px; font-size:14px; line-height:14px; object-fit:cover; border-radius:3px !important; color:var(--muted-text); }
+
+
+/* Tab: a finished agent reply the user hasn't seen yet. */
+.tg-tab .tg-tab-done { display:inline-grid; place-items:center; flex:none; width:14px; height:14px; margin-left:4px; font-size:14px; line-height:1; color:var(--ui-success); }
+.tg-tab .tg-tab-done[data-state="error"] { color:var(--ui-error); }
+.tg-tab .tg-tab-done[data-state="quota"] { color:var(--ansi-yellow); }

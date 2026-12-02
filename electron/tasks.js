@@ -9,7 +9,8 @@ const { allServers } = require('./servers');
 const execute = promisify(execFile);
 const TIMEOUT = process.platform === 'win32' ? 30000 : 8000;
 
-const SHELL_RE = /^(bash|zsh|sh|fish|dash|ash|ksh|tcsh|csh|pwsh|powershell|cmd|nu|login)$/i;
+// wsl: a WSL tab's PTY child on Windows is wsl.exe; its Linux workloads aren't Windows processes.
+const SHELL_RE = /^(bash|zsh|sh|fish|dash|ash|ksh|tcsh|csh|pwsh|powershell|cmd|nu|login|wsl|wslhost|wslrelay)$/i;
 const HELPER_RE = /^(conhost|openconsole)$/i;
 const INTERP_RE = /^(node|nodejs|python[\d.]*|ruby|perl|php|deno|bun|lua|java)$/i;
 
@@ -47,11 +48,11 @@ function parsePs(stdout) {
 function parseWin(stdout) {
   const table = new Map();
   for (const line of stdout.split(/\r?\n/)) {
-    const [pid, ppid, mem, cpu, exe, ...cmd] = line.trim().split('|');
+    const [pid, ppid, mem, cpu, start, exe, ...cmd] = line.trim().split('|');
     if (!+pid) continue;
     const command = cmd.join('|') || exe;
     const args = command.match(/"[^"]*"|\S+/g)?.map(a => a.replace(/^"|"$/g, '')) || [exe];
-    table.set(+pid, { pid: +pid, ppid: +ppid, mem: +mem || 0, cpu: +cpu || 0, exe, command, name: displayName(exe, args) });
+    table.set(+pid, { pid: +pid, ppid: +ppid, mem: +mem || 0, cpu: +cpu || 0, start: +start || 0, exe, command, name: displayName(exe, args) });
   }
   return table;
 }
@@ -60,7 +61,7 @@ async function processTable() {
   const options = { timeout: TIMEOUT, maxBuffer: 16 * 1024 * 1024, windowsHide: true };
   if (process.platform === 'win32') {
     const { stdout } = await execute('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
-      'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId)|$($_.ParentProcessId)|$($_.WorkingSetSize)|$(($_.KernelModeTime+$_.UserModeTime)/1e7)|$($_.Name)|$($_.CommandLine)" }'], options);
+      'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId)|$($_.ParentProcessId)|$($_.WorkingSetSize)|$(($_.KernelModeTime+$_.UserModeTime)/1e7)|$($_.CreationDate.Ticks)|$($_.Name)|$($_.CommandLine)" }'], options);
     return parseWin(stdout);
   }
   const { stdout } = await execute('ps', ['-A', '-o', 'pid=,ppid=,rss=,time=,args='], options);
@@ -71,10 +72,21 @@ async function processTable() {
 let previous = { at: 0, cpu: new Map() };
 const CPUS = os.cpus().length || 1;
 
+// parent pid → child processes. Windows never clears a dead parent's pid from its orphans, so once that pid is
+// reused (by a new terminal's shell) the orphans would look like its children: a child is never older than its parent.
+function childMap(table) {
+  const kids = new Map();
+  for (const p of table.values()) {
+    const parent = table.get(p.ppid);
+    if (parent && p.start && parent.start && p.start < parent.start) continue;
+    (kids.get(p.ppid) || kids.set(p.ppid, []).get(p.ppid)).push(p);
+  }
+  return kids;
+}
+
 // roots: [{ id, pid }] — each terminal and its PTY's process.
 function buildTasks(roots, table, listeners, now = Date.now()) {
-  const kids = new Map();
-  for (const p of table.values()) (kids.get(p.ppid) || kids.set(p.ppid, []).get(p.ppid)).push(p);
+  const kids = childMap(table);
   const elapsed = (now - previous.at) / 1000;
   const cpuNow = new Map();
   const cpuPct = p => {
@@ -124,11 +136,11 @@ async function endTask(pid, roots, self = process.pid) {
   if (!Number.isInteger(pid) || pid < 2 || pid === self) throw new Error('Invalid process.');
   const table = await processTable();
   if (!buildTasks(roots.filter(r => r && r.pid > 1), table, []).some(t => t.pid === pid)) throw new Error('That process is no longer running.');
-  if (process.platform === 'win32') { await execute('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true }); return; }
-  const kids = new Map();
-  for (const p of table.values()) (kids.get(p.ppid) || kids.set(p.ppid, []).get(p.ppid)).push(p.pid);
+  const kids = childMap(table);
   const tree = [pid];
-  for (let i = 0; i < tree.length; i++) tree.push(...(kids.get(tree[i]) || []).filter(k => !tree.includes(k)));
+  for (let i = 0; i < tree.length; i++) tree.push(...(kids.get(tree[i]) || []).map(k => k.pid).filter(k => !tree.includes(k)));
+  // Not taskkill /T: it follows stale parent pids into unrelated processes (see childMap).
+  if (process.platform === 'win32') { await execute('taskkill', ['/F', ...tree.flatMap(p => ['/PID', String(p)])], { windowsHide: true }).catch(() => {}); return; }
   for (const p of tree.reverse()) try { process.kill(p, 'SIGTERM'); } catch {}
 }
 
@@ -152,7 +164,11 @@ if (require.main === module) {
     [{ pid: 12, port: 5173, url: 'http://localhost:5173' }], 2000);
   assert.equal(tasks.length, 1, 'idle shells add no rows');
   assert.deepEqual({ ...tasks[0], cpu: Math.round(tasks[0].cpu * CPUS) }, { termId: 't1', pid: 11, name: 'vite', command: 'node vite.js --host', cpu: 100, mem: 12000 * 1024, children: 1, ports: [{ port: 5173, url: 'http://localhost:5173' }] });
-  const win = parseWin('5|4|1048576|2.5|node.exe|"C:\\node.exe" server.js\r\n');
+  const win = parseWin('5|4|1048576|2.5|200|node.exe|"C:\\node.exe" server.js\r\n');
   assert.equal(win.get(5).name, 'server');
+  // pid 30 reused by a new shell; 31 is an orphan of the dead old 30, 32 the new shell's real child; wsl.exe is idle.
+  const reused = parseWin(['30|1|1|0|500|pwsh.exe|pwsh', '31|30|1|0|100|node.exe|node old.js', '32|30|1|0|600|node.exe|node new.js',
+    '40|1|1|0|700|wsl.exe|wsl.exe -d Ubuntu'].join('\n'));
+  assert.deepEqual(buildTasks([{ id: 'w', pid: 30 }, { id: 'l', pid: 40 }], reused, []).map(t => t.name), ['new'], 'orphans of a reused pid and idle WSL tabs add no rows');
   console.log('PASS: tasks parsing, subtree sums, CPU deltas, ports');
 }
