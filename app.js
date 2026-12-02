@@ -15963,7 +15963,9 @@
     el.hidden = !ctx && !plan;
     if (el.hidden) { if (_skillPop?.anchor === el) _skillPop.close(); return; }
     const pct = v => Math.min(100, Math.max(0, Math.round(v)));
-    const cp = ctx && pct(ctx.used / ctx.max * 100), top = plan?.windows.reduce((a, b) => (b.used > a.used ? b : a));
+    // The plan row shows the shortest window (the session limit); per-model quotas without a length show the fullest one.
+    const cp = ctx && pct(ctx.used / ctx.max * 100), top = plan?.windows.reduce((a, b) => (
+      a.mins && b.mins ? (b.mins < a.mins ? b : a) : a.mins ? a : b.mins ? b : b.used > a.used ? b : a));
     el.style.setProperty('--ctx-cells', ctx ? meterCells(cp, 8) : 0);
     el.style.setProperty('--plan-cells', top ? meterCells(top.used, 8) : 0);
     el.classList.toggle('no-ctx', !ctx);
