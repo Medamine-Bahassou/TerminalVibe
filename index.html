@@ -89,7 +89,7 @@
       <i class="ph ph-users"></i>
     </button>
     <button id="btn-servers" class="titlebar-btn no-drag" title="Task manager" aria-label="Task manager" aria-expanded="false" aria-controls="task-manager">
-      <i class="ph ph-activity"></i>
+      <i class="ph ph-square-activity"></i>
     </button>
     <button id="btn-threads" class="titlebar-btn no-drag" title="Threads" aria-label="Toggle threads sidebar" aria-expanded="false" aria-controls="threads-sidebar">
       <i class="ph ph-sidebar-simple" style="transform:scaleX(-1)"></i>
@@ -495,12 +495,13 @@
               <div data-setting class="flex items-center justify-between px-3 py-2.5 border-b border-[var(--border)] gap-4 hover:bg-white/[0.01]">
                 <div class="flex flex-col gap-1">
                   <label for="set-threads-place" class="text-[12.5px] font-medium text-[var(--fg)]">Threads position</label>
-                  <span class="text-[11px] text-[var(--muted-text)] leading-tight max-w-[280px]">Show threads in their own right sidebar or under the workspaces</span>
+                  <span class="text-[11px] text-[var(--muted-text)] leading-tight max-w-[280px]">Show threads in their own sidebar (right or left) or under the workspaces</span>
                 </div>
                 <div class="flex-1 flex items-center justify-end gap-3">
                   <select id="set-threads-place" class="native-select-hidden">
                     <option value="right">Right sidebar</option>
-                    <option value="left">Left sidebar</option>
+                    <option value="swap">Left sidebar (workspaces on the right)</option>
+                    <option value="left">Under the workspaces</option>
                   </select>
                   <div class="custom-dropdown" data-for="set-threads-place"></div>
                 </div>

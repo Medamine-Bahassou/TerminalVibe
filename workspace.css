@@ -4703,7 +4703,7 @@ body .ctx-item img.ctx-logo { width:15px; height:15px; margin:0 0.5px; }
 /* Tab: a finished agent reply the user hasn't seen yet. */
 .tg-tab .tg-tab-done { display:inline-grid; place-items:center; flex:none; width:14px; height:14px; margin-left:4px; font-size:14px; line-height:1; color:var(--ui-success); }
 .tg-tab .tg-tab-done[data-state="error"] { color:var(--ui-error); }
-.tg-tab .tg-tab-done[data-state="quota"] { color:var(--ansi-yellow); }
+.tg-tab .tg-tab-done[data-state="quota"] { color:var(--ui-warning); }
 
 /* Tab: the unseen badge sits on the agent logo's bottom-right corner, cut out of the logo by the tab's own background. */
 .tg-tab { --tab-bg:var(--ui-sidebar); }
@@ -4762,3 +4762,29 @@ body .uc-pop .uc-btn { height:24px; min-height:0; padding:0 10px; background:tra
   .uc-pop .uc-cols { flex-direction:column; }
   .uc-pop .uc-col + .uc-col { border-left:0; border-top:1px solid var(--ui-line); }
 }
+
+/* ── Threads position "Left sidebar (workspaces on the right)" (body.sidebars-swapped, app.js placeThreads): #app is
+   threads | main | gutter | workspaces, so edges, sashes, the hover overlay and the titlebar toggles mirror. ── */
+body.sidebars-swapped #threads-sidebar { border-left:0; border-right:1px solid var(--ui-line); }
+body.sidebars-swapped #threads-sidebar.collapsed { border-right-width:0; }
+body.ui-animations.sidebars-swapped #threads-sidebar { transition:width 200ms cubic-bezier(.2,.8,.2,1), border-right-width 200ms; }
+body.ui-animations.resizing.sidebars-swapped #threads-sidebar { transition:none; }
+body.sidebars-swapped #app > #threads-sidebar .ts-sash { left:auto; right:0; }
+body.sidebars-swapped #sidebar-inner { border-right:0; border-left:1px solid var(--ui-line); }
+body.sidebars-swapped #sidebar.hover-overlay #sidebar-inner { left:auto; right:0; border-left:1px solid var(--border); box-shadow:-8px 0 24px rgba(0,0,0,.45); }
+/* The gutter now comes before the sidebar, so style.css's "#sidebar ~ .gutter" rules don't reach it. */
+body.sidebars-swapped .gutter:has(+ #sidebar:not(.expanded)), body.sidebars-swapped .gutter:has(+ #sidebar.hover-overlay) { display:none; pointer-events:none; }
+body.sidebars-swapped.sb-hidden .gutter:has(+ #sidebar) { display:none !important; }
+/* Titlebar: the threads toggle after the logo, the workspaces toggle at the right end; icons mirrored to their side. */
+body.sidebars-swapped #titlebar .titlebar-logo { order:-2; }
+body.sidebars-swapped #btn-threads { order:-1; }
+body.sidebars-swapped #btn-sidebar-toggle { order:1; }
+body.sidebars-swapped #titlebar .titlebar-overlay-gap { order:2; }
+body.sidebars-swapped #btn-threads i { transform:none !important; } /* beats its inline scaleX(-1) */
+body.sidebars-swapped #btn-sidebar-toggle svg { transform:scaleX(-1); }
+@media (prefers-reduced-motion: reduce) { body.ui-animations.sidebars-swapped #threads-sidebar { transition:none; } }
+
+/* ── Chat tab: Ctrl+J terminal + right panel buttons float at the chat's top right (not in the tab bar) ── */
+.term-group .tg-float { display:none; position:absolute; top:8px; right:12px; z-index:6; gap:2px; padding:2px; background:var(--bg); border-radius:8px !important; }
+.term-group.tg-chat-view .tg-float { display:flex; }
+.term-group .tg-float.panel-open { right:calc(var(--chat-panel-width, 40%) + 12px); }

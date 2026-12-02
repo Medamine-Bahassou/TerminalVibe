@@ -106,7 +106,8 @@
         const floor = target.closest('#titlebar') ? 4 : (document.getElementById('titlebar')?.getBoundingClientRect().bottom || 0) + 4;
         if (top < floor) top = r.bottom + 6;
       }
-      const preferredLeft = sideTarget ? r.right + 6 : r.left + r.width / 2 - w / 2;
+      // Beside a workspace: to its right, or to its left when the workspaces sidebar sits on the right.
+      const preferredLeft = sideTarget ? (r.right + 6 + w > innerWidth - 4 ? r.left - w - 6 : r.right + 6) : r.left + r.width / 2 - w / 2;
       const left = Math.max(4, Math.min(preferredLeft, innerWidth - w - 4));
       tip.style.transform = `translate(${Math.round(left)}px, ${Math.round(Math.max(4, top))}px)`;
       tip.classList.add('show');
@@ -276,7 +277,7 @@
   const BUTTON_SHORTCUTS = { taskManager: 'btn-servers', threads: 'btn-threads', pullRequests: 'ts-pulls', issues: 'ts-issues', usageLimits: 'ts-usage' };
 
   const SHORTCUT_LABELS = {
-    newTerminal: 'New terminal', closeTerminal: 'Delete terminal',
+    newTerminal: 'New terminal', closeTerminal: 'Close terminal',
     splitH: 'Split horizontal', splitV: 'Split vertical',
     search: 'Search', tabSearch: 'Search tabs', commandPalette: 'Command palette', snippets: 'Snippets', browserTab: 'New browser tab',
     copy: 'Copy selection', paste: 'Paste',
@@ -2667,7 +2668,7 @@
         savedSidebarWidth = Math.max(state.sidebarWidth, SB_EXPANDED_MIN);
         if (state.sidebarExpanded && sidebarSplit) {
           const pct = Math.max(5, (savedSidebarWidth / sbPairWidth()) * 100);
-          sidebarSplit.setSizes([pct, 100 - pct]);
+          sidebarSplit.setSizes(sbSizes(pct));
         }
       }
 
@@ -3460,11 +3461,11 @@
     _closingWs.add(id);
     const termCount = getWorkspaceTerminals(ws).length;
     const msg = termCount > 0
-      ? `Delete "${ws.label}" and its ${termCount} terminal${termCount > 1 ? 's' : ''}?`
-      : `Delete "${ws.label}"?`;
+      ? `Close "${ws.label}" and its ${termCount} terminal${termCount > 1 ? 's' : ''}?`
+      : `Close "${ws.label}"?`;
     showConfirm(msg,
       () => { try { _removeWorkspace(id); } finally { _closingWs.delete(id); } },
-      () => _closingWs.delete(id), { okLabel: 'Delete workspace', danger: true });
+      () => _closingWs.delete(id), { okLabel: 'Close workspace', danger: true });
   }
 
   function _removeWorkspace(id) {
@@ -5185,9 +5186,9 @@
     const running = await Promise.all(entries.map(t => runningTabProcess(t).catch(() => 'unknown')));
     const busy = entries.filter((t, i) => running[i] || t.locked || browserHasContent(t));
     if (!busy.length) return go();
-    showDangerConfirm(`Delete ${ids.length} tab${ids.length > 1 ? 's' : ''}?`,
+    showDangerConfirm(`Close ${ids.length} tab${ids.length > 1 ? 's' : ''}?`,
       `${busy.map(t => `<span class="cc-label">${escHtml(t.label || 'Tab')}</span>`).join(', ')} ${busy.length > 1 ? 'are' : 'is'} still running, locked or showing a page.`,
-      'Delete tabs', go);
+      'Close tabs', go);
   }
 
   function removeTerminal(wsId, termId, skipRender, skipPtyClose, confirmed, checked) {
@@ -5267,10 +5268,10 @@
         if (confirmed) { closeWs(); return; }
         _closingWs.add(wsId);
         const label = wsp.label;
-        showConfirm(`Delete "${label}"? It's the workspace's last tab.`,
+        showConfirm(`Close "${label}"? It's the workspace's last tab.`,
           () => { try { closeWs(); } finally { _closingWs.delete(wsId); } },
           () => { _closingWs.delete(wsId); getWorkspaceTerminals(wsp).find(t => t.id === termId)?._cancelClose?.(); },
-          { okLabel: 'Delete workspace', danger: true });
+          { okLabel: 'Close workspace', danger: true });
         return;
       }
     }
@@ -6453,7 +6454,20 @@
         else if (t && harnessOf(_tabAgent.get(t.id))) openTerminalAsChat(t); // a terminal running an agent
       };
       actions.appendChild(chatBackBtn);
-      // Chat tabs only (CSS): open/close the chat's right panel, like Ctrl+Alt+B.
+      // Chat tabs only (CSS): buttons floating at the chat's top right (in the body), not in the tab bar.
+      const chatFloat = document.createElement('div');
+      chatFloat.className = 'tg-float';
+      const bottomTermBtn = document.createElement('div');
+      bottomTermBtn.className = 'tg-btn';
+      bottomTermBtn.title = 'Toggle terminal (Ctrl+J)';
+      bottomTermBtn.innerHTML = '<i class="ph ph-panel-bottom"></i>';
+      makeKeyboardButton(bottomTermBtn);
+      bottomTermBtn.onclick = () => {
+        const t = node.terminals.find(x => x.id === node.activeTermId);
+        if (t?.threadHistory) toggleChatBottomTerminal(t);
+      };
+      chatFloat.appendChild(bottomTermBtn);
+      // Open/close the chat's right panel, like Ctrl+Alt+B.
       const sidePanelBtn = document.createElement('div');
       sidePanelBtn.className = 'tg-btn tg-side-panel';
       sidePanelBtn.title = 'Toggle side panel (Ctrl+Alt+B)';
@@ -6463,7 +6477,7 @@
         const t = node.terminals.find(x => x.id === node.activeTermId);
         if (t?.threadHistory) toggleChatRightPanel(t);
       };
-      actions.appendChild(sidePanelBtn);
+      chatFloat.appendChild(sidePanelBtn);
 
       // Dropdown menu for compact mode
       const dropdownWrap = document.createElement('div');
@@ -6521,6 +6535,7 @@
       const dragShield = document.createElement('div');
       dragShield.className = 'drag-shield';
       body.appendChild(dragShield);
+      body.appendChild(chatFloat);
 
       node.terminals.forEach(t => {
         const isAct = t.id === node.activeTermId;
@@ -9533,7 +9548,9 @@
       if (host?.threadHistory) syncCombinedPanel(host, guest, group, ws);
       // The header's side panel button shows close while the right panel is open.
       const sideIcon = groupEl?.querySelector('.tg-side-panel i');
-      if (sideIcon) sideIcon.className = 'ph ' + (host?.threadHistory && (host._panelGuest || (host._filePanel?.isConnected && !host._rightHidden)) ? 'ph-panel-right-close' : 'ph-panel-right-open');
+      const panelOpen = !!(host?.threadHistory && (host._panelGuest || (host._filePanel?.isConnected && !host._rightHidden)));
+      if (sideIcon) sideIcon.className = 'ph ' + (panelOpen ? 'ph-panel-right-close' : 'ph-panel-right-open');
+      groupEl?.querySelector('.tg-float')?.classList.toggle('panel-open', panelOpen); // sits left of the open panel
     };
     (function walk(n) { if (n?.type === 'group') syncGroup(n); else n?.children?.forEach(walk); })(ws?.layout);
     return on;
@@ -15037,15 +15054,24 @@
   // Open/closed animates its width (like the left sidebar); the terminals refit once it settles.
   let tsOpen = false;
   const tsSettle = () => { const w = activeWs(); if (w) getWorkspaceTerminals(w).forEach(t => fitTerm(t)); syncBrowserSlots(); };
-  // Position setting: 'left' moves the whole aside into the left sidebar, always open there.
+  // Position setting: 'right' (its own sidebar), 'left' (moved into the workspaces sidebar, always open there) or
+  // 'swap' (its own sidebar on the left, the workspaces sidebar on the right: #app becomes threads | main | workspaces).
   const tsPlace = document.getElementById('set-threads-place');
   const tsHome = tsAside.parentNode;
   let tsLeft = false;
-  function placeThreads(left) {
+  function placeThreads(place) {
+    const left = place === 'left', swap = place === 'swap';
     tsLeft = left;
     const sb = document.getElementById('sidebar-inner');
     if (left) sb.insertBefore(tsAside, sb.querySelector('.sidebar-actions'));
+    else if (swap) tsHome.prepend(tsAside);
     else tsHome.appendChild(tsAside);
+    if (swap !== document.body.classList.contains('sidebars-swapped')) {
+      document.body.classList.toggle('sidebars-swapped', swap);
+      const nav = document.getElementById('sidebar');
+      if (swap) tsHome.append(nav); else tsHome.prepend(nav);
+      window.__resplitSidebar?.(); // set once the workspaces split exists; at startup it's built in this order anyway
+    }
     // PRs / issues / usage / agent updates: the threads sidebar's footer, or beside Settings when threads sit on the left.
     const footBtns = document.querySelector('.sb-foot-btns');
     if (footBtns) (left ? sb.querySelector('.sidebar-actions') : tsAside).appendChild(footBtns);
@@ -15054,7 +15080,7 @@
   }
   tsPlace?.addEventListener('change', () => {
     try { localStorage.setItem('tv-threads-place', tsPlace.value); } catch {}
-    placeThreads(tsPlace.value === 'left');
+    placeThreads(tsPlace.value);
   });
   function setThreadsSidebar(open) {
     tsOpen = !!open || tsLeft;
@@ -15090,7 +15116,8 @@
     const sash = e.currentTarget, startX = e.clientX, startW = tsAside.offsetWidth;
     sash.setPointerCapture(e.pointerId); sash.classList.add('dragging');
     _suppressResize = true; startResizing();
-    const move = ev => tsAside.style.setProperty('--ts-w', Math.max(TS_MIN, Math.min(TS_MAX, startW + startX - ev.clientX)) + 'px');
+    const dir = document.body.classList.contains('sidebars-swapped') ? -1 : 1; // on the left it grows to the right
+    const move = ev => tsAside.style.setProperty('--ts-w', Math.max(TS_MIN, Math.min(TS_MAX, startW + (startX - ev.clientX) * dir)) + 'px');
     const up = () => {
       sash.removeEventListener('pointermove', move); sash.removeEventListener('pointerup', up); sash.classList.remove('dragging');
       _suppressResize = false; stopResizing(); tsSettle();
@@ -15100,12 +15127,12 @@
   });
   document.getElementById('btn-threads')?.addEventListener('click', () => setThreadsSidebar(!tsOpen));
   try { if (!SETTINGS_ONLY && localStorage.getItem('tv-threads-sidebar')) setThreadsSidebar(true); } catch {}
-  try { if (localStorage.getItem('tv-threads-place') === 'left') { tsPlace.value = 'left'; if (!SETTINGS_ONLY) placeThreads(true); } } catch {}
+  try { const place = localStorage.getItem('tv-threads-place'); if (place === 'left' || place === 'swap') { tsPlace.value = place; if (!SETTINGS_ONLY) placeThreads(place); } } catch {}
   // The Settings window shares localStorage; follow its change here.
   if (!SETTINGS_ONLY) window.addEventListener('storage', e => {
     if (e.key !== 'tv-threads-place') return;
     tsPlace.value = e.newValue || 'right';
-    placeThreads(tsPlace.value === 'left');
+    placeThreads(tsPlace.value);
   });
   setInterval(renderThreadsSidebar, 1000); // working timers and statuses; selection updates on activation
 
@@ -16268,6 +16295,8 @@
     const bgIconHtml = bg => { const s = bgState(bg); return `<i class="ph ${BG_ICON[s]} thr-bg-state ${s}" data-tip="${BG_WORD[s]}" aria-label="${BG_WORD[s]}"></i>`; };
     // The line where one ended (its own turn: the agent's reply to it follows).
     const bgEventHtml = m => {
+      if (m.kind === 'compact') return `<div class="thr-status-line thr-compact-line" data-ts="${Date.parse(m.ts) || 0}" role="status"><i class="ph ph-archive" aria-hidden="true"></i>`
+        + `<span class="thr-status-title" title="${escHtml(m.text || '')}">Context compacted</span><span class="thr-status-detail">· earlier messages summarized</span></div>`;
       const what = m.kind === 'agent' ? 'Background subagent' : 'Background command', code = /exit code (-?\d+)/.exec(m.text || '')?.[1];
       const detail = [m.title || m.command, code != null && code !== '0' ? `exit code ${code}` : ''].filter(Boolean).join(' · ');
       return `<div class="thr-status-line thr-bg-line ${m.status}" data-ts="${Date.parse(m.ts) || 0}" role="status"><i class="ph ${BG_ICON[m.status] || BG_ICON.completed}" aria-hidden="true"></i>`
@@ -17319,7 +17348,7 @@
         ctxEl.appendChild(trigger);
       }
       sep();
-      item('<i class="ph ph-trash"></i>', 'Delete workspace', '', () => removeWorkspace(wsId), true);
+      item('<i class="ph ph-x"></i>', 'Close workspace', '', () => removeWorkspace(wsId), true);
     } else if (type === 'files-item') {
       // Files tab row: data = { path, dir, root, open, refresh }.
       const api = window.electronAPI, p = data.path, copy = text => navigator.clipboard.writeText(text).catch(() => {});
@@ -17625,7 +17654,7 @@
       item('<i class="ph ph-eraser"></i>', 'Clear', '', () => term.clear());
       sep();
       item('<i class="ph ph-plus"></i>', 'New terminal', '', () => newChatBottomTerm(owner));
-      if (owner._bottomTerms?.length > 1) item('<i class="ph ph-trash"></i>', 'Close terminal', '', () => closeChatBottomTerm(owner, entry));
+      if (owner._bottomTerms?.length > 1) item('<i class="ph ph-x"></i>', 'Close terminal', '', () => closeChatBottomTerm(owner, entry));
       item('<i class="ph ph-x"></i>', 'Hide terminal', 'Ctrl+J', () => toggleChatBottomTerminal(owner));
     } else if (type === 'panel-web-more') { // a chat panel's web page: what the browser tab's menus offer, for this page
       const { wv, url, panel, page } = data;
@@ -17820,11 +17849,11 @@
       const tabs = (wsp && findGroupContainingTerm(wsp.layout, termId)?.terminals.map(t => t.id)) || [];
       const at = tabs.indexOf(termId);
       if (tabs.length > 1) {
-        item('<i class="ph ph-x-square"></i>', 'Delete other tabs', '', () => closeTabs(wsId, tabs.filter(id => id !== termId)));
-        if (at < tabs.length - 1) item('<i class="ph ph-arrow-line-right"></i>', 'Delete tabs to the right', '', () => closeTabs(wsId, tabs.slice(at + 1)));
-        item('<i class="ph ph-x-circle"></i>', 'Delete all tabs', '', () => closeTabs(wsId, tabs));
+        item('<i class="ph ph-x-square"></i>', 'Close other tabs', '', () => closeTabs(wsId, tabs.filter(id => id !== termId)));
+        if (at < tabs.length - 1) item('<i class="ph ph-arrow-line-right"></i>', 'Close tabs to the right', '', () => closeTabs(wsId, tabs.slice(at + 1)));
+        item('<i class="ph ph-x-circle"></i>', 'Close all tabs', '', () => closeTabs(wsId, tabs));
       }
-      item('<i class="ph ph-trash"></i>', 'Delete terminal', 'Ctrl+Shift+W', () => removeTerminal(wsId, termId), true);
+      item('<i class="ph ph-x"></i>', 'Close terminal', 'Ctrl+Shift+W', () => removeTerminal(wsId, termId), true);
       }
     }
 
@@ -18758,7 +18787,7 @@
     const split = dir => { const w = wsp(), t = act(); const g = w && t && findGroupContainingTerm(w.layout, t.id); if (g) splitGroupDirectly(w.id, g.id, dir); };
     const cmds = [
       ['New terminal', 'newTerminal', 'ph-plus', () => addTerminal()],
-      ['Delete terminal', 'closeTerminal', 'ph-trash', () => { const w = wsp(); if (w && w.activeTermId) removeTerminal(w.id, w.activeTermId); }],
+      ['Close terminal', 'closeTerminal', 'ph-x', () => { const w = wsp(); if (w && w.activeTermId) removeTerminal(w.id, w.activeTermId); }],
       ['Split horizontal', 'splitH', 'ph-columns', () => split('row')],
       ['Split vertical', 'splitV', 'ph-rows', () => split('column')],
       ['New browser tab', 'browserTab', 'ph-globe-hemisphere-west', () => { const w = wsp(), t = act(); const g = w && (t ? findGroupContainingTerm(w.layout, t.id) : findFirstGroup(w.layout)); if (g) addBrowserTab(w.id, g.id); }],
@@ -21858,6 +21887,9 @@
   let savedSidebarWidth = null;
   const SB_EXPANDED_MIN = 200;
   const SB_MAX = 400;
+  // Threads position "Left sidebar" puts the workspaces on the right: Split's pair is then [main, sidebar].
+  const sbSwapped = () => document.body.classList.contains('sidebars-swapped');
+  const sbSizes = pct => (sbSwapped() ? [100 - pct, pct] : [pct, 100 - pct]);
   // Width shared by the left sidebar and #main (Split's sizes are percents of it).
   function sbPairWidth() {
     // #app also holds the right threads sidebar; Split.js measures only the pair.
@@ -21883,10 +21915,12 @@
     const containerW = sbPairWidth();
     const initialPct = savedPx ? Math.max(5, (savedPx / containerW) * 100) : (expanded ? 15 : 0);
 
-    sidebarSplit = Split([sb, main], {
+    const swap = sbSwapped(), pair = list => (swap ? [...list].reverse() : list);
+    sidebarSplit = Split(pair([sb, main]), {
       ...SB_SPLIT_OPTS,
-      sizes: [initialPct, 100 - initialPct],
-      minSize: expanded ? [SB_EXPANDED_MIN, 200] : [0, 200],
+      maxSize: pair(SB_SPLIT_OPTS.maxSize),
+      sizes: sbSizes(initialPct),
+      minSize: pair(expanded ? [SB_EXPANDED_MIN, 200] : [0, 200]),
       onDragStart() {
         _suppressResize = true;
         // Split.js turns off pointer events on both sides, so :hover drops whenever the
@@ -21906,11 +21940,11 @@
         // Remember the resized width so collapse/expand restores it
         if (sb.classList.contains('expanded')) {
           const containerW = sbPairWidth();
-          const sidebarPx = containerW * sizes[0] / 100;
+          const sidebarPx = containerW * sizes[swap ? 1 : 0] / 100;
           if (sidebarPx < SB_EXPANDED_MIN) {
             savedSidebarWidth = SB_EXPANDED_MIN;
             const pct = (SB_EXPANDED_MIN / containerW) * 100;
-            sidebarSplit.setSizes([pct, 100 - pct]);
+            sidebarSplit.setSizes(sbSizes(pct));
           } else {
             savedSidebarWidth = Math.min(sidebarPx, SB_MAX);
           }
@@ -21925,6 +21959,14 @@
   }
 
   initSidebarSplit();
+  // Rebuilt when the threads position setting moves the workspaces sidebar to the other side (placeThreads).
+  window.__resplitSidebar = () => {
+    const sb = document.getElementById('sidebar');
+    if (sb.classList.contains('expanded') && !sb.classList.contains('hover-overlay')) savedSidebarWidth = Math.max(sb.offsetWidth, SB_EXPANDED_MIN);
+    sidebarSplit.destroy();
+    initSidebarSplit();
+    sbFit();
+  };
 
   // ── Sidebar display modes: 'normal' | 'hover' | 'hidden' ──
   let hoverPinned = false;   // expanded via toggle button while in hover mode
@@ -21936,12 +21978,12 @@
     const px = savedSidebarWidth || Math.max(sb.offsetWidth || 0, SB_EXPANDED_MIN);
     savedSidebarWidth = Math.max(px, SB_EXPANDED_MIN);
     const pct = Math.max(5, (savedSidebarWidth / sbPairWidth()) * 100);
-    sidebarSplit.setSizes([pct, 100 - pct]);
+    sidebarSplit.setSizes(sbSizes(pct));
   }
   function sbCollapse() {
     const sb = document.getElementById('sidebar');
     sb.classList.remove('expanded', 'hover-expanded');
-    sidebarSplit.setSizes([0, 100]);
+    sidebarSplit.setSizes(sbSizes(0));
   }
   function sbFit() {
     document.getElementById('sidebar').inert = document.body.classList.contains('sb-hidden');

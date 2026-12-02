@@ -215,6 +215,10 @@ function parseClaude(list, side = false) {
         }
         // A steer Claude Code also wrote as a user row (when it hosts its own turn): shown once, as the steer.
         if (row.type === 'user' && queued.length && queued[0] === stripNote(text)) { queued.shift(); continue; }
+        // Claude Code's compaction summary is saved as a user row: show it as a status line, not a prompt.
+        if (row.type === 'user' && (row.isCompactSummary || /^This session is being continued from a previous conversation/.test(text))) {
+          items.push({ role: 'event', kind: 'compact', text, ts: row.timestamp || null }); continue;
+        }
         if (row.type === 'user' && taskNotification(text)) { onNotification(taskNotification(text), row.timestamp || null); continue; }
         if (text && !text.startsWith('<') && !(row.type === 'user' && isOldHandoff(text))) items.push({ role: row.type, text: row.type === 'user' ? stripNote(text) : text, ...(row.type === 'user' ? threadRefs(text) : {}), ts: row.timestamp || null });
       } else if (b?.type === 'thinking' && row.type === 'assistant') {
