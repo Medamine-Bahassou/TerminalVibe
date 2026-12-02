@@ -579,7 +579,6 @@ body .term-group.maximized { position:relative; }
 body .term-group.maximized::after {
   content:''; position:absolute; inset:0; z-index:61; pointer-events:none;
   border:2px solid color-mix(in srgb,var(--accent) 70%,transparent);
-  box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--accent) 15%,transparent), inset 0 0 24px color-mix(in srgb,var(--accent) 8%,transparent);
 }
 .maximized-tag { display:none; }
 body .term-group.maximized > .maximized-tag,
@@ -4433,7 +4432,7 @@ button { -webkit-user-select:none; user-select:none; }
 #task-manager .tm-acts .tm-end:hover { background:color-mix(in srgb,var(--ui-error) 14%,transparent); color:var(--ui-error); }
 /* Shared column grid: name | CPU | memory (meter + value) | port | actions. */
 #task-manager :is(.tm-cols, .tm-row) { display:grid; grid-template-columns:minmax(0,1fr) 64px 168px 88px 92px; align-items:center; column-gap:12px; }
-#task-manager .tm-cols { height:32px; padding:0 16px 0 44px; border-bottom:1px solid var(--ui-line); color:var(--dim-text); font-size:11.5px; flex:none; }
+#task-manager .tm-cols { height:32px; padding:0 16px 0 64px; border-bottom:1px solid var(--ui-line); color:var(--dim-text); font-size:11.5px; flex:none; }
 #task-manager .tm-cols button { padding:0; border:0; background:transparent; color:inherit; font:inherit; text-align:right; cursor:pointer; transition:color 150ms; }
 #task-manager .tm-cols button:hover, #task-manager .tm-cols button.on { color:var(--fg); }
 #task-manager :is(.tm-c-cpu, .tm-c-mem, .tm-cpu, .tm-mem) { text-align:right; justify-content:flex-end; }
@@ -4443,7 +4442,7 @@ button { -webkit-user-select:none; user-select:none; }
 #task-manager .tm-group > i { font-size:14px; color:var(--muted-text); }
 #task-manager .tm-group-name { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 #task-manager .tm-group-mem { width:168px; margin-right:204px; text-align:right; color:var(--muted-text); font-size:12px; font-weight:400; font-variant-numeric:tabular-nums; }
-#task-manager .tm-row { position:relative; min-height:40px; padding:0 8px 0 44px; border-radius:6px !important; cursor:pointer; transition:background-color 120ms; }
+#task-manager .tm-row { position:relative; min-height:40px; margin-left:20px; padding:0 8px 0 44px; border-radius:6px !important; cursor:pointer; transition:background-color 120ms; }
 #task-manager .tm-row.sel { background:var(--ui-hover); }
 #task-manager .tm-icon { position:absolute; left:12px; top:50%; translate:0 -50%; display:grid; place-items:center; width:16px; height:16px; color:var(--muted-text); }
 #task-manager .tm-icon .ws-proc-icon { width:16px; height:16px; font-size:16px; fill:currentColor; }

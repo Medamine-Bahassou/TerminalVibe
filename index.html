@@ -467,7 +467,7 @@
                     query placeholder</span>
                 </div>
                 <div class="flex-1 flex items-center justify-end gap-3">
-                  <input type="text" id="set-custom-search-url" spellcheck="false" autocomplete="off"
+                  <input type="text" id="set-custom-search-url" aria-label="Custom search URL" spellcheck="false" autocomplete="off"
                     placeholder="https://example.com/search?q=%s"
                     class="bg-black/20 border border-[var(--border)] rounded text-[var(--fg)] px-2.5 py-1.5 text-[12px] w-[260px] text-left transition-all duration-200 font-inherit placeholder:text-[var(--dim-text)] focus:border-[var(--accent)] focus:bg-black/30 focus:shadow-[0_0_0_2px_color-mix(in_srgb,var(--accent)_20%,transparent)] focus:outline-none">
                 </div>
@@ -734,7 +734,7 @@ The quick brown fox jumps over the lazy dog
                   <span class="text-[12.5px] font-medium text-[var(--fg)]">Custom CSS font-family</span>
                 </div>
                 <div class="flex-1 flex items-center justify-end gap-3">
-                  <input type="text" id="set-fontfamily" spellcheck="false" autocomplete="off"
+                  <input type="text" id="set-fontfamily" aria-label="Terminal font family" spellcheck="false" autocomplete="off"
                     placeholder="'JetBrains Mono', monospace"
                     class="bg-black/20 border border-[var(--border)] rounded text-[var(--fg)] px-2.5 py-1.5 text-[12px] w-[200px] text-left transition-all duration-200 font-inherit placeholder:text-[var(--dim-text)] focus:border-[var(--accent)] focus:bg-black/30 focus:shadow-[0_0_0_2px_color-mix(in_srgb,var(--accent)_20%,transparent)] focus:outline-none">
                 </div>
@@ -881,7 +881,7 @@ The quick brown fox jumps over the lazy dog
                   <span class="text-[11px] text-[var(--muted-text)] leading-tight max-w-[280px]">Working directory for new terminals (leave empty to follow current directory)</span>
                 </div>
                 <div class="flex-1 flex items-center justify-end gap-2">
-                  <input type="text" id="set-default-path" spellcheck="false" autocomplete="off" placeholder="e.g. ~ or /home/projects"
+                  <input type="text" id="set-default-path" aria-label="Default path" spellcheck="false" autocomplete="off" placeholder="e.g. ~ or /home/projects"
                     class="bg-black/20 border border-[var(--border)] rounded text-[var(--fg)] px-2.5 py-1.5 text-[12px] w-[210px] text-left transition-all duration-200 font-inherit placeholder:text-[var(--dim-text)] focus:border-[var(--accent)] focus:bg-black/30 focus:shadow-[0_0_0_2px_color-mix(in_srgb,var(--accent)_20%,transparent)] focus:outline-none">
                   <button type="button" id="set-default-path-browse" class="theme-action-btn !py-1.5 !px-2.5 !text-[12px] flex items-center gap-1.5" title="Browse folder">
                     <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>
@@ -985,7 +985,7 @@ The quick brown fox jumps over the lazy dog
                     (requires restart)</span>
                 </div>
                 <div class="flex-1 flex items-center justify-end gap-3">
-                  <input type="text" id="set-shell" spellcheck="false" autocomplete="off" placeholder="e.g. /bin/zsh"
+                  <input type="text" id="set-shell" aria-label="Shell" spellcheck="false" autocomplete="off" placeholder="e.g. /bin/zsh"
                     class="bg-black/20 border border-[var(--border)] rounded text-[var(--fg)] px-2.5 py-1.5 text-[12px] w-[200px] text-left transition-all duration-200 font-inherit placeholder:text-[var(--dim-text)] focus:border-[var(--accent)] focus:bg-black/30 focus:shadow-[0_0_0_2px_color-mix(in_srgb,var(--accent)_20%,transparent)] focus:outline-none">
                 </div>
               </div>
@@ -995,7 +995,7 @@ The quick brown fox jumps over the lazy dog
             <div
               class="bg-[color-mix(in_srgb,var(--bg)_70%,rgba(255,255,255,0.02))] border border-[var(--border)]  mb-3 flex flex-col">
               <div class="px-3 pt-2.5">
-                <input type="text" id="cli-doc-search" placeholder="Search commands…" spellcheck="false"
+                <input type="text" id="cli-doc-search" aria-label="Search commands" placeholder="Search commands…" spellcheck="false"
                   autocomplete="off"
                   class="w-full bg-black/20 border border-[var(--border)] rounded text-[var(--fg)] px-2.5 py-1.5 text-[12px] font-inherit placeholder:text-[var(--dim-text)] focus:border-[var(--accent)] focus:bg-black/30 focus:shadow-[0_0_0_2px_color-mix(in_srgb,var(--accent)_20%,transparent)] focus:outline-none">
               </div>

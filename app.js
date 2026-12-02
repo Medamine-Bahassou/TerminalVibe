@@ -6802,7 +6802,7 @@
 
         function showError(url, msg) {
           if (window.electronAPI) window.electronAPI.browserHide(entry.id);
-          contentWrap.style.background = '#fff';
+          contentWrap.style.background = 'var(--bg)';
           pageView.style.display = '';
           var friendlyMsg = msg;
           if (msg.includes('connect') || msg.includes('ECONNREFUSED') || msg.includes('timed out')) {
@@ -6829,7 +6829,7 @@
 
         function showStartPage() {
           if (window.electronAPI) window.electronAPI.browserHide(entry.id);
-          contentWrap.style.background = '#fff';
+          contentWrap.style.background = 'var(--bg)';
           pageView.style.display = '';
           pageView.innerHTML = `
           <div class="browser-start-page">
@@ -20819,7 +20819,7 @@
         <label class="tm-search"><i class="ph ph-magnifying-glass" aria-hidden="true"></i><input type="text" placeholder="Filter by name, port or PID" aria-label="Filter processes" spellcheck="false" autocomplete="off"></label>
         <div class="tm-seg" role="radiogroup" aria-label="Show">${['All', 'Servers', 'Agents'].map((l, i) => `<button type="button" role="radio" data-kind="${l.toLowerCase()}" aria-checked="${!i}">${l}</button>`).join('')}</div>
         <div class="tm-seg tm-view" role="radiogroup" aria-label="View"><button type="button" role="radio" data-view="list" aria-checked="true" title="List" aria-label="List"><i class="ph ph-list"></i></button><button type="button" role="radio" data-view="graph" aria-checked="false" title="Memory map" aria-label="Memory map"><i class="ph ph-layout-dashboard"></i></button></div>
-        <div class="tm-totals"><span>CPU <b data-total="cpu">0%</b></span><span>Memory <b data-total="mem">0 MB</b></span></div>
+        <div class="tm-totals"><span>CPU <b data-total="cpu">–</b></span><span>Memory <b data-total="mem">–</b></span></div>
         <button type="button" class="tm-close" title="Close" aria-label="Close"><i class="ph ph-x"></i></button></div>
       <div class="tm-cols"><span class="tm-c-name">Name</span><button type="button" class="tm-c-cpu" data-sort="cpu">CPU</button><button type="button" class="tm-c-mem" data-sort="mem">Memory</button><span class="tm-c-port">Port</span><span class="tm-c-act"></span></div>
       <div class="tm-list" role="listbox" aria-label="Processes" aria-live="polite"></div>
