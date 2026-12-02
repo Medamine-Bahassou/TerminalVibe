@@ -167,69 +167,6 @@ const TOOL = {
   },
 };
 
-// Orchestrator (Settings > Orchestrator): workers are TerminalVibe chat threads of their own, started and watched
-// through the app's control channel (agent-control.js, renderer handleWorkerRequest). Unlike delegate_task they don't
-// block: the orchestrator starts several, then lists or waits for them. Only listed when the chat was started with
-// worker tools on (TERMINALVIBE_WORKER_TOOLS, chat-sdk.js delegateMcp).
-const WORKER_TOOLS = [
-  { name: 'start_worker', annotations: { title: 'Start a worker', readOnlyHint: false, destructiveHint: false, openWorldHint: true },
-    description: 'Start a worker: a separate TerminalVibe chat thread that runs one task on its own agent (in its own git worktree '
-      + 'and branch when the user set isolation that way). Returns at once with the worker id; the user sees the worker under this chat. '
-      + 'The worker sees none of this conversation: put the complete task, files and acceptance criteria in task. '
-      + 'Start independent tasks in parallel, then use wait_for_workers.',
-    inputSchema: { type: 'object', properties: {
-      title: { type: 'string', description: 'A short (2-5 word) name for the worker, shown to the user.' },
-      task: { type: 'string', description: 'The complete task.' },
-      harness: { type: 'string', enum: ['claude', 'codex', 'opencode', 'antigravity'], description: 'Optional agent; leave out for the user\'s default worker.' },
-      model: { type: 'string', description: 'Optional model id or alias for that agent; leave out for its default.' },
-    }, required: ['title', 'task'] } },
-  { name: 'list_workers', annotations: { title: 'List workers', readOnlyHint: true, destructiveHint: false, openWorldHint: false },
-    description: 'This chat\'s workers: id, title, agent, status (working, waiting = needs the user, done, failed, stopped, closed), '
-      + 'folder, branch, and the last reply of each one that isn\'t working.',
-    inputSchema: { type: 'object', properties: {} } },
-  { name: 'wait_for_workers', annotations: { title: 'Wait for workers', readOnlyHint: true, destructiveHint: false, openWorldHint: false },
-    description: 'Wait until the given workers (default: all of this chat\'s workers) are no longer working, or one of them needs the user, '
-      + 'then return their state like list_workers.',
-    inputSchema: { type: 'object', properties: {
-      ids: { type: 'array', items: { type: 'string' }, description: 'Worker ids; leave out for all.' },
-      timeout_seconds: { type: 'number', description: 'Give up after this long (default 900, at most 3600) and return the current state.' },
-    } } },
-  { name: 'message_worker', annotations: { title: 'Message a worker', readOnlyHint: false, destructiveHint: false, openWorldHint: true },
-    description: 'Send a follow-up message to a worker that has finished its turn (a fix, a review comment, the next step).',
-    inputSchema: { type: 'object', properties: { id: { type: 'string' }, text: { type: 'string' } }, required: ['id', 'text'] } },
-  { name: 'stop_worker', annotations: { title: 'Stop a worker', readOnlyHint: false, destructiveHint: true, openWorldHint: false },
-    description: 'Stop a worker\'s current turn. Its thread stays; message_worker can continue it.',
-    inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] } },
-];
-const workerToolsOn = () => process.env.TERMINALVIBE_WORKER_TOOLS === '1' && !!process.env.TERMINALVIBE_CONTROL_FILE;
-async function workerRpc(op, args = {}) {
-  const c = json(fs.readFileSync(process.env.TERMINALVIBE_CONTROL_FILE, 'utf8'), {});
-  if (!c.url || !c.token) throw Error('TerminalVibe is not reachable from this chat; restart it');
-  const res = await fetch(c.url, { method: 'POST', headers: { authorization: `Bearer ${c.token}`, 'content-type': 'application/json' },
-    body: JSON.stringify({ method: 'workers', params: { ...args, op, parent: process.env.TERMINALVIBE_PANE_ID } }) });
-  const body = await res.json().catch(() => ({}));
-  if (body.error || !res.ok) throw Error(body.error || `TerminalVibe answered ${res.status}`);
-  return body.result;
-}
-const waits = new Map(); // request id -> { cancelled }
-async function waitForWorkers({ ids, timeout_seconds: secs } = {}, requestId) {
-  const until = Date.now() + Math.min(3600, Math.max(1, Number(secs) || 900)) * 1000, w = { cancelled: false };
-  waits.set(requestId, w);
-  try {
-    for (;;) {
-      const { workers } = await workerRpc('list');
-      const mine = Array.isArray(ids) && ids.length ? workers.filter(x => ids.includes(x.id)) : workers;
-      if (!mine.some(x => x.status === 'working') || mine.some(x => x.status === 'waiting') || Date.now() > until || w.cancelled) return { workers: mine };
-      await new Promise(r => setTimeout(r, 3000));
-    }
-  } finally { waits.delete(requestId); }
-}
-async function callWorkerTool(name, args, requestId) {
-  if (name === 'wait_for_workers') return waitForWorkers(args, requestId);
-  const op = { start_worker: 'start', list_workers: 'list', message_worker: 'send', stop_worker: 'stop' }[name];
-  return workerRpc(op, args);
-}
-
 // The orchestration skill, shipped with the app: next to electron/ in dev, in resources/skills when packaged
 // (this script runs from resources/app.asar.unpacked/electron).
 const SKILL = 'terminalvibe-orchestration';
@@ -364,11 +301,7 @@ const send = msg => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...msg
 async function handle(msg) {
   const { id, method, params } = msg;
   // The agent stopped the call (the user pressed Stop): stop its subagent.
-  if (method === 'notifications/cancelled') {
-    running.get(params?.requestId)?.cancel();
-    const w = waits.get(params?.requestId); if (w) w.cancelled = true;
-    return;
-  }
+  if (method === 'notifications/cancelled') { running.get(params?.requestId)?.cancel(); return; }
   if (id === undefined) return; // other notifications
   if (method === 'initialize') return send({ id, result: { protocolVersion: params?.protocolVersion || '2025-06-18', capabilities: { tools: {} },
     serverInfo: { name: 'terminalvibe', version: '1.0.0' }, instructions: (skillDir() ? INSTRUCTIONS + '\n\n' : '') + A2UI_BRIEF } });
@@ -377,13 +310,7 @@ async function handle(msg) {
   if (method === 'tools/list') {
     const readOnly = currentAccess() === 'read-only';
     return send({ id, result: { tools: [{ ...TOOL, annotations: { title: 'Run a subagent', readOnlyHint: readOnly, destructiveHint: !readOnly, openWorldHint: true } },
-      ...(skillDir() ? [GUIDE] : []), A2UI_TOOL, ...(workerToolsOn() ? WORKER_TOOLS : [])] } });
-  }
-  if (method === 'tools/call' && workerToolsOn() && WORKER_TOOLS.some(t => t.name === params?.name)) {
-    try {
-      const r = await callWorkerTool(params.name, params.arguments || {}, id);
-      return send({ id, result: { content: [{ type: 'text', text: JSON.stringify(r, null, 2) }] } });
-    } catch (err) { return send({ id, result: { content: [{ type: 'text', text: err.message }], isError: true } }); }
+      ...(skillDir() ? [GUIDE] : []), A2UI_TOOL] } });
   }
   if (method === 'tools/call' && params?.name === A2UI_TOOL.name) return send({ id, result: { content: [{ type: 'text', text: A2UI_GUIDE }] } });
   if (method === 'tools/call' && params?.name === GUIDE.name) {

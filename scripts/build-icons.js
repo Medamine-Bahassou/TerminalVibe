@@ -58,7 +58,7 @@ const PH_TO_LUCIDE = {
   'sliders-horizontal': 'sliders-horizontal', 'sort-ascending': 'arrow-up-narrow-wide',
   'sort-descending': 'arrow-down-wide-narrow', 'sparkle': 'sparkle', 'square': 'square', 'square-dashed-mouse-pointer': 'square-dashed-mouse-pointer',
   'squares-four': 'layout-grid', 'square-split-horizontal': 'columns-2', 'square-split-vertical': 'rows-2',
-  'stack': 'layers', 'star': 'star', 'stop': 'square', 'tree-structure': 'workflow', 'question': 'circle-help', 'stop-circle': 'circle-stop', 'sun': 'sun',
+  'stack': 'layers', 'star': 'star', 'stop': 'square', 'question': 'circle-help', 'stop-circle': 'circle-stop', 'sun': 'sun',
   'terminal': 'terminal', 'terminal-window': 'square-terminal', 'text-aa': 'type', 'text-t': 'type',
   'timer': 'timer', 'trash': 'trash-2', 'trend-down': 'trending-down', 'trend-up': 'trending-up', 'user': 'user',
   'user-circle': 'circle-user', 'users': 'users', 'user-switch': 'user-round-cog', 'warning': 'triangle-alert',
