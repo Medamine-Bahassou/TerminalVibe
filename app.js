@@ -70,23 +70,6 @@
       if (rows) {
         for (const r of rows) {
           const row = document.createElement('div'); row.className = 'ws-process-tooltip-row';
-          // { bar: 0-100, text }: a meter with its caption. { label, text }: an aligned key/value row.
-          if (r.bar != null) {
-            row.className = 'ui-tip-meter';
-            const track = document.createElement('div'); track.className = 'ui-tip-track';
-            track.setAttribute('role', 'img'); track.setAttribute('aria-label', r.text || `${r.bar}%`);
-            const fill = document.createElement('div'); fill.className = 'ui-tip-fill'; fill.style.width = `${Math.max(0, Math.min(100, r.bar))}%`;
-            if (r.bar >= 90) fill.classList.add('high'); else if (r.bar >= 75) fill.classList.add('warn');
-            track.append(fill);
-            const caption = document.createElement('span'); caption.textContent = r.text || '';
-            row.append(track, caption); tip.append(row); continue;
-          }
-          if (r.label) {
-            row.className = 'ui-tip-kv';
-            const k = document.createElement('span'); k.textContent = r.label;
-            const v = document.createElement('span'); v.textContent = r.text;
-            row.append(k, v); tip.append(row); continue;
-          }
           row.innerHTML = r.proc ? procIconHtml(r.proc, 'ph-robot') : `<i class="ph ${/^ph-[\w-]+$/.test(r.icon || '') ? r.icon : 'ph-dot'}" aria-hidden="true"></i>`;
           const text = document.createElement('span'); text.textContent = r.text; row.append(text);
           tip.append(row);
@@ -1067,7 +1050,7 @@
     applyComposerParts();
   };
   // Composer controls the user hid from its right-click menu (attach, interactive UI, mode, ctx).
-  const COMPOSER_PARTS = [['attach', 'File upload', 'ph-paperclip'], ['a2ui', 'Interactive UI', 'ph-squares-four'], ['mode', 'Access mode', 'ph-shield'], ['ctx', 'Context usage', 'ph-circle-half']];
+  const COMPOSER_PARTS = [['attach', 'File upload', 'ph-paperclip'], ['a2ui', 'Interactive UI', 'ph-squares-four'], ['mode', 'Access mode', 'ph-shield'], ['ctx', 'Context and plan usage', 'ph-circle-half']];
   function applyComposerParts() {
     const hidden = threadSettings.composerHidden || [];
     for (const [k] of COMPOSER_PARTS) document.body.classList.toggle('thr-hide-' + k, hidden.includes(k));
@@ -12964,19 +12947,19 @@
     // The photo opens in the chat's image viewer, like the picker dialog's thumbnail.
     pop.querySelector('.el-pop-thumb')?.addEventListener('click', () => { _skillPop?.close(); openClaudeRefViewer(null, { kind: 'file', path: '', label: `<${tag}> ${el.selector}` }, '', el.shot); });
   }
-  // A chip's info card (skills, picked elements): centered above the chip, fades in; closes on a second click on the
-  // same chip, Escape, an outside click or a scroll. → the card element.
-  function openChipPop(anchor, label, html) {
+  // A chip's info card (skills, picked elements, the usage meter): centered above the chip, fades in; closes on a second
+  // click on the same chip, Escape, an outside click or a scroll (unless stay: the composer doesn't move). → the card element.
+  function openChipPop(anchor, label, html, { cls = '', stay = false } = {}) {
     const pop = document.createElement('div');
-    pop.className = 'skill-pop';
+    pop.className = 'skill-pop' + (cls ? ' ' + cls : '');
     pop.setAttribute('role', 'dialog');
     pop.setAttribute('aria-label', label);
     pop.tabIndex = -1;
     pop.innerHTML = html;
     const outside = e => { if (!pop.contains(e.target) && !anchor.contains(e.target)) _skillPop?.close(); };
     const onKey = e => { if (e.key === 'Escape') { e.preventDefault(); _skillPop?.close(); anchor.focus(); } };
-    const onScroll = e => { if (!pop.contains(e.target)) _skillPop?.close(); }; // the chat moved away from it
-    _skillPop = { anchor, close: () => { document.removeEventListener('pointerdown', outside, true); document.removeEventListener('keydown', onKey, true);
+    const onScroll = e => { if (!stay && !pop.contains(e.target)) _skillPop?.close(); }; // the chat moved away from it
+    _skillPop = { anchor, pop, close: () => { document.removeEventListener('pointerdown', outside, true); document.removeEventListener('keydown', onKey, true);
       removeEventListener('scroll', onScroll, true); _skillPop = null;
       pop.classList.remove('open'); setTimeout(() => pop.remove(), 160); } }; // fades out (CSS), then goes
     document.addEventListener('pointerdown', outside, true);
@@ -16114,12 +16097,12 @@
     if (flow) { const bottom = flow.scrollHeight - flow.scrollTop - flow.clientHeight <= 1; renderChatErrors(tab, flow); if (bottom) flow.scrollTop = flow.scrollHeight; }
     saveState();
   }
-  // The composer's context ring: how full the agent's context window was at its latest reply.
-  // Plan usage of the picked model's agent (its session/weekly windows, from the same cache as the Usage page): the ring
-  // fills with the window closest to its limit, the tooltip shows each window as a bar (a click pins it).
+  // The composer's usage meter: one button, two rows of cells. Top: how full the agent's context window was at its latest
+  // reply. Bottom: the picked model's agent plan window closest to its limit (same cache as the Usage page).
+  // Hover shows the details card, a click pins it.
   let _usageRingAskAt = 0;
   function syncUsageRing(ws, surface = thrPage) {
-    const el = threadPart(surface, 'usage');
+    const el = threadPart(surface, 'ctx');
     if (!el) return;
     const h = harnessOf(chatOpts(ws).harness), u = h && _usageLimits?.[h.id];
     if (window.electronAPI?.usageLimits && h && usageProviderIds.includes(h.id) && Date.now() - _usageRingAskAt > 5 * 60000) {
@@ -16130,18 +16113,7 @@
       });
     }
     const windows = (u?.windows || []).filter(w => Number.isFinite(w.used));
-    el.hidden = !windows.length;
-    if (el.hidden) return;
-    const clamp = v => Math.min(100, Math.max(0, Math.round(v)));
-    const top = windows.reduce((a, b) => (b.used > a.used ? b : a));
-    el.style.setProperty('--p', clamp(top.used));
-    el.classList.toggle('high', top.used >= 90);
-    el.setAttribute('aria-label', `${h.name} usage: ${top.label} ${clamp(top.used)}% used`);
-    el.dataset.tip = `${h.name} usage`;
-    el.dataset.tipPin = '1'; // click keeps the bars open, like the context ring
-    const rows = windows.map(w => ({ bar: clamp(w.used), text: `${w.label} · ${clamp(w.used)}% used${w.resetsAt ? ` · resets in ${fmtLeft(w.resetsAt - Date.now())}` : ''}` }));
-    const sig = JSON.stringify(rows);
-    if (el.dataset.tipRows !== sig) el.dataset.tipRows = sig;
+    setUsageMeter(el, 'meterPlan', windows.length ? { name: h.name, bin: h.bin, plan: u.plan || '', windows } : null);
   }
   // Markdown images and SVG previews open full screen in the image viewer (zoom, pan, rotate), like attached images.
   onThreadPage('click', e => {
@@ -16154,22 +16126,101 @@
     openClaudeRefViewer(null, gallery[index].ref, '', gallery[index].src, { gallery, index });
   });
   function syncContextRing(el, ctx) {
-    if (!el) return;
-    el.hidden = !ctx?.max;
-    if (el.hidden) return;
-    const p = Math.min(100, Math.round(ctx.used / ctx.max * 100));
-    el.style.setProperty('--p', p);
-    const n = v => v >= 1e6 ? `${+(v / 1e6).toFixed(1)}M` : v >= 1e3 ? `${+(v / 1e3).toFixed(1)}k` : String(v);
-    el.setAttribute('aria-label', `Context: ${n(ctx.used)} of ${n(ctx.max)} tokens (${p}%)`);
-    el.dataset.tip = 'Context window';
-    el.dataset.tipPin = '1'; // click to keep the details open
-    const rows = [{ bar: p, text: `${p}% · ${n(ctx.used)} of ${n(ctx.max)} · ${n(Math.max(0, ctx.max - ctx.used))} left` }];
-    const l = ctx.last, s = ctx.session, io = u => `${n(u.input + u.cacheWrite)} new · ${n(u.cacheRead)} cached · ${n(u.output)} out`;
-    if (l) rows.push({ label: 'Last reply', text: io(l) });
-    if (s) rows.push({ label: 'Session', text: io(s) });
-    if (s?.cost != null) rows.push({ label: 'Cost', text: `$${s.cost.toFixed(2)} at API rates` });
-    if (ctx.model) rows.push({ label: 'Model', text: ctx.model });
-    el.dataset.tipRows = JSON.stringify(rows);
+    if (el) setUsageMeter(el, 'meterCtx', ctx?.max ? ctx : null);
+  }
+  // Both halves are kept on the button (data-meter-ctx / data-meter-plan) because each is synced from a different place.
+  const fmtTokens = v => v >= 1e6 ? `${+(v / 1e6).toFixed(1)}M` : v >= 1e3 ? `${+(v / 1e3).toFixed(1)}k` : String(v);
+  // A quota's warning color: 0 below 70% (accent), then yellow → orange → red, reached at 90% and kept.
+  const quotaHeat = used => Math.min(1, Math.max(0, (used - 70) / 20)).toFixed(2);
+  const meterCells = (p, n) => (p > 0 ? Math.max(1, Math.min(n, Math.round(p / 100 * n))) : 0); // any use shows one cell
+  function setUsageMeter(el, key, value) {
+    if (value) el.dataset[key] = JSON.stringify(value); else delete el.dataset[key];
+    const ctx = el.dataset.meterCtx ? JSON.parse(el.dataset.meterCtx) : null, plan = el.dataset.meterPlan ? JSON.parse(el.dataset.meterPlan) : null;
+    el.hidden = !ctx && !plan;
+    if (el.hidden) { if (_skillPop?.anchor === el) _skillPop.close(); return; }
+    const pct = v => Math.min(100, Math.max(0, Math.round(v)));
+    const cp = ctx && pct(ctx.used / ctx.max * 100), top = plan?.windows.reduce((a, b) => (b.used > a.used ? b : a));
+    el.style.setProperty('--ctx-cells', ctx ? meterCells(cp, 8) : 0);
+    el.style.setProperty('--plan-cells', top ? meterCells(top.used, 8) : 0);
+    el.classList.toggle('no-ctx', !ctx);
+    el.classList.toggle('no-plan', !top);
+    el.classList.toggle('warm', top?.used >= 70);
+    el.style.setProperty('--heat', top ? quotaHeat(top.used) : 0);
+    el.setAttribute('aria-label', [ctx && `Context: ${fmtTokens(ctx.used)} of ${fmtTokens(ctx.max)} tokens (${cp}%)`,
+      top && `${plan.name} usage: ${top.label} ${pct(top.used)}% used`].filter(Boolean).join(', '));
+    // Hover: the meter in brief, e.g. "Context 19% · Session 42% · Weekly 85%" (the card has the rest).
+    el.dataset.tip = [ctx && `Context ${cp}%`, ...(plan?.windows || []).map(w => `${w.label} ${pct(w.used)}%`)].filter(Boolean).join(' · ');
+    el._cardHtml = usageCardHtml(ctx, cp, plan);
+    // An open card follows the live data; rebuilt only when its content changed.
+    const pop = _skillPop?.anchor === el && _skillPop.pop;
+    if (pop && pop._html !== el._cardHtml) pop._html = pop.innerHTML = el._cardHtml;
+  }
+  // Click the meter: its card opens as a real popover (select text, refresh, open the Usage page).
+  document.addEventListener('click', e => {
+    const el = e.target.closest?.('.thr-composer .thr-ctx-ring');
+    if (!el || el.hidden) return;
+    if (_skillPop?.anchor === el) { _skillPop.close(); return; }
+    _skillPop?.close();
+    const pop = openChipPop(el, 'Usage', el._cardHtml, { cls: 'uc-pop', stay: true });
+    pop._html = el._cardHtml;
+    el.setAttribute('aria-expanded', 'true');
+    const close = _skillPop.close;
+    _skillPop.close = () => { el.removeAttribute('aria-expanded'); close(); };
+    pop.addEventListener('click', async ev => {
+      const btn = ev.target.closest('[data-act]');
+      if (btn?.dataset.act === 'usage') { _skillPop?.close(); openUsageModal(); }
+      else if (btn?.dataset.act === 'refresh') {
+        btn.disabled = true;
+        await refreshUsageLimits(true, true);
+        btn.disabled = false;
+        const tab = curChat();
+        if (tab) syncUsageRing(tab);
+      }
+    });
+  });
+  // The meter's card: what fills the context window (cells by kind + legend, session, model) | each plan window with
+  // its even-pace mark and reset time. One column when only one side is known.
+  function usageCardHtml(ctx, cp, plan) {
+    const N = 24, cells = (kinds, extra = '') => `<div class="uc-cells">${kinds.map(k => `<i${k ? ` class="${k}"` : ''}></i>`).join('')}${extra}</div>`;
+    const row = (k, v, cls = '') => `<div class="uc-row${cls}"><span>${k}</span><span class="uc-num">${v}</span></div>`;
+    let left = '';
+    if (ctx) {
+      const l = ctx.last, total = meterCells(cp, N);
+      const parts = l ? [['new', l.input + l.cacheWrite], ['out', l.output]] : [];
+      let rest = total;
+      const sized = parts.map(([k, v]) => { const c = Math.min(rest, meterCells(v / ctx.max * 100, N)); rest -= c; return Array(c).fill(k); });
+      const kinds = [...Array(rest).fill('cached'), ...sized.flat(), ...Array(N - total).fill('')];
+      const free = fmtTokens(Math.max(0, ctx.max - ctx.used));
+      const legend = (l ? [['cached', 'Cached', l.cacheRead], ['new', 'New', l.input + l.cacheWrite], ['out', 'Output', l.output]] : [['cached', 'Used', ctx.used]])
+        .map(([k, name, v]) => row(`<b class="uc-key ${k}"></b>${name}`, fmtTokens(v))).join('') + row('<b class="uc-key"></b>Free', free);
+      const s = ctx.session, sTotal = s && s.input + s.cacheRead + s.cacheWrite + s.output;
+      left = `<section class="uc-col"><div class="uc-head"><span class="uc-title">Context window</span><span class="uc-sub">${fmtTokens(ctx.used)} / ${fmtTokens(ctx.max)}</span></div>`
+        + `${cells(kinds)}<div class="uc-rows">${legend}</div>`
+        + (s || ctx.model ? `<div class="uc-rows uc-meta">${s ? row('Session', `${fmtTokens(sTotal)} tokens${s.cost != null ? ` · $${s.cost.toFixed(2)}` : ''}`) : ''}`
+          + (ctx.model ? row('Model', `<span class="uc-mono">${escHtml(ctx.model)}</span>`) : '') + '</div>' : '') + '</section>';
+    }
+    let right = '';
+    if (plan) {
+      const now = Date.now(), today = new Date().toDateString();
+      const at = ms => { const d = new Date(ms), t = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }); return d.toDateString() === today ? t : `${d.toLocaleDateString([], { weekday: 'short' })} ${t}`; };
+      const wins = plan.windows.map(w => {
+        const used = Math.min(100, Math.max(0, Math.round(w.used)));
+        const even = w.resetsAt && w.mins ? Math.min(100, Math.max(0, 100 - (w.resetsAt - now) / (w.mins * 60000) * 100)) : null;
+        const pace = even == null ? '' : used > even + 5 ? 'Ahead of pace' : used < even - 5 ? 'Under pace' : 'On pace';
+        const kinds = Array.from({ length: N }, (_, i) => (i < meterCells(used, N) ? 'on' : ''));
+        return `<div class="uc-win${used >= 70 ? ' warm' : ''}" style="--heat:${quotaHeat(used)}">${row(`<span class="uc-label">${escHtml(w.label)}</span>`, `${used}%`)}`
+          + cells(kinds, even == null ? '' : `<b class="uc-pace" style="left:${even.toFixed(1)}%"></b>`)
+          + (w.resetsAt || pace ? row(w.resetsAt ? `Resets ${at(w.resetsAt)} · in ${fmtLeft(w.resetsAt - now)}` : '', pace, ' uc-dim') : '') + '</div>';
+      }).join('');
+      const planName = plan.plan ? `<span class="uc-plan">${escHtml(plan.plan[0].toUpperCase() + plan.plan.slice(1))}</span>` : '';
+      right = `<section class="uc-col"><div class="uc-head"><span class="uc-logo">${procIconHtml(plan.bin, 'ph-robot')}</span><span class="uc-title">${escHtml(plan.name)}</span>${planName}</div>${wins}</section>`;
+    }
+    // Minutes only, so the pinned card doesn't re-render every second.
+    const ago = plan && _usageAt ? Math.floor((Date.now() - _usageAt) / 60000) : null;
+    const foot = !plan ? '' : `<div class="uc-foot"><span>${ago == null ? '' : `Updated ${ago < 1 ? 'just now' : `${ago} min ago`}`}</span>`
+      + '<button type="button" class="uc-icon" data-act="refresh" aria-label="Refresh"><i class="ph ph-arrows-clockwise" aria-hidden="true"></i></button>'
+      + '<button type="button" class="uc-btn" data-act="usage">Open usage</button></div>';
+    return `<div class="uc-cols">${left}${right}</div>${foot}`;
   }
   // Right-click the composer (outside the text) to pick which controls it shows.
   document.addEventListener('contextmenu', e => {
