@@ -4754,7 +4754,7 @@ body .browser-error-page .browser-error-btn:focus-visible { outline:none; box-sh
 body .ctx-item img.ctx-logo { width:15px; height:15px; margin:0 0.5px; }
 
 /* Processes modal: the owning workspace icon before the tab name. */
-#task-manager .tm-sub .ws-mini { display:inline-block; vertical-align:-2px; width:14px; height:14px; margin-right:6px; font-size:14px; line-height:14px; object-fit:cover; border-radius:3px !important; color:var(--muted-text); }
+#task-manager .tm-group .ws-mini { display:inline-block; flex:none; width:14px; height:14px; font-size:14px; line-height:14px; object-fit:cover; border-radius:3px !important; color:var(--muted-text); }
 
 
 /* Tab: a finished agent reply the user hasn't seen yet. */

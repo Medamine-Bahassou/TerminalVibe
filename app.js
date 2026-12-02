@@ -4810,6 +4810,7 @@
         }
         // Sync group color from active tab's color
         if (groupEl) {
+          syncGroupChatButton(groupEl, entry); // drop the previous tab's chat-only buttons now
           const act = groupEl.querySelector('.tg-tab.active');
           if (act && act.dataset.color) groupEl.style.setProperty('--group-tab-color', act.dataset.color);
           else groupEl.style.removeProperty('--group-tab-color');
@@ -4977,6 +4978,7 @@
         }
         // Sync group color from active tab's color
         if (groupEl) {
+          syncGroupChatButton(groupEl, entry); // drop the previous tab's chat-only buttons now
           const act = groupEl.querySelector('.tg-tab.active');
           if (act && act.dataset.color) groupEl.style.setProperty('--group-tab-color', act.dataset.color);
           else groupEl.style.removeProperty('--group-tab-color');
@@ -6448,9 +6450,11 @@
       actions.appendChild(addTabBtn);
 
       // Collapsible buttons (hidden in compact mode via CSS)
+      addBrowserBtn.classList.add('tg-btn-collapse');
       splitH.classList.add('tg-btn-collapse');
       splitV.classList.add('tg-btn-collapse');
       maxBtn.classList.add('tg-btn-collapse');
+      actions.appendChild(addBrowserBtn);
       actions.appendChild(splitH);
       actions.appendChild(splitV);
       actions.appendChild(maxBtn);
@@ -21070,14 +21074,14 @@
       for (const [wsp, rows] of groups) {
         const closed = folded.has(wsp.id) && !q;
         rows.sort((a, b) => b.task[sort] - a.task[sort]);
-        html += `<button type="button" class="tm-group" data-ws="${escHtml(wsp.id)}" aria-expanded="${!closed}"><i class="ph ph-caret-${closed ? 'right' : 'down'}" aria-hidden="true"></i><span class="tm-group-name">${escHtml(wsp.label || 'Workspace')}</span>`
+        html += `<button type="button" class="tm-group" data-ws="${escHtml(wsp.id)}" aria-expanded="${!closed}"><i class="ph ph-caret-${closed ? 'right' : 'down'}" aria-hidden="true"></i>${wsIconMini(wsp)}<span class="tm-group-name">${escHtml(wsp.label || 'Workspace')}</span>`
           + `<span class="tm-group-mem">${fmtMem(rows.reduce((s, x) => s + x.task.mem, 0))}</span></button>`;
         if (closed) continue;
         for (const { task, at } of rows) {
           const port = task.ports[0];
           html += `<div class="tm-row${task.pid === selPid ? ' sel' : ''}" role="option" id="tm-row-${task.pid}" data-pid="${task.pid}" aria-selected="${task.pid === selPid}" title="${escHtml(task.command)}">`
             + `<span class="tm-icon">${procIconHtml(task.name)}</span>`
-            + `<span class="tm-name"><span>${escHtml(task.name)}</span><span class="tm-sub">${wsIconMini(at.wsp)}${escHtml(at.t.label || 'Terminal')}${task.children ? ` · ${task.children} child${task.children > 1 ? 'ren' : ''}` : ''}</span></span>`
+            + `<span class="tm-name"><span>${escHtml(task.name)}</span><span class="tm-sub">${escHtml(at.t.label || 'Terminal')}${task.children ? ` · ${task.children} child${task.children > 1 ? 'ren' : ''}` : ''}</span></span>`
             + `<span class="tm-cpu">${fmtCpu(task.cpu)}</span>`
             + `<span class="tm-mem"><span class="tm-meter"><span style="width:${(task.mem / maxMem * 100).toFixed(1)}%"></span></span>${fmtMem(task.mem)}</span>`
             + `<span class="tm-port">${port ? ':' + port.port + (task.ports.length > 1 ? ` +${task.ports.length - 1}` : '') : ''}</span>`
