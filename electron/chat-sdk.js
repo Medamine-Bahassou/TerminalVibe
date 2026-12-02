@@ -1225,8 +1225,8 @@ function register(ipcMain, { send, env: makeEnv, args: launchArgs = () => [], ve
       const home = require('os').homedir();
       const directory = typeof cwd === 'string' && path.isAbsolute(cwd) && fs.existsSync(cwd) ? cwd : home;
       const key = JSON.stringify([bin, directory]);
+      // A failure rejects (not null): app.js retries once, keeps its saved list and shows why.
       if (!modelCache.has(key)) modelCache.set(key, openCodeModels(bin, makeEnv('models-probe', harness), directory)
-        .catch(() => null)
         .finally(() => modelCache.delete(key))); // only coalesces: app.js decides when its saved list is stale
       return modelCache.get(key);
     }

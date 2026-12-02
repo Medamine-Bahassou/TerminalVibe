@@ -44,6 +44,11 @@ function context(store = {}) {
   assert.equal(await vm.runInContext(`loadOpenCodeModels('/bin/opencode', ${JSON.stringify(cwd)})`, other.ctx), null);
   assert.equal(attempts, 2, 'a failed probe is retried once');
   assert.equal(vm.runInContext(`openCodeCatalogs.has(${JSON.stringify(cwd)})`, other.ctx), false, 'a failed probe must not be cached');
+  assert.equal(vm.runInContext(`openCodeModelErrors.get(${JSON.stringify(cwd)})`, other.ctx), 'offline', 'a failed probe keeps its reason for the picker');
+  // A failed refresh keeps the saved list.
+  restored.ctx.window.electronAPI.chatSdkModels = async () => { throw Error('offline'); };
+  vm.runInContext(`openCodeFetchedAt.clear()`, restored.ctx);
+  assert.equal((await vm.runInContext(`loadOpenCodeModels('/bin/opencode', ${JSON.stringify(cwd)})`, restored.ctx)).length, 1, 'a failed refresh keeps the saved models');
   // A chat with no folder still probes: the main process falls back to the home directory.
   const noFolder = context();
   assert.ok(await vm.runInContext(`loadOpenCodeModels('/bin/opencode', '')`, noFolder.ctx), 'a chat without a cwd must still load models');

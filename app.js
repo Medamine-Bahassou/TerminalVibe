@@ -898,11 +898,14 @@
     try {
       const api = window.electronAPI;
       if (isDesktop() && api?.clipboardPasteImage) {
+        // A copied chat prompt holds its text and its image: the text already names the image's file, so paste the text.
+        const text = unmaskPrivateText(clipboardData?.getData('text/plain') || await api.clipboardRead());
+        if (new RegExp(ATTACHMENT_PATH_RE.source, 'i').test(text || '')) { pasteText(text); return; }
         // Do not let an image-read failure swallow a normal text paste.
         let path = null;
         try { path = await api.clipboardPasteImage(); } catch { }
         if (path) { await pasteImage(path); return; }
-        pasteText(clipboardData?.getData('text/plain') || await api.clipboardRead());
+        pasteText(text);
         return;
       }
       // Native paste events can supply image bytes even when clipboard.readText
@@ -912,7 +915,7 @@
         const path = await api.saveTempFile(image.name || 'clipboard.png', new Uint8Array(await image.arrayBuffer()));
         if (path) { await pasteImage(path); return; }
       }
-      pasteText(clipboardData?.getData('text/plain') || await navigator.clipboard.readText());
+      pasteText(unmaskPrivateText(clipboardData?.getData('text/plain') || await navigator.clipboard.readText()));
     } catch (error) {
       console.warn('[clipboard] Paste failed:', error);
     }
@@ -4472,9 +4475,14 @@
     for (const r of values.sort((a, b) => b.at - a.at)) {
       if (r.at + r.length > boundary) continue;
       text = text.slice(0, r.at) + r.token + text.slice(r.at + r.length); boundary = r.at;
+      _privateTokens.set(r.token, r.value);
     }
     return text;
   }
+  // Tokens this session put on the clipboard, in memory only: pasted back into the app they turn into the real
+  // value again (a copied prompt's image path still points at its file). Other apps only ever see the token.
+  const _privateTokens = new Map();
+  const unmaskPrivateText = text => String(text || '').replace(/\[(?:user|email)-[0-9a-f]{12}\]/g, t => _privateTokens.get(t) ?? t);
   // The terminal keys act on: a chat's Ctrl+J shell when it has focus, else the active tab.
   function keyTerminal() {
     const active = activeTerminal(), bottom = active?._bottomTerminal;
@@ -8652,6 +8660,9 @@
     const body = lead && markedRefs.trimStart().slice(lead[0].length).split(/[\s,;!?()[\]{}]+/).includes('$' + lead[1])
       ? markedRefs.trimStart().slice(lead[0].length) : markedRefs;
     let slash = /^\/[a-z]/.test(body.trimStart());
+    // Once any skill catalog has loaded, a $word that names no skill or command stays plain text.
+    const loaded = [...chatCatalogs.values()].filter(c => Array.isArray(c.items));
+    const known = loaded.some(c => c.items.length) ? new Set(loaded.flatMap(c => c.items.map(it => it.name))) : null;
     const html = mdLite(body).replace(/\u0000T(\d+)\u0000/g, (_, n) => {
       const r = refs[n], key = r.path.split(/[\\/]/).slice(-2, -1)[0] || '';
       return `<a href="#" class="thr-thread-mention" data-thread-key="${escHtml(key)}" title="Thread: ${escHtml(r.title)}"><i class="ph ph-chats-circle" aria-hidden="true"></i><span>${escHtml(r.title)}</span></a>`;
@@ -8663,6 +8674,7 @@
       .split(/(<(?:pre|code)\b[\s\S]*?<\/(?:pre|code)>|<[^>]+>)/).map((part, n) => n % 2 ? part
         : part.replace(/(^|\s)([/$])([a-z][\w:.-]*\w)(?=$|[\s,;!?)])/g, (all, pre, sigil, name) => {
           if (sigil === '/') { if (!slash) return all; slash = false; } // only the message's first word
+          else if (known && !known.has(name)) return all;
           // Same link as the composer's chip (hover, focus); a click shows the skill's details (showChatSkillInfo).
           return `${pre}<span class="thr-inline-ref"><a href="#" class="thr-at-ref thr-skill-ref" data-skill-ref="${sigil}${name}"><i class="ph ${sigil === '$' ? 'ph-lightning' : 'ph-terminal'}" aria-hidden="true"></i><span>${sigil === '$' ? '' : sigil}${name}</span></a></span>`;
         })
@@ -10313,7 +10325,7 @@
   function probeOpenCode(bin, cwd, retry = true) {
     return window.electronAPI.chatSdkModels('opencode', bin, cwd)
       .catch(err => {
-        const why = err?.message || String(err || 'unknown error');
+        const why = (err?.message || String(err || 'unknown error')).replace(/^Error invoking remote method '[^']+': (Error: )?/, '');
         openCodeModelErrors.set(cwd, why);
         console.error('[OpenCode models] probe failed:', why);
         if (retry) {
@@ -10332,8 +10344,8 @@
     if (!openCodeModelRequests.has(cwd)) openCodeModelRequests.set(cwd,
       probeOpenCode(bin, cwd).then(models => {
         openCodeModelRequests.delete(cwd);
-        openCodeModelErrors.delete(cwd);
         if (Array.isArray(models) && models.length) {
+          openCodeModelErrors.delete(cwd);
           openCodeCatalogs.delete(cwd); // re-insert as newest; keep the 5 newest folders
           openCodeCatalogs.set(cwd, models);
           openCodeFetchedAt.set(cwd, Date.now());
@@ -11272,9 +11284,13 @@
       renderModel = ({ h, m }, index) => {
         const key = favKey(h.id, m.id), n = favOrder.get(key), favorite = favs.has(key);
         const sel = o.harness === h.id && (o.model === m.id || (m.id === 'default' && o.model === 'default'));
+        // "Model · Provider" (OpenCode, ZCode): the provider moves to a dim label at right.
+        const at = m.name.lastIndexOf(' · '), name = at > 0 ? m.name.slice(0, at) : m.name, provider = at > 0 ? m.name.slice(at + 3) : '';
+        const logo = `<span class="mp-logo"${h.color ? ` style="color:${h.color}"` : ''}>${logos.get(h.id)}</span>`;
         return `<button type="button" role="option" class="mp-row${sel ? ' selected' : ''}" data-index="${index}" data-h="${h.id}" data-m="${escHtml(m.id)}" aria-selected="${sel}" aria-posinset="${index + 1}" aria-setsize="${rows.length}" title="${escHtml(m.name)}">`
-          + `<span class="mp-logo"${h.color ? ` style="color:${h.color}"` : ''}>${logos.get(h.id)}</span><span class="mp-name">${escHtml(m.name)}</span>`
-          + (sel ? '<i class="ph ph-check mp-check" aria-hidden="true"></i>' : '') + (!found || found[h.bin] ? '' : '<span class="mp-hint">not installed</span>')
+          + logo + `<span class="mp-name">${escHtml(name)}</span>`
+          + (sel ? '<i class="ph ph-check mp-check" aria-hidden="true"></i>' : '') + (provider ? `<span class="mp-hint mp-provider">${escHtml(provider)}</span>` : '')
+          + (!found || found[h.bin] ? '' : '<span class="mp-hint">not installed</span>')
           + `<span class="mp-fav${favorite ? ' on' : ''}" title="${favorite ? 'Remove from favorites' : 'Add to favorites'}">${favorite ? STAR_FILLED : '<i class="ph ph-star" aria-hidden="true"></i>'}</span>`
           + (n ? `<kbd class="mp-kbd" title="Quick switch shortcut">Ctrl+${n}</kbd>` : '') + '</button>';
       };
@@ -12358,8 +12374,9 @@
   const thrFileInput = thrPage.querySelector('#sbr-thread-file');
   thrPage.querySelector('#sbr-thread-attach')?.addEventListener('click', () => thrFileInput.click());
   thrFileInput?.addEventListener('change', () => { addChatFiles([...thrFileInput.files]); thrFileInput.value = ''; });
+  const pasteHasAttachmentText = e => new RegExp(ATTACHMENT_PATH_RE.source, 'i').test(unmaskPrivateText(e.clipboardData?.getData('text/plain')));
   thrInput?.addEventListener('paste', e => {
-    const files = [...(e.clipboardData?.files || [])];
+    const files = pasteHasAttachmentText(e) ? [] : [...(e.clipboardData?.files || [])];
     if (files.length) { e.preventDefault(); addChatFiles(files); }
   });
   // Right-click on a composer chip (image, file, folder, link, citation, thread): its own actions, not the text menu.
@@ -12515,13 +12532,14 @@
       });
       editor.addEventListener('paste', e => {
         e.preventDefault();
-        const files = [...(e.clipboardData?.files || [])];
+        // A copied prompt carries its image too; its text already names the attachment, so paste the text.
+        const files = pasteHasAttachmentText(e) ? [] : [...(e.clipboardData?.files || [])];
         if (files.length) { rememberChatEditorSelection(editor); addChatFiles(files); }
         else {
           // Into the draft text itself: execCommand('insertText') splits lines into <div>s and blank lines
           // (paragraph breaks) got lost reading them back.
           rememberChatEditorSelection(editor);
-          const text = (e.clipboardData?.getData('text/plain') || '').replace(/\r\n?/g, '\n');
+          const text = unmaskPrivateText(e.clipboardData?.getData('text/plain')).replace(/\r\n?/g, '\n');
           if (!text) return;
           // The element picker's copied prompt: its instruction as text plus an element chip, not the whole block.
           if (_lastPick && text.trim() === _lastPick.text) {
@@ -16360,10 +16378,10 @@
         const quotaError = m.role === 'assistant' && isChatQuotaError(m.text);
         const signIn = seg.harness === 'claude' && m.role === 'assistant' && claudeSignInRequired(m.text);
         const cls = `thr-msg ${m.role}${quotaError || signIn ? ' thr-msg-error' : ''}`;
-        // A prompt's image paths render as images and its context notes as chips: copy only the typed text.
+        // A prompt copies as sent minus its context notes. Image paths stay: pasted back, they become the image chips
+        // at their spot (and the copy button adds the picture itself for other apps).
         texts.set(key, m.role !== 'user' ? m.text : String(m.text)
           .replace(/\s*<terminalvibe_context\b[\s\S]*?<\/terminalvibe_context>\s*$/, '')
-          .replace(new RegExp(ATTACHMENT_PATH_RE.source, 'gi'), (all, q, quoted, bare) => /\.(png|jpe?g|gif|webp|bmp)$/i.test(quoted || bare) ? '' : all)
           .replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim());
         // Copy + time under the message, shown on hover.
         // A reply can be forked: a new thread with the history up to it. The fork point is the full (untrimmed)
@@ -16570,7 +16588,26 @@
         const r = await window.electronAPI?.readAttachmentPreview?.(path).catch(() => null);
         if (r?.text != null) text = text.replace(all, r.text);
       }
-      void copyPrivateText(text).catch(() => {});
+      // A prompt with an image: its text plus the (first) image, so other apps can paste the picture too.
+      // The picture comes from its file: a thumbnail scrolled out of view may not have loaded yet.
+      const img = b.closest('.thr-msg').querySelector('img.thr-img[data-path]'), path = img?.dataset.path;
+      if (path) {
+        void (async () => {
+          const r = await window.electronAPI?.readImageFile?.(path).catch(() => null);
+          const pic = new Image();
+          pic.src = r?.data ? `data:${r.mediaType};base64,${r.data}` : img.src;
+          await pic.decode();
+          const c = Object.assign(document.createElement('canvas'), { width: pic.naturalWidth, height: pic.naturalHeight });
+          c.getContext('2d').drawImage(pic, 0, 0);
+          const blob = await new Promise(res => c.toBlob(res, 'image/png'));
+          // Rich-text apps take the HTML: the words with the picture in place of its path. Plain ones take text or image.
+          const [before, ...after] = text.split(path), tag = `<img src="${c.toDataURL('image/png')}">`;
+          const html = after.length ? escHtml(await privateClipboardText(before)) + tag + escHtml(await privateClipboardText(after.join(path)))
+            : `${escHtml(await privateClipboardText(text))}<br>${tag}`;
+          await navigator.clipboard.write([new ClipboardItem({ 'text/plain': new Blob([await privateClipboardText(text)], { type: 'text/plain' }),
+            'text/html': new Blob([html], { type: 'text/html' }), 'image/png': blob })]);
+        })().catch(() => copyPrivateText(text).catch(() => {}));
+      } else void copyPrivateText(text).catch(() => {});
       b.innerHTML = '<i class="ph ph-check" aria-hidden="true"></i>';
       b.setAttribute('aria-label', 'Copied');
       setTimeout(() => { b.innerHTML = '<i class="ph ph-copy" aria-hidden="true"></i>'; b.setAttribute('aria-label', 'Copy message'); }, 1200);
@@ -16625,7 +16662,8 @@
       b.innerHTML = '<i class="ph ph-check" aria-hidden="true"></i>';
       setTimeout(() => { b.innerHTML = '<i class="ph ph-copy" aria-hidden="true"></i>'; }, 1200);
     }));
-    content.querySelectorAll('.a2ui-host').forEach(host => mountA2ui(ws, host));
+    const a2uiClaimed = new Set();
+    content.querySelectorAll('.a2ui-host').forEach(host => mountA2ui(ws, host, a2uiClaimed));
     content.querySelectorAll('.thr-a2ui-answer').forEach(el => fillA2uiAnswer(ws, el)); // after the surfaces it names
     content.querySelectorAll('.thr-msg.assistant').forEach(addSourcesButton); // after the A2UI surfaces: their links count
     content.querySelectorAll('.thr-fork').forEach(b => b.addEventListener('click', () => forkChatAt(ws, Number(b.dataset.seg), Number(b.dataset.item))));
@@ -16745,6 +16783,10 @@
     // A selection across messages copies them as a transcript of their original markdown.
     if (!flow._copyBound) {
       flow._copyBound = true;
+      // Chips are user-select:all (selected whole in a drag); a plain click on one must not select it.
+      flow.addEventListener('mousedown', e => {
+        if (e.button === 0 && !e.shiftKey && e.target.closest?.('.thr-msg-text :is(.thr-inline-ref, .thr-image-ref, .thr-thread-mention, .thr-cite)')) e.preventDefault();
+      });
       flow.addEventListener('copy', e => {
         const sel = getSelection();
         if (!sel.rangeCount || sel.isCollapsed) return;
@@ -16814,14 +16856,20 @@
   // surface. A rendered block is cached by message + position + source and moved into the re-rendered host, so a
   // streaming update or a chat switch keeps what the user entered. A button action goes to the agent as a message. ──
   const _a2ui = new Map();
-  function mountA2ui(ws, host) {
+  function mountA2ui(ws, host, claimed = new Set()) {
     const src = host.dataset.src || '', msgs = window.A2UI?.parse(src);
     if (!msgs) return;
     let state = _a2ui.get(ws.id);
     if (!state) _a2ui.set(ws.id, state = window.A2UI.state());
-    const msg = host.closest('[data-key]');
-    const key = `${msg?.dataset.key || ''}:${msg ? [...msg.querySelectorAll('.a2ui-host')].indexOf(host) : 0}\u0000${src}`;
-    let el = state.blocks.get(key);
+    // Keyed by its source, not the message's key: that key can shift while a turn streams in (live items, then the
+    // transcript), and a new key built the surface again, which blinked. Same source twice: the nth copy gets the
+    // nth element; one still shown in an untouched turn, or taken earlier in this render, isn't reused.
+    let key, el;
+    for (let n = 0; ; n++) {
+      key = `${src}\u0000${n}`; el = state.blocks.get(key);
+      if (!el || (!el.isConnected && !claimed.has(el))) break;
+    }
+    if (el) claimed.add(el);
     if (!el) {
       el = window.A2UI.mount(state, msgs, {
         markdown: mdLite,
@@ -16841,6 +16889,7 @@
           + '```a2ui-action\n' + JSON.stringify(message) + (dataModel ? '\n' + JSON.stringify(dataModel) : '') + '\n```'),
       });
       state.blocks.set(key, el);
+      claimed.add(el);
     }
     host.replaceChildren(el);
   }
@@ -21139,7 +21188,7 @@
       agentUpdatesButton.title = checking ? 'Checking for agent updates…' : label;
       agentUpdatesButton.setAttribute('aria-label', label);
       agentUpdatesButton.setAttribute('aria-busy', String(checking || !!updating));
-      icon.className = checking || updating ? 'ph ph-arrows-clockwise' : 'ph ph-download-simple';
+      icon.className = checking || updating ? 'ph ph-arrows-clockwise' : 'ph ph-arrow-circle-up';
       updateAll.hidden = updates.filter(row => !row.managed).length < 2;
       updateAll.disabled = checking || !!updating;
       updateAll.previousElementSibling.textContent = `${updates.length} updates`;

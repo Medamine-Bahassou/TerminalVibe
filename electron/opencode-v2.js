@@ -71,6 +71,20 @@ const formAnswer = (fields, answers) => Object.fromEntries(fields.map((f, i) => 
     : f.type === 'number' || f.type === 'integer' ? Number(values[0]) : values[0] ?? ''];
 }));
 
+// The 1.x provider.list shape, grouped from the models: a provider the provider list doesn't show yet (OpenCode's own
+// "opencode" provider loads late) still gets its models. Only providers the user turned off are left out.
+function catalog(providers, models) {
+  const known = new Map(providers.map(p => [p.id, p]));
+  const all = new Map();
+  for (const m of models) {
+    const p = known.get(m.providerID);
+    if (m.enabled === false || p?.activation === 'disabled') continue;
+    if (!all.has(m.providerID)) all.set(m.providerID, { id: m.providerID, name: p?.name || m.providerID, models: {} });
+    all.get(m.providerID).models[m.id] = m;
+  }
+  return { all: [...all.values()], connected: [...all.keys()] };
+}
+
 function createClient({ baseUrl, headers }) {
   const asks = new Map(), agents = new Map();
   async function api(method, route, { body, directory, signal } = {}) {
@@ -134,26 +148,33 @@ function createClient({ baseUrl, headers }) {
     },
     provider: {
       async list({ directory }, { signal } = {}) {
-        let providers, models;
-        // The catalog loads after the server starts listening: the first answers are empty.
+        let providers, models, last = '', same = 0;
+        // The catalog fills in after the server starts listening (empty, then some providers, then each provider's
+        // remote model list), with no "ready" signal: wait until it stops changing for two reads (~1s).
+        // ponytail: a provider slower than that still comes in partial; the picker re-probes once the list is stale.
         for (let i = 0; i < 20; i++) {
           [providers, models] = await Promise.all(['/api/provider', '/api/model'].map(r => api('GET', r, { directory, signal })));
-          if (providers.data.length && models.data.length) break;
+          const sig = providers.data.map(p => p.id).join() + '|' + models.data.length;
+          same = models.data.length && sig === last ? same + 1 : 0;
+          if (same >= 2) break;
+          last = sig;
           await new Promise(resolve => setTimeout(resolve, 500));
         }
-        const all = providers.data.filter(p => p.activation !== 'disabled').map(p => ({ id: p.id, name: p.name,
-          models: Object.fromEntries(models.data.filter(m => m.providerID === p.id && m.enabled !== false).map(m => [m.id, m])) }));
-        return { data: { all, connected: all.map(p => p.id) } };
+        return { data: catalog(providers.data, models.data) };
       },
     },
     app: { skills: ({ directory }, { signal } = {}) => api('GET', '/api/skill', { directory, signal }) },
   };
 }
 
-module.exports = { createClient, translator, formAnswer };
+module.exports = { createClient, translator, formAnswer, catalog };
 
 if (require.main === module) {
   const assert = require('assert');
+  const cat = catalog([{ id: 'nvidia', name: 'Nvidia', activation: 'auto' }, { id: 'off', name: 'Off', activation: 'disabled' }],
+    [{ id: 'a', providerID: 'nvidia' }, { id: 'free', providerID: 'opencode' }, { id: 'x', providerID: 'off' }, { id: 'y', providerID: 'nvidia', enabled: false }]);
+  assert.deepStrictEqual(cat.all.map(p => [p.id, p.name, Object.keys(p.models)]), [['nvidia', 'Nvidia', ['a']], ['opencode', 'opencode', ['free']]],
+    'a provider missing from the provider list keeps its models; disabled ones stay out');
   const t = translator();
   const run = (type, data) => t({ type, data: { sessionID: 's', ...data } });
   run('session.tool.input.started', { id: 'c', name: 'subagent' });
