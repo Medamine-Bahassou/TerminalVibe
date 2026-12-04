@@ -16,7 +16,7 @@ const src = path.join(root, 'node_modules', 'lucide-static', 'font');
 const out = path.join(root, 'vendor', 'lucide');
 
 const PH_TO_LUCIDE = {
-  'activity': 'activity', 'archive': 'archive','square-activity': 'square-activity', 'panel-bottom': 'panel-bottom', 'list': 'list', 'layout-dashboard': 'layout-dashboard', 'arrow-bend-down-right': 'corner-down-right', 'arrow-bend-up-left': 'corner-up-left',
+  'activity': 'activity', 'archive': 'archive','square-activity': 'square-activity', 'panel-bottom': 'panel-bottom', 'list': 'list', 'layout-dashboard': 'layout-dashboard', 'arrow-bend-down-right': 'corner-down-right', 'arrow-bend-up-left': 'corner-up-left', 'reply': 'reply',
   'arrow-circle-up': 'circle-arrow-up', 'download-simple': 'download', 'arrow-clockwise': 'rotate-cw', 'arrow-counter-clockwise': 'rotate-ccw',
   'arrow-elbow-up-right': 'corner-up-right', 'arrow-left': 'arrow-left', 'arrow-line-right': 'arrow-right-to-line',
   'arrow-right': 'arrow-right', 'arrows-clockwise': 'refresh-cw', 'arrows-down-up': 'arrow-down-up',

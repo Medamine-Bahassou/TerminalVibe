@@ -167,7 +167,23 @@ function createClient({ baseUrl, headers }) {
   };
 }
 
-module.exports = { createClient, translator, formAnswer, catalog };
+// The 2.x TUI takes only --session/--auto ("Unrecognized flag: --model"), so the chat's 1.x-style launch
+// arguments become config. Only a --standalone TUI reads it: by default it attaches to the background service,
+// which loaded its own. It has no --fork: a side chat forked from a session starts a new one.
+function tuiLaunch(argv, configContent) {
+  let config; try { config = JSON.parse(configContent || '{}') || {}; } catch { config = {}; }
+  const out = ['--standalone'];
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '--model' || a === '-m') config.model = argv[++i];
+    else if (a === '--agent') config.default_agent = argv[++i];
+    else if (a === '--fork') { const s = out.lastIndexOf('--session'); if (s >= 0) out.splice(s, 2); }
+    else out.push(a);
+  }
+  return { argv: out, config: JSON.stringify(config) };
+}
+
+module.exports = { createClient, translator, formAnswer, catalog, tuiLaunch };
 
 if (require.main === module) {
   const assert = require('assert');
@@ -175,8 +191,11 @@ if (require.main === module) {
     [{ id: 'a', providerID: 'nvidia' }, { id: 'free', providerID: 'opencode' }, { id: 'x', providerID: 'off' }, { id: 'y', providerID: 'nvidia', enabled: false }]);
   assert.deepStrictEqual(cat.all.map(p => [p.id, p.name, Object.keys(p.models)]), [['nvidia', 'Nvidia', ['a']], ['opencode', 'opencode', ['free']]],
     'a provider missing from the provider list keeps its models; disabled ones stay out');
+  assert.deepStrictEqual(tuiLaunch(['--model', 'p/m', '--agent', 'plan', '--session', 's1'], '{"mcp":{}}'),
+    { argv: ['--standalone', '--session', 's1'], config: '{"mcp":{},"model":"p/m","default_agent":"plan"}' });
+  assert.deepStrictEqual(tuiLaunch(['--auto', '--session', 'f', '--fork'], 'bad').argv, ['--standalone', '--auto'], 'no fork: a new session');
   const t = translator();
-  const run = (type, data) => t({ type, data: { sessionID: 's', ...data } });
+  const run =(type, data) => t({ type, data: { sessionID: 's', ...data } });
   run('session.tool.input.started', { id: 'c', name: 'subagent' });
   assert.strictEqual(run('session.tool.called', { id: 'c', input: { agent: 'general' } })[0].properties.part.tool, 'task');
   assert.strictEqual(run('session.tool.progress', { id: 'c', metadata: { sessionID: 'kid' } })[0].properties.part.state.metadata.sessionId, 'kid');

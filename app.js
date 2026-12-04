@@ -9258,7 +9258,7 @@
     return _chatSending.has(w.id) || _chatStarting.has(w.id) || _turns.has(w.id) ? 'working' : 'idle';
   }
   // From the threads sidebar a side chat opens as its own tab (out of its thread's right panel), else as an ordinary tab.
-  function openSideChat(w) {
+  function openSideChatAsTab(w) {
     const ws = !w._closed && wsOf(w), host = ws && chatPanelHost(w, findGroupContainingTerm(ws.layout, w.id));
     if (!host) { openChatTab(w); return; }
     if (activeWsId !== ws.id) activateWorkspace(ws.id);
@@ -9351,15 +9351,19 @@
     const shown = !!host._panelGuest || (!!host._filePanel?.isConnected && !host._rightHidden);
     if (shown) {
       host._rightHidden = true;
+      host._lastGuest = host._panelGuest; // a file tab on show: null
       host._panelGuest = null;
       activateTerminal(ws.id, host.id);
       syncChatPanels(ws);
       return;
     }
     host._rightHidden = false;
-    // Never jumps into a side chat by itself: the panel comes back as it was (its strip lists the side chats too),
-    // else the New tab page with what it can hold.
-    if (host._filePanel?.isConnected) syncChatPanels(ws);
+    // The panel comes back on the tab it last showed: a side chat still in its strip, else its file tabs; with
+    // neither, its first side chat tab, else the New tab page with what it can hold.
+    const sides = chatPanelSides(host, findGroupContainingTerm(ws.layout, host.id));
+    const back = sides.find(g => g.id === host._lastGuest) || (!host._filePanel?.isConnected && sides[0]);
+    if (back) showSideChatTab(host, back.id);
+    else if (host._filePanel?.isConnected) syncChatPanels(ws);
     else { openChatPanelStart(host); syncChatPanels(ws); }
   }
   // Ctrl+Alt+B with nothing in the right panel: a "New tab" page listing what it can hold. Picking one replaces it.
@@ -10280,6 +10284,7 @@
       access: [['default', 'Ask first', 'ph-shield'], ['auto', 'Auto', 'ph-magic-wand'], ['accept-edits', 'Accept edits', 'ph-pencil-simple'], ['plan', 'Plan only', 'ph-list-checks'], ['full', 'Full access', 'ph-shield-slash']],
       // `-s` is the session to continue; `--fork` continues it in a new one (the terminal view of the chat).
       // The CLI approves permissions with --auto and switches to its read-only plan agent with --agent.
+      // These are 1.x flags: for 2.x the main process turns them into config (opencode-v2.js tuiLaunch).
       argv: (o, sid, resume, fork) => [...(o.model !== 'default' ? ['--model', o.model] : []),
         ...(o.access === 'auto' || o.access === 'full' ? ['--auto'] : o.access === 'plan' ? ['--agent', 'plan'] : []),
         ...(fork ? ['--session', fork, '--fork'] : resume && sid ? ['--session', sid] : [])],
@@ -10750,7 +10755,10 @@
     const request = Promise.resolve().then(() => window.electronAPI.gitBranch(cwd)).then(value => {
       const branch = value || null, changed = _gitBranch.get(cwd) !== branch;
       _gitBranch.set(cwd, branch);
-      if (changed) { syncThreadComposer(curChat()); renderThreadsSidebar(); }
+      if (!changed) return;
+      // Threads follow the project's branch: a checkout (terminal, agent, merge) updates every thread in this folder.
+      if (branch) for (const t of allChatTabs()) if (t.chat?.branch && t.chat.branch !== branch && chatCwd(t) === cwd) t.chat.branch = branch;
+      saveState(); syncThreadComposer(curChat()); renderThreadsSidebar();
     }).catch(() => {}).finally(() => _gitBranchPending.delete(cwd));
     _gitBranchPending.set(cwd, request);
     return request;
@@ -10772,11 +10780,7 @@
     const block = message => Object.assign(Error(message), { toast: true });
     if (_chatBranchSwitches.has(cwd)) throw block('Wait for the project branch switch to finish.');
     const current = await window.electronAPI.gitBranch(cwd);
-    const saved = tab.chat?.branch;
-    if (saved && saved !== current) {
-      throw block(`This thread uses ${saved}. ${current ? `The project is on ${current}.` : 'The current branch could not be read.'} Switch to ${saved} before continuing.`);
-    }
-    if (current && !saved) {
+    if (current && tab.chat?.branch !== current) {
       tab.chat ||= { createdAt: Date.now() };
       tab.chat.branch = current;
       saveState();
@@ -12241,6 +12245,15 @@
     hydrateChatFiles(files, () => {
       if (surface !== thrPage || (curChat() === tab && _chatFiles === files)) renderChatFiles(files, surface);
     });
+    const replyEl = threadPart(surface, 'reply'), reply = files.find(f => f.reply);
+    if (replyEl) {
+      // Quote card: a head row (icon, "Replying to <agent>", ×) over a two-line excerpt that jumps to the message.
+      const html = reply ? `<div class="thr-reply-head"><i class="ph ph-reply thr-reply-icon" aria-hidden="true"></i><span class="thr-reply-label">Replying to ${escHtml(reply.agent || 'the agent')}</span>`
+        + '<button type="button" class="thr-reply-x" aria-label="Cancel reply" data-tip="Cancel reply"><i class="ph ph-x" aria-hidden="true"></i></button></div>'
+        + `<button type="button" class="thr-reply-text" aria-label="Go to message"><span>${escHtml(reply.cite.replace(/\s+/g, ' '))}</span></button>` : '';
+      replyEl.hidden = !reply;
+      if (replyEl._html !== html) { replyEl._html = html; replyEl.innerHTML = html; }
+    }
     const thrFiles = threadPart(surface, 'attachments');
     thrFiles.hidden = !files.some(f => !f.cite && !f.at && !f.thread);
     thrFiles.innerHTML = files.map((f, i) => {
@@ -13753,6 +13766,35 @@
     thrInput.focus();
   });
   document.addEventListener('mousedown', e => { if (!citeBtn.hidden && e.target !== citeBtn && !citeBtn.contains(e.target)) hideCite(); }, true);
+  // Reply (the button beside Fork): the whole message as a citation without an inline chip. One at a time; it shows
+  // in the composer's reply box (renderChatFiles) and goes out as a quote before the typed text (chatMessageText).
+  function replyToMessage(ws, msg, agent = '') {
+    const body = msg?.querySelector(':scope > .thr-msg-text'), flow = threadPart(thrPage, 'flow');
+    if (!body || curChat() !== ws || !flow.contains(body)) return;
+    const range = document.createRange(); range.selectNodeContents(body);
+    const source = captureCitationSource(range, flow);
+    if (!source.text) return;
+    source.text = source.text.slice(0, 4000); source.end = source.start + source.text.length; // the Cite budget
+    threadPart(thrPage, 'input-links')?._recordDraftUndo?.();
+    _chatFiles = _chatFiles.filter(f => !f.reply);
+    _chatFiles.push({ cite: source.text, source, reply: true, agent });
+    renderChatFiles(); autosizeThreadInput(); saveState();
+    thrInput.focus({ preventScroll: true });
+  }
+  threadPart(thrPage, 'reply')?.addEventListener('click', e => {
+    if (e.target.closest('.thr-reply-x')) {
+      _chatFiles = _chatFiles.filter(f => !f.reply);
+      renderChatFiles(); autosizeThreadInput(); saveState(); thrInput.focus({ preventScroll: true });
+    } else if (e.target.closest('.thr-reply-text')) {
+      // Scrolls to the top of the replied message, no flash (the citation flash would only light its first block).
+      const reply = _chatFiles.find(f => f.reply), flow = threadPart(thrPage, 'flow');
+      const msg = reply && findCitationRange(reply, flow)?.startContainer.parentElement?.closest('.thr-msg');
+      if (!msg) { if (reply) zoomBadge('The message is no longer available in this chat.'); return; }
+      for (let el = msg.parentElement; el && el !== flow; el = el.parentElement) if (el.tagName === 'DETAILS') el.open = true;
+      const smooth = document.body.classList.contains('ui-animations') && !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      flow.scrollTo({ top: flow.scrollTop + msg.getBoundingClientRect().top - flow.getBoundingClientRect().top - 12, behavior: smooth ? 'smooth' : 'auto' });
+    }
+  });
   // "Scroll to end": a pill over the composer while the chat is scrolled up from its latest message.
   const scrollEndBtn = threadPart(thrPage, 'scroll-end');
   const promptNav = threadPart(thrPage, 'prompts');
@@ -14978,7 +15020,7 @@
   }
   tsList.addEventListener('click', e => {
     const wk = e.target.closest('.ts-worker');
-    if (wk) { const w = findChatThread(wk.dataset.worker); if (w) openSideChat(w); return; }
+    if (wk) { const w = findChatThread(wk.dataset.worker); if (w) openSideChatAsTab(w); return; }
     const head = e.target.closest('.ts-section-head');
     if (head) {
       const id = head.parentElement.dataset.sec;
@@ -15022,7 +15064,7 @@
     if (e.target.classList?.contains('ts-worker') && (e.key === 'Enter' || e.key === ' ')) {
       e.preventDefault();
       const w = findChatThread(e.target.dataset.worker);
-      if (w) openSideChat(w);
+      if (w) openSideChatAsTab(w);
       return;
     }
     const c = e.target.classList?.contains('ts-card') ? e.target : null;
@@ -16390,6 +16432,7 @@
           ? Number(key.split(':')[1]) + (res.trimmed || 0) - (res.previewOffset || 0) : null;
         const actions = showActions ? `<div class="thr-actions"><button type="button" class="thr-copy" aria-label="Copy message"><i class="ph ph-copy" aria-hidden="true"></i></button>`
           + (forkAt != null ? `<button type="button" class="thr-fork" data-seg="${i}" data-item="${forkAt}" data-tip="Fork from here" aria-label="Fork the thread from this reply"><i class="ph ph-git-fork" aria-hidden="true"></i></button>` : '')
+          + (m.role !== 'user' ? `<button type="button" class="thr-fork thr-reply-btn" data-agent="${escHtml(harnessOf(seg.harness)?.name || '')}" data-tip="Reply" aria-label="Reply to this message"><i class="ph ph-reply" aria-hidden="true"></i></button>` : '')
           + `<span class="thr-time">${clockTime(m.ts)}</span></div>` : '';
         const user = m.role === 'user' ? userTextHtml(m.text, m.threads) : null;
         const imgs = threadImagesHtml(m.images?.length ? m.images : user?.paths || []);
@@ -16666,7 +16709,8 @@
     content.querySelectorAll('.a2ui-host').forEach(host => mountA2ui(ws, host, a2uiClaimed));
     content.querySelectorAll('.thr-a2ui-answer').forEach(el => fillA2uiAnswer(ws, el)); // after the surfaces it names
     content.querySelectorAll('.thr-msg.assistant').forEach(addSourcesButton); // after the A2UI surfaces: their links count
-    content.querySelectorAll('.thr-fork').forEach(b => b.addEventListener('click', () => forkChatAt(ws, Number(b.dataset.seg), Number(b.dataset.item))));
+    content.querySelectorAll('.thr-fork[data-item]').forEach(b => b.addEventListener('click', () => forkChatAt(ws, Number(b.dataset.seg), Number(b.dataset.item))));
+    content.querySelectorAll('.thr-reply-btn').forEach(b => b.addEventListener('click', () => replyToMessage(ws, b.closest('.thr-msg'), b.dataset.agent)));
     content.querySelectorAll('.thr-sub[data-sub-call]').forEach(b => b.addEventListener('click', () => openSubagentThread(ws, b.dataset)));
     content.querySelectorAll('.thr-diff-btn').forEach(b => b.addEventListener('click', () => {
       const d = _chatDiffs.get(b.closest('.thr-changes').dataset.diffKey);
@@ -17561,7 +17605,7 @@
         }
       } else {
         item('<i class="ph ph-text-aa"></i>', 'Copy message', '', () => copyText(raw));
-        const fork = msg.querySelector('.thr-fork');
+        const fork = msg.querySelector('.thr-fork[data-item]');
         if (fork) item('<i class="ph ph-git-fork"></i>', 'Fork from here', '', () => fork.click());
       }
     } else if (type === 'chat-link') {

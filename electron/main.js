@@ -1604,7 +1604,7 @@ ipcMain.handle('ssh:save-host', sshSettings((host, oldName) => saveSshHost(host,
 ipcMain.handle('ssh:remove-host', sshSettings(name => removeSshHost(String(name || ''))));
 ipcMain.handle('ssh:test-host', sshSettings(name => testSshHost(String(name || ''))));
 
-function createTerminal(_e, { id, cols, rows, cwd, argv, executable, replaceIdle, replaceClaude, returnToShell, inheritFromId, shell: shellId, restoreOnly, provider }) {
+function createTerminal(_e, { id, cols, rows, cwd, argv, executable, replaceIdle, replaceClaude, returnToShell, inheritFromId, shell: shellId, restoreOnly, provider, openCodeV2 }) {
   if (restoreOnly === true && ptys.has(id)) return true;
   let startup;
   try {
@@ -1649,6 +1649,7 @@ function createTerminal(_e, { id, cols, rows, cwd, argv, executable, replaceIdle
     const agent = executable && typeof provider === 'string' ? provider : null;
     const env = agent ? providers.envFor(agent, terminalEnv()) : terminalEnv();
     if (agent) argv = [...(argv || []), ...providers.argsFor(agent)];
+    if (agent === 'opencode' && openCodeV2) ({ argv, config: env.OPENCODE_CONFIG_CONTENT } = require('./opencode-v2').tuiLaunch(argv, env.OPENCODE_CONFIG_CONTENT));
     startup = executable || argv?.length || ssh ? { args: [], env: {}, tmpDir: null } : prepareShellStartup(shell, env);
     const shellArgs = ssh ? ssh.args : [...(profile?.args || []), ...(!cwdRequested && profile?.homeArgs || []), ...startup.args];
     const t = pty.spawn(resolveExecutable(executable || shell), argv && argv.length ? argv : shellArgs, {
@@ -1719,7 +1720,15 @@ function createTerminal(_e, { id, cols, rows, cwd, argv, executable, replaceIdle
     return false;
   }
 }
-ipcMain.handle('terminal:create', createTerminal);
+// OpenCode 2.x's TUI flags differ from 1.x's (createTerminal translates them). Cached per binary until it changes.
+const openCodeMajors = new Map();
+async function openCodeIsV2(bin) {
+  let key; try { key = `${bin}:${fs.statSync(resolveExecutable(bin)).mtimeMs}`; } catch { return false; }
+  if (!openCodeMajors.has(key)) openCodeMajors.set(key, providers.agentVersion(bin, terminalEnv()).then(v => parseInt(v) >= 2));
+  return openCodeMajors.get(key);
+}
+ipcMain.handle('terminal:create', async (e, spec) => createTerminal(e,
+  spec?.provider === 'opencode' && spec.executable ? { ...spec, openCodeV2: await openCodeIsV2(spec.executable) } : spec));
 ipcMain.on('terminal:resize', (_e, { id, cols, rows }) => {
   const t = ptys.get(id);
   if (t) { try { t.resize(cols, rows); } catch {} }

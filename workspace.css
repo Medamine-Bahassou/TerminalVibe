@@ -3669,12 +3669,6 @@ body .term-slot.cmb-on > .chat-file-panel.cmb-strip { display:flex; }
 #pane-area .term-slot.cmb-on > #sbr-thread, .term-slot.cmb-on > .thr-snapshot { top:36px; height:calc(100% - 36px); }
 .chat-file-panel .cfp-tab.cmb-side + .cfp-tab:not(.cmb-side) { margin-left:5px; } /* side chats, then files */
 
-/* Right panel hide button (toggleChatRightPanel, Ctrl+Alt+B): at the tab strip's right end, like the Ctrl+J terminal's */
-/* It has a cell of its own, split off by a hairline: the tabs scroll and clip at its left border, never under it. */
-/* The cell is the panel's ::before; the button stays a normal 28px icon button inside it. */
-.chat-file-panel > .cfp-tabs { margin-right:40px; padding-right:6px; }
-.chat-file-panel::before { content:''; position:absolute; top:0; right:0; z-index:1; width:40px; height:36px; box-sizing:border-box;
-  background:var(--ui-sidebar); border-left:1px solid var(--ui-line); border-bottom:1px solid var(--ui-line); pointer-events:none; }
 
 /* Chat file panel tabs: keep their width and scroll the strip when there are too many. */
 body .chat-file-panel .cfp-tab { flex:none; }
@@ -4152,7 +4146,9 @@ body .chat-file-panel .cfp-start-btn { display:flex; align-items:center; justify
 .chat-file-panel .cfp-web-bar .cfp-icon[aria-pressed="true"] { background:var(--ui-hover); color:var(--accent); }
 .chat-file-panel .cfp-web-body { position:relative; }
 .chat-file-panel .cfp-web-error { position:absolute; inset:0; justify-content:center; background:var(--bg); }
-.chat-file-panel .cfp-tab.cfp-start-tab { display:none; } /* the New tab page has no tab: an empty strip */
+.chat-file-panel .cfp-tab.cfp-start-tab { display:none; } /* the New tab page has no tab */
+/* With no tabs open (only the New tab page), the strip goes too: the page fills the panel. */
+.chat-file-panel:not(.cmb-strip):not(:has(> .cfp-tabs > .cfp-tab:not(.cfp-start-tab))) > .cfp-tabs { display:none; }
 /* Picker dialog from a chat panel's page: Add to chat is the round main button (arrow-up, like the chat's send);
    Copy prompt steps back to a quiet icon button beside it. */
 #pick-modal .pk-bar .pk-copy-quiet { margin-right:0; }
@@ -4531,7 +4527,6 @@ button { -webkit-user-select:none; user-select:none; }
    (floatChatBrowser). ── */
 body .chat-file-panel.cfp-floating { right:auto; bottom:auto; border-left:0; min-width:240px; min-height:160px; z-index:20; overflow:hidden; border:1px solid color-mix(in srgb,var(--bg) 86%,var(--fg)); border-radius:10px !important; box-shadow:0 1px 2px #0006, 0 8px 24px #0006, 0 32px 80px #0008; }
 .chat-file-panel.cfp-floating > .chat-panel-sash,
-.chat-file-panel.cfp-floating::before,
 .chat-file-panel.cfp-floating [data-web="tab"] { display:none; } /* no sash, no ✕ cell, Open as tab is in ⋮ */
 .chat-file-panel.cfp-floating .cfp-web-bar { cursor:grab; }
 .chat-file-panel.cfp-floating > .cfp-float-handle { position:relative; flex:none; display:grid; place-items:center; height:24px; background:var(--bg); color:var(--dim-text); cursor:grab; transition:color 140ms; }
@@ -4800,3 +4795,38 @@ body.sidebars-swapped #btn-sidebar-toggle svg { transform:scaleX(-1); }
 
 /* ── Sidebar agent-update button: a yellow circle-arrow-up (it only shows while an update waits). ── */
 body :is(#sidebar, #threads-sidebar) .sb-foot-btns > button#btn-agent-updates { color:var(--ui-warning); }
+
+/* ── Chat images while loading: an <img> without src yet draws the browser's broken-image glyph. Hide it and show a
+   skeleton in its box until the file is read (src set by the .thr-img loader): a --ui-hover tile with the tab
+   skeleton's sweep (tg-tab-skeleton), neutral instead of accent. Static tile with reduced motion. ── */
+.thr-img:not([src]) { visibility:hidden; }
+.thr-img-wrap:has(> .thr-img:not([src])) { background:var(--ui-hover); border-radius:8px !important; }
+@media (prefers-reduced-motion: no-preference) {
+  body.ui-animations .thr-img-wrap:has(> .thr-img:not([src])) {
+    background:linear-gradient(90deg, transparent, color-mix(in srgb, var(--fg) 8%, transparent), transparent) var(--ui-hover);
+    background-size:50% 100%; background-repeat:no-repeat;
+    animation:tg-tab-skeleton 1.4s ease-in-out infinite;
+  }
+}
+
+/* ── Chat composer: Reply (the button beside Fork, replyToMessage). A quote card at the composer's top (picked B over
+   a one-line strip, a chip, a header band, a bare quote line and an excerpt-only line): a --ui-hover box with a
+   2px muted bar at its left, a head row (icon, "Replying to <agent>", ×) and the excerpt clamped to two lines. ── */
+.thr-composer .thr-reply { position:relative; display:flex; flex-direction:column; gap:2px; min-width:0; margin-right:6px; padding:6px 6px 8px 12px;
+  background:var(--ui-hover); border-radius:8px !important; font:400 12px/16px var(--ui-font); text-align:left; }
+.thr-composer .thr-reply[hidden] { display:none; }
+.thr-composer .thr-reply::before { content:''; position:absolute; left:5px; top:8px; bottom:8px; width:2px; border-radius:2px !important; background:var(--muted-text); }
+.thr-composer .thr-reply-head { display:flex; align-items:center; gap:6px; min-width:0; }
+.thr-composer .thr-reply-icon { flex:none; font-size:14px; color:var(--muted-text); }
+.thr-composer .thr-reply-label { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-weight:500; color:var(--muted-text); }
+body .thr-composer .thr-reply-x { flex:none; display:grid; place-items:center; width:20px; height:20px; padding:0; background:transparent; border:0; border-radius:6px !important;
+  color:var(--dim-text); font-size:13px; cursor:pointer; transition:background-color 140ms, color 140ms; }
+body .thr-composer .thr-reply-x:hover { background:color-mix(in srgb,var(--bg) 84%,var(--fg)); color:var(--fg); }
+body .thr-composer .thr-reply-text { display:block; width:100%; min-width:0; padding:0; background:transparent; border:0; color:var(--muted-text); font:inherit; text-align:left; cursor:pointer; transition:color 140ms; }
+body .thr-composer .thr-reply-text:hover { color:var(--fg); }
+.thr-composer .thr-reply-text > span { display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; overflow-wrap:anywhere; }
+body .thr-composer :is(.thr-reply-x, .thr-reply-text):focus-visible { outline:none; box-shadow:0 0 0 2px color-mix(in srgb,var(--accent) 60%,transparent); }
+@media (prefers-reduced-motion: reduce) { body .thr-composer :is(.thr-reply-x, .thr-reply-text) { transition:none; } }
+
+/* Chat find bar: stop short of the floating top-right buttons (.tg-float: 2 × 28px + padding at right:12px). */
+.term-group.tg-chat-view #sbr-thread .thr-find { margin-right:84px; }

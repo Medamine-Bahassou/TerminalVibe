@@ -79,18 +79,19 @@ function detect(names, env, { includeDisabled = false } = {}) {
   return found;
 }
 
+// An agent binary's `--version` ("2.4.2"), or null.
+const agentVersion = (bin, env) => new Promise(resolve => {
+  const launch = require('./chat-sdk').resolveLaunch(bin, ['--version']);
+  if (!launch) { resolve(null); return; }
+  const p = execFile(launch.file, launch.args, { env, timeout: 8000, windowsHide: true, maxBuffer: 1 << 20 },
+    (err, out) => resolve(err ? null : String(out).match(/\d+\.\d+[\w.+-]*/)?.[0] || null));
+  p.stdin?.end();
+});
+
 // For the settings page: where each agent is and its version (`--version`), disabled ones included.
 async function status(names, env) {
   const found = detect(names, env, { includeDisabled: true });
-  const { resolveLaunch } = require('./chat-sdk');
-  const version = bin => new Promise(resolve => {
-    const launch = resolveLaunch(bin, ['--version']);
-    if (!launch) { resolve(null); return; }
-    const p = execFile(launch.file, launch.args, { env, timeout: 8000, windowsHide: true, maxBuffer: 1 << 20 },
-      (err, out) => resolve(err ? null : String(out).match(/\d+\.\d+[\w.+-]*/)?.[0] || null));
-    p.stdin?.end();
-  });
-  const entries = await Promise.all(Object.entries(found).map(async ([name, bin]) => [name, { path: bin, version: bin ? await version(bin) : null }]));
+  const entries = await Promise.all(Object.entries(found).map(async ([name, bin]) => [name, { path: bin, version: bin ? await agentVersion(bin, env) : null }]));
   return { config: load(), agents: Object.fromEntries(entries) };
 }
 
@@ -307,7 +308,7 @@ async function updateAgent(id, env, onProgress = () => {}) {
   }
 }
 
-module.exports = { load, save, envFor, argsFor, detect, status, checkUpdates, updateAgent, sanitize, CONFIG_ENV };
+module.exports = { load, save, envFor, argsFor, detect, status, agentVersion, checkUpdates, updateAgent, sanitize, CONFIG_ENV };
 
 if (require.main === module) {
   const assert = require('assert');
