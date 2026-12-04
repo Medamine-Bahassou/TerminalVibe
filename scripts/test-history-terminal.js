@@ -35,7 +35,7 @@ function desktopBackend() {
       if (channel === 'terminal:exit') exits++;
     },
   });
-  vm.runInContext(source.slice(source.indexOf('function createTerminal('), source.indexOf("ipcMain.handle('terminal:create', createTerminal)")), context);
+  vm.runInContext(source.slice(source.indexOf('function createTerminal('), source.indexOf("ipcMain.handle('terminal:create',")), context);
   return {
     start(spec) { assert.equal(context.createTerminal({}, spec), true); },
     write(data) { ptys.get('history').write(data); },
