@@ -96,3 +96,9 @@ TerminalVibe keeps a copy of each workspace's chat in `~/.terminalvibe/threads/<
 Workspaces saved as threads by older versions load as plain workspaces with their chat.
 
 Tests: `node scripts/test-threads.js`, which is part of `npm test`.
+
+## Mobile app
+
+The desktop app serves a small LAN API for the phone companion ([TerminalVibe-mobile](../../TerminalVibe-mobile)): `electron/mobile-server.js` on port 7690, every request authorized with the token in `~/.terminalvibe/mobile.json` (created on first launch; `"enabled": false` turns the server off). Each call runs `window.__tvMobile` in the renderer, so the phone lists the same threads and sends, stops, answers questions and changes model, effort and permissions through the chat's own paths (a message from the phone behaves exactly like one typed here). Images served are limited to files under `~/.terminalvibe`.
+
+Tests: `node scripts/test-mobile-server.js`.

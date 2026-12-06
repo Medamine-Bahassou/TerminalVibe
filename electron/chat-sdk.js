@@ -796,6 +796,7 @@ class OpenCodeSession extends Session {
     } else if (event.type === 'session.error') {
       this.lastError = openCodeError(p.error) || this.lastError;
     } else if (event.type === 'session.status') {
+      this.hasStatus = true; // 1.x also sends session.idle with it: one idle per turn, or it ends the next queued one
       const st = p.status || {};
       if (st.type === 'idle') {
         // The async prompt returns before the turn does: an idle is what ends it. One racing the POST is held
@@ -808,7 +809,7 @@ class OpenCodeSession extends Session {
         if (st.action && this.waiting) this.endTurn(msg);
         else this.lastError ||= msg;
       }
-    } else if (event.type === 'session.idle') {
+    } else if (event.type === 'session.idle' && !this.hasStatus) {
       if (this.inPrompt) this.pendingIdle = true;
       else if (this.waiting) this.endTurn(this.aborted ? null : this.lastError || null);
     }
@@ -927,8 +928,11 @@ class OpenCodeSession extends Session {
     const variant = this.options.effort === 'default' ? undefined : this.options.effort;
     this.waiting++;
     this.setBusy(true);
-    // One turn at a time: a message sent mid-turn runs right after it.
+    // One turn at a time: a message sent mid-turn runs right after it. The queue waits for the turn's end, not
+    // the POST's: a prompt posted mid-turn joins the running execution (2.x "steer"), which then ends once for
+    // both, leaving the second turn waiting forever.
     const run = async () => {
+      const ended = new Promise(resolve => { this.turnEnded = resolve; });
       this.aborted = false;
       this.lastError = null; // an error between turns (a dropped event stream) must not fail this one
       this.pendingIdle = false;
@@ -951,12 +955,14 @@ class OpenCodeSession extends Session {
       } finally {
         this.inPrompt = false; this.aborted = false;
       }
+      await ended;
     };
     this.queue = this.queue.then(run);
     return Promise.resolve(true);
   }
   endTurn(error) {
     if (!this.waiting) return; // a fatal status already ended this turn; the prompt settles later
+    this.turnEnded?.(); this.turnEnded = null;
     this.flushParts();
     clearTimeout(this.lateFlush);
     this.lateFlush = setTimeout(() => this.flushParts(), 800); // a final delta can follow the prompt's resolution
@@ -1483,6 +1489,21 @@ if (require.main === module) {
     assert.strictEqual(asyncCalls.length, 1, 'the turn uses the async prompt endpoint');
     assert.strictEqual(asyncCalls[0].variant, 'high');
     assert.ok(asyncEvents.some(e => e.type === 'idle'), 'an idle racing the POST still settles the turn');
+    // A message sent mid-turn is posted only after the turn ends: 2.x steers a mid-turn prompt into the running
+    // execution, which then ends once for both and left the chat on "Thinking".
+    const steerPosts = [], steerEvents = [], steer = new OpenCodeSession('test', 'opencode', (_k, e) => steerEvents.push(e.type));
+    Object.assign(steer, { parts: new Map(), recordedParts: new Set(), tools: new Map(), recordedTools: new Set(),
+      waiting: 0, sessionId: 'ses_steer', options: {}, alive: true, queue: Promise.resolve() });
+    steer.record = () => {};
+    steer.client = { session: { promptAsync: async ({ parts }) => { steerPosts.push(parts[0].text); return {}; } } };
+    steer.send('one'); steer.send('two');
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.deepStrictEqual(steerPosts, ['one'], 'the second prompt waits for the first turn');
+    const idle = () => steer.onEvent({ type: 'session.idle', properties: { sessionID: 'ses_steer' } });
+    idle(); await new Promise(resolve => setTimeout(resolve, 10));
+    assert.deepStrictEqual(steerPosts, ['one', 'two']);
+    idle(); await steer.queue;
+    assert.strictEqual(steer.busy, false, 'each turn ends on its own idle');
     const dropEvents = [], dropSession = new OpenCodeSession('test', 'opencode', (_k, e) => dropEvents.push(e));
     Object.assign(dropSession, { parts: new Map(), recordedParts: new Set(), tools: new Map(), recordedTools: new Set(),
       waiting: 0, sessionId: 'ses_drop', options: {}, alive: true, queue: Promise.resolve() });

@@ -1505,6 +1505,7 @@
           if (oscCwd) result.term.cwd = oscCwd;
           result.term._lastOut = Date.now(); // same as writePtyData (Electron)
           result.term.term.write(data);
+          phoneTermTap(sid, data);
         }
       } else {
         try {
@@ -1749,6 +1750,24 @@
     else { xterm?.write(data); ack(); }
   }
 
+  // Phone terminal mirror (the mobile-server long-poll): PTY output as it arrives, decoded with a
+  // per-terminal streaming decoder, kept in a capped ring so the phone can replay it in order into
+  // its own xterm. Subscribers are the termStream bridge calls below.
+  const _phoneTerms = new Map();
+  function phoneTermState(id) {
+    let st = _phoneTerms.get(id);
+    if (!st) { st = { seq: 0, chunks: [], size: 0, dec: new TextDecoder(), waiters: new Set() }; _phoneTerms.set(id, st); }
+    return st;
+  }
+  function phoneTermTap(id, data) {
+    const st = phoneTermState(id);
+    const text = typeof data === 'string' ? data : st.dec.decode(data, { stream: true });
+    if (!text) return;
+    st.chunks.push({ seq: ++st.seq, text }); st.size += text.length;
+    while (st.size > 512 * 1024 && st.chunks.length > 1) st.size -= st.chunks.shift().text.length;
+    for (const w of [...st.waiters]) { st.waiters.delete(w); w(); }
+  }
+
   function connectNativePTY() {
     // Electron: node-pty runs natively in the main process over IPC
     if (isDesktop() && window.electronAPI) {
@@ -1763,6 +1782,7 @@
           if (oscCwd) result.term.cwd = oscCwd;
         }
         writePtyData(result, id, data);
+        phoneTermTap(id, data);
       });
       api.onTerminalExit(({ id, code }) => handleExit(id, code));
       if (api.onTerminalAgentExit) api.onTerminalAgentExit(handleAgentExit);
@@ -5566,7 +5586,11 @@
     const t = terms.find(x => x.id === termId);
     if (!t) return;
 
-    showPrompt('Edit tab', t.label, { color: t.color || '' }, (value, color) => {
+    showPrompt('Edit tab', t.label, { color: t.color || '' }, (value, color) => applyTabEdit(t, value, color));
+  }
+
+  function applyTabEdit(t, value, color) {
+      const termId = t.id;
       if (value.trim() && value.trim() !== t.label) t.pinLabel = true;
       t.label = value.trim() || t.label;
       t.color = color || undefined;
@@ -5589,7 +5613,6 @@
       }
       renderSidebar();
       saveState();
-    });
   }
 
   function handleExit(id, code) {
@@ -5639,9 +5662,19 @@
     }
   }
 
+  const PHONE_HOLD_MS = 40000; // a phone's stream checks in at least every 25s
+  // A phone shows this terminal at its size. If the phone stops checking in (closed, killed, offline), the desktop
+  // takes it back by itself once the hold runs out.
+  function holdForPhone(entry) {
+    entry._phoneAt = Date.now();
+    clearTimeout(entry._phoneTimer);
+    entry._phoneTimer = setTimeout(() => fitTerm(entry, true), PHONE_HOLD_MS + 50);
+  }
   function fitTerm(entry, immediate = false) {
     if (!entry || !entry.el || entry.type === 'browser') return;
     if (entry.dead || entry._draggingBottomTerminal) return;
+    // A phone is showing it: it stays at the phone's size until the phone lets go (termRelease) or stops checking in.
+    if (Date.now() - (entry._phoneAt || 0) < PHONE_HOLD_MS) return;
     // Never fit a hidden terminal. When the slot (or an ancestor group /
     // workspace container) is display:none, computed dimensions resolve to 0
     // and FitAddon calls term.resize(0-ish) — corrupting the buffer so the
@@ -9250,6 +9283,7 @@
     setChatTabLabel(tab);
     const text = chatMessageText(question, files);
     if (text) await deliverChatMessage(tab, { id: uuid(), text, typed: question, files, after: Date.now() });
+    return tab;
   }
   // A side chat's row state in the threads sidebar: working | waiting (a question or permission for the user) | idle.
   function sideChatState(w) {
@@ -9625,6 +9659,7 @@
     _flowSig = '';
     syncThreadPanel(true);
     renderThreadsSidebar();
+    return id; // the new thread's key (the phone opens it)
   }
   // A subagent's own thread: a read-only Chat tab showing its transcript (every step it took). One per subagent.
   // Claude Code: the parent session plus the call (its subagents/ transcript); OpenCode: the subagent's own session;
@@ -16958,9 +16993,9 @@
     });
   }
   // Sends text to the chat's agent as if typed, or queues it while the agent is busy.
-  function sendChatText(ws, text) {
+  function sendChatText(ws, text, files = []) {
     ws.chat ||= { createdAt: Date.now() };
-    const message = { id: uuid(), text, typed: text, files: [], at: Date.now(), after: _turns.get(ws.id)?.sentAt || Date.now() };
+    const message = { id: uuid(), text, typed: text, files, at: Date.now(), after: _turns.get(ws.id)?.sentAt || Date.now() };
     if (chatWorking(ws) || _chatStarting.has(ws.id) || _chatSending.has(ws.id)) {
       (ws.chat.queuedMessages ||= []).push(message);
       renderChatQueue(ws); saveState();
@@ -16971,6 +17006,386 @@
       (ws.chat.queuedMessages ||= []).unshift(message); ws.chat.queuePaused = true; renderChatQueue(ws); saveState();
     });
   }
+  // Mobile companion app (electron/mobile-server.js calls these): the phone gets the same threads and drives
+  // them through the chat's own send / stop / answer paths, so it behaves exactly like typing here.
+  const mobileThread = id => {
+    const w = findThreadByKey(id);
+    if (!w) throw new Error('Thread not found');
+    if (w._closed) openChatTab(w);
+    return findThreadByKey(id);
+  };
+  // The agent's question, structured (its protocol) or read from its terminal screen (agentQuestion), like the tray.
+  const mobileAsk = w => {
+    const a = agentQuestion(liveThreadAgent(w));
+    return a && { id: a.id || JSON.stringify([a.question, a.options.map(o => o.label)]), sdk: !!a.sdk, question: a.question, detail: a.detail || [], multi: !!a.multi,
+      options: a.options.map(o => ({ label: o.label, desc: o.desc || '', submit: !!o.submit, input: !!o.input, checked: o.checked })) };
+  };
+  // Serialize a terminal's buffer (scrollback + screen, up to maxLines from the BOTTOM) to ANSI text the phone's
+  // xterm writes directly on open. Lines join with breaks and none after the last, and the cursor escape is
+  // relative to the first serialized line, so long scrollbacks replay at the right row on the phone.
+  function serializeTermBuffer(term, maxLines) {
+    const buf = term.buffer.active;
+    const start = Math.max(0, buf.length - maxLines), rows = [];
+    for (let y = start; y < buf.length; y++) {
+      const line = buf.getLine(y);
+      if (!line) { rows.push(''); continue; }
+      let cur = '', styled = false, row = '';
+      for (let x = 0; x < line.length;) {
+        const cell = line.getCell(x); if (!cell) { x++; continue; }
+        const codes = [];
+        if (cell.isBold()) codes.push(1); if (cell.isDim()) codes.push(2); if (cell.isItalic()) codes.push(3);
+        if (cell.isUnderline()) codes.push(4); if (cell.isBlink()) codes.push(5); if (cell.isInverse()) codes.push(7); if (cell.isStrikethrough()) codes.push(9);
+        // Each color as it was set: RGB stays RGB, a 256-palette index stays 38;5/48;5, and a theme
+        // color (index 0-15) becomes direct RGB from this theme's palette — so the phone's history
+        // hues match the desktop's even when its own palette comes from the fallback theme.
+        const color = (rgb, palette, v, base) => {
+          if (rgb) return `${base + 8};2;${(v >> 16) & 255};${(v >> 8) & 255};${v & 255}`;
+          if (!palette) return null;
+          if (v < 16) {
+            const m = /^#([0-9a-f]{6})$/i.exec(currentTheme.palette?.[v] || '');
+            if (m) { const n = parseInt(m[1], 16); return `${base + 8};2;${(n >> 16) & 255};${(n >> 8) & 255};${n & 255}`; }
+          }
+          return `${base + 8};5;${v}`;
+        };
+        const fg = color(cell.isFgRGB(), cell.isFgPalette(), cell.getFgColor(), 30), bg = color(cell.isBgRGB(), cell.isBgPalette(), cell.getBgColor(), 40);
+        if (fg) codes.push(fg);
+        if (bg) codes.push(bg);
+        const key = codes.join(';');
+        if (key !== cur) { if (styled) row += '\x1b[0m'; if (key) row += `\x1b[${key}m`; cur = key; styled = !!key; }
+        row += cell.getChars() || ' ';
+        x += Math.max(1, cell.getWidth() || 1);
+      }
+      if (styled) row += '\x1b[0m';
+      rows.push(row.replace(/ +$/, ''));
+    }
+    const out = rows.join('\r\n') + `\x1b[${buf.cursorY - start + 1};${buf.cursorX + 1}H`;
+    // The modes a running full-screen app set (they drive the phone's swipe scrolling and helper keys).
+    const m = term.modes, mouse = { x10: 9, vt200: 1000, drag: 1002, any: 1003 }[m.mouseTrackingMode];
+    const on = [buf.type === 'alternate' && 1049, m.applicationCursorKeysMode && 1, mouse,
+      mouse && term._core?.coreMouseService?.activeEncoding === 'SGR' && 1006].filter(Boolean);
+    return { text: on.map(n => `\x1b[?${n}h`).join('') + out, cols: term.cols, rows: term.rows };
+  }
+  if (!SETTINGS_ONLY) window.__tvMobile = {
+    threads: () => chatThreads().map(threadInfo).sort((a, b) => b.updated - a.updated).map(x => ({
+      id: threadKey(x.w), title: x.title, folder: x.folder, cwd: x.cwd || '', branch: x.branch, updated: x.updated, wsId: x.ws?.id || '', wsLabel: x.ws?.label || '',
+      working: !!x.work, since: x.work?.since || 0, harness: x.h?.id || '', bin: x.h?.bin || '', model: x.model, pinned: !!x.w.chat.pinned, open: !!x.openIn,
+      settled: !x.work && threadSettledAt(x.w.chat, x.updated) > 0, ask: !!mobileAsk(x.w), draft: x.draft, done: !!x.w.chat.unseenCompletion })),
+    async history(id) {
+      const w = findThreadByKey(id);
+      if (!w) throw new Error('Thread not found');
+      const hist = threadSegments(w).length ? await window.electronAPI.threadHistory(threadMeta(w)) : [];
+      const work = chatWorking(w), o = chatOpts(w);
+      return {
+        id, title: w.chat?.title || w.label, cwd: chatCwd(w) || '', branch: w.chat?.branch || _gitBranch.get(chatCwd(w)) || '',
+        working: !!work, since: work?.since || 0, label: work?.label || '', ask: mobileAsk(w),
+        opts: { harness: o.harness, model: o.model, effort: o.effort, access: o.access, modelName: modelName(o, false, w) },
+        pending: pendingMessages(w).filter(p => !p.cancelled).map(p => ({ text: p.text, at: p.at, resume: !!p.resume, steer: !!p.steer })),
+        queued: (w.chat?.queuedMessages || []).map(m => ({ id: m.id, text: m.text, at: m.at || 0, sendAt: m.sendAt || 0, scheduleMode: m.scheduleMode || '' })), queuePaused: !!w.chat?.queuePaused,
+        // The send button's states (syncSendBtn): a stopped turn can be continued; a starting agent queues what's sent.
+        // The ⋯ menu (the desktop's thread right-click menu).
+        pinned: !!w.chat?.pinned, settled: !work && threadSettledAt(w.chat, threadInfo(w).updated) > 0,
+        agent: liveThreadAgent(w) ? harnessOf(_tabAgent.get(w.id))?.name || null : null,
+        forkOf: findThreadByKey(w.chat?.forkOf) ? w.chat.forkOf : null,
+        interrupted: !!w.chat?.interruptedAt && !w._resuming && !_chatSending.has(w.id), starting: _chatStarting.has(w.id) || _chatSending.has(w.id),
+        errors: (w.chat?.errors || []).slice(-3),
+        // Side chats: this one's parent, or this thread's own (the composer's side-chats bubble).
+        side: w.chat?.side ? { parentId: w.chat.side.parentId, parentTitle: findThreadByKey(w.chat.side.parentId)?.chat?.title || 'Main thread' } : null,
+        sides: sideChatsOf(w).map(x => ({ id: threadKey(x), title: x.chat?.title || x.label || 'Side chat', state: sideChatState(x) })),
+        bringBack: w.chat?.bringBack ? { title: w.chat.bringBack.title } : null,
+        subagent: w.chat?.subagent ? { parentId: w.chat.subagent.parentId, parentTitle: findThreadByKey(w.chat.subagent.parentId)?.chat?.title || 'Main thread' } : null,
+        // Background tasks (Claude's run_in_background) and processes still running from the chat (the composer's bubbles).
+        tasks: (w._sdk?.alive ? w._sdk.bgTasks || [] : []).map(x => ({ id: x.id, description: x.description, startedAt: x.startedAt })),
+        procs: (_chatProcs.get(w.id)?.procs || []).map(p => ({ pid: p.pid, command: p.command, urls: p.urls || [] })),
+        segments: hist.map(s => ({ harness: s.harness, sessionId: s.sessionId || '', trimmed: s.trimmed || 0, items: s.items.map(m => m.output?.length > 4000 ? { ...m, output: m.output.slice(0, 4000) + '…' } : m) })),
+      };
+    },
+    // The composer's submit, by the send button's mode: 'send' (idle) and 'steer' (into the running turn), 'queue'
+    // (for the next turn) and 'schedule' (sendAt, the desktop's schedule dialog). "/side …" starts a side chat.
+    async send(id, text, images = [], mode = 'send', sendAt = 0, scheduleMode = 'countdown') {
+      const w = mobileThread(id), files = [];
+      for (const im of images) {
+        const bytes = Uint8Array.from(atob(im.base64), c => c.charCodeAt(0));
+        const path = await window.electronAPI.saveThreadAttachment(threadKey(w), im.name || 'photo.jpg', bytes);
+        if (path) files.push({ name: im.name || 'photo.jpg', path, size: bytes.length, image: true });
+      }
+      const body = chatMessageText(String(text || '').trim(), files);
+      if (!body) throw new Error('Empty message');
+      w.chat ||= { createdAt: Date.now() };
+      const sideAsk = /^\/(?:side|btw)(?:\s+([\s\S]*))?$/i.exec(String(text || '').trim());
+      if (sideAsk) { const tab = await openSideChat(w, (sideAsk[1] || '').trim(), files); return { side: tab ? threadKey(tab) : null }; }
+      const message = { id: uuid(), text: body, typed: String(text || '').trim(), files, at: Date.now(), after: _turns.get(w.id)?.sentAt || Date.now() };
+      if (mode === 'schedule') {
+        if (!(sendAt > Date.now())) throw new Error('Choose a time in the future');
+        w.chat.opts ??= chatOpts(w);
+        (w.chat.queuedMessages ||= []).push({ ...message, sendAt, scheduleMode: scheduleMode === 'clock' ? 'clock' : 'countdown' });
+      } else if (mode === 'queue' || _chatStarting.has(w.id) || _chatSending.has(w.id)) {
+        (w.chat.queuedMessages ||= []).push(message);
+      } else if (!await deliverChatMessage(w, message, mode === 'steer' && !!chatWorking(w))) {
+        (w.chat.queuedMessages ||= []).unshift(message); w.chat.queuePaused = true;
+      }
+      updateChatQueue(w); saveState(); renderThreadsSidebar();
+      return true;
+    },
+    continue(id) { void continueInterruptedChat(mobileThread(id)); return true; },
+    // A tapped chip in the phone's history, like the desktop's own clicks (onThreadPage 'click'): a $skill or
+    // /command shows its catalog card (showChatSkillInfo's lookup); an @file opens read-only at its line
+    // (openChatFileLink), a folder or a missing path reported as such; an image comes back as a data URL.
+    async chipInfo(id, ref) {
+      const w = findThreadByKey(id); if (!w) throw new Error('Thread not found');
+      ref = String(ref || '');
+      if (!/^[/$][a-z][\w:.-]*\w$/i.test(ref)) return null;
+      const sigil = ref[0], name = ref.slice(1), harness = chatCompleteHarness(w), cwd = chatCwd(w);
+      const find = async kind => { const c = chatCatalog(kind, harness, cwd, w.id); if (c && c.items === undefined) await c.pending; return c?.items?.find(it => it.name === name); };
+      const kinds = sigil === '$' ? ['skill', 'slash'] : ['slash', 'skill'];
+      const it = await find(kinds[0]) || await find(kinds[1]);
+      const skill = sigil === '$' || /(^|[\\/])SKILL\.md$/i.test(it?.path || '');
+      return { name, skill, harnessName: harnessOf(harness)?.name || 'this agent',
+        description: it ? (it.description || 'No description.') : null, path: it?.path || null };
+    },
+    async chipFile(id, raw) {
+      const w = findThreadByKey(id); if (!w) throw new Error('Thread not found');
+      const { path, line } = chatLinkPath(String(raw || ''), w), at = Number(line) || 0;
+      const kind = window.electronAPI?.pathKind ? await window.electronAPI.pathKind(path).catch(() => null) : 'file';
+      if (kind === 'dir') return { dir: true, path, line: at };
+      if (!kind) return { missing: true, path, line: at };
+      const r = await window.electronAPI?.readAttachmentPreview?.(path).catch(() => null);
+      if (r?.text == null) return { error: r?.error || 'Couldn’t read this file', path, line: at };
+      const text = String(r.text);
+      return { path, line: at, text: text.slice(0, 120000), truncated: text.length > 120000 };
+    },
+    async chipImage(id, raw) {
+      const w = findThreadByKey(id); if (!w) throw new Error('Thread not found');
+      const { path } = chatLinkPath(String(raw || ''), w);
+      const r = await window.electronAPI?.readImageFile?.(path, { svg: true }).catch(() => null);
+      return r?.data ? `data:${r.mediaType};base64,${r.data}` : null;
+    },
+    stop(id) { stopChatTurn(mobileThread(id)); return true; },
+    // A2UI images in the phone's view, through the desktop's own helpers (mountA2ui's opts): a local file as a data URL
+    // (relative to the thread's folder), an imageQuery's picture, a link's preview picture.
+    async a2uiImage(id, kind, arg) {
+      const api = window.electronAPI, w = findThreadByKey(id);
+      if (kind === 'search') return api.searchImage(arg).catch(() => null);
+      if (kind === 'preview') return api.pagePreviewImage(arg).catch(() => null);
+      let file = String(arg).replace(/^file:\/\//i, '');
+      if (!/^(~|\/|[A-Za-z]:[\\/])/.test(file) && w) file = chatCwd(w).replace(/[\\/]+$/, '') + '/' + file;
+      const r = await api.readImageFile(file, { svg: true }).catch(() => null);
+      return r?.data ? `data:${r.mediaType};base64,${r.data}` : null;
+    },
+    // Composer suggestions for the phone, mirroring updateChatComplete: slash commands (with skills
+    // merged in where the desktop shows them there), $skills, and @ file/folder ranking.
+    async complete(id, kind, query) {
+      const w = findThreadByKey(id); if (!w) throw new Error('Thread not found');
+      query = String(query || '').slice(0, 4096);
+      const cwd = chatCwd(w), harness = chatCompleteHarness(w);
+      if (kind === 'at') {
+        if (!cwd || !window.electronAPI?.chatFiles) return [];
+        const up = query.match(/^((?:\.\.\/)*\.\.)(?:\/(.*))?$/);
+        const root = up ? `${cwd.replace(/[\\/]$/, '')}/${up[1]}` : cwd;
+        const list = await cachedList('f|' + root, 15000, () => window.electronAPI.chatFiles(root));
+        if (!list) return [];
+        list._entries ||= [...list.dirs.map(rel => ({ rel, dir: true })), ...list.files.map(rel => ({ rel, dir: false }))];
+        return rankPaths(list._entries, up ? up[2] || '' : query).map(e => ({ rel: up ? `${up[1]}/${e.rel}` : e.rel, dir: !!e.dir }));
+      }
+      if (kind !== 'slash' && kind !== 'skill') return [];
+      const catalog = chatCatalog(kind, harness, cwd, w.id);
+      if (!catalog) return [];
+      if (catalog.items === undefined) await catalog.pending;
+      let skillItems = [];
+      if (kind === 'slash' && showSkillsInSlash(harness)) {
+        const sc = chatCatalogs.get(JSON.stringify(['skill', harness, cwd]));
+        if (sc?.items === undefined && sc?.pending) await sc.pending;
+        skillItems = (sc?.items || []).map(skill => ({ ...skill, skill: true }));
+      }
+      const q = query.toLowerCase(), seen = new Set(), prefixes = [], matches = [];
+      for (const item of [...(catalog.items || []), ...skillItems]) {
+        if (seen.has(item.name)) continue;
+        seen.add(item.name);
+        const item2 = { name: item.name, description: item.description || '', path: item.path || '', skill: !!item.skill, custom: !!item.custom, source: item.source || '' };
+        if (item.name.toLowerCase().startsWith(q)) prefixes.push(item2);
+        else if (item.name.toLowerCase().includes(q)) matches.push(item2);
+      }
+      return prefixes.concat(matches).slice(0, 50);
+    },
+    // Terminals for the phone: list, full-color screen snapshot (ANSI built from the xterm cells),
+    // live chunk stream (long-poll), input, resize, create (local or an SSH host), close.
+    terminals() {
+      const out = [];
+      for (const ws of workspaces) {
+        const seen = new Set();
+        for (const e of getWorkspaceTerminals(ws).flatMap(t => [t, ...(t._bottomTerms || [])])) {
+          if (!e || seen.has(e.id) || (e.type && e.type !== 'terminal') || e.threadHistory) continue;
+          seen.add(e.id);
+          out.push({ id: e.id, locked: !!e.locked, wsId: ws.id, wsLabel: ws.label || 'Main', label: terminalTabLabel(e),
+            cwd: e.cwd || '', shell: e.shell || '', sshHost: /^ssh:(.+)/.exec(e.shell || '')?.[1] || null, pending: !!e.pending, updated: e._lastOut || 0 });
+        }
+      }
+      return out;
+    },
+    sshHosts() { return window.electronAPI?.sshHosts ? window.electronAPI.sshHosts() : []; },
+    workspaces() { return workspaces.map(w => ({ id: w.id, label: w.label || '' })); },
+    termScreen(id) {
+      const r = findTermById(id); if (!r) throw new Error('Terminal not found');
+      return { ...serializeTermBuffer(r.term.term, 400), seq: phoneTermState(id).seq };
+    },
+    // Full scrollback (up to 3000 lines) for the phone to write straight into its xterm when it opens the
+    // terminal: the buffer as-is, colors included, no stream replay needed.
+    termHistory(id) {
+      const r = findTermById(id); if (!r) throw new Error('Terminal not found');
+      return { ...serializeTermBuffer(r.term.term, 3000), seq: phoneTermState(id).seq };
+    },
+    async termStream(id, since) {
+      since = Number(since) || 0;
+      const held = findTermById(id)?.term;
+      if (held?._phoneAt) holdForPhone(held); // the phone is still watching
+      const st = phoneTermState(id);
+      const read = () => {
+        const first = st.chunks[0];
+        if (since && first && since < first.seq - 1) return { seq: st.seq, chunks: [], reset: true };
+        return { seq: st.seq, chunks: st.chunks.filter(c => c.seq > since) };
+      };
+      const now = read();
+      if (now.chunks.length || now.reset) return now;
+      return new Promise(res => {
+        const w = () => { clearTimeout(timer); res(read()); };
+        const timer = setTimeout(() => { st.waiters.delete(w); res(read()); }, 25000);
+        st.waiters.add(w);
+      });
+    },
+    termInput(id, text) {
+      if (!findTermById(id)) throw new Error('Terminal not found');
+      const s = String(text || ''); if (s) sendStdin(id, new TextEncoder().encode(s));
+      return true;
+    },
+    termResize(id, cols, rows) {
+      const r = findTermById(id); if (!r) throw new Error('Terminal not found');
+      cols = Math.max(10, Math.min(400, Number(cols) || 80)); rows = Math.max(5, Math.min(200, Number(rows) || 24));
+      holdForPhone(r.term); // the phone's size wins until it lets go (fitTerm)
+      if (r.term._resizeTimeout) { clearTimeout(r.term._resizeTimeout); r.term._resizeTimeout = null; }
+      r.term.term.resize(cols, rows);
+      sendControl({ type: 'resize', id, cols, rows });
+      return true;
+    },
+    // The phone left the terminal: it goes back to the desktop's own size.
+    termRelease(id) {
+      const r = findTermById(id); if (!r) return false;
+      r.term._phoneAt = 0; clearTimeout(r.term._phoneTimer);
+      fitTerm(r.term, true); // a hidden tab fits when it's shown again
+      return true;
+    },
+    termCreate(wsId, shell, cwd) {
+      const ws = (wsId && findWs(wsId)) || activeWs();
+      if (!ws) throw new Error('No workspace');
+      const before = new Set(getWorkspaceTerminals(ws).map(t => t.id));
+      addTerminal(ws.id, null, { shell: shell || undefined, cwd: cwd || undefined });
+      const created = getWorkspaceTerminals(ws).find(t => !before.has(t.id) && t.type !== 'browser');
+      if (!created) throw new Error('Could not create terminal');
+      return created.id;
+    },
+    // The thread's right-click menu actions. None of them opens the thread's tab on the desktop.
+    async threadAct(id, act, value) {
+      const tab = findThreadByKey(id); if (!tab) throw new Error('Thread not found');
+      if (act === 'pin') setThreadFlag(tab, 'pinned', !!value);
+      else if (act === 'retitle') await regenerateChatTitle(tab);
+      else if (act === 'stop-agent') { if (!await stopTabAgent(tab)) throw new Error('The agent did not stop'); syncThreadPanel(); renderThreadsSidebar(); }
+      else if (act === 'delete') deleteThread(tab);
+      else if (act === 'rename') {
+        const title = String(value || '').trim(); if (!title) throw new Error('Empty title');
+        tab.chat ||= { createdAt: Date.now() }; tab.chat.title = title.slice(0, 80);
+        setChatTabLabel(tab); saveState(); renderThreadsSidebar();
+      } else throw new Error('Unknown action');
+      return true;
+    },
+    // The desktop's terminal settings, for the phone's terminal view (fonts it lacks fall back down the list).
+    termOptions() {
+      return { theme: makeXtermTheme(currentTheme), fontFamily: terminalFontFamily(currentFontFamily), lineHeight: currentLineHeight,
+        cursorStyle: currentCursorStyle, cursorBlink: currentCursorBlink, scrollback: currentScrollback };
+    },
+    // The terminal tab's Edit tab and Lock terminal.
+    termAct(id, act, value) {
+      const r = findTermById(id); if (!r) throw new Error('Terminal not found');
+      if (act === 'rename') applyTabEdit(r.term, String(value || '').slice(0, 80), r.term.color || '');
+      else if (act === 'lock') { if (!!r.term.locked !== !!value) toggleTermLock(r.term); }
+      else throw new Error('Unknown action');
+      return true;
+    },
+    termClose(id) {
+      const r = findTermById(id); if (!r) return false;
+      removeTerminal(r.ws.id, id, false, false, true, true);
+      _phoneTerms.delete(id);
+      return true;
+    },
+    // Fork from a reply (seg / item: its place in history()'s full, untrimmed segments, as the desktop's button uses).
+    async fork(id, seg, item) { const key = await forkChatAt(mobileThread(id), seg, item); if (!key) throw new Error('Could not fork this thread'); return key; },
+    // The queue's own actions (the desktop's .thr-queue buttons). "edit" hands the text back to the phone's composer
+    // and drops it from the queue (the desktop edits in place; the phone edits in its message box).
+    async queue(id, act, msgId) {
+      const w = mobileThread(id), message = w.chat?.queuedMessages?.find(m => m.id === msgId);
+      if (act === 'send') { if (message) await sendQueuedMessage(w, msgId); return true; }
+      if (act === 'pause') w.chat.queuePaused = !w.chat.queuePaused;
+      else if (!message) return null;
+      else {
+        if (w._editingQueued === msgId) finishQueuedEdit(w, false);
+        w.chat.queuedMessages = w.chat.queuedMessages.filter(m => m.id !== msgId);
+      }
+      updateChatQueue(w); saveState(); renderThreadsSidebar();
+      return act === 'edit' ? message.text : true;
+    },
+    // An answer: over the protocol for a structured session; typed into the agent's terminal otherwise (the tray's
+    // keys: a single pick presses its number; a multi-select or typed answer moves the pointer and presses Enter).
+    async respond(id, answer) {
+      const w = findThreadByKey(id), t = liveThreadAgent(w), ask = t && agentQuestion(t);
+      if (!ask) return false;
+      if (ask.sdk) {
+        t._sdk.ask = null;
+        await window.electronAPI.chatSdkRespond(t.id, ask.id, answer);
+      } else {
+        const enc = x => new TextEncoder().encode(x), press = async (keys, wait = 80) => { sendStdin(t.id, enc(keys)); await sleep(wait); };
+        const moveTo = async i => { const from = Math.max(0, ask.options.findIndex(x => x.selected)); if (i !== from) await press((i > from ? '\x1b[B' : '\x1b[A').repeat(Math.abs(i - from))); };
+        if (answer.index != null && !ask.multi && !ask.nav && !ask.options[answer.index]?.input) await press(ask.options[answer.index].key);
+        else if (answer.text != null) { const i = ask.options.findIndex(o => o.input); await moveTo(Math.max(0, i)); await press(answer.text); await press('\r', 150); }
+        else if (answer.indices) {
+          for (const i of answer.indices) if (!ask.options[i]?.checked) { await moveTo(i); await press('\r', 150); }
+          const submit = ask.options.findIndex(o => o.submit); if (submit >= 0) { await moveTo(submit); await press('\r', 150); }
+        } else if (answer.index != null) { await moveTo(answer.index); await press('\r', 150); }
+      }
+      if (curChat() === w) syncWorking(w);
+      return true;
+    },
+    // Side chats: start one from this thread, or share one with its main thread (the desktop's "Use as context").
+    async sideChat(id, question) { const tab = await openSideChat(mobileThread(id), String(question || '')); if (!tab) throw new Error('Could not start a side chat'); return threadKey(tab); },
+    async bringBack(id) { const w = mobileThread(id); if (!w.chat?.side) throw new Error('Not a side chat'); await bringBackSideChat(w); return true; },
+    stopTask(id, taskId) { const w = mobileThread(id); return window.electronAPI.chatSdkStopTask(w.id, String(taskId)).then(() => true); },
+    stopProc(id, pid) { const w = mobileThread(id); _stoppedByYou.add(Number(pid)); return window.electronAPI.chatBgStop(w.id, Number(pid)).then(() => { refreshAgentProcCards(); return true; }); },
+    // A subagent's own thread (the desktop's subagent row): opens or reuses it; returns its key.
+    openSubagent(id, sub) {
+      const w = mobileThread(id);
+      openSubagentThread(w, sub);
+      const t = allChatTabs().find(x => x.chat?.subagent?.call === sub.subCall);
+      if (!t) throw new Error('This subagent has no session to open');
+      return threadKey(t);
+    },
+    setOpts(id, changes) { setChatOpts(mobileThread(id), changes); return true; },
+    // harness: only that agent (with its models); light: every agent without models. The phone's picker
+    // loads one harness's models at a time (OpenCode has hundreds) instead of all of them on open.
+    agents(id, harness = null, light = false) {
+      const w = id ? findThreadByKey(id) : null;
+      const ids = harness && CHAT_AGENTS[harness] ? [harness] : chatAgentIds();
+      return ids.map(h => ({ id: h, name: harnessOf(h).name, bin: harnessOf(h).bin,
+        models: light ? [] : chatModels(h, w).map(m => ({ id: m.id, name: m.name, efforts: m.efforts || [], defaultEffort: m.defaultEffort })),
+        access: CHAT_AGENTS[h].access.map(a => ({ id: a[0], name: a[1] })) }));
+    },
+    efforts: () => EFFORT_NAMES,
+    projects: () => chatProjectDirs(activeWs()?.cwd).map(path => ({ path, name: chatFolderName(path) })),
+    create(cwd) { const t = newChatTab(activeWs(), undefined, undefined, cwd || null); if (!t) throw new Error('Could not create the thread'); return threadKey(t); },
+    settle(id, on) { const w = findThreadByKey(id); if (!w?.chat) return false; setThreadFlag(w, 'settledAt', !!on); return true; },
+    // A new workspace from the phone (the sidebar's + flow, minus color/icon): createWorkspace
+    // activates it, so a thread created right after lands in it.
+    createWorkspace(label) {
+      const ws = createWorkspace(String(label || '').trim() || undefined, undefined);
+      saveState();
+      return { id: ws.id, label: ws.label };
+    },
+  };
   function updateThreadHistory(flow, chunks) {
     const previous = flow._historyChunks || [];
     let first = 0;
@@ -17091,7 +17506,9 @@
   // Brand logo for a known process (proc-icons.js), else a generic terminal glyph.
   // Delete a thread (or side chat) after a confirm: close its tab, forget it, remove its saved history.
   function confirmDeleteThread(tab, w = wsOf(tab) || activeWs(), what = 'thread') {
-    showConfirm(`Delete ${what} "${tab.chat?.title || tab.label}"? Its saved history is removed.`, () => {
+    showConfirm(`Delete ${what} "${tab.chat?.title || tab.label}"? Its saved history is removed.`, () => deleteThread(tab, w));
+  }
+  function deleteThread(tab, w = wsOf(tab) || activeWs()) {
       const storeId = tab.chat?.storeId || tab.id;
       if (!tab._closed) removeTerminal(w.id, tab.id, false, false, true, true); // already confirmed: close now, no second prompt
       closedThreads = closedThreads.filter(t => (t.chat.storeId || t.id) !== storeId);
@@ -17103,7 +17520,6 @@
         .then(r => { if (r?.worktreeKept) zoomBadge(`Kept its worktree, ${r.worktreeKept}: ${worktree.root}`); }, () => {});
       saveState(); renderThreadsSidebar();
       const cur = curChat(); if (cur) syncThreadComposer(cur); // its row leaves the side chats tray
-    });
   }
   // A workspace's own icon (image, Lucide or Phosphor glyph) as a small inline mark; a generic glyph when it only has a number.
   function wsIconMini(wsp) {
