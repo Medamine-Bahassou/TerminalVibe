@@ -104,6 +104,7 @@ function start({ getWindow, configDir }) {
       if (!authed(req)) { await new Promise(r => setTimeout(r, 400)); return json(req, res, 401, { error: 'Bad token' }); }
       const [, what, id, action] = parts, m = req.method;
       if (what === 'ping') return json(req, res, 200, { ok: true, name: os.hostname() });
+      if (what === 'project-icon' && m === 'GET') return json(req, res, 200, { src: await call('projectIcon', url.searchParams.get('cwd') || '') });
       if (what === 'threads' && m === 'GET' && !id) return json(req, res, 200, await call('threads'));
       if (what === 'threads' && m === 'POST' && !id) return json(req, res, 200, { id: await call('create', (await readBody(req)).cwd || null) });
       if (what === 'threads' && m === 'GET' && id && !action) return json(req, res, 200, await call('history', id));

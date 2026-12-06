@@ -17069,6 +17069,8 @@
     threads: () => chatThreads().map(threadInfo).sort((a, b) => b.updated - a.updated).map(x => ({
       id: threadKey(x.w), title: x.title, folder: x.folder, cwd: x.cwd || '', branch: x.branch, updated: x.updated, wsId: x.ws?.id || '', wsLabel: x.ws?.label || '',
       working: !!x.work, since: x.work?.since || 0, harness: x.h?.id || '', bin: x.h?.bin || '', model: x.model, pinned: !!x.w.chat.pinned, open: !!x.openIn,
+      // Every harness this thread used, current first: the phone row stacks their logos.
+      harnesses: [x.h?.id, ...x.hs.map(h => h.id)].filter((v, i, a) => v && a.indexOf(v) === i),
       settled: !x.work && threadSettledAt(x.w.chat, x.updated) > 0, ask: !!mobileAsk(x.w), draft: x.draft, done: !!x.w.chat.unseenCompletion })),
     async history(id) {
       const w = findThreadByKey(id);
@@ -17215,7 +17217,9 @@
         for (const e of getWorkspaceTerminals(ws).flatMap(t => [t, ...(t._bottomTerms || [])])) {
           if (!e || seen.has(e.id) || (e.type && e.type !== 'terminal') || e.threadHistory) continue;
           seen.add(e.id);
-          out.push({ id: e.id, locked: !!e.locked, wsId: ws.id, wsLabel: ws.label || 'Main', label: terminalTabLabel(e),
+          // Raw label, not terminalTabLabel: the phone is the owner's paired device, so the desktop's
+          // username-blur privacy setting must not mask names there.
+          out.push({ id: e.id, locked: !!e.locked, wsId: ws.id, wsLabel: ws.label || 'Main', label: e.label || '',
             cwd: e.cwd || '', shell: e.shell || '', sshHost: /^ssh:(.+)/.exec(e.shell || '')?.[1] || null, pending: !!e.pending, updated: e._lastOut || 0 });
         }
       }
@@ -17294,6 +17298,10 @@
         setChatTabLabel(tab); saveState(); renderThreadsSidebar();
       } else throw new Error('Unknown action');
       return true;
+    },
+    // A project's own icon (favicon/app icon data URL) for the phone's thread-row tiles, or null (folder glyph).
+    async projectIcon(cwd) {
+      return window.electronAPI?.projectIcon ? await window.electronAPI.projectIcon(String(cwd || '')) : null;
     },
     // The desktop's terminal settings, for the phone's terminal view (fonts it lacks fall back down the list).
     termOptions() {
