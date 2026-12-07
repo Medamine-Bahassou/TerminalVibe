@@ -720,7 +720,7 @@ ipcMain.handle('fs:attachment-info', async (_e, p) => {
 ipcMain.handle('fs:read-image', async (_e, p, opts) => {
   if (typeof p !== 'string' || p.length > 4096) return { error: 'invalid' };
   const fp = expandHome(p);
-  // SVG only for callers that ask (A2UI images): it's shown through <img>, which never runs its scripts or loads its resources.
+  // SVG only for callers that ask (OpenUI images): it's shown through <img>, which never runs its scripts or loads its resources.
   const svg = !!opts?.svg && /\.svg$/i.test(fp);
   if (!path.isAbsolute(fp) || !(svg || /\.(png|jpe?g|gif|webp|bmp)$/i.test(fp))) return { error: 'invalid' };
   try {
@@ -1283,7 +1283,7 @@ ipcMain.handle('project:icon', async (_e, cwd) => {
   return null;
 });
 // A web page's preview picture (og:image / twitter:image, what link previews show) as an absolute https URL; null if
-// none. A2UI ItemList rows use it as their thumbnail when the agent gave a link but no image.
+// none. OpenUI RecommendationList rows use it as their thumbnail when the agent gave a link but no image.
 const previewImageCache = new Map();
 ipcMain.handle('page:preview-image', (_e, href) => {
   if (!previewImageCache.has(href)) previewImageCache.set(href, pagePreviewImage(href));
@@ -1308,7 +1308,7 @@ async function pagePreviewImage(href) {
   } catch {}
   return null;
 }
-// An image for a search query, the way ChatGPT's AsyncImage works: the agent writes a query (A2UI imageQuery), the
+// An image for a search query, the way ChatGPT's AsyncImage works: the agent writes a query (OpenUI imageQuery), the
 // app finds the picture. Official keyless APIs only, tried in order: Wikimedia Commons (places, landmarks, nature,
 // logos), then Openverse (WordPress.org's open image index over Flickr and others: products too). A small https
 // thumbnail URL, or null.

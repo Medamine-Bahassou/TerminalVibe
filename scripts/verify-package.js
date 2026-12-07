@@ -24,8 +24,11 @@ function verifyPackage(archive) {
 module.exports = context => {
   verifyPackage(path.join(context.appOutDir, 'resources', 'app.asar'));
   // Agents run the subagent MCP server with the app's own executable: it must be a real file, outside the archive.
-  if (!require('node:fs').existsSync(path.join(context.appOutDir, 'resources', 'app.asar.unpacked', 'electron', 'delegate-mcp.js'))) {
-    throw new Error('electron/delegate-mcp.js is not unpacked (package.json build.asarUnpack)');
+  // It requires the generated OpenUI prompt next to it.
+  for (const name of ['delegate-mcp.js', 'openui-prompt.js']) {
+    if (!require('node:fs').existsSync(path.join(context.appOutDir, 'resources', 'app.asar.unpacked', 'electron', name))) {
+      throw new Error(`electron/${name} is not unpacked (package.json build.asarUnpack)`);
+    }
   }
 };
 module.exports.verifyPackage = verifyPackage;

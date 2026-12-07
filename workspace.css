@@ -2658,7 +2658,7 @@ body #ctx .ts-pick-check { position:absolute; right:-5px; bottom:-4px; font-size
 
 /* ── Chat composer: controls hidden from its right-click menu, and the context ring ── */
 body.thr-hide-attach .thr-composer .thr-attach,
-body.thr-hide-a2ui .thr-composer .thr-a2ui-toggle,
+body.thr-hide-genui .thr-composer .thr-genui-toggle,
 body.thr-hide-mode .thr-composer .thr-mode-chip,
 body.thr-hide-ctx .thr-composer .thr-ctx-ring { display:none !important; }
 #ctx :is([role="menuitemcheckbox"], [role="menuitemradio"])[aria-checked="false"] > .ci-key { visibility:hidden; }
@@ -3262,168 +3262,198 @@ body #sidebar :is(.ws-add, .ws-folder-add-btn) .ph { font-size:16px; }
   font:500 11px/16px var(--ui-font); color:var(--fg); background:color-mix(in srgb,var(--bg) 82%,transparent); border-radius:4px !important; pointer-events:none;
 }
 
-/* A2UI surfaces in chat replies (a2ui.js, an ```a2ui fence): part of the reply itself, no code-block frame and no
-   boxes (Cards render flat); inputs, buttons, checkboxes and chips follow the design-system recipes. */
+/* OpenUI blocks in chat replies (openui.js, an ```openui fence): part of the reply itself, no code-block frame and no
+   boxes (a Card renders flat); inputs, buttons, checkboxes and chips follow the design-system recipes. */
 /* More air than text blocks (8px): it's a surface. Stated at the message-text level so the first/last-child resets
    don't zero it when the reply's text around it is a bare text node. */
-#sbr-thread .thr-msg-text > .thr-a2ui { display:block; width:100%; margin:12px 0; }
+#sbr-thread .thr-msg-text > .thr-oui { display:block; width:100%; margin:12px 0; }
 /* Its own stacking context: the chart's table button and tooltip layer over the chart only, never over the composer,
    header or "Scroll to end" while the history scrolls under them. */
-#sbr-thread .thr-a2ui { isolation:isolate; }
+#sbr-thread .thr-oui { isolation:isolate; }
 
-/* A submitted A2UI form in the user's message: its answers as label / value rows, not the JSON the agent gets. */
-#sbr-thread .thr-a2ui-answer { display:grid; grid-template-columns:minmax(0,max-content) minmax(0,1fr); gap:4px 16px; margin-top:8px;
+/* A submitted OpenUI form in the user's message: its answers as label / value rows, not the JSON the agent gets. */
+#sbr-thread .thr-oui-answer { display:grid; grid-template-columns:minmax(0,max-content) minmax(0,1fr); gap:4px 16px; margin-top:8px;
   padding-top:8px; border-top:1px solid var(--ui-line); font-size:12px; line-height:1.5; white-space:normal; }
-#sbr-thread .thr-a2ui-answer:empty { display:none; }
-#sbr-thread .thr-a2ui-answer-label { color:var(--muted-text); overflow-wrap:anywhere; }
-#sbr-thread .thr-a2ui-answer-value { color:var(--fg); overflow-wrap:anywhere; }
-#sbr-thread .thr-a2ui:empty { display:none; }
-#sbr-thread .a2ui-block { display:flex; flex-direction:column; gap:12px; font:400 13px/1.5 var(--ui-font); color:var(--fg); white-space:normal; }
-#sbr-thread .a2ui-surface:empty { display:none; }
-#sbr-thread .a2ui-unknown { font-size:12px; color:var(--dim-text); }
-#sbr-thread .a2ui-row { display:flex; flex-direction:row; flex-wrap:wrap; gap:8px; min-width:0; }
-#sbr-thread .a2ui-column { display:flex; flex-direction:column; gap:8px; min-width:0; }
-#sbr-thread .a2ui-fill > * { flex:1 1 0; }
-/* Fields and containers side by side share the row (a "weight" still sets their share); they wrap when narrow. */
-#sbr-thread .a2ui-row > :is(.a2ui-field, .a2ui-column, .a2ui-card, .a2ui-list) { flex:1 1 0; min-width:160px; }
-#sbr-thread .a2ui-list { display:flex; gap:8px; min-width:0; }
-#sbr-thread .a2ui-list-vertical { flex-direction:column; }
-#sbr-thread .a2ui-list-horizontal { flex-direction:row; overflow-x:auto; padding-bottom:4px; }
+#sbr-thread .thr-oui-answer:empty { display:none; }
+#sbr-thread .thr-oui-answer-label { color:var(--muted-text); overflow-wrap:anywhere; }
+#sbr-thread .thr-oui-answer-value { color:var(--fg); overflow-wrap:anywhere; }
+#sbr-thread .thr-oui:empty { display:none; }
+#sbr-thread .oui-block { display:flex; flex-direction:column; gap:12px; font:400 13px/1.5 var(--ui-font); color:var(--fg); white-space:normal; }
 /* A Card renders flat: its content belongs to the reply, so no box, background or padding of its own. */
-#sbr-thread .a2ui-card { min-width:0; }
-#sbr-thread .a2ui-divider-horizontal { align-self:stretch; height:1px; background:var(--ui-line); }
-#sbr-thread .a2ui-divider-vertical { align-self:stretch; width:1px; background:var(--ui-line); }
-#sbr-thread .a2ui-text { min-width:0; overflow-wrap:anywhere; white-space:pre-wrap; }
-#sbr-thread .a2ui-caption { font-size:12px; color:var(--muted-text); }
-#sbr-thread .a2ui-text .thr-h1 { font-size:15px; font-weight:600; margin:0; }
-#sbr-thread .a2ui-text .thr-h2, #sbr-thread .a2ui-text .thr-h3 { font-size:14px; font-weight:600; margin:0; }
-#sbr-thread .a2ui-icon { font-size:16px; color:var(--muted-text); }
-#sbr-thread .a2ui-image { display:block; max-width:100%; border-radius:8px !important; background:var(--ui-surface); }
-#sbr-thread .a2ui-img-icon { width:24px; height:24px; border-radius:4px !important; }
-#sbr-thread .a2ui-img-avatar { width:40px; height:40px; border-radius:50% !important; }
-#sbr-thread .a2ui-img-smallFeature { width:96px; height:96px; }
-#sbr-thread .a2ui-img-mediumFeature { width:100%; max-height:200px; }
-#sbr-thread .a2ui-img-largeFeature, #sbr-thread .a2ui-img-header { width:100%; max-height:320px; }
-#sbr-thread .a2ui-video { width:100%; max-height:320px; border-radius:8px !important; background:var(--ui-surface); }
-#sbr-thread .a2ui-audio { display:flex; flex-direction:column; gap:4px; }
-#sbr-thread .a2ui-audio audio { width:100%; height:32px; }
+#sbr-thread .oui-card { display:flex; flex-direction:column; gap:12px; min-width:0; }
+#sbr-thread .oui-header { display:flex; flex-direction:column; gap:2px; }
+#sbr-thread .oui-title { font-size:15px; font-weight:600; }
+#sbr-thread .oui-subtitle { font-size:12px; color:var(--muted-text); }
+#sbr-thread .oui-divider { align-self:stretch; height:1px; background:var(--ui-line); }
+#sbr-thread .oui-text { min-width:0; overflow-wrap:anywhere; white-space:pre-wrap; }
+#sbr-thread .oui-text-small { font-size:12px; color:var(--muted-text); }
+#sbr-thread .oui-text-large { font-size:14px; }
+#sbr-thread .oui-text-small-heavy { font-size:12px; font-weight:600; }
+#sbr-thread .oui-text-large-heavy { font-size:15px; font-weight:600; }
+#sbr-thread .oui-text .thr-h1 { font-size:15px; font-weight:600; margin:0; }
+#sbr-thread .oui-text .thr-h2, #sbr-thread .oui-text .thr-h3 { font-size:14px; font-weight:600; margin:0; }
+#sbr-thread .oui-text :is(p, ul, ol) { margin:0; }
+#sbr-thread .oui-image { display:block; max-width:100%; max-height:320px; object-fit:contain; border-radius:8px !important; background:var(--ui-surface); }
+/* Callout: a quiet tinted row; only the status icon carries color. */
+#sbr-thread .oui-callout { display:flex; align-items:flex-start; gap:10px; padding:10px 12px; background:color-mix(in srgb,var(--bg) 94%,var(--fg)); border-radius:8px !important; }
+#sbr-thread .oui-callout > i { flex:none; margin-top:2px; font-size:16px; color:var(--muted-text); }
+#sbr-thread .oui-callout-success > i { color:var(--ui-success); }
+#sbr-thread .oui-callout-error > i { color:var(--ui-error); }
+#sbr-thread .oui-callout-warning > i { color:var(--ui-warning, var(--ui-error)); }
+#sbr-thread .oui-callout-body { display:flex; flex-direction:column; gap:2px; min-width:0; }
+#sbr-thread .oui-callout-title { font-weight:500; }
+#sbr-thread .oui-callout-desc { color:var(--muted-text); }
+#sbr-thread .oui-tags { display:flex; flex-wrap:wrap; gap:6px; }
+#sbr-thread .oui-tag { padding:1px 6px; font-size:11.5px; color:var(--dim-text); background:var(--ui-hover); border-radius:4px !important; }
+#sbr-thread .oui-code { margin:0; padding:10px 12px; overflow:auto; font:400 12px/1.5 var(--mono-font); background:var(--ui-sidebar); border-radius:8px !important; white-space:pre; }
+#sbr-thread .oui-sources { display:flex; flex-wrap:wrap; align-items:baseline; gap:4px 12px; font-size:12px; }
+#sbr-thread .oui-sources-label { color:var(--dim-text); }
+#sbr-thread .oui-link { color:var(--muted-text); text-decoration:underline dotted color-mix(in srgb,var(--fg) 35%,transparent); text-underline-offset:3px; transition:color 140ms; }
+#sbr-thread .oui-link:hover { color:var(--fg); }
 
-/* Buttons: secondary (default), primary, borderless. */
-#sbr-thread .a2ui-btn { display:inline-flex; align-items:center; justify-content:center; gap:6px; height:32px; padding:0 12px; font:500 13px var(--ui-font);
-  color:var(--fg); background:transparent; border:1px solid var(--border); border-radius:6px !important; cursor:pointer;
+/* Buttons: secondary (default), primary (accent fill), tertiary (borderless), destructive (quiet red). */
+#sbr-thread .oui-buttons { display:flex; flex-wrap:wrap; gap:8px; }
+#sbr-thread .oui-buttons-column { flex-direction:column; align-items:flex-start; }
+#sbr-thread .oui-btn { display:inline-flex; align-items:center; justify-content:center; gap:6px; height:32px; padding:0 12px; font:500 13px var(--ui-font);
+  color:var(--fg); background:transparent; border:1px solid var(--border); border-radius:var(--control-radius, 10px) !important; cursor:pointer; white-space:nowrap;
   transition:background-color 140ms, border-color 140ms, color 140ms, box-shadow 140ms; }
-#sbr-thread .a2ui-btn:hover:not(:disabled) { background:var(--ui-hover); }
-#sbr-thread .a2ui-btn-primary { background:var(--accent); border-color:var(--accent); color:#0d1017; }
-#sbr-thread .a2ui-btn-primary:hover:not(:disabled) { background:color-mix(in srgb,var(--accent) 85%,#fff); }
-#sbr-thread .a2ui-btn-borderless { border-color:transparent; }
-#sbr-thread .a2ui-btn:disabled { opacity:.5; cursor:default; }
-/* A submitted form (a2ui-locked): its controls keep showing the answers, quietly, and take no input. */
-#sbr-thread .a2ui-locked :is(.a2ui-input, .a2ui-checkbox, .a2ui-slider, .a2ui-choice, .a2ui-chip):disabled { opacity:.6; cursor:default; }
-#sbr-thread .a2ui-locked :is(.a2ui-choice, .a2ui-chip):disabled:hover { background:transparent; }
-#sbr-thread .a2ui-locked .a2ui-chip[aria-checked="true"]:disabled { background:var(--ui-hover); }
-#sbr-thread .a2ui-locked .a2ui-field-inline { cursor:default; }
-#sbr-thread .a2ui-btn:focus-visible, #sbr-thread .a2ui-tab:focus-visible, #sbr-thread .a2ui-choice:focus-visible, #sbr-thread .a2ui-chip:focus-visible,
-#sbr-thread .a2ui-checkbox:focus-visible, #sbr-thread .a2ui-dialog-close:focus-visible {
-  outline:none; box-shadow:0 0 0 2px var(--ui-surface), 0 0 0 4px color-mix(in srgb,var(--accent) 60%,transparent); }
-#sbr-thread .a2ui-btn .a2ui-text { white-space:nowrap; }
-#sbr-thread .a2ui-btn-primary .a2ui-text, #sbr-thread .a2ui-btn-primary .a2ui-icon { color:inherit; }
+#sbr-thread .oui-btn:hover:not(:disabled) { background:var(--ui-hover); }
+#sbr-thread .oui-btn-primary { background:var(--accent); border-color:var(--accent); color:#0d1017; }
+#sbr-thread .oui-btn-primary:hover:not(:disabled) { background:color-mix(in srgb,var(--accent) 85%,#fff); }
+#sbr-thread .oui-btn-tertiary { border-color:transparent; color:var(--muted-text); }
+#sbr-thread .oui-btn-tertiary:hover:not(:disabled) { color:var(--fg); }
+#sbr-thread .oui-btn-danger:not(.oui-btn-primary) { color:var(--ui-error); border-color:color-mix(in srgb,var(--ui-error) 35%,var(--border)); }
+#sbr-thread .oui-btn-danger:not(.oui-btn-primary):hover:not(:disabled) { background:color-mix(in srgb,var(--ui-error) 10%,transparent); }
+#sbr-thread .oui-btn:disabled { opacity:.5; cursor:default; }
+/* A submitted form (oui-locked): its controls keep showing the answers, quietly, and take no input. */
+#sbr-thread .oui-locked :is(.oui-input, .oui-checkbox, .oui-slider, .oui-chip):disabled { opacity:.6; cursor:default; }
+#sbr-thread .oui-locked .oui-choice { cursor:default; }
+#sbr-thread .oui-locked .oui-choice:hover, #sbr-thread .oui-locked .oui-chip:disabled:hover { background:transparent; }
+#sbr-thread .oui-locked .oui-chip[aria-checked="true"]:disabled { background:var(--ui-hover); }
+#sbr-thread :is(.oui-btn, .oui-tab, .oui-chip, .oui-checkbox, .oui-list-row, .oui-followup, .oui-acc-head):focus-visible {
+  outline:none; box-shadow:0 0 0 2px var(--bg), 0 0 0 4px color-mix(in srgb,var(--accent) 60%,transparent); }
 
-/* Fields: label over the control, validation message under it. */
-#sbr-thread .a2ui-field { display:flex; flex-direction:column; gap:6px; min-width:0; }
-#sbr-thread .a2ui-field-inline { flex-direction:row; flex-wrap:wrap; align-items:center; gap:8px; cursor:pointer; }
-#sbr-thread .a2ui-field-inline > .a2ui-error { flex-basis:100%; }
-#sbr-thread .a2ui-label { font-size:12px; font-weight:500; color:var(--muted-text); }
-#sbr-thread .a2ui-field-inline > .a2ui-label { font-size:13px; font-weight:400; color:var(--fg); }
-#sbr-thread .a2ui-error { font-size:11.5px; color:var(--ui-error); }
-#sbr-thread .a2ui-input { width:100%; height:34px; padding:0 10px; font:400 13px var(--ui-font); color:var(--fg); background:var(--bg);
-  border:1px solid var(--border); border-radius:6px !important; outline:none;
-  transition:border-color 140ms, box-shadow 140ms; }
-#sbr-thread textarea.a2ui-input { height:auto; min-height:72px; padding:8px 10px; resize:vertical; line-height:1.5; }
-#sbr-thread .a2ui-input:hover { border-color:var(--muted-text); }
-#sbr-thread .a2ui-input:focus { border-color:var(--accent); box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 22%,transparent); }
-#sbr-thread .a2ui-input[aria-invalid="true"] { border-color:var(--ui-error); }
-#sbr-thread .a2ui-checkbox { appearance:none; -webkit-appearance:none; flex:none; width:16px; height:16px; margin:0; border:1px solid var(--border);
+/* Forms: label over the control, hint and validation message under it. The boxed look comes from the shared
+   --input-* block (#sbr-thread .oui-input in the global input list). */
+#sbr-thread .oui-form { display:flex; flex-direction:column; gap:14px; min-width:0; }
+#sbr-thread .oui-field { display:flex; flex-direction:column; gap:6px; min-width:0; }
+#sbr-thread .oui-label { font-size:12px; font-weight:500; color:var(--muted-text); }
+#sbr-thread .oui-hint { font-size:11.5px; color:var(--dim-text); }
+#sbr-thread .oui-error { font-size:11.5px; color:var(--ui-error); }
+#sbr-thread .oui-input { width:100%; height:34px; padding:0 10px; font:400 13px var(--ui-font); color:var(--fg); border:1px solid var(--border); outline:none; }
+#sbr-thread textarea.oui-input { height:auto; min-height:72px; padding:8px 10px; resize:vertical; line-height:1.5; }
+#sbr-thread select.oui-input { padding-right:6px; cursor:pointer; }
+#sbr-thread .oui-range { display:flex; align-items:center; gap:8px; }
+#sbr-thread .oui-range-sep { color:var(--dim-text); }
+#sbr-thread .oui-checkbox { appearance:none; -webkit-appearance:none; flex:none; width:16px; height:16px; margin:2px 0 0; border:1px solid var(--border);
   border-radius:4px !important; background:var(--bg); display:grid; place-items:center; cursor:pointer;
   transition:background-color 140ms, border-color 140ms, box-shadow 140ms; }
-#sbr-thread .a2ui-checkbox:hover { border-color:var(--muted-text); }
-#sbr-thread .a2ui-checkbox:checked { background:var(--accent); border-color:var(--accent); }
-#sbr-thread .a2ui-checkbox:checked::after { content:""; width:4px; height:8px; margin-top:-2px; border:solid #0d1017; border-width:0 2px 2px 0; transform:rotate(45deg); }
-
-/* Choice picker: rows with a check/radio mark, or chips. Selection uses the hover tone, never an accent fill. */
-#sbr-thread .a2ui-choice-wrap { display:flex; flex-direction:column; gap:6px; }
-#sbr-thread .a2ui-choices { display:flex; flex-direction:column; gap:2px; }
-#sbr-thread .a2ui-choice { display:flex; align-items:center; gap:8px; min-height:32px; padding:6px 8px; font:400 13px var(--ui-font); color:var(--fg);
-  text-align:left; background:transparent; border:0; border-radius:6px !important; cursor:pointer; transition:background-color 140ms, box-shadow 140ms; }
-#sbr-thread .a2ui-choice:hover { background:var(--ui-hover); }
-#sbr-thread .a2ui-choice-mark { flex:none; width:16px; height:16px; border:1px solid var(--border); border-radius:4px !important; background:var(--bg); display:grid; place-items:center; }
-#sbr-thread .a2ui-choice-mark.a2ui-radio { border-radius:50% !important; }
-#sbr-thread .a2ui-choice[aria-checked="true"] .a2ui-choice-mark { background:var(--accent); border-color:var(--accent); }
-#sbr-thread .a2ui-choice[aria-checked="true"] .a2ui-choice-mark::after { content:""; width:4px; height:8px; margin-top:-2px; border:solid #0d1017; border-width:0 2px 2px 0; transform:rotate(45deg); }
-#sbr-thread .a2ui-choice[aria-checked="true"] .a2ui-radio::after { width:6px; height:6px; margin:0; border:0; border-radius:50% !important; background:#0d1017; transform:none; }
-#sbr-thread .a2ui-chips { display:flex; flex-wrap:wrap; gap:6px; }
-#sbr-thread .a2ui-chip { height:28px; padding:0 10px; font:400 12px var(--ui-font); color:var(--muted-text); background:transparent;
+#sbr-thread .oui-checkbox:hover { border-color:var(--muted-text); }
+#sbr-thread .oui-checkbox:checked { background:var(--accent); border-color:var(--accent); }
+#sbr-thread .oui-checkbox:checked::after { content:""; width:4px; height:8px; margin-top:-2px; border:solid #0d1017; border-width:0 2px 2px 0; transform:rotate(45deg); }
+#sbr-thread .oui-radio { border-radius:50% !important; }
+#sbr-thread .oui-radio:checked::after { width:6px; height:6px; margin:0; border:0; border-radius:50% !important; background:#0d1017; transform:none; }
+/* Checkbox and radio groups: rows of a mark + label (+ description). Selection shows in the mark, never an accent row. */
+#sbr-thread .oui-choices { display:flex; flex-direction:column; gap:2px; }
+#sbr-thread .oui-choice { display:flex; align-items:flex-start; gap:8px; min-height:32px; padding:6px 8px; margin:0 -8px; border-radius:6px !important;
+  cursor:pointer; transition:background-color 140ms; }
+#sbr-thread .oui-choice:hover { background:var(--ui-hover); }
+#sbr-thread .oui-choice-text { display:flex; flex-direction:column; min-width:0; }
+#sbr-thread .oui-choice-desc { font-size:12px; color:var(--muted-text); }
+#sbr-thread .oui-chips { display:flex; flex-wrap:wrap; gap:6px; }
+#sbr-thread .oui-chip { height:28px; padding:0 10px; font:400 12px var(--ui-font); color:var(--muted-text); background:transparent;
   border:1px solid var(--border); border-radius:9999px !important; cursor:pointer; transition:background-color 140ms, color 140ms, border-color 140ms, box-shadow 140ms; }
-#sbr-thread .a2ui-chip:hover { background:var(--ui-hover); color:var(--fg); }
-#sbr-thread .a2ui-chip[aria-checked="true"] { background:var(--ui-hover); color:var(--fg); border-color:var(--muted-text); }
+#sbr-thread .oui-chip:hover { background:var(--ui-hover); color:var(--fg); }
+#sbr-thread .oui-chip[aria-checked="true"] { background:var(--ui-hover); color:var(--fg); border-color:var(--muted-text); }
+#sbr-thread .oui-slider-row { display:flex; align-items:center; gap:10px; }
+#sbr-thread .oui-slider { flex:1; min-width:0; accent-color:var(--accent); }
+#sbr-thread .oui-slider-value { min-width:32px; text-align:right; font:400 12px var(--mono-font); color:var(--muted-text); font-variant-numeric:tabular-nums; }
 
-/* Slider, tabs, modal. */
-#sbr-thread .a2ui-slider-row { display:flex; align-items:center; gap:10px; }
-#sbr-thread .a2ui-slider { flex:1; min-width:0; accent-color:var(--accent); }
-#sbr-thread .a2ui-slider-value { min-width:32px; text-align:right; font:400 12px var(--mono-font); color:var(--muted-text); font-variant-numeric:tabular-nums; }
-#sbr-thread .a2ui-tabbar { display:flex; gap:2px; border-bottom:1px solid var(--ui-line); margin-bottom:12px; overflow-x:auto; }
-#sbr-thread .a2ui-tab { height:32px; padding:0 10px; font:500 13px var(--ui-font); color:var(--muted-text); background:transparent; border:0;
+/* ListBlock: number (or picture) + title + subtitle rows between hairlines; a row with an action is a hover tile. */
+#sbr-thread .oui-list { display:flex; flex-direction:column; margin:0; padding:0; list-style:none; }
+#sbr-thread .oui-list > li + li { border-top:1px solid var(--ui-line); }
+#sbr-thread .oui-list-row { display:flex; align-items:center; gap:10px; width:100%; min-height:40px; padding:6px 8px; margin:0 -8px; box-sizing:content-box;
+  font:inherit; color:inherit; text-align:left; background:transparent; border:0; border-radius:6px !important; }
+#sbr-thread button.oui-list-row { cursor:pointer; transition:background-color 140ms; }
+#sbr-thread button.oui-list-row:hover:not(:disabled) { background:var(--ui-hover); }
+#sbr-thread .oui-list-num { flex:none; display:grid; place-items:center; width:20px; height:20px; font-size:11px; color:var(--dim-text); background:var(--ui-hover);
+  border-radius:50% !important; font-variant-numeric:tabular-nums; }
+#sbr-thread .oui-list-img { flex:none; width:40px; height:40px; object-fit:cover; object-position:center; border-radius:6px !important; background:var(--ui-surface); }
+#sbr-thread .oui-list-body { display:flex; flex-direction:column; flex:1; min-width:0; }
+#sbr-thread .oui-list-title { font-weight:500; }
+#sbr-thread .oui-list-sub { font-size:12px; color:var(--muted-text); }
+#sbr-thread .oui-list-action, #sbr-thread .oui-list-row > i { flex:none; font-size:12px; color:var(--muted-text); }
+/* Follow-ups: borderless action rows, icon then text (like .cfp-start-btn). */
+#sbr-thread .oui-followups { display:flex; flex-direction:column; }
+#sbr-thread .oui-followup { display:flex; align-items:center; gap:8px; min-height:32px; padding:6px 8px; margin:0 -8px; font:400 13px var(--ui-font); color:var(--muted-text);
+  text-align:left; background:transparent; border:0; border-radius:6px !important; cursor:pointer; transition:background-color 140ms, color 140ms; }
+#sbr-thread .oui-followup:hover:not(:disabled) { background:var(--ui-hover); color:var(--fg); }
+#sbr-thread .oui-followup > i { flex:none; font-size:14px; }
+#sbr-thread .oui-followup:disabled { opacity:.5; cursor:default; }
+/* Steps: a number badge beside a title and its details. */
+#sbr-thread .oui-steps { display:flex; flex-direction:column; gap:12px; margin:0; padding:0; list-style:none; }
+#sbr-thread .oui-steps > li { display:flex; gap:10px; }
+#sbr-thread .oui-step-num { flex:none; display:grid; place-items:center; width:20px; height:20px; margin-top:1px; font-size:11px; color:var(--muted-text);
+  background:var(--ui-hover); border-radius:50% !important; font-variant-numeric:tabular-nums; }
+#sbr-thread .oui-step-body { display:flex; flex-direction:column; gap:2px; min-width:0; }
+#sbr-thread .oui-step-title { font-weight:500; }
+#sbr-thread .oui-step-details { color:var(--muted-text); }
+
+/* Tabs and accordion. */
+#sbr-thread .oui-tabbar { display:flex; gap:2px; border-bottom:1px solid var(--ui-line); margin-bottom:12px; overflow-x:auto; }
+#sbr-thread .oui-tab { height:32px; padding:0 10px; font:500 13px var(--ui-font); color:var(--muted-text); background:transparent; border:0;
   border-bottom:2px solid transparent; cursor:pointer; transition:color 140ms, border-color 140ms, box-shadow 140ms; }
-#sbr-thread .a2ui-tab:hover { color:var(--fg); }
-#sbr-thread .a2ui-tab[aria-selected="true"] { color:var(--fg); border-bottom-color:var(--accent); }
-#sbr-thread .a2ui-dialog { position:fixed; width:min(520px, calc(100vw - 48px)); max-height:calc(100vh - 96px); overflow:auto; padding:20px; color:var(--fg);
-  background:var(--ui-surface); border:1px solid var(--border); border-radius:12px !important; box-shadow:0 8px 24px #0005; font:400 13px/1.5 var(--ui-font); }
-#sbr-thread .a2ui-dialog::backdrop { background:rgba(0,0,0,0.5); backdrop-filter:blur(8px); }
-#sbr-thread .a2ui-dialog-close { float:right; display:grid; place-items:center; width:28px; height:28px; margin:-8px -8px 0 8px; color:var(--muted-text);
-  background:transparent; border:0; border-radius:6px !important; cursor:pointer; transition:background-color 140ms, color 140ms, box-shadow 140ms; }
-#sbr-thread .a2ui-dialog-close:hover { background:var(--ui-hover); color:var(--fg); }
-/* Chart (a2ui.js): recessive hairline grid and ticks in text tokens; series hues live only on the marks and keys.
-   The surface ring around end dots matches what the chart sits on (a Card or the reply). */
-#sbr-thread .a2ui-block { --a2ui-surface:var(--bg); }
-#sbr-thread .a2ui-chart { position:relative; display:flex; flex-direction:column; gap:8px; min-width:0; }
-#sbr-thread .a2ui-chart-legend { display:flex; flex-wrap:wrap; gap:4px 14px; min-width:0; padding-right:36px; font-size:12px; color:var(--muted-text); }
-#sbr-thread .a2ui-chart-key { display:inline-flex; align-items:center; gap:6px; min-height:20px; }
-#sbr-thread .a2ui-chart-swatch-bar { width:10px; height:10px; border-radius:2px !important; }
-#sbr-thread .a2ui-chart-swatch-line { width:12px; height:2px; border-radius:1px !important; }
-/* Table toggle: a corner button revealed on hover or focus (like a code block's copy), so it takes no row of its own. */
-#sbr-thread .a2ui-chart-toggle { position:absolute; top:-4px; right:0; z-index:1; display:grid; place-items:center; width:28px; height:28px; padding:0; color:var(--muted-text);
-  background:var(--a2ui-surface); border:0; border-radius:6px !important; cursor:pointer; opacity:0;
-  transition:opacity 140ms, background-color 140ms, color 140ms, box-shadow 140ms; }
-#sbr-thread .a2ui-chart:hover > .a2ui-chart-toggle, #sbr-thread .a2ui-chart-toggle:focus-visible, #sbr-thread .a2ui-chart-toggle[aria-pressed="true"] { opacity:1; }
-#sbr-thread .a2ui-chart-toggle:hover, #sbr-thread .a2ui-chart-toggle[aria-pressed="true"] { background:var(--ui-hover); color:var(--fg); }
-#sbr-thread .a2ui-chart-toggle:focus-visible { outline:none; box-shadow:0 0 0 2px var(--a2ui-surface), 0 0 0 4px color-mix(in srgb,var(--accent) 60%,transparent); }
-#sbr-thread .a2ui-chart-toggle i { font-size:14px; }
-#sbr-thread .a2ui-chart-plot { position:relative; min-width:0; }
-#sbr-thread .a2ui-chart-svg { display:block; overflow:visible; border-radius:4px !important; }
-#sbr-thread .a2ui-chart-svg:focus { outline:none; }
-#sbr-thread .a2ui-chart-svg:focus-visible { box-shadow:0 0 0 2px color-mix(in srgb,var(--accent) 60%,transparent); }
-#sbr-thread .a2ui-chart-grid { stroke:var(--ui-line); stroke-width:1; shape-rendering:crispEdges; }
-#sbr-thread .a2ui-chart-base { stroke:var(--border); stroke-width:1; shape-rendering:crispEdges; }
-#sbr-thread .a2ui-chart-tick { fill:var(--muted-text); font:400 11px var(--ui-font); font-variant-numeric:tabular-nums; }
-#sbr-thread .a2ui-chart-cross { stroke:var(--muted-text); stroke-width:1; shape-rendering:crispEdges; pointer-events:none; }
-#sbr-thread .a2ui-chart-dot { stroke:var(--a2ui-surface); stroke-width:2; }
-#sbr-thread .a2ui-chart-hit { fill:transparent; }
-#sbr-thread .a2ui-chart-group.hover, #sbr-thread .a2ui-chart-slice.hover { filter:brightness(1.15); }
-#sbr-thread .a2ui-chart-slice { stroke:var(--a2ui-surface); stroke-width:2; stroke-linejoin:round; } /* the 2px surface gap between slices */
-#sbr-thread .a2ui-chart-key-note { color:var(--dim-text); font-variant-numeric:tabular-nums; }
-#sbr-thread .a2ui-chart-tip { position:absolute; top:4px; z-index:2; min-width:120px; max-width:240px; padding:8px 10px; pointer-events:none;
-  background:var(--bg); border:1px solid var(--border); border-radius:var(--ui-radius) !important; box-shadow:0 8px 24px #0005; font-size:12px; color:var(--muted-text); }
-#sbr-thread .a2ui-chart-tip-title { margin-bottom:4px; color:var(--muted-text); }
-#sbr-thread .a2ui-chart-tip-row { display:flex; align-items:center; gap:6px; min-height:20px; }
-#sbr-thread .a2ui-chart-tip-row strong { font-weight:600; color:var(--fg); font-variant-numeric:tabular-nums; }
-#sbr-thread .a2ui-chart-tip-key { flex:none; width:10px; height:2px; border-radius:1px !important; }
-#sbr-thread :is(.a2ui-chart-table, .a2ui-table) { margin:0; }
-#sbr-thread .a2ui-block [hidden] { display:none !important; } /* beats component display rules (filtered choices, tab panes, the table) */
-@media (prefers-reduced-motion: reduce) {
-  #sbr-thread .a2ui-chart-toggle { transition:none; }
-}
+#sbr-thread .oui-tab:hover { color:var(--fg); }
+#sbr-thread .oui-tab[aria-selected="true"] { color:var(--fg); border-bottom-color:var(--accent); }
+#sbr-thread .oui-tabpane { display:flex; flex-direction:column; gap:12px; }
+#sbr-thread .oui-accordion { display:flex; flex-direction:column; }
+#sbr-thread .oui-acc + .oui-acc { border-top:1px solid var(--ui-line); }
+#sbr-thread .oui-acc-head { display:flex; align-items:center; justify-content:space-between; gap:8px; min-height:36px; font-weight:500; cursor:pointer;
+  list-style:none; border-radius:6px !important; }
+#sbr-thread .oui-acc-head::-webkit-details-marker { display:none; }
+#sbr-thread .oui-acc-head > i { font-size:14px; color:var(--muted-text); }
+#sbr-thread .oui-acc[open] > .oui-acc-head > i { transform:rotate(180deg); }
+#sbr-thread .oui-acc-body { display:flex; flex-direction:column; gap:12px; padding:0 0 12px; }
 
+/* Chart (openui.js): recessive hairline grid and ticks in text tokens; series hues live only on the marks and keys.
+   The surface ring around end dots matches what the chart sits on (the reply). */
+#sbr-thread .oui-block { --oui-surface:var(--bg); }
+#sbr-thread .oui-chart { position:relative; display:flex; flex-direction:column; gap:8px; min-width:0; }
+#sbr-thread .oui-chart-legend { display:flex; flex-wrap:wrap; gap:4px 14px; min-width:0; padding-right:36px; font-size:12px; color:var(--muted-text); }
+#sbr-thread .oui-chart-key { display:inline-flex; align-items:center; gap:6px; min-height:20px; }
+#sbr-thread .oui-chart-swatch-bar { width:10px; height:10px; border-radius:2px !important; }
+#sbr-thread .oui-chart-swatch-line { width:12px; height:2px; border-radius:1px !important; }
+/* Table toggle: a corner button revealed on hover or focus (like a code block's copy), so it takes no row of its own. */
+#sbr-thread .oui-chart-toggle { position:absolute; top:-4px; right:0; z-index:1; display:grid; place-items:center; width:28px; height:28px; padding:0; color:var(--muted-text);
+  background:var(--oui-surface); border:0; border-radius:6px !important; cursor:pointer; opacity:0;
+  transition:opacity 140ms, background-color 140ms, color 140ms, box-shadow 140ms; }
+#sbr-thread .oui-chart:hover > .oui-chart-toggle, #sbr-thread .oui-chart-toggle:focus-visible, #sbr-thread .oui-chart-toggle[aria-pressed="true"] { opacity:1; }
+#sbr-thread .oui-chart-toggle:hover, #sbr-thread .oui-chart-toggle[aria-pressed="true"] { background:var(--ui-hover); color:var(--fg); }
+#sbr-thread .oui-chart-toggle:focus-visible { outline:none; box-shadow:0 0 0 2px var(--oui-surface), 0 0 0 4px color-mix(in srgb,var(--accent) 60%,transparent); }
+#sbr-thread .oui-chart-toggle i { font-size:14px; }
+#sbr-thread .oui-chart-plot { position:relative; min-width:0; }
+#sbr-thread .oui-chart-svg { display:block; overflow:visible; border-radius:4px !important; }
+#sbr-thread .oui-chart-svg:focus { outline:none; }
+#sbr-thread .oui-chart-svg:focus-visible { box-shadow:0 0 0 2px color-mix(in srgb,var(--accent) 60%,transparent); }
+#sbr-thread .oui-chart-grid { stroke:var(--ui-line); stroke-width:1; shape-rendering:crispEdges; }
+#sbr-thread .oui-chart-base { stroke:var(--border); stroke-width:1; shape-rendering:crispEdges; }
+#sbr-thread .oui-chart-tick { fill:var(--muted-text); font:400 11px var(--ui-font); font-variant-numeric:tabular-nums; }
+#sbr-thread .oui-chart-cross { stroke:var(--muted-text); stroke-width:1; shape-rendering:crispEdges; pointer-events:none; }
+#sbr-thread .oui-chart-dot { stroke:var(--oui-surface); stroke-width:2; }
+#sbr-thread .oui-chart-hit { fill:transparent; }
+#sbr-thread .oui-chart-group.hover, #sbr-thread .oui-chart-slice.hover { filter:brightness(1.15); }
+#sbr-thread .oui-chart-slice { stroke:var(--oui-surface); stroke-width:2; stroke-linejoin:round; } /* the 2px surface gap between slices */
+#sbr-thread .oui-chart-key-note { color:var(--dim-text); font-variant-numeric:tabular-nums; }
+#sbr-thread .oui-chart-tip { position:absolute; top:4px; z-index:2; min-width:120px; max-width:240px; padding:8px 10px; pointer-events:none;
+  background:var(--bg); border:1px solid var(--border); border-radius:var(--ui-radius) !important; box-shadow:0 8px 24px #0005; font-size:12px; color:var(--muted-text); }
+#sbr-thread .oui-chart-tip-title { margin-bottom:4px; color:var(--muted-text); }
+#sbr-thread .oui-chart-tip-row { display:flex; align-items:center; gap:6px; min-height:20px; }
+#sbr-thread .oui-chart-tip-row strong { font-weight:600; color:var(--fg); font-variant-numeric:tabular-nums; }
+#sbr-thread .oui-chart-tip-key { flex:none; width:10px; height:2px; border-radius:1px !important; }
+#sbr-thread :is(.oui-chart-table, .oui-table) { margin:0; }
+#sbr-thread .oui-block [hidden] { display:none !important; } /* beats component display rules (tab panes, the table) */
 @media (prefers-reduced-motion: reduce) {
-  #sbr-thread .a2ui-btn, #sbr-thread .a2ui-input, #sbr-thread .a2ui-checkbox, #sbr-thread .a2ui-choice, #sbr-thread .a2ui-chip, #sbr-thread .a2ui-tab, #sbr-thread .a2ui-dialog-close { transition:none; }
+  #sbr-thread :is(.oui-chart-toggle, .oui-btn, .oui-checkbox, .oui-choice, .oui-chip, .oui-tab, .oui-link, .oui-list-row, .oui-followup) { transition:none; }
 }
 
 /* A failed OpenCode probe is retryable from the picker's status row. */
@@ -3843,58 +3873,58 @@ body .chat-file-panel .gdv-comment-actions .gdv-comment-add:hover { background:c
 .chat-file-panel .gdv-table tr.cfp-target > td { box-shadow:inset 0 1px 0 color-mix(in srgb,var(--accent) 55%,var(--bg)), inset 0 -1px 0 color-mix(in srgb,var(--accent) 55%,var(--bg)); }
 .chat-file-panel .gdv-table tr.cfp-target > .gdv-num { color:var(--fg); }
 
-/* A2UI images: click to open in the viewer; a dead URL shows a quiet placeholder. Gallery: a ChatGPT-style mosaic,
+/* OpenUI images: click to open in the viewer; a dead URL shows a quiet placeholder. Gallery: a ChatGPT-style mosaic,
    one large tile and up to four small ones ("+N" on the last). */
-#sbr-thread .a2ui-zoomable { cursor:zoom-in; }
-#sbr-thread .a2ui-img-failed { display:flex; align-items:center; gap:8px; min-height:40px; padding:8px 12px; border:1px solid var(--ui-line); border-radius:8px !important; font-size:12px; color:var(--dim-text); }
-#sbr-thread .a2ui-img-failed i { font-size:16px; }
-#sbr-thread .a2ui-gallery { display:grid; gap:4px; grid-template-columns:2fr 1fr 1fr; grid-auto-rows:112px; max-width:640px; }
-#sbr-thread .a2ui-gallery[data-count="0"] { display:none; }
-#sbr-thread .a2ui-gallery[data-count="1"] { grid-template-columns:1fr; grid-auto-rows:260px; }
-#sbr-thread .a2ui-gallery[data-count="2"] { grid-template-columns:1fr 1fr; grid-auto-rows:200px; }
-#sbr-thread .a2ui-gallery[data-count="3"] { grid-template-columns:2fr 1fr; }
-#sbr-thread .a2ui-gallery:is([data-count="3"], [data-count="4"], [data-count="5"]) .a2ui-gallery-tile:first-child { grid-row:span 2; }
-#sbr-thread .a2ui-gallery[data-count="4"] .a2ui-gallery-tile:last-child { grid-column:span 2; }
-#sbr-thread .a2ui-gallery-tile { position:relative; min-width:0; padding:0; border:0; overflow:hidden; cursor:zoom-in; background:var(--ui-surface); border-radius:8px !important; }
-#sbr-thread .a2ui-gallery-tile img { display:block; width:100%; height:100%; object-fit:cover; }
-#sbr-thread .a2ui-gallery-tile:focus-visible { outline:none; box-shadow:0 0 0 2px var(--bg), 0 0 0 4px color-mix(in srgb,var(--accent) 60%,transparent); }
-#sbr-thread .a2ui-gallery-more { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; background:color-mix(in srgb,var(--bg) 55%,transparent); font:600 15px var(--ui-font); color:var(--fg); font-variant-numeric:tabular-nums; }
+#sbr-thread .oui-zoomable { cursor:zoom-in; }
+#sbr-thread .oui-img-failed { display:flex; align-items:center; gap:8px; min-height:40px; padding:8px 12px; border:1px solid var(--ui-line); border-radius:8px !important; font-size:12px; color:var(--dim-text); }
+#sbr-thread .oui-img-failed i { font-size:16px; }
+#sbr-thread .oui-gallery { display:grid; gap:4px; grid-template-columns:2fr 1fr 1fr; grid-auto-rows:112px; max-width:640px; }
+#sbr-thread .oui-gallery[data-count="0"] { display:none; }
+#sbr-thread .oui-gallery[data-count="1"] { grid-template-columns:1fr; grid-auto-rows:260px; }
+#sbr-thread .oui-gallery[data-count="2"] { grid-template-columns:1fr 1fr; grid-auto-rows:200px; }
+#sbr-thread .oui-gallery[data-count="3"] { grid-template-columns:2fr 1fr; }
+#sbr-thread .oui-gallery:is([data-count="3"], [data-count="4"], [data-count="5"]) .oui-gallery-tile:first-child { grid-row:span 2; }
+#sbr-thread .oui-gallery[data-count="4"] .oui-gallery-tile:last-child { grid-column:span 2; }
+#sbr-thread .oui-gallery-tile { position:relative; min-width:0; padding:0; border:0; overflow:hidden; cursor:zoom-in; background:var(--ui-surface); border-radius:8px !important; }
+#sbr-thread .oui-gallery-tile img { display:block; width:100%; height:100%; object-fit:cover; }
+#sbr-thread .oui-gallery-tile:focus-visible { outline:none; box-shadow:0 0 0 2px var(--bg), 0 0 0 4px color-mix(in srgb,var(--accent) 60%,transparent); }
+#sbr-thread .oui-gallery-more { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; background:color-mix(in srgb,var(--bg) 55%,transparent); font:600 15px var(--ui-font); color:var(--fg); font-variant-numeric:tabular-nums; }
 
-/* A2UI ItemList: recommendation rows (thumbnail, linked title, description, note) between hairlines. */
-#sbr-thread .a2ui-items { display:flex; flex-direction:column; container-type:inline-size; }
-#sbr-thread .a2ui-item { display:flex; align-items:flex-start; gap:14px; padding:14px 0; border-top:1px solid var(--ui-line); }
-#sbr-thread .a2ui-item:first-child { border-top:0; padding-top:4px; }
-#sbr-thread .a2ui-item-body { min-width:0; display:flex; flex-direction:column; gap:4px; }
-#sbr-thread .a2ui-item-title { font-size:14px; font-weight:600; color:var(--fg); }
-#sbr-thread a.a2ui-item-title { text-decoration:underline dotted color-mix(in srgb,var(--fg) 45%,transparent); text-underline-offset:4px; cursor:pointer; transition:color 150ms; }
-#sbr-thread a.a2ui-item-title:hover { color:var(--accent); }
-#sbr-thread .a2ui-item-desc { color:var(--fg); }
-#sbr-thread .a2ui-item-note { color:var(--muted-text); }
-#sbr-thread .a2ui-item :is(.a2ui-item-desc, .a2ui-item-note) :is(p, ul) { margin:0; }
-@media (prefers-reduced-motion: reduce) { #sbr-thread a.a2ui-item-title { transition:none; } }
+/* OpenUI RecommendationList: recommendation rows (thumbnail, linked title, description, note) between hairlines. */
+#sbr-thread .oui-items { display:flex; flex-direction:column; container-type:inline-size; }
+#sbr-thread .oui-item { display:flex; align-items:flex-start; gap:14px; padding:14px 0; border-top:1px solid var(--ui-line); }
+#sbr-thread .oui-item:first-child { border-top:0; padding-top:4px; }
+#sbr-thread .oui-item-body { min-width:0; display:flex; flex-direction:column; gap:4px; }
+#sbr-thread .oui-item-title { font-size:14px; font-weight:600; color:var(--fg); }
+#sbr-thread a.oui-item-title { text-decoration:underline dotted color-mix(in srgb,var(--fg) 45%,transparent); text-underline-offset:4px; cursor:pointer; transition:color 150ms; }
+#sbr-thread a.oui-item-title:hover { color:var(--accent); }
+#sbr-thread .oui-item-desc { color:var(--fg); }
+#sbr-thread .oui-item-note { color:var(--muted-text); }
+#sbr-thread .oui-item :is(.oui-item-desc, .oui-item-note) :is(p, ul) { margin:0; }
+@media (prefers-reduced-motion: reduce) { #sbr-thread a.oui-item-title { transition:none; } }
 
-/* A2UI image loading: hidden until downloaded and decoded, then a fade; ItemList thumbnails shimmer while loading and
+/* OpenUI image loading: hidden until downloaded and decoded, then a fade; RecommendationList thumbnails shimmer while loading and
    fall back to a quiet "No preview" tile. */
-#sbr-thread .a2ui-fade { opacity:0; transition:opacity 220ms ease-out; }
-#sbr-thread .a2ui-fade.loaded { opacity:1; }
-#sbr-thread .a2ui-item-thumb { position:relative; flex:none; width:160px; height:112px; overflow:hidden; background:var(--ui-surface); border-radius:10px !important; }
-#sbr-thread .a2ui-item-img { position:absolute; inset:0; width:100%; height:100%; object-fit:cover; cursor:zoom-in; }
-#sbr-thread .a2ui-item-thumb.loading::before { content:""; position:absolute; inset:0;
+#sbr-thread .oui-fade { opacity:0; transition:opacity 220ms ease-out; }
+#sbr-thread .oui-fade.loaded { opacity:1; }
+#sbr-thread .oui-item-thumb { position:relative; flex:none; width:160px; height:112px; overflow:hidden; background:var(--ui-surface); border-radius:10px !important; }
+#sbr-thread .oui-item-img { position:absolute; inset:0; width:100%; height:100%; object-fit:cover; cursor:zoom-in; }
+#sbr-thread .oui-item-thumb.loading::before { content:""; position:absolute; inset:0;
   background:linear-gradient(100deg, transparent 30%, color-mix(in srgb,var(--fg) 7%,transparent) 50%, transparent 70%) 0 0 / 200% 100%;
-  animation:a2ui-shimmer 1.4s linear infinite; }
-@keyframes a2ui-shimmer { from { background-position:150% 0; } to { background-position:-50% 0; } }
-#sbr-thread .a2ui-item-thumb { user-select:none; -webkit-user-select:none; } /* a picture slot, never text to select or cite */
-#sbr-thread .a2ui-item-thumb.empty { display:flex; flex-direction:column; align-items:center; justify-content:center; gap:6px; border:1px solid var(--ui-line); background:var(--ui-surface); color:var(--dim-text); }
-#sbr-thread .a2ui-item-thumb.empty i { font-size:20px; }
-#sbr-thread .a2ui-item-empty-label { font-size:11px; line-height:16px; }
+  animation:oui-shimmer 1.4s linear infinite; }
+@keyframes oui-shimmer { from { background-position:150% 0; } to { background-position:-50% 0; } }
+#sbr-thread .oui-item-thumb { user-select:none; -webkit-user-select:none; } /* a picture slot, never text to select or cite */
+#sbr-thread .oui-item-thumb.empty { display:flex; flex-direction:column; align-items:center; justify-content:center; gap:6px; border:1px solid var(--ui-line); background:var(--ui-surface); color:var(--dim-text); }
+#sbr-thread .oui-item-thumb.empty i { font-size:20px; }
+#sbr-thread .oui-item-empty-label { font-size:11px; line-height:16px; }
 @container (max-width:420px) {
-  #sbr-thread .a2ui-item-thumb { width:96px; height:72px; border-radius:8px !important; }
-  #sbr-thread .a2ui-item-thumb.empty { gap:4px; }
-  #sbr-thread .a2ui-item-thumb.empty i { font-size:16px; }
+  #sbr-thread .oui-item-thumb { width:96px; height:72px; border-radius:8px !important; }
+  #sbr-thread .oui-item-thumb.empty { gap:4px; }
+  #sbr-thread .oui-item-thumb.empty i { font-size:16px; }
 }
 @media (prefers-reduced-motion: reduce) {
-  #sbr-thread .a2ui-fade { transition:none; }
-  #sbr-thread .a2ui-item-thumb.loading::before { animation:none; }
+  #sbr-thread .oui-fade { transition:none; }
+  #sbr-thread .oui-item-thumb.loading::before { animation:none; }
 }
 
 /* Reply footer "Sources" button (stacked favicons + label, beside Fork) and the Sources dialog it opens. */
@@ -3949,17 +3979,17 @@ body dialog.thr-sources-dlg .thr-sources-foot kbd { min-width:20px; padding:1px 
 }
 
 /* Composer: reply style button beside the permission-mode chip (an icon button like Attach); its pick menu has
-   Interactive UI (A2UI where it helps) and Plain text, and it shows the picked mode's icon. */
-#sbr-thread .thr-a2ui-toggle { position:relative; display:grid; place-items:center; width:28px; height:28px; flex:none; padding:0; background:transparent; border:0; border-radius:8px !important;
+   Interactive UI (OpenUI where it helps) and Plain text, and it shows the picked mode's icon. */
+#sbr-thread .thr-genui-toggle { position:relative; display:grid; place-items:center; width:28px; height:28px; flex:none; padding:0; background:transparent; border:0; border-radius:8px !important;
   color:var(--muted-text); cursor:pointer; transition:background-color 140ms, color 140ms; }
-#sbr-thread .thr-a2ui-toggle:hover { background:var(--ui-hover); color:var(--fg); }
-#sbr-thread .thr-a2ui-toggle:focus-visible { outline:none; color:var(--fg); box-shadow:0 0 0 2px var(--bg), 0 0 0 4px color-mix(in srgb,var(--accent) 60%,transparent); }
-#sbr-thread .thr-a2ui-toggle i { font-size:16px; }
-@media (prefers-reduced-motion: reduce) { #sbr-thread .thr-a2ui-toggle { transition:none; } }
+#sbr-thread .thr-genui-toggle:hover { background:var(--ui-hover); color:var(--fg); }
+#sbr-thread .thr-genui-toggle:focus-visible { outline:none; color:var(--fg); box-shadow:0 0 0 2px var(--bg), 0 0 0 4px color-mix(in srgb,var(--accent) 60%,transparent); }
+#sbr-thread .thr-genui-toggle i { font-size:16px; }
+@media (prefers-reduced-motion: reduce) { #sbr-thread .thr-genui-toggle { transition:none; } }
 
 /* "Plain text" reply style: the Interactive UI glyph with a slash through it (composer button and its menu row). */
-.a2ui-icon-off { position:relative; display:inline-block; }
-.a2ui-icon-off::after { content:""; position:absolute; left:50%; top:50%; width:125%; height:1.5px; background:currentColor; box-shadow:0 0 0 1px var(--bg);
+.genui-icon-off { position:relative; display:inline-block; }
+.genui-icon-off::after { content:""; position:absolute; left:50%; top:50%; width:125%; height:1.5px; background:currentColor; box-shadow:0 0 0 1px var(--bg);
   border-radius:1px !important; transform:translate(-50%,-50%) rotate(-45deg); pointer-events:none; }
 
 /* ── Chat images: no alt-text flash while an image without a src is still being read ── */
@@ -4245,7 +4275,7 @@ html body :is(
   .custom-dropdown-search > input,
   .icon-picker-search > input,
   #chat-schedule input:not([type="radio"]):not([type="checkbox"]),
-  #sbr-thread .a2ui-input,
+  #sbr-thread .oui-input,
   .chat-file-panel .gdv-comment textarea,
   .chat-bottom-header .chat-bottom-tab-input,
   .chat-file-panel .cfp-web-url
@@ -4263,7 +4293,7 @@ html body :is(
   .custom-dropdown-search > input,
   .icon-picker-search > input,
   #chat-schedule input:not([type="radio"]):not([type="checkbox"]),
-  #sbr-thread .a2ui-input,
+  #sbr-thread .oui-input,
   .chat-file-panel .gdv-comment textarea,
   .chat-bottom-header .chat-bottom-tab-input,
   .chat-file-panel .cfp-web-url
@@ -4277,14 +4307,14 @@ html body :is(
   .custom-dropdown-search > input,
   .icon-picker-search > input,
   #chat-schedule input:not([type="radio"]):not([type="checkbox"]),
-  #sbr-thread .a2ui-input,
+  #sbr-thread .oui-input,
   .chat-file-panel .gdv-comment textarea,
   .chat-bottom-header .chat-bottom-tab-input,
   .chat-file-panel .cfp-web-url
 ):focus { background: var(--input-bg); border-color: var(--input-border-focus); box-shadow: var(--input-ring); outline: none; }
-html body :is(#settings-modal #providers-panel .prov-input, #sbr-thread .a2ui-input)[aria-invalid="true"] { border-color: var(--ui-error); }
+html body :is(#settings-modal #providers-panel .prov-input, #sbr-thread .oui-input)[aria-invalid="true"] { border-color: var(--ui-error); }
 @media (prefers-reduced-motion: reduce) {
-  html body :is(#settings-modal input, .bh-search input, #pulls-modal .pr-search input, .custom-dropdown-search > input, .icon-picker-search > input, #chat-schedule input, #sbr-thread .a2ui-input, .gdv-comment textarea, .chat-bottom-tab-input) { transition: none; }
+  html body :is(#settings-modal input, .bh-search input, #pulls-modal .pr-search input, .custom-dropdown-search > input, .icon-picker-search > input, #chat-schedule input, #sbr-thread .oui-input, .gdv-comment textarea, .chat-bottom-tab-input) { transition: none; }
 }
 
 /* ── Controls: one corner radius (--control-radius, same as inputs) for every bordered
