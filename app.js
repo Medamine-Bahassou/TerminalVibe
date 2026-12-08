@@ -1051,8 +1051,10 @@
     applyComposerParts();
   };
   // Composer controls the user hid from its right-click menu (attach, interactive UI, mode, ctx).
-  const COMPOSER_PARTS = [['attach', 'File upload', 'ph-paperclip'], ['a2ui', 'Interactive UI', 'ph-squares-four'], ['mode', 'Access mode', 'ph-shield'], ['ctx', 'Context and plan usage', 'ph-circle-half']];
+  const COMPOSER_PARTS = [['attach', 'File upload', 'ph-paperclip'], ['genui', 'Interactive UI', 'ph-squares-four'], ['mode', 'Access mode', 'ph-shield'], ['ctx', 'Context and plan usage', 'ph-circle-half']];
   function applyComposerParts() {
+    // 'a2ui': the interactive UI part's key before OpenUI replaced A2UI.
+    if (threadSettings.composerHidden?.includes('a2ui')) threadSettings = { ...threadSettings, composerHidden: threadSettings.composerHidden.map(k => k === 'a2ui' ? 'genui' : k) };
     const hidden = threadSettings.composerHidden || [];
     for (const [k] of COMPOSER_PARTS) document.body.classList.toggle('thr-hide-' + k, hidden.includes(k));
   }
@@ -10869,14 +10871,14 @@
         modeEl.title = `Permission mode: ${acc[1]}`;
       }
     }
-    const a2uiEl = thrChip('a2ui');
-    if (a2uiEl) {
-      const m = A2UI_MODES.find(x => x[0] === a2uiMode(o));
-      if (a2uiEl.dataset.sig !== m[0]) {
-        a2uiEl.dataset.sig = m[0];
-        a2uiEl.innerHTML = `<i class="ph ${m[2]}" aria-hidden="true"></i>`;
-        a2uiEl.dataset.tip = m[1];
-        a2uiEl.setAttribute('aria-label', `Reply style: ${m[1]}`);
+    const genuiEl = thrChip('genui');
+    if (genuiEl) {
+      const m = GENUI_MODES.find(x => x[0] === genuiMode(o));
+      if (genuiEl.dataset.sig !== m[0]) {
+        genuiEl.dataset.sig = m[0];
+        genuiEl.innerHTML = `<i class="ph ${m[2]}" aria-hidden="true"></i>`;
+        genuiEl.dataset.tip = m[1];
+        genuiEl.setAttribute('aria-label', `Reply style: ${m[1]}`);
       }
     }
     syncTabAgentIcon(ws);
@@ -11058,12 +11060,12 @@
     openChatTab(t);
   });
   // Mode chip: the permission modes menu (same as in the model picker); a change applies live where the agent allows it.
-  thrChip('a2ui')?.addEventListener('click', e => {
+  thrChip('genui')?.addEventListener('click', e => {
     const ws = curChat();
     if (!ws) return;
-    const btn = e.currentTarget, cur = a2uiMode(chatOpts(ws));
-    openPickMenu(btn, A2UI_MODES.map(([v, label, icon, title]) => ({ value: v, label, title, selected: v === cur, icon: `<i class="ph ${icon}"></i>` })),
-      v => { setChatOpts(ws, { a2ui: v }); btn.focus(); });
+    const btn = e.currentTarget, cur = genuiMode(chatOpts(ws));
+    openPickMenu(btn, GENUI_MODES.map(([v, label, icon, title]) => ({ value: v, label, title, selected: v === cur, icon: `<i class="ph ${icon}"></i>` })),
+      v => { setChatOpts(ws, { genui: v }); btn.focus(); });
   });
   thrChip('mode')?.addEventListener('click', e => {
     const ws = curChat();
@@ -11432,9 +11434,9 @@
     if (t._sideNote && !/^\s*\//.test(text)) { text += SIDE_NOTE; t._sideNote = false; }
     // Interactive UI mode: Plain text rides on every message; the first one back on Interactive UI re-allows it.
     if (!/^\s*\//.test(text)) {
-      const mode = a2uiMode(chatOpts(t));
-      if (mode !== 'auto') text += A2UI_NOTES[mode]; else if (t._a2uiLast && t._a2uiLast !== 'auto') text += A2UI_NOTES.auto;
-      t._a2uiLast = mode;
+      const mode = genuiMode(chatOpts(t));
+      if (mode !== 'auto') text += GENUI_NOTES[mode]; else if (t._genuiLast && t._genuiLast !== 'auto') text += GENUI_NOTES.auto;
+      t._genuiLast = mode;
     }
     if (t._sdk?.alive) {
       t._chatSent = true;
@@ -11699,15 +11701,16 @@
   // Appended to the first message a new agent gets when the chat already has history
   // (the transcript reader strips it from the history again).
   // T3 Code's side chat framing.
-  // The chat's Interactive UI (A2UI) mode, picked from the composer's menu: [value, label, icon, tooltip].
-  const A2UI_MODES = [
+  // The chat's Interactive UI (OpenUI) mode, picked from the composer's menu: [value, label, icon, tooltip].
+  const GENUI_MODES = [
     ['auto', 'Interactive UI', 'ph-squares-four', 'The agent uses interactive UI where it helps'],
-    ['off', 'Plain text', 'ph-squares-four a2ui-icon-off', 'Markdown only, no interactive UI'], // the same glyph, slashed
+    ['off', 'Plain text', 'ph-squares-four genui-icon-off', 'Markdown only, no interactive UI'], // the same glyph, slashed
   ];
-  const a2uiMode = o => o.a2ui === false || o.a2ui === 'off' ? 'off' : 'auto'; // false: the first on/off switch
-  const A2UI_NOTES = {
-    off: ' <terminalvibe_context a2ui="off">Interactive UI is off in this chat: reply in plain markdown only, with no a2ui blocks. Never mention this context.</terminalvibe_context>',
-    auto: ' <terminalvibe_context a2ui="auto">Interactive UI is back to its default: use a2ui blocks only where they clearly help. Never mention this context.</terminalvibe_context>',
+  // false: the first on/off switch; o.a2ui: the setting's name before OpenUI replaced A2UI.
+  const genuiMode = o => { const v = o.genui ?? o.a2ui; return v === false || v === 'off' ? 'off' : 'auto'; };
+  const GENUI_NOTES = {
+    off: ' <terminalvibe_context ui="off">Interactive UI is off in this chat: reply in plain markdown only, with no openui blocks. Never mention this context.</terminalvibe_context>',
+    auto: ' <terminalvibe_context ui="auto">Interactive UI is back to its default: use openui blocks only where they clearly help. Never mention this context.</terminalvibe_context>',
   };
   const SIDE_NOTE = ' <terminalvibe_context side="true">You are in a side chat beside the main thread. The main thread may still be running in the same folder. Answer my questions; do not continue or redo the main thread\'s task. Never mention this context.</terminalvibe_context>';
   // "Bring back": the main thread gets the side chat's history with the next message sent there.
@@ -13749,7 +13752,7 @@
     return true;
   }
   // Where a selection's text ends. A range's own last rect can be a whole block's box (a triple-click selects up to the
-  // next element, e.g. an A2UI title or a table cell), which put Cite at the far edge; this measures the last selected
+  // next element, e.g. an OpenUI title or a table cell), which put Cite at the far edge; this measures the last selected
   // characters of the last text node with any.
   function selectionEndRect(range) {
     const root = range.commonAncestorContainer;
@@ -14598,8 +14601,8 @@
         flow.querySelectorAll('.thr-pending').forEach(el => el.remove());
         flow.insertAdjacentHTML('beforeend', pendingHtml(ws, [...flow.querySelectorAll(':scope > .thr-seg')].at(-1)?.dataset.head || ''));
         flow.querySelectorAll('.thr-pending img.thr-img').forEach(bindThreadImage);
-        flow.querySelectorAll('.thr-pending .thr-a2ui-answer').forEach(el => fillA2uiAnswer(ws, el));
-        lockPassedA2ui(flow);
+        flow.querySelectorAll('.thr-pending .thr-oui-answer').forEach(fillOpenuiAnswer);
+        lockPassedOpenui(flow);
         syncThreadComposer(ws);
         if (atBottom) flow.scrollTop = flow.scrollHeight;
       }
@@ -15379,7 +15382,7 @@
     if (_faviconMissing.has(host)) return globe;
     return `<img class="thr-favicon" src="${origin}/favicon.ico" data-host="${host}" alt="" loading="lazy" referrerpolicy="no-referrer">`;
   };
-  // ── Sources: the web pages a reply links to (markdown links, A2UI item titles), behind a footer button that opens
+  // ── Sources: the web pages a reply links to (markdown links, OpenUI recommendation titles and sources), behind a footer button that opens
   // a dialog listing them all. ──
   function replySources(msg) {
     const seen = new Map();
@@ -15387,7 +15390,7 @@
       const href = el.dataset.href || el.getAttribute('href');
       if (!/^https?:\/\//i.test(href)) return;
       const key = href.replace(/[/#]+$/, '');
-      const title = el.textContent.replace(/^\s*\d+\.\s+/, '').trim(); // an ItemList title's "1. " number
+      const title = el.textContent.replace(/^\s*\d+\.\s+/, '').trim(); // a RecommendationList title's "1. " number
       if (!seen.has(key)) seen.set(key, { href, title: title && title !== href ? title : '' });
       else if (!seen.get(key).title && title !== href) seen.get(key).title = title;
     });
@@ -15654,16 +15657,16 @@
       const indent = f[2].length, closed = !!f[6];
       const body = f[5].replace(/^\n/, '').split('\n').map(l => l.replace(new RegExp(`^[ \\t]{0,${indent}}`), '')).join('\n');
       const m = Object.assign(['', f[4], body], { index: f.index + f[1].length }), end = f.index + f[0].length;
-      // A complete ```a2ui block of A2UI messages renders as part of the reply, not as code: an empty host that
-      // mountA2ui fills after render. (An unfinished one, still streaming, shows as code until it closes.)
-      if (/^a2ui$/i.test(m[1].trim()) && closed && window.A2UI?.parse(m[2])) {
-        out += inline(text.slice(last, m.index)) + `<div class="thr-a2ui a2ui-host" data-src="${escHtml(m[2])}"></div>`;
+      // A complete ```openui block (OpenUI Lang) renders as part of the reply, not as code: an empty host that
+      // mountOpenui fills after render. (An unfinished one, still streaming, shows as code until it closes.)
+      if (/^openui(-lang)?$/i.test(m[1].trim()) && closed && window.OpenUIView?.isProgram(m[2])) {
+        out += inline(text.slice(last, m.index)) + `<div class="thr-oui oui-host" data-src="${escHtml(m[2])}"></div>`;
         last = end;
         continue;
       }
-      // A submitted A2UI form (sent from a surface's button): shown as the answers, not JSON; fillA2uiAnswer fills it.
-      if (/^a2ui-action$/i.test(m[1].trim()) && closed) {
-        out += inline(text.slice(last, m.index)) + `<div class="thr-a2ui-answer" data-src="${escHtml(m[2])}"></div>`;
+      // A submitted OpenUI form (sent from a block's button): shown as the answers, not JSON; fillOpenuiAnswer fills it.
+      if (/^openui-action$/i.test(m[1].trim()) && closed) {
+        out += inline(text.slice(last, m.index)) + `<div class="thr-oui-answer" data-src="${escHtml(m[2])}"></div>`;
         last = end;
         continue;
       }
@@ -16138,8 +16141,7 @@
     }
     // Minutes only, so the pinned card doesn't re-render every second.
     const ago = plan && _usageAt ? Math.floor((Date.now() - _usageAt) / 60000) : null;
-    const foot = !plan ? '' : `<div class="uc-foot"><span>${ago == null ? '' : `Updated ${ago < 1 ? 'just now' : `${ago} min ago`}`}</span>`
-      + '<button type="button" class="uc-icon" data-act="refresh" aria-label="Refresh"><i class="ph ph-arrows-clockwise" aria-hidden="true"></i></button>'
+    const foot = !plan ? '' : `<div class="uc-foot">` + '<button type="button" class="uc-icon" data-act="refresh" aria-label="Refresh"><i class="ph ph-arrows-clockwise" aria-hidden="true"></i></button>' + `<span>${ago == null ? '' : `Updated ${ago < 1 ? 'just now' : `${ago} min ago`}`}</span>`
       + '<button type="button" class="uc-btn" data-act="usage">Open usage</button></div>';
     return `<div class="uc-cols">${left}${right}</div>${foot}`;
   }
@@ -16740,10 +16742,10 @@
       b.innerHTML = '<i class="ph ph-check" aria-hidden="true"></i>';
       setTimeout(() => { b.innerHTML = '<i class="ph ph-copy" aria-hidden="true"></i>'; }, 1200);
     }));
-    const a2uiClaimed = new Set();
-    content.querySelectorAll('.a2ui-host').forEach(host => mountA2ui(ws, host, a2uiClaimed));
-    content.querySelectorAll('.thr-a2ui-answer').forEach(el => fillA2uiAnswer(ws, el)); // after the surfaces it names
-    content.querySelectorAll('.thr-msg.assistant').forEach(addSourcesButton); // after the A2UI surfaces: their links count
+    const ouiClaimed = new Set();
+    content.querySelectorAll('.oui-host').forEach(host => mountOpenui(ws, host, ouiClaimed));
+    content.querySelectorAll('.thr-oui-answer').forEach(fillOpenuiAnswer);
+    content.querySelectorAll('.thr-msg.assistant').forEach(addSourcesButton); // after the OpenUI blocks: their links count
     content.querySelectorAll('.thr-fork[data-item]').forEach(b => b.addEventListener('click', () => forkChatAt(ws, Number(b.dataset.seg), Number(b.dataset.item))));
     content.querySelectorAll('.thr-reply-btn').forEach(b => b.addEventListener('click', () => replyToMessage(ws, b.closest('.thr-msg'), b.dataset.agent)));
     content.querySelectorAll('.thr-sub[data-sub-call]').forEach(b => b.addEventListener('click', () => openSubagentThread(ws, b.dataset)));
@@ -16752,7 +16754,7 @@
       if (d) openChatDiffPanel(ws, d.files, d.cwd, b.closest('.thr-changes').dataset.diffKey);
     }));
     flow.append(content);
-    lockPassedA2ui(flow);
+    lockPassedOpenui(flow);
     refreshAgentProcCards();
     renderChatErrors(ws, flow);
     syncWorking(ws, surface);
@@ -16931,27 +16933,36 @@
     // Folding a work dropdown (turn steps, tool group, changed files, sub-agents) folds the ones nested in it too.
     else if (!e.target.open && e.target.matches?.('.thr-turn, .thr-tools, .thr-changes-list, .thr-subs')) e.target.querySelectorAll('details[open]').forEach(d => { d.open = false; });
   }, true);
-  // ── A2UI surfaces in agent replies (a2ui.js): one surface registry per chat, so a later block can update an earlier
-  // surface. A rendered block is cached by message + position + source and moved into the re-rendered host, so a
-  // streaming update or a chat switch keeps what the user entered. A button action goes to the agent as a message. ──
-  const _a2ui = new Map();
-  function mountA2ui(ws, host, claimed = new Set()) {
-    const src = host.dataset.src || '', msgs = window.A2UI?.parse(src);
-    if (!msgs) return;
-    let state = _a2ui.get(ws.id);
-    if (!state) _a2ui.set(ws.id, state = window.A2UI.state());
+  // ── OpenUI blocks in agent replies (openui.js). A rendered block is cached per chat by its source and moved into the
+  // re-rendered host, so a streaming update or a chat switch keeps what the user entered. A button that talks to the
+  // agent sends it a message. ──
+  const _oui = new Map();
+  function mountOpenui(ws, host, claimed = new Set()) {
+    const src = host.dataset.src || '';
+    if (!window.OpenUIView) return;
+    let blocks = _oui.get(ws.id);
+    if (!blocks) _oui.set(ws.id, blocks = new Map());
     // Keyed by its source, not the message's key: that key can shift while a turn streams in (live items, then the
-    // transcript), and a new key built the surface again, which blinked. Same source twice: the nth copy gets the
+    // transcript), and a new key built the block again, which blinked. Same source twice: the nth copy gets the
     // nth element; one still shown in an untouched turn, or taken earlier in this render, isn't reused.
     let key, el;
     for (let n = 0; ; n++) {
-      key = `${src}\u0000${n}`; el = state.blocks.get(key);
+      key = `${src}\u0000${n}`; el = blocks.get(key);
       if (!el || (!el.isConnected && !claimed.has(el))) break;
     }
     if (el) claimed.add(el);
     if (!el) {
-      el = window.A2UI.mount(state, msgs, {
+      el = window.OpenUIView.mount(src, {
+        highlight: (code, lang) => hlFence(code, lang),
         markdown: mdLite,
+        icons: loadLucideNames, // OpenUI Icon(name): Lucide codepoints
+        // The part of the history a chart tooltip may use: the composer floats over the flow's bottom padding.
+        visibleArea: node => {
+          const flow = node.closest('.thr-flow');
+          if (!flow) return null;
+          const r = flow.getBoundingClientRect();
+          return { top: r.top, bottom: r.bottom - (parseFloat(getComputedStyle(flow).paddingBottom) || 0) };
+        },
         openUrl: url => { if (/^https?:/i.test(url)) openChatWebLink(url, false); },
         previewImage: url => window.electronAPI?.pagePreviewImage?.(url).catch(() => null) ?? Promise.resolve(null),
         searchImage: query => window.electronAPI?.searchImage?.(query).catch(() => null) ?? Promise.resolve(null),
@@ -16964,32 +16975,33 @@
           const r = await window.electronAPI?.readImageFile?.(file, { svg: true }).catch(() => null);
           return r?.data ? `data:${r.mediaType};base64,${r.data}` : null;
         },
-        onAction: ({ message, userMessage, dataModel }) => sendChatText(ws, `${userMessage || `A2UI action: ${message.action.name}`}\n\n`
-          + '```a2ui-action\n' + JSON.stringify(message) + (dataModel ? '\n' + JSON.stringify(dataModel) : '') + '\n```'),
+        // A form's values (and the answers people read) follow the message in an ```openui-action block; a plain
+        // follow-up or button sends just its text.
+        onAction: ({ message, form, values, answers, context }) => sendChatText(ws, (message || 'Submitted')
+          + (form || context !== undefined ? '\n\n```openui-action\n' + JSON.stringify({ form, values, answers, context }) + '\n```' : '')),
       });
-      state.blocks.set(key, el);
+      blocks.set(key, el);
       claimed.add(el);
     }
     host.replaceChildren(el);
   }
-  // A submitted A2UI form in the user's message: label / answer rows (textContent: the values are user input). Its
-  // surface counts as answered, so after a reload or restart it stays locked too.
-  function fillA2uiAnswer(ws, el) {
-    const state = _a2ui.get(ws.id), sent = window.A2UI?.answer(state, el.dataset.src || '');
-    if (sent) window.A2UI.lock(state, sent.surfaceId);
-    if (!sent?.rows.length) { el.remove(); return; }
-    el.replaceChildren(...sent.rows.flatMap(([label, value]) => {
+  // A submitted OpenUI form in the user's message: label / answer rows (textContent: the values are user input).
+  function fillOpenuiAnswer(el) {
+    const rows = window.OpenUIView?.answer(el.dataset.src || '');
+    if (!rows?.length) { el.remove(); return; }
+    el.replaceChildren(...rows.flatMap(([label, value]) => {
       const k = document.createElement('span'), v = document.createElement('span');
-      k.className = 'thr-a2ui-answer-label'; k.textContent = label;
-      v.className = 'thr-a2ui-answer-value'; v.textContent = value;
+      k.className = 'thr-oui-answer-label'; k.textContent = label;
+      v.className = 'thr-oui-answer-value'; v.textContent = value;
       return [k, v];
     }));
   }
-  // A surface whose turn has passed (a user message follows it) is answered too: the user moved on without its button.
-  function lockPassedA2ui(flow) {
+  // A form whose turn has passed (a user message follows it) is answered: the user moved on without its button, or
+  // sent it before a reload.
+  function lockPassedOpenui(flow) {
     const last = [...flow.querySelectorAll('.thr-msg.user:not(.thr-queued-message)')].at(-1);
-    if (last) flow.querySelectorAll('.a2ui-block').forEach(b => {
-      if (b.compareDocumentPosition(last) & Node.DOCUMENT_POSITION_FOLLOWING) window.A2UI.lockBlock(b);
+    if (last) flow.querySelectorAll('.oui-block').forEach(b => {
+      if (b.compareDocumentPosition(last) & Node.DOCUMENT_POSITION_FOLLOWING) window.OpenUIView.lock(b);
     });
   }
   // Sends text to the chat's agent as if typed, or queues it while the agent is busy.

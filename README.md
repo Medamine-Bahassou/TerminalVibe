@@ -63,7 +63,7 @@ Electron and Chromium for the desktop window and browser tabs, node-pty for shel
 - **Pick up a conversation.** The threads sidebar shows active and settled work across projects. Search the current conversation with `Ctrl+F`, fork it from a reply, or use the Claude Code history drawer to find and resume an earlier session.
 - **Send project context.** Attach images and files to a prompt. Drag a Claude Code session into a chat to share its context, or drag a workspace into a Claude chat to attach a snapshot of its tabs.
 - **Delegate a subtask.** Supported chats can hand a task to Claude Code, Codex, or OpenCode. Open the subagent row to see its progress and continue the conversation in its own thread.
-- **Interact with replies.** Agents can send A2UI forms, pickers, buttons, images, and charts directly in chat. A form button can send your selections back to the agent as a follow-up.
+- **Interact with replies.** Agents can send [OpenUI](https://github.com/thesysdev/openui) forms, pickers, buttons, images, tables and charts directly in chat. A form button can send your selections back to the agent as a follow-up.
 
 See the [chat guide](docs/chat.md) for session handoff, forks, interactive replies, and storage.
 
