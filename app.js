@@ -16106,8 +16106,7 @@
     }
     // Minutes only, so the pinned card doesn't re-render every second.
     const ago = plan && _usageAt ? Math.floor((Date.now() - _usageAt) / 60000) : null;
-    const foot = !plan ? '' : `<div class="uc-foot"><span>${ago == null ? '' : `Updated ${ago < 1 ? 'just now' : `${ago} min ago`}`}</span>`
-      + '<button type="button" class="uc-icon" data-act="refresh" aria-label="Refresh"><i class="ph ph-arrows-clockwise" aria-hidden="true"></i></button>'
+    const foot = !plan ? '' : `<div class="uc-foot">` + '<button type="button" class="uc-icon" data-act="refresh" aria-label="Refresh"><i class="ph ph-arrows-clockwise" aria-hidden="true"></i></button>' + `<span>${ago == null ? '' : `Updated ${ago < 1 ? 'just now' : `${ago} min ago`}`}</span>`
       + '<button type="button" class="uc-btn" data-act="usage">Open usage</button></div>';
     return `<div class="uc-cols">${left}${right}</div>${foot}`;
   }
@@ -16921,6 +16920,14 @@
       el = window.OpenUIView.mount(src, {
         highlight: (code, lang) => hlFence(code, lang),
         markdown: mdLite,
+        icons: loadLucideNames, // OpenUI Icon(name): Lucide codepoints
+        // The part of the history a chart tooltip may use: the composer floats over the flow's bottom padding.
+        visibleArea: node => {
+          const flow = node.closest('.thr-flow');
+          if (!flow) return null;
+          const r = flow.getBoundingClientRect();
+          return { top: r.top, bottom: r.bottom - (parseFloat(getComputedStyle(flow).paddingBottom) || 0) };
+        },
         openUrl: url => { if (/^https?:/i.test(url)) openChatWebLink(url, false); },
         previewImage: url => window.electronAPI?.pagePreviewImage?.(url).catch(() => null) ?? Promise.resolve(null),
         searchImage: query => window.electronAPI?.searchImage?.(query).catch(() => null) ?? Promise.resolve(null),

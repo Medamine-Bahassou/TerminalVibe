@@ -3456,6 +3456,229 @@ body #sidebar :is(.ws-add, .ws-folder-add-btn) .ph { font-size:16px; }
   #sbr-thread :is(.oui-chart-toggle, .oui-btn, .oui-checkbox, .oui-choice, .oui-chip, .oui-tab, .oui-link, .oui-list-row, .oui-followup) { transition:none; }
 }
 
+/* OpenUI, the rest of its chat library: tones, tags, icons, entity rows, editable tables, switches, option cards, icon buttons,
+   card blocks (snippet, overview, context, composite, visual), carousels, sections and the extra chart parts. Status tones
+   color only text and icons over a light tint of the same tone; neutral stays gray. */
+#sbr-thread .oui-block { --oui-tone:var(--muted-text); }
+#sbr-thread .oui-tone-info { --oui-tone:var(--accent); }
+#sbr-thread .oui-tone-success { --oui-tone:var(--ui-success); }
+#sbr-thread .oui-tone-warning { --oui-tone:var(--ui-warning, var(--ui-error)); }
+#sbr-thread .oui-tone-danger { --oui-tone:var(--ui-error); }
+#sbr-thread .oui-tag { display:inline-flex; align-items:center; gap:4px; }
+#sbr-thread .oui-tag .oui-icon { font-size:12px; }
+#sbr-thread :is(.oui-tag-md, .oui-tags-md > .oui-tag) { padding:2px 8px; font-size:12px; }
+#sbr-thread :is(.oui-tag-lg, .oui-tags-lg > .oui-tag) { padding:4px 10px; font-size:13px; border-radius:6px !important; }
+#sbr-thread .oui-tag:is(.oui-tone-info, .oui-tone-success, .oui-tone-warning, .oui-tone-danger) { color:var(--oui-tone); background:color-mix(in srgb,var(--oui-tone) 12%,transparent); }
+#sbr-thread .oui-icon { font-size:16px; line-height:1; color:inherit; min-width:1em; text-align:center; }
+#sbr-thread .oui-num { font-variant-numeric:tabular-nums; }
+#sbr-thread .oui-up { color:var(--ui-success); }
+#sbr-thread .oui-down { color:var(--ui-error); }
+
+/* Light content: an inline heading, a tinted markdown box. */
+#sbr-thread .oui-inline-header { display:flex; flex-direction:column; gap:2px; }
+#sbr-thread .oui-inline-heading { font-size:14px; font-weight:600; }
+#sbr-thread .oui-md-card { padding:12px 14px; background:var(--ui-sidebar); border:1px solid var(--ui-line); border-radius:10px !important; }
+#sbr-thread .oui-md-sunk { padding:12px 14px; background:color-mix(in srgb,var(--bg) 94%,var(--fg)); border-radius:10px !important; }
+/* TextCallout: a light wash of its tone (9% over the reply) and a toned title; no icon and no edge (the user rejected a colored
+   left bar, then picked this over an icon-only note). Neutral keeps the gray tint and a --fg title. */
+#sbr-thread .oui-textcallout { display:flex; flex-direction:column; gap:2px; padding:10px 12px; border-radius:8px !important;
+  background:color-mix(in srgb,var(--oui-tone) 9%,var(--bg)); }
+#sbr-thread .oui-textcallout.oui-tone-neutral { background:color-mix(in srgb,var(--bg) 94%,var(--fg)); }
+#sbr-thread .oui-textcallout:not(.oui-tone-neutral) > .oui-callout-title { color:var(--oui-tone); }
+#sbr-thread .oui-image-block { width:100%; max-height:420px; object-fit:cover; }
+
+/* EntityList: name / value rows between hairlines; a quiet header and a weighted footer (a total). */
+#sbr-thread .oui-entities { display:flex; flex-direction:column; }
+#sbr-thread .oui-entity { display:flex; align-items:baseline; justify-content:space-between; gap:16px; min-height:36px; padding:8px 0; border-top:1px solid var(--ui-line); }
+#sbr-thread .oui-entity:first-child { border-top:0; }
+#sbr-thread .oui-entities-small .oui-entity { min-height:28px; padding:4px 0; font-size:12px; }
+#sbr-thread .oui-entity-left { color:var(--muted-text); min-width:0; overflow-wrap:anywhere; }
+#sbr-thread .oui-entity-right { color:var(--fg); text-align:right; min-width:0; overflow-wrap:anywhere; }
+#sbr-thread .oui-entity-head :is(.oui-entity-left, .oui-entity-right) { font-size:12px; font-weight:500; color:var(--dim-text); }
+#sbr-thread .oui-entity-foot { border-top-color:var(--border); }
+#sbr-thread .oui-entity-foot :is(.oui-entity-left, .oui-entity-right) { font-weight:600; color:var(--fg); }
+
+/* EditableTable: bare cells that box up on hover and focus (short inline fields: 6px corners, 2px focus tint); an edited cell
+   keeps a faint accent wash; a footer with the change count, Reset and Save changes. */
+#sbr-thread .oui-etable { display:flex; flex-direction:column; gap:8px; min-width:0; }
+#sbr-thread .oui-etable .thr-table td.oui-cell { padding:2px 4px; }
+#sbr-thread .oui-cell-input { width:100%; min-width:72px; height:28px; padding:0 6px; font:400 13px var(--ui-font); color:var(--fg); background:transparent;
+  border:1px solid transparent; border-radius:6px !important; outline:none; transition:background-color 140ms, border-color 140ms, box-shadow 140ms; }
+#sbr-thread .oui-cell-input:hover:not(:disabled) { background:var(--input-bg); border-color:var(--input-border); }
+#sbr-thread .oui-cell-input:focus { background:var(--input-bg); border-color:var(--input-border-focus, var(--accent)); box-shadow:inset 0 0 0 2px color-mix(in srgb,var(--accent) 23%,transparent); }
+#sbr-thread select.oui-cell-input { cursor:pointer; }
+#sbr-thread .oui-cell-changed { background:color-mix(in srgb,var(--accent) 7%,transparent); }
+#sbr-thread .oui-etable-bar { display:flex; align-items:center; justify-content:flex-end; gap:8px; }
+#sbr-thread .oui-etable-count { margin-right:auto; font-size:12px; color:var(--dim-text); font-variant-numeric:tabular-nums; }
+
+/* SwitchGroup: settings-style rows (label + description, the switch at the right); card / sunk set them in a box. */
+#sbr-thread .oui-switches { display:flex; flex-direction:column; }
+#sbr-thread .oui-switches-card, #sbr-thread .oui-switches-sunk { padding:4px 12px; border-radius:10px !important; }
+#sbr-thread .oui-switches-card { background:var(--ui-sidebar); border:1px solid var(--ui-line); }
+#sbr-thread .oui-switches-sunk { background:color-mix(in srgb,var(--bg) 94%,var(--fg)); }
+#sbr-thread .oui-switch-row { display:flex; align-items:center; justify-content:space-between; gap:12px; min-height:40px; padding:6px 0; cursor:pointer; }
+#sbr-thread .oui-switch-row + .oui-switch-row { border-top:1px solid var(--ui-line); }
+#sbr-thread .oui-switch { appearance:none; -webkit-appearance:none; position:relative; flex:none; width:28px; height:16px; margin:0; background:var(--border);
+  border-radius:9999px !important; cursor:pointer; transition:background-color 140ms, box-shadow 140ms; }
+#sbr-thread .oui-switch::after { content:""; position:absolute; top:2px; left:2px; width:12px; height:12px; background:var(--fg); border-radius:50% !important; transition:left 140ms; }
+#sbr-thread .oui-switch:checked { background:var(--accent); }
+#sbr-thread .oui-switch:checked::after { left:14px; background:#0d1017; }
+#sbr-thread .oui-switch:focus-visible { outline:none; box-shadow:0 0 0 2px var(--bg), 0 0 0 4px color-mix(in srgb,var(--accent) 60%,transparent); }
+#sbr-thread .oui-locked .oui-switch:disabled, #sbr-thread .oui-locked .oui-switch-row { opacity:.6; cursor:default; }
+
+/* OptionCards: borderless-feeling tiles with a faint edge; hover lifts to --ui-hover, the picked ones take the accent edge. */
+#sbr-thread .oui-options { display:grid; grid-template-columns:repeat(auto-fill, minmax(150px, 1fr)); gap:8px; }
+#sbr-thread .oui-option { display:flex; flex-direction:column; align-items:flex-start; gap:2px; min-height:56px; padding:12px; text-align:left; font:400 13px var(--ui-font);
+  color:var(--fg); background:var(--ui-sidebar); border:1px solid var(--ui-line); border-radius:10px !important; cursor:pointer;
+  transition:background-color 140ms, border-color 140ms, box-shadow 140ms; }
+#sbr-thread .oui-option:hover:not(:disabled) { background:var(--ui-hover); border-color:color-mix(in srgb,var(--bg) 84%,var(--fg)); }
+#sbr-thread .oui-option[aria-checked="true"] { border-color:var(--accent); }
+#sbr-thread .oui-option:disabled { opacity:.5; cursor:default; }
+#sbr-thread .oui-option-top { display:flex; margin-bottom:6px; color:var(--muted-text); }
+#sbr-thread .oui-option-top .oui-icon { font-size:20px; }
+#sbr-thread .oui-option-top img { width:100%; max-height:96px; object-fit:cover; border-radius:6px !important; }
+#sbr-thread .oui-option-title { font-weight:500; }
+#sbr-thread .oui-option-sub { font-size:12px; color:var(--muted-text); }
+
+/* IconButton: square (or round) icon buttons, 24–36px, on the button variants. */
+#sbr-thread .oui-icon-btn { width:32px; padding:0; }
+#sbr-thread .oui-icon-btn-xs { width:24px; height:24px; border-radius:6px !important; }
+#sbr-thread .oui-icon-btn-sm { width:28px; height:28px; border-radius:6px !important; }
+#sbr-thread .oui-icon-btn-lg { width:36px; height:36px; }
+#sbr-thread .oui-icon-btn-circle { border-radius:50% !important; }
+#sbr-thread .oui-icon-btn .oui-icon { font-size:14px; }
+#sbr-thread .oui-icon-btn-lg .oui-icon { font-size:16px; }
+
+/* Card building blocks: values with subtext, icon or picture + title, metrics with a trend. */
+#sbr-thread .oui-t { display:flex; flex-direction:column; gap:1px; min-width:0; }
+#sbr-thread .oui-t-value { overflow-wrap:anywhere; }
+#sbr-thread .oui-t-xs .oui-t-value { font-size:12px; }
+#sbr-thread .oui-t-md .oui-t-value { font-size:15px; }
+#sbr-thread .oui-t-lg .oui-t-value { font-size:20px; line-height:1.3; }
+#sbr-thread .oui-bold .oui-t-value, #sbr-thread .oui-titled.oui-bold .oui-titled-title { font-weight:600; }
+#sbr-thread .oui-t-sub { font-size:12px; color:var(--muted-text); }
+#sbr-thread .oui-t-sub.oui-up { color:var(--ui-success); }
+#sbr-thread .oui-t-sub.oui-down { color:var(--ui-error); }
+#sbr-thread .oui-icontext { display:flex; align-items:center; gap:10px; min-width:0; }
+#sbr-thread .oui-icontext.oui-vertical { flex-direction:column; align-items:flex-start; gap:8px; }
+#sbr-thread .oui-titled { display:flex; flex-direction:column; min-width:0; }
+#sbr-thread .oui-titled-title { font-weight:500; overflow-wrap:anywhere; }
+#sbr-thread .oui-titled-sub { font-size:12px; color:var(--muted-text); }
+#sbr-thread .oui-icon-tile { flex:none; display:grid; place-items:center; width:28px; height:28px; color:var(--muted-text); background:var(--ui-hover); border-radius:6px !important; }
+#sbr-thread .oui-icon-tile-xs { width:16px; height:16px; background:transparent; }
+#sbr-thread .oui-icon-tile-xs .oui-icon { font-size:14px; }
+#sbr-thread .oui-icon-tile-s { width:20px; height:20px; border-radius:4px !important; }
+#sbr-thread .oui-icon-tile-s .oui-icon { font-size:12px; }
+#sbr-thread .oui-icon-tile-l { width:36px; height:36px; border-radius:8px !important; }
+#sbr-thread .oui-icon-tile-l .oui-icon { font-size:18px; }
+#sbr-thread .oui-icon-tile-xl { width:44px; height:44px; border-radius:10px !important; }
+#sbr-thread .oui-icon-tile-xl .oui-icon { font-size:22px; }
+#sbr-thread .oui-icon-info { color:var(--accent); background:color-mix(in srgb,var(--accent) 12%,transparent); }
+#sbr-thread .oui-icon-success { color:var(--ui-success); background:color-mix(in srgb,var(--ui-success) 12%,transparent); }
+#sbr-thread .oui-icon-warning { color:var(--ui-warning, var(--ui-error)); background:color-mix(in srgb,var(--ui-warning, var(--ui-error)) 12%,transparent); }
+#sbr-thread .oui-icon-danger { color:var(--ui-error); background:color-mix(in srgb,var(--ui-error) 12%,transparent); }
+#sbr-thread .oui-icon-inverted { color:var(--bg); background:var(--fg); }
+#sbr-thread .oui-icon-filled { color:#0d1017; background:var(--accent); }
+#sbr-thread .oui-imagetext-img { flex:none; object-fit:cover; border-radius:6px !important; background:var(--ui-surface); }
+#sbr-thread .oui-imagetext-large { display:flex; flex-direction:column; gap:8px; min-width:0; }
+#sbr-thread .oui-imagetext-large-img { width:100%; height:140px; object-fit:cover; border-radius:8px !important; background:var(--ui-surface); }
+#sbr-thread .oui-metric { display:flex; flex-direction:column; gap:2px; }
+#sbr-thread .oui-metric-row { display:flex; align-items:baseline; flex-wrap:wrap; gap:4px 8px; }
+#sbr-thread .oui-metric-value { font-size:18px; font-weight:600; line-height:1.3; }
+#sbr-thread .oui-metric-prev { font-size:12px; color:var(--dim-text); }
+#sbr-thread .oui-trend { display:inline-flex; align-items:center; gap:2px; font-size:12px; font-weight:500; }
+#sbr-thread .oui-trend > i { font-size:12px; }
+
+/* Card blocks: cards on --ui-sidebar with a hairline edge, 10px corners, 14px 16px padding, in a responsive grid; a card with an
+   action lifts to --ui-hover with a faint edge on hover. Context and visual cards can carry a background picture under a flat scrim. */
+#sbr-thread .oui-cards { display:grid; gap:8px; grid-template-columns:repeat(auto-fit, minmax(var(--oui-card-min, 200px), 1fr)); }
+#sbr-thread .oui-cards-overview { --oui-card-min:150px; }
+#sbr-thread .oui-cards-composite { --oui-card-min:220px; }
+#sbr-thread .oui-cardx { position:relative; display:flex; flex-direction:column; min-width:0; overflow:hidden; padding:14px 16px; text-align:left;
+  color:var(--fg); background:var(--ui-sidebar); border:1px solid var(--ui-line); border-radius:10px !important;
+  transition:background-color 140ms, border-color 140ms, box-shadow 140ms; }
+#sbr-thread .oui-cardx-action { cursor:pointer; }
+#sbr-thread .oui-cardx-action:hover { background:var(--ui-hover); border-color:color-mix(in srgb,var(--bg) 84%,var(--fg)); }
+#sbr-thread .oui-cardx-action:focus-visible { outline:none; box-shadow:0 0 0 2px var(--bg), 0 0 0 4px color-mix(in srgb,var(--accent) 60%,transparent); }
+#sbr-thread .oui-cardx-gray { background:var(--ui-hover); }
+#sbr-thread .oui-cardx-snippet { padding:10px 12px; }
+#sbr-thread .oui-snippet { display:flex; align-items:center; justify-content:space-between; gap:12px; min-width:0; }
+#sbr-thread .oui-snippet > .oui-t { align-items:flex-end; text-align:right; flex:none; }
+#sbr-thread .oui-overview { display:flex; flex-direction:column; gap:10px; }
+#sbr-thread .oui-context { display:flex; flex-direction:column; gap:4px; }
+#sbr-thread .oui-cardx-title { font-weight:600; }
+#sbr-thread .oui-cardx-body { color:var(--muted-text); font-size:12px; }
+#sbr-thread .oui-context > .oui-tag { align-self:flex-start; }
+#sbr-thread .oui-composite { display:flex; flex-direction:column; gap:12px; flex:1; }
+#sbr-thread .oui-composite-body { display:flex; flex-direction:column; gap:8px; flex:1; }
+#sbr-thread .oui-composite-body .oui-image { max-height:160px; width:100%; object-fit:cover; }
+#sbr-thread .oui-composite-foot { display:flex; align-items:center; justify-content:space-between; gap:8px; padding-top:12px; border-top:1px solid var(--ui-line); }
+#sbr-thread .oui-composite-foot > .oui-btn { margin-left:auto; }
+#sbr-thread .oui-cardx-has-bg { min-height:180px; justify-content:flex-end; }
+#sbr-thread .oui-cardx-bg { position:absolute; inset:0; width:100%; height:100%; object-fit:cover; }
+#sbr-thread .oui-cardx-has-bg > :not(.oui-cardx-bg, .oui-img-expand) { position:relative; margin:-14px -16px; padding:12px 16px; background:color-mix(in srgb,var(--bg) 78%,transparent); }
+#sbr-thread .oui-cardx-visual { padding:0; min-height:220px; justify-content:flex-end; }
+#sbr-thread .oui-cardx-visual:not(.oui-cardx-has-bg) { padding:14px 16px; }
+#sbr-thread .oui-cardx-visual.oui-cardx-has-bg > .oui-visual { margin:0; padding:0; background:none; }
+#sbr-thread .oui-visual { display:flex; flex-direction:column; justify-content:space-between; flex:1; gap:8px; }
+#sbr-thread .oui-cardx-has-bg .oui-visual-tag { position:absolute; top:10px; left:10px; }
+#sbr-thread .oui-cardx-has-bg .oui-visual-tag .oui-tag { background:color-mix(in srgb,var(--bg) 78%,transparent); }
+#sbr-thread .oui-visual-body { margin-top:auto; }
+#sbr-thread .oui-cardx-has-bg .oui-visual-body { padding:12px 16px; background:color-mix(in srgb,var(--bg) 78%,transparent); }
+
+/* A card's background picture opens full screen: a corner button revealed on hover or focus (like a chart's table toggle),
+   on the same scrim as the tag over the picture; a card without an action also opens it on a click anywhere. */
+#sbr-thread .oui-img-expand { position:absolute; top:8px; right:8px; z-index:2; display:grid; place-items:center; width:28px; height:28px; padding:0;
+  color:var(--fg); background:color-mix(in srgb,var(--bg) 78%,transparent); border:0; border-radius:6px !important; cursor:pointer; opacity:0;
+  transition:opacity 140ms, background-color 140ms, box-shadow 140ms; }
+#sbr-thread .oui-img-expand i { font-size:14px; }
+#sbr-thread .oui-cardx:hover > .oui-img-expand, #sbr-thread .oui-img-expand:focus-visible { opacity:1; }
+#sbr-thread .oui-img-expand:hover { background:var(--bg); }
+#sbr-thread .oui-img-expand:focus-visible { outline:none; box-shadow:0 0 0 2px var(--bg), 0 0 0 4px color-mix(in srgb,var(--accent) 60%,transparent); }
+#sbr-thread .oui-cardx.oui-zoomable, #sbr-thread .oui-cardx.oui-zoomable * { cursor:zoom-in; }
+#sbr-thread .oui-cardx.oui-zoomable :is(button, a), #sbr-thread .oui-cardx.oui-zoomable :is(button, a) * { cursor:pointer; }
+@media (prefers-reduced-motion: reduce) { #sbr-thread .oui-img-expand { transition:none; } }
+
+/* Carousel: a snapping horizontal row (no scrollbar) with quiet previous / next icon buttons over its top right. */
+#sbr-thread .oui-carousel { position:relative; display:flex; flex-direction:column; gap:8px; min-width:0; }
+#sbr-thread .oui-carousel-nav { display:flex; justify-content:flex-end; gap:4px; }
+#sbr-thread .oui-carousel-btn { display:grid; place-items:center; width:28px; height:28px; padding:0; color:var(--muted-text); background:transparent; border:0;
+  border-radius:6px !important; cursor:pointer; transition:background-color 140ms, color 140ms, box-shadow 140ms; }
+#sbr-thread .oui-carousel-btn:hover:not(:disabled) { background:var(--ui-hover); color:var(--fg); }
+#sbr-thread .oui-carousel-btn:disabled { opacity:.35; cursor:default; }
+#sbr-thread .oui-carousel-btn:focus-visible { outline:none; box-shadow:0 0 0 2px var(--bg), 0 0 0 4px color-mix(in srgb,var(--accent) 60%,transparent); }
+#sbr-thread .oui-carousel-btn i { font-size:14px; }
+#sbr-thread .oui-carousel-track { display:flex; gap:8px; overflow-x:auto; overflow-y:hidden; scroll-snap-type:x mandatory; scrollbar-width:none; overscroll-behavior-x:contain; }
+#sbr-thread .oui-carousel-track::-webkit-scrollbar { display:none; }
+#sbr-thread .oui-carousel-track > * { flex:none; width:min(280px, 85%); scroll-snap-align:start; }
+#sbr-thread .oui-carousel-overview .oui-carousel-track > * { width:min(200px, 70%); }
+#sbr-thread .oui-slide { display:flex; flex-direction:column; gap:8px; min-width:0; }
+#sbr-thread .oui-slide-card { padding:14px 16px; background:var(--ui-sidebar); border:1px solid var(--ui-line); border-radius:10px !important; }
+#sbr-thread .oui-slide-sunk { padding:14px 16px; background:color-mix(in srgb,var(--bg) 94%,var(--fg)); border-radius:10px !important; }
+#sbr-thread .oui-slide .oui-image { width:100%; max-height:180px; object-fit:cover; }
+
+/* SectionBlock: foldable sections reuse the accordion rows; flat ones are 14px headings over their content. */
+#sbr-thread .oui-sections { display:flex; flex-direction:column; }
+#sbr-thread .oui-sections-flat { gap:16px; }
+#sbr-thread .oui-section { display:flex; flex-direction:column; gap:8px; }
+#sbr-thread .oui-section-title { font-size:14px; font-weight:600; }
+#sbr-thread .oui-sections-flat .oui-acc-body { padding:0; }
+
+/* Extra chart parts: axis titles, category labels, the radial track, scatter points. */
+#sbr-thread .oui-chart-axis { font-size:11px; color:var(--dim-text); }
+#sbr-thread .oui-chart-axis-x { text-align:center; margin-top:-4px; }
+#sbr-thread .oui-chart-cat { fill:var(--muted-text); }
+#sbr-thread .oui-chart-track { stroke:var(--ui-line); }
+#sbr-thread .oui-chart-swatch-dot { width:8px; height:8px; border-radius:50% !important; }
+#sbr-thread .oui-chart-point { stroke:var(--oui-surface); stroke-width:1; }
+#sbr-thread .oui-chart-point.hover { filter:brightness(1.2); stroke:var(--fg); }
+#sbr-thread .oui-chart-group.hover .oui-chart-track { stroke:var(--border); }
+
+#sbr-thread :is(.oui-option, .oui-switch, .oui-icon-btn):focus-visible { outline:none; box-shadow:0 0 0 2px var(--bg), 0 0 0 4px color-mix(in srgb,var(--accent) 60%,transparent); }
+@media (prefers-reduced-motion: reduce) {
+  #sbr-thread :is(.oui-cell-input, .oui-switch, .oui-switch::after, .oui-option, .oui-cardx, .oui-carousel-btn) { transition:none; }
+}
+
 /* A failed OpenCode probe is retryable from the picker's status row. */
 body .tv-model-picker .mp-status.mp-retry { cursor:pointer; color:var(--muted-text); border-radius:6px !important; }
 body .tv-model-picker .mp-status.mp-retry:hover { color:var(--fg); background:var(--ui-hover); }
@@ -4782,7 +5005,7 @@ body .skill-pop.uc-pop { width:auto; max-width:calc(100vw - 16px); padding:0; ov
 .uc-pop .uc-win.warm > .uc-row:first-child .uc-num { color:color-mix(in srgb,var(--ui-error) calc(var(--heat, 0) * 100%),var(--ui-warning)); }
 .uc-pop .uc-row.uc-dim { margin-top:4px; font-size:11px; color:var(--dim-text); }
 .uc-pop .uc-row.uc-dim .uc-num { color:var(--muted-text); }
-.uc-pop .uc-foot { display:flex; align-items:center; gap:6px; padding:6px 8px 6px 16px; background:var(--ui-sidebar); border-top:1px solid var(--ui-line); color:var(--dim-text); font-size:11px; }
+.uc-pop .uc-foot { display:flex; align-items:center; gap:6px; padding:6px 8px 6px 11px; background:var(--ui-sidebar); border-top:1px solid var(--ui-line); color:var(--dim-text); font-size:11px; }
 .uc-pop .uc-foot > span { flex:1; min-width:0; }
 body .uc-pop .uc-icon { display:grid; place-items:center; width:24px; height:24px; min-height:0; padding:0; background:transparent; border:0; border-radius:6px !important; color:var(--muted-text); font-size:14px; cursor:pointer; transition:background-color 150ms, color 150ms; }
 .uc-pop .uc-icon:hover { background:var(--ui-hover); color:var(--fg); }

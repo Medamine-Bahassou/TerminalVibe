@@ -47,9 +47,23 @@ assert.ok(!isProgram(''), 'empty');
   assert.deepStrictEqual(answer(JSON.stringify({ form: null, values: {}, answers: [], context: { orderId: 42 } })), [['orderId', '42']]);
   assert.strictEqual(answer('not json'), null);
 
-  // The committed prompt (electron/openui-prompt.js) lists every component: rerun scripts/build-openui.js when it fails.
+  // A program using the whole chat library (card blocks, extra charts, switches, option cards, carousel…) parses cleanly.
+  const sample = require('fs').readFileSync(require('path').join(__dirname, 'openui-sample.txt'), 'utf8');
+  const parsed = core.createParser(library.toJSONSchema(), library.root).parse(sample);
+  assert.deepStrictEqual(parsed.meta.errors.map(e => e.message), [], 'sample program parses');
+  assert.deepStrictEqual(parsed.meta.unresolved, []);
+  const used = new Set(sample.match(/\b[A-Z]\w*(?=\()/g));
+  for (const name of ['OverviewCardBlock', 'CompositeCardBlock', 'VisualCardBlock', 'EditableTable', 'ScatterChart', 'RadarChart', 'SwitchGroup', 'OptionCards', 'Carousel', 'SectionBlock'])
+    assert.ok(used.has(name), `sample uses ${name}`);
+
+  // The committed prompt (electron/openui-prompt.js) is current: the guide has every signature, the brief names every
+  // component but the parts that only live inside another (items, points). Rerun scripts/build-openui.js when it fails.
   const { OPENUI_BRIEF, OPENUI_GUIDE } = require('../electron/openui-prompt.js');
-  for (const name of Object.keys(library.components)) assert.ok(OPENUI_BRIEF.includes(`\n${name}(`), `brief misses ${name}: run node scripts/build-openui.js`);
+  for (const name of Object.keys(library.components)) {
+    assert.ok(OPENUI_GUIDE.includes(`\n${name}(`), `guide misses ${name}: run node scripts/build-openui.js`);
+    if (!/Item$|^(Point|ScatterSeries|OptionCard)$/.test(name) || /^(SelectItem|CheckBoxItem|RadioItem|ChipItem|ListItem|FollowUpItem|TabItem|StepsItem)$/.test(name))
+      assert.ok(new RegExp(`\\b${name}\\b`).test(OPENUI_BRIEF), `brief misses ${name}: run node scripts/build-openui.js`);
+  }
   assert.ok(OPENUI_BRIEF.length < 3650, 'brief fits the MCP instructions');
   assert.ok(OPENUI_GUIDE.includes('```openui'), 'guide shows the fence');
   console.log('openui: ok');
