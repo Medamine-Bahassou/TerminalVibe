@@ -2105,7 +2105,13 @@ app.whenReady().then(async () => {
   agentControl = await startAgentControl({ directory: path.join(CONFIG_DIR, 'control'), dispatch: dispatchAgentRequest });
   createWindow();
   // Phone companion app (TerminalVibe-mobile): LAN API over the renderer's threads. Off with "enabled": false in mobile.json.
-  try { require('./mobile-server').start({ getWindow: () => mainWindow, configDir: CONFIG_DIR }); } catch (err) { console.error('[mobile]', err.message); }
+  const mobile = require('./mobile-server');
+  let mobileServer = null;
+  try { mobileServer = mobile.start({ getWindow: () => mainWindow, configDir: CONFIG_DIR }); } catch (err) { console.error('[mobile]', err.message); }
+  ipcMain.handle('mobile:pairing', () => mobileServer?.pairing() || null);
+  ipcMain.handle('mobile:new-token', () => mobileServer?.newToken() || null);
+  ipcMain.handle('mobile:firewall', () => mobileServer ? mobile.firewallStatus(mobileServer.pairing().port) : null);
+  ipcMain.handle('mobile:allow-firewall', () => mobileServer ? mobile.allowFirewall(mobileServer.pairing().port) : null);
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
   });

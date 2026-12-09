@@ -35,6 +35,11 @@ srv.on('listening', async () => {
     const term = await r.text();
     assert.match(term, /window\.TV_OPTS = \{"theme":\{"background":"#141414"/); // the desktop's settings, filled in
     assert.ok(!term.includes('</script><b>'), 'a setting cannot close the script tag');
+    // Settings' "New key": the old key stops working at once, the new one works and is saved with the other settings.
+    const fresh = srv.newToken();
+    assert.equal((await fetch(base + '/ping', { headers: H })).status, 401);
+    assert.equal((await fetch(base + '/ping', { headers: { Authorization: `Bearer ${fresh.token}` } })).status, 200);
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, 'mobile.json'), 'utf8')), { port, token: fresh.token });
     r = await fetch(`http://127.0.0.1:${port}/a2ui/`); assert.equal(r.status, 200); assert.match(await r.text(), /tvMount/);
     assert.equal((await fetch(`http://127.0.0.1:${port}/a2ui/a2ui.js`)).status, 200);
     assert.equal((await fetch(`http://127.0.0.1:${port}/a2ui/app.js`)).status, 404);

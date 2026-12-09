@@ -39,7 +39,7 @@ const lanAddresses = () => Object.values(os.networkInterfaces()).flat()
 function start({ getWindow, configDir }) {
   const cfg = loadConfig(configDir);
   if (!cfg.enabled) return null;
-  const tokenBuf = Buffer.from(cfg.token);
+  let tokenBuf = Buffer.from(cfg.token);
   const authed = req => {
     const got = Buffer.from(String(req.headers.authorization || '').replace(/^Bearer\s+/i, ''));
     return got.length === tokenBuf.length && crypto.timingSafeEqual(got, tokenBuf);
@@ -186,7 +186,46 @@ function start({ getWindow, configDir }) {
   server.listen(cfg.port, '0.0.0.0', () => {
     console.log(`[mobile] companion API on ${lanAddresses().map(a => `http://${a}:${cfg.port}`).join(', ') || `port ${cfg.port}`} — token in ${cfg.file}`);
   });
+  // Settings → Phone app shows these and can replace the key (paired phones then need the new one).
+  server.pairing = () => ({ port: cfg.port, token: cfg.token, addresses: lanAddresses().map(a => `http://${a}:${cfg.port}`), listening: server.listening, file: cfg.file });
+  server.newToken = () => {
+    let saved = {};
+    try { saved = JSON.parse(fs.readFileSync(cfg.file, 'utf8')); } catch {}
+    cfg.token = crypto.randomBytes(12).toString('hex');
+    fs.writeFileSync(cfg.file, JSON.stringify({ ...saved, token: cfg.token }, null, 2), { mode: 0o600 });
+    tokenBuf = Buffer.from(cfg.token);
+    return server.pairing();
+  };
   return server;
 }
 
-module.exports = { start, loadConfig, lanAddresses };
+// Windows Firewall: a cancelled first-run prompt leaves inbound Block rules on this exe, which win over any Allow
+// rule, so the phone can't connect. Settings → Phone app checks for them and fixes it in one elevated step.
+const RULE = 'TerminalVibe mobile';
+const psQuote = s => `'${String(s).replace(/'/g, "''")}'`;
+const powershell = script => new Promise(resolve => require('child_process').execFile('powershell.exe',
+  ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')],
+  { windowsHide: true, timeout: 120000 }, (err, out) => resolve({ ok: !err, out: String(out || '').trim() })));
+const blockRules = `Get-NetFirewallApplicationFilter -Program ${psQuote(process.execPath)} -ErrorAction SilentlyContinue | Get-NetFirewallRule | Where-Object { $_.Direction -eq 'Inbound' -and $_.Action -eq 'Block' }`;
+
+async function firewallStatus(port) {
+  if (process.platform !== 'win32') return null;
+  const r = await powershell(`$b = @(${blockRules} | Where-Object Enabled -eq 'True').Count
+$a = @(Get-NetFirewallRule -DisplayName ${psQuote(RULE)} -ErrorAction SilentlyContinue | Where-Object { $_.Enabled -eq 'True' -and $_.Action -eq 'Allow' } | Get-NetFirewallPortFilter | Where-Object LocalPort -eq '${Number(port)}').Count
+"$b $a"`);
+  const [blocked, allowed] = r.out.split(/\s+/).map(Number);
+  return r.ok ? { blocked: blocked > 0, allowed: allowed > 0 } : null;
+}
+
+// One UAC prompt; returns the new status (unchanged if the user says No).
+async function allowFirewall(port) {
+  if (process.platform !== 'win32') return null;
+  const inner = `${blockRules} | Remove-NetFirewallRule
+Get-NetFirewallRule -DisplayName ${psQuote(RULE)} -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+New-NetFirewallRule -DisplayName ${psQuote(RULE)} -Direction Inbound -Protocol TCP -LocalPort ${Number(port)} -Action Allow -Profile Private,Public | Out-Null`;
+  const b64 = Buffer.from(inner, 'utf16le').toString('base64');
+  await powershell(`Start-Process powershell.exe -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList '-NoProfile','-NonInteractive','-EncodedCommand','${b64}'`);
+  return firewallStatus(port);
+}
+
+module.exports = { start, loadConfig, lanAddresses, firewallStatus, allowFirewall };

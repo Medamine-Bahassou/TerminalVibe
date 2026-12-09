@@ -19911,6 +19911,59 @@
     sshField('ssh-host-error').textContent = error || '';
     sshField('ssh-host-error').hidden = !error;
   }
+  // Settings → Advanced → Phone app: the companion server's address and pairing key (electron/mobile-server.js).
+  async function renderMobilePairing() {
+    const section = document.getElementById('mobile-pairing-section');
+    if (!section || !window.electronAPI?.mobilePairing) return;
+    const p = await window.electronAPI.mobilePairing().catch(() => null);
+    section.hidden = false;
+    const row = (icon, label, value, actions) => {
+      const el = document.createElement('div');
+      el.className = 'ssh-host-row';
+      el.innerHTML = `<i class="ph ${icon}"></i><span class="ssh-host-text"><span class="ssh-host-name"></span><span class="ssh-host-address"></span></span>`;
+      el.querySelector('.ssh-host-name').textContent = label;
+      el.querySelector('.ssh-host-address').textContent = value;
+      for (const [cls, title, run] of actions) {
+        const b = document.createElement('button');
+        b.type = 'button'; b.className = 'ssh-host-btn'; b.title = title; b.setAttribute('aria-label', title);
+        b.innerHTML = `<i class="ph ${cls}"></i>`;
+        b.addEventListener('click', run);
+        el.append(b);
+      }
+      return el;
+    };
+    const copy = text => () => navigator.clipboard.writeText(text).catch(() => {});
+    const list = document.getElementById('mobile-pairing-list');
+    if (!p) { list.replaceChildren(row('ph-warning-circle', 'Off', 'Set "enabled": true in mobile.json and restart', [])); return; }
+    const rows = p.addresses.length ? p.addresses.map(a => row('ph-globe', 'Address', a, [['ph-copy', 'Copy address', copy(a)]]))
+      : [row('ph-warning-circle', 'Address', `No network found · port ${p.port}`, [])];
+    if (!p.listening) rows.push(row('ph-warning-circle', 'Not running', `Port ${p.port} may be in use`, []));
+    rows.push(row('ph-lock', 'Key', p.token, [
+      ['ph-copy', 'Copy key', copy(p.token)],
+      ['ph-arrows-clockwise', 'New key', () => showConfirm('Make a new key? Paired phones must enter the new one.',
+        async () => { await window.electronAPI.mobileNewToken(); renderMobilePairing(); }, null, { okLabel: 'New key', danger: true })],
+    ]));
+    list.replaceChildren(...rows);
+    // Windows only: a firewall row with a one-click fix (one UAC prompt) when the phone can't get in.
+    const fw = await window.electronAPI.mobileFirewall?.().catch(() => null);
+    if (!fw || !list.isConnected) return;
+    const open = fw.allowed && !fw.blocked;
+    const fwRow = row(open ? 'ph-check-circle' : 'ph-warning-circle', 'Firewall',
+      open ? `Port ${p.port} open` : fw.blocked ? 'Windows Firewall blocks the phone' : `Port ${p.port} not open`, []);
+    fwRow.classList.add('mobile-fw', open ? 'ok' : 'bad');
+    if (!open) {
+      const b = document.createElement('button');
+      b.type = 'button'; b.className = 'theme-action-btn'; b.textContent = 'Allow';
+      b.title = 'Open the port in Windows Firewall';
+      b.addEventListener('click', async () => {
+        b.disabled = true; b.textContent = 'Waiting for Windows…';
+        await window.electronAPI.mobileAllowFirewall().catch(() => null);
+        renderMobilePairing();
+      });
+      fwRow.append(b);
+    }
+    list.insertBefore(fwRow, list.lastElementChild);
+  }
   async function renderSshHosts() {
     const section = sshField('ssh-hosts-section');
     if (!section || !window.electronAPI?.sshHosts) return;
@@ -20928,6 +20981,7 @@
     saveState();
     if (cat === 'skills') renderSkillsSettings();
     if (cat === 'providers') renderProvidersSettings();
+    if (cat === 'advanced') renderMobilePairing();
   }
 
   // Category button click handlers

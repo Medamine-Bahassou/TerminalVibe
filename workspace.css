@@ -5083,3 +5083,8 @@ body .thr-composer :is(.thr-reply-x, .thr-reply-text):focus-visible { outline:no
 
 /* Chat find bar: stop short of the floating top-right buttons (.tg-float: 2 × 28px + padding at right:12px). */
 .term-group.tg-chat-view #sbr-thread .thr-find { margin-right:84px; }
+
+/* Settings → Phone app: firewall row state (check / warning icon) and its Allow button. */
+#settings-modal .mobile-fw.ok > i.ph { color:var(--ui-success); }
+#settings-modal .mobile-fw.bad > i.ph { color:var(--ui-error); }
+#settings-modal .mobile-fw .theme-action-btn { height:28px; padding:0 12px; flex-shrink:0; }
