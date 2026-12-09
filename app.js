@@ -17174,9 +17174,9 @@
       return r?.data ? `data:${r.mediaType};base64,${r.data}` : null;
     },
     stop(id) { stopChatTurn(mobileThread(id)); return true; },
-    // A2UI images in the phone's view, through the desktop's own helpers (mountA2ui's opts): a local file as a data URL
+    // OpenUI images in the phone's view, through the desktop's own helpers (mountOpenui's opts): a local file as a data URL
     // (relative to the thread's folder), an imageQuery's picture, a link's preview picture.
-    async a2uiImage(id, kind, arg) {
+    async openuiImage(id, kind, arg) {
       const api = window.electronAPI, w = findThreadByKey(id);
       if (kind === 'search') return api.searchImage(arg).catch(() => null);
       if (kind === 'preview') return api.pagePreviewImage(arg).catch(() => null);

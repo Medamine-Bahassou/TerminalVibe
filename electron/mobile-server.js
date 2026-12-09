@@ -10,12 +10,12 @@ const crypto = require('crypto');
 
 const DEFAULT_PORT = 7690;
 const MAX_BODY = 30 * 1024 * 1024; // a few phone photos as base64
-// The phone renders A2UI with the desktop's own renderer (a2ui.js + its CSS) in a web view: /a2ui/ serves that page
+// The phone renders OpenUI with the desktop's own renderer (openui.js + its CSS) in a web view: /openui/ serves that page
 // and only these public app files from dist/ (no token: they hold no user data).
 const DIST = path.join(__dirname, '..', 'dist');
-const A2UI_FILES = /^(a2ui\.js|style\.css|workspace\.css|vendor\/lucide\/[\w.-]+|fonts\/[\w.-]+)$/;
+const OPENUI_FILES = /^(openui\.js|vendor\/openui\.min\.js|vendor\/highlight\.min\.js|style\.css|workspace\.css|vendor\/lucide\/[\w.-]+|fonts\/[\w.-]+)$/;
 const STATIC_TYPES = { '.js': 'text/javascript', '.css': 'text/css; charset=utf-8', '.woff2': 'font/woff2', '.woff': 'font/woff', '.ttf': 'font/ttf', '.svg': 'image/svg+xml' };
-const A2UI_PAGE = path.join(__dirname, 'mobile-a2ui.html');
+const OPENUI_PAGE = path.join(__dirname, 'mobile-openui.html');
 const TERM_PAGE = path.join(__dirname, 'mobile-term.html');
 const IMG_TYPES = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.bmp': 'image/bmp' };
 
@@ -92,10 +92,10 @@ function start({ getWindow, configDir }) {
         res.writeHead(200, { 'Content-Type': STATIC_TYPES[path.extname(rel)] || 'application/octet-stream', 'Cache-Control': 'max-age=3600' });
         return res.end(data);
       }
-      if (parts[0] === 'a2ui' && req.method === 'GET') {
+      if (parts[0] === 'openui' && req.method === 'GET') {
         const rel = parts.slice(1).join('/');
-        if (!rel) { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(await fs.promises.readFile(A2UI_PAGE)); }
-        const data = A2UI_FILES.test(rel) && await fs.promises.readFile(path.join(DIST, rel)).catch(() => null);
+        if (!rel) { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(await fs.promises.readFile(OPENUI_PAGE)); }
+        const data = OPENUI_FILES.test(rel) && await fs.promises.readFile(path.join(DIST, rel)).catch(() => null);
         if (!data) return json(req, res, 404, { error: 'Not found' });
         res.writeHead(200, { 'Content-Type': STATIC_TYPES[path.extname(rel)] || 'application/octet-stream', 'Cache-Control': 'max-age=3600' });
         return res.end(data);
@@ -108,10 +108,10 @@ function start({ getWindow, configDir }) {
       if (what === 'threads' && m === 'GET' && !id) return json(req, res, 200, await call('threads'));
       if (what === 'threads' && m === 'POST' && !id) return json(req, res, 200, { id: await call('create', (await readBody(req)).cwd || null) });
       if (what === 'threads' && m === 'GET' && id && !action) return json(req, res, 200, await call('history', id));
-      if (what === 'threads' && m === 'GET' && action === 'a2ui-image') {
+      if (what === 'threads' && m === 'GET' && action === 'openui-image') {
         const kind = url.searchParams.get('kind'), q = String(url.searchParams.get('q') || '').slice(0, 4096);
         if (!['load', 'search', 'preview'].includes(kind) || !q) return json(req, res, 400, { error: 'Bad request' });
-        return json(req, res, 200, { src: await call('a2uiImage', id, kind, q) });
+        return json(req, res, 200, { src: await call('openuiImage', id, kind, q) });
       }
       if (what === 'threads' && m === 'POST' && id) {
         const b = await readBody(req);

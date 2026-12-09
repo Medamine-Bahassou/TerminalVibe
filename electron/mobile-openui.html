@@ -1,0 +1,71 @@
+<!doctype html>
+<!-- The phone app's OpenUI view (served by mobile-server.js at /openui/): the desktop's own renderer (openui.js) and chat
+     CSS, themed like the phone app. The app sends tvMount(src, locked, id, auth); the page posts ready / height / action /
+     open / image, or invalid when the fence isn't an OpenUI program (the app shows it as code, like the desktop). -->
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<link rel="stylesheet" href="style.css"><link rel="stylesheet" href="workspace.css"><link rel="stylesheet" href="vendor/lucide/icons.css">
+<style>
+:root { --bg:#0b0b0e; --fg:#ececf1; --border:#2a2a32; --ui-sidebar:#141418; --ui-surface:#141418; --ui-hover:#23232a; --ui-active:#8fa1ff26; --ui-line:#1f1f26;
+  --muted-text:#a0a0ab; --dim-text:#6c6c78; --accent:#8fa1ff; --accent-dim:#8fa1ff26; --ui-success:#5fd38d; --ui-error:#ff6b6b;
+  --ansi-blue:#89b4fa; --ansi-cyan:#94e2d5; --ansi-yellow:#f9e2af; --ansi-magenta:#f5c2e7; --ansi-green:#a6e3a1; --ansi-red:#f38ba8; }
+html, body { margin:0; padding:0; background:transparent !important; overflow:hidden; height:auto !important; min-height:0 !important; }
+body { font:14px/1.5 var(--ui-font, system-ui, sans-serif); color:var(--fg); }
+#sbr-thread { display:block !important; position:static !important; width:auto !important; height:auto !important; padding:0 !important; margin:0 !important; background:transparent !important; border:0 !important; }
+#sbr-thread .thr-msg-text > .thr-oui { margin:0; }
+</style>
+<script src="vendor/highlight.min.js"></script>
+<script src="vendor/openui.min.js"></script>
+<script src="openui.js"></script>
+</head>
+<body class="roundless"><div id="sbr-thread"><div class="thr-msg-text"><div class="thr-oui oui-host" id="host"></div></div></div>
+<script>
+let frameId = location.hash.slice(1);
+const post = m => window.ReactNativeWebView ? window.ReactNativeWebView.postMessage(JSON.stringify(m)) : parent.postMessage(JSON.stringify({ tvOpenui: frameId, ...m }), '*');
+const esc = t => String(t).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
+// ponytail: a few inline marks only (the desktop's full mdLite lives inside app.js)
+const md = t => esc(t).replace(/`([^`]+)`/g, '<code>$1</code>').replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+  .replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>').replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g, '<a href="$2" class="thr-link">$1</a>').replace(/\n/g, '<br>');
+const highlight = (code, lang) => {
+  try { if (window.hljs && lang && hljs.getLanguage(lang)) return hljs.highlight(code, { language: lang, ignoreIllegals: true }).value; } catch {}
+  return esc(code);
+};
+let names = null;
+const icons = () => names ||= new Promise((resolve, reject) => {
+  const s = document.createElement('script');
+  s.src = 'vendor/lucide/names.js';
+  s.onload = () => resolve(window.LUCIDE_CODEPOINTS || {});
+  s.onerror = () => { names = null; reject(Error('no icons')); };
+  document.head.append(s);
+});
+// Images go through the desktop (the app passes its token and the thread): local files, imageQuery and link previews.
+let auth = null;
+const image = (kind, q) => !auth ? Promise.resolve(null) : fetch(`../api/threads/${encodeURIComponent(auth.thread)}/openui-image?kind=${kind}&q=${encodeURIComponent(q)}`,
+  { headers: { Authorization: 'Bearer ' + auth.token } }).then(r => r.ok ? r.json() : null).then(r => r?.src || null).catch(() => null);
+let shown = { src: null, el: null };
+window.tvMount = (src, locked, id, a) => {
+  frameId = id || frameId;
+  if (a) auth = a;
+  // The same source again (a lock, a re-render): keep the block, and what was typed into it.
+  if (shown.src !== src) {
+    if (!OpenUIView.isProgram(src)) return post({ type: 'invalid' });
+    shown = { src, el: OpenUIView.mount(src, {
+      markdown: md, highlight, icons,
+      loadImage: p => image('load', p),
+      searchImage: q => image('search', q),
+      previewImage: u => image('preview', u),
+      openUrl: url => post({ type: 'open', url }),
+      openImage: (list, index) => post({ type: 'image', srcs: list.map(x => x.src), index }),
+      // Same message as the desktop's mountOpenui: the text, then the form's values in an ```openui-action block.
+      onAction: ({ message, form, values, answers, context }) => post({ type: 'action', text: (message || 'Submitted')
+        + (form || context !== undefined ? '\n\n```openui-action\n' + JSON.stringify({ form, values, answers, context }) + '\n```' : '') }),
+    }) };
+    document.getElementById('host').replaceChildren(shown.el);
+  }
+  if (locked) OpenUIView.lock(shown.el);
+};
+const root = document.getElementById('sbr-thread');
+new ResizeObserver(() => post({ type: 'height', h: Math.ceil(root.getBoundingClientRect().height) })).observe(root);
+document.addEventListener('click', e => { const a = e.target.closest('a[href^="http"]'); if (a) { e.preventDefault(); post({ type: 'open', url: a.href }); } });
+window.addEventListener('message', e => { try { const m = JSON.parse(e.data); if (m.tvMount) tvMount(m.src, m.locked, m.id, m.auth); } catch {} });
+post({ type: 'ready' });
+</script></body></html>
