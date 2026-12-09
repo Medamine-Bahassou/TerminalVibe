@@ -14830,6 +14830,55 @@
   const tsAside = document.getElementById('threads-sidebar');
   const tsList = document.getElementById('ts-list');
   const tsSearch = document.getElementById('ts-search');
+  // ── Bots grid (top of the threads sidebar): 16 8-bit bots on 12x12 sprites.
+  // shortcut: visual only (select + collapse); wire each tile to an agent/thread once bots have a backend.
+  // Sprite keys: b body, d shade, s screen, a light accent, k dark detail; faces are drawn over the screen.
+  const BOT_SHAPES = {
+    crt: ['.....a......', '.....b......', '.bbbbbbbbbb.', '.bssssssssbd', '.bssssssssbd', '.bssssssssbd', '.bssssssssbd', '.bssssssssbd', '.bbbbbbbbbbd', '..ddddddddd.', '....bbbb....', '...dddddd...'],
+    term: ['............', 'bbbbbbbbbbbb', 'baakaakaakkb', 'bbbbbbbbbbbb', 'bssssssssssb', 'bssssssssssb', 'bssssssssssb', 'bssssssssssb', 'bssssssssssb', 'bbbbbbbbbbbb', '.dddddddddd.', '............'],
+    head: ['...a....a...', '...b....b...', '..bbbbbbbb..', '.bbbbbbbbbb.', 'abssssssssba', 'abssssssssba', 'abssssssssba', 'abssssssssba', '.bbbbbbbbbb.', '..bdddddddb.', '..b.b..b.b..', '..d.d..d.d..'],
+    pocket: ['..bbbbbbbb..', '.bbbbbbbbbb.', '.bssssssssb.', '.bssssssssb.', '.bssssssssb.', '.bssssssssb.', '.bssssssssb.', '.bbbbbbbbbb.', '.bkbbbbbaab.', '.kkkbbbbaab.', '.bkbbbbbbbb.', '..dddddddd..'],
+  };
+  const BOT_FACE_DY = { crt: 0, term: 1, head: 0, pocket: -1 }; // shifts the face onto each shape's screen
+  const BOT_FACES = {
+    happy: [[3,4],[8,4],[2,5],[4,5],[7,5],[9,5],[4,7],[5,7],[6,7],[7,7]],
+    dots: [[3,4],[8,4],[3,5],[8,5],[5,7],[6,7]],
+    prompt: [[2,4],[3,5],[2,6],[5,7],[6,7],[7,7]],
+    sleepy: [[2,5],[3,5],[4,5],[7,5],[8,5],[9,5],[5,7],[6,7]],
+    wink: [[3,4],[3,5],[7,5],[8,5],[9,5],[4,7],[5,7],[6,7],[7,7]],
+    heart: [[2,4],[4,4],[2,5],[3,5],[4,5],[3,6],[7,4],[9,4],[7,5],[8,5],[9,5],[8,6]],
+    o: [[3,4],[3,5],[8,4],[8,5],[5,6],[6,6],[5,7],[6,7]],
+    dizzy: [[2,4],[4,4],[3,5],[2,6],[4,6],[7,4],[9,4],[8,5],[7,6],[9,6]],
+  };
+  const BOTS = [ // name, shape, face, color (c0-c6 in workspace.css)
+    ['Reviewer', 'crt', 'happy', 0], ['Tester', 'term', 'prompt', 1], ['Deployer', 'head', 'dots', 2], ['Scout', 'pocket', 'wink', 3],
+    ['Fixer', 'head', 'o', 4], ['Docs', 'crt', 'sleepy', 5], ['Linter', 'term', 'dots', 2], ['Pixel', 'pocket', 'heart', 3],
+    ['Janitor', 'term', 'sleepy', 6], ['Builder', 'head', 'happy', 1], ['Watcher', 'crt', 'o', 2], ['Refactor', 'pocket', 'prompt', 0],
+    ['Triage', 'crt', 'dizzy', 5], ['Release', 'term', 'happy', 4], ['Bench', 'head', 'wink', 5], ['Scribe', 'pocket', 'dots', 6],
+  ];
+  function botSvg(shape, face) {
+    const paths = {};
+    BOT_SHAPES[shape].forEach((row, y) => [...row].forEach((ch, x) => { if (ch !== '.') paths[ch] = (paths[ch] || '') + `M${x} ${y}h1v1h-1z`; }));
+    paths.e = BOT_FACES[face].map(([x, y]) => `M${x} ${y + BOT_FACE_DY[shape]}h1v1h-1z`).join(''); // last, so it paints over the screen
+    return `<svg viewBox="0 0 12 12" shape-rendering="crispEdges" aria-hidden="true">${Object.entries(paths).map(([k, d]) => `<path class="bot-${k}" d="${d}"/>`).join('')}</svg>`;
+  }
+  const tsBots = document.getElementById('ts-bots');
+  if (tsBots) {
+    const grid = tsBots.querySelector('.ts-bots-grid'), head = tsBots.querySelector('.ts-section-head');
+    let picked = null, folded = false;
+    try { picked = localStorage.getItem('tv-bots-picked'); folded = localStorage.getItem('tv-bots-folded') === '1'; } catch {}
+    grid.innerHTML = BOTS.map(([name, shape, face, c]) => `<button type="button" class="ts-bot c${c}" data-bot="${name}" aria-label="${name}" data-tip="${name}" aria-pressed="${name === picked}">${botSvg(shape, face)}</button>`).join('');
+    const fold = on => { folded = on; tsBots.classList.toggle('collapsed', on); head.setAttribute('aria-expanded', String(!on)); };
+    fold(folded);
+    head.addEventListener('click', () => { fold(!folded); try { localStorage.setItem('tv-bots-folded', folded ? '1' : ''); } catch {} });
+    grid.addEventListener('click', e => {
+      const b = e.target.closest('.ts-bot');
+      if (!b) return;
+      picked = b.getAttribute('aria-pressed') === 'true' ? null : b.dataset.bot;
+      grid.querySelectorAll('.ts-bot').forEach(x => x.setAttribute('aria-pressed', String(x.dataset.bot === picked)));
+      try { picked ? localStorage.setItem('tv-bots-picked', picked) : localStorage.removeItem('tv-bots-picked'); } catch {}
+    });
+  }
   const tsLayout = document.getElementById('set-thread-layout');
   try { if (localStorage.getItem('tv-threads-layout') === 'project') tsLayout.value = 'project'; } catch {}
   const tsCollapsed = new Map();
