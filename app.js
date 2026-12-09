@@ -6500,6 +6500,18 @@
       // Chat tabs only (CSS): buttons floating at the chat's top right (in the body), not in the tab bar.
       const chatFloat = document.createElement('div');
       chatFloat.className = 'tg-float';
+      // A side chat open as its own tab: put it back beside its thread (shown by the chat's parent bar render).
+      const dockSideBtn = document.createElement('div');
+      dockSideBtn.className = 'tg-btn tg-dock-side';
+      dockSideBtn.hidden = true;
+      dockSideBtn.title = 'Show beside the thread';
+      dockSideBtn.innerHTML = '<i class="ph ph-arrow-square-in"></i>';
+      makeKeyboardButton(dockSideBtn);
+      dockSideBtn.onclick = () => {
+        const t = node.terminals.find(x => x.id === node.activeTermId);
+        if (t?.chat?.side) chatTabToPanel(t);
+      };
+      chatFloat.appendChild(dockSideBtn);
       const bottomTermBtn = document.createElement('div');
       bottomTermBtn.className = 'tg-btn';
       bottomTermBtn.title = 'Toggle terminal (Ctrl+J)';
@@ -9828,6 +9840,8 @@
     // Self-heal: a chat with no parent never shows the "Side chat of …" bar (a stale one can survive a tab switch).
     const bar = thrChip('parent');
     if (bar && !bar.hidden && _curChat && !(_curChat.chat?.side || _curChat.chat?.subagent)) { bar.hidden = true; bar.innerHTML = ''; bar._html = ''; }
+    const dock = _curChat && !_curChat.chat?.side && _curChat.el?.closest('.term-group')?.querySelector('.tg-dock-side:not([hidden])');
+    if (dock) dock.hidden = true; // same for its "Show beside the thread" corner button
     if (_curChat && thrPage.parentElement === _curChat.el && _curChat.el.style.display !== 'none' &&
         findGroupContainingTerm(ws.layout, _curChat.id)?.activeTermId === _curChat.id) return;
     const shown = getWorkspaceTerminals(ws).find(t => t.threadHistory && t.el?.offsetParent && findGroupContainingTerm(ws.layout, t.id)?.activeTermId === t.id);
@@ -10579,7 +10593,6 @@
     const back = e.target.closest('.thr-bring-back'), chat = curChat();
     const act = e.target.closest('.thr-parent-icon')?.dataset.act;
     if (chat && act === 'to-tab') { chatPanelToTab(chat); return; }
-    if (chat && act === 'to-panel') { chatTabToPanel(chat); return; }
     if (chat && act === 'close-panel') { closeChatPanel(chat); return; }
     if (back) {
       // One at a time, guarded on the chat, not by disabling the button: bringBackSideChat switches to the thread,
@@ -10587,10 +10600,7 @@
       if (!chat || chat._bringingBack) return;
       chat._bringingBack = true;
       void bringBackSideChat(chat).finally(() => { chat._bringingBack = false; });
-      return;
     }
-    const t = findChatThread(e.target.closest('.thr-parent-link')?.dataset.side);
-    if (t) openChatTab(t); else if (e.target.closest('.thr-parent-link')) zoomBadge('That thread was deleted');
   });
   thrPage.querySelector('#sbr-thread-ask').addEventListener('click', e => {
     const headBtn = e.target.closest('.thr-ask-head');
@@ -10936,11 +10946,14 @@
         const name = parent ? parent.chat?.title || parent.label || 'Thread' : '';
         const wsp = wsOf(ws), inSidePanel = !!(wsp && chatPanelHost(ws, findGroupContainingTerm(wsp.layout, ws.id)));
         const asTab = !!(wsp && ws.chat?.side?.panel === false && chatPanelHostIn(ws, wsp)); // moved out: can go back
-        const top = parent ? `<button type="button" class="thr-parent-link" data-side="${escHtml(parent.id)}" title="Go to ${escHtml(name)}">`
+        // A description, not a link (user pick A); the full name is the tooltip since it truncates.
+        const top = parent ? `<span class="thr-parent-link" data-tip="${escHtml(name)}">`
           + `<i class="ph ${sub ? 'ph-robot' : 'ph-chat-circle-dots'}" aria-hidden="true"></i><span class="thr-parent-kind">${sub ? 'Subagent of' : 'Side chat of'}</span>`
-          + `<span class="thr-parent-name">${escHtml(name)}</span><i class="ph ph-arrow-up-right thr-parent-go" aria-hidden="true"></i></button>${useAsContext}`
-          + (inSidePanel ? `<button type="button" class="thr-parent-icon" data-act="to-tab" aria-label="Open in tab" data-tip="Open in tab"><i class="ph ph-arrow-square-out" aria-hidden="true"></i></button>` // closing is on its tab in the panel's strip
-          : asTab ? `<button type="button" class="thr-parent-icon" data-act="to-panel" aria-label="Show beside the thread" data-tip="Show beside the thread"><i class="ph ph-arrow-square-in" aria-hidden="true"></i></button>` : '') : '';
+          + `<span class="thr-parent-name">${escHtml(name)}</span></span>${useAsContext}`
+          + (inSidePanel ? `<button type="button" class="thr-parent-icon" data-act="to-tab" aria-label="Open in tab" data-tip="Open in tab"><i class="ph ph-arrow-square-out" aria-hidden="true"></i></button>` : '') : ''; // closing is on its tab in the panel's strip
+        // "Show beside the thread" lives in the chat's floating corner group (.tg-float), shown only for a side chat in a tab.
+        const dock = wsp && document.getElementById('group-' + findGroupContainingTerm(wsp.layout, ws.id)?.id)?.querySelector('.tg-dock-side');
+        if (dock) dock.hidden = !(parent && asTab);
         parentEl.hidden = !top;
         if (parentEl._html !== top) { parentEl._html = top; parentEl.innerHTML = top; }
       }
@@ -16065,15 +16078,15 @@
     const cp = ctx && pct(ctx.used / ctx.max * 100), top = plan?.windows.reduce((a, b) => (
       a.mins && b.mins ? (b.mins < a.mins ? b : a) : a.mins ? a : b.mins ? b : b.used > a.used ? b : a));
     el.style.setProperty('--ctx-cells', ctx ? meterCells(cp, 8) : 0);
-    el.style.setProperty('--plan-cells', top ? meterCells(top.used, 8) : 0);
+    el.style.setProperty('--plan-cells', top ? meterCells(usagePercent(top.used), 8) : 0);
     el.classList.toggle('no-ctx', !ctx);
     el.classList.toggle('no-plan', !top);
     el.classList.toggle('warm', top?.used >= 70);
     el.style.setProperty('--heat', top ? quotaHeat(top.used) : 0);
     el.setAttribute('aria-label', [ctx && `Context: ${fmtTokens(ctx.used)} of ${fmtTokens(ctx.max)} tokens (${cp}%)`,
-      top && `${plan.name} usage: ${top.label} ${pct(top.used)}% used`].filter(Boolean).join(', '));
+      top && `${plan.name} usage: ${top.label} ${pct(usagePercent(top.used))}% ${usageRemaining() ? 'left' : 'used'}`].filter(Boolean).join(', '));
     // Hover: the meter in brief, e.g. "Context 19% · Session 42% · Weekly 85%" (the card has the rest).
-    el.dataset.tip = [ctx && `Context ${cp}%`, ...(plan?.windows || []).map(w => `${w.label} ${pct(w.used)}%`)].filter(Boolean).join(' · ');
+    el.dataset.tip = [ctx && `Context ${cp}%`, ...(plan?.windows || []).map(w => `${w.label} ${pct(usagePercent(w.used))}%${usageRemaining() ? ' left' : ''}`)].filter(Boolean).join(' · ');
     el._cardHtml = usageCardHtml(ctx, cp, plan);
     // An open card follows the live data; rebuilt only when its content changed.
     const pop = _skillPop?.anchor === el && _skillPop.pop;
@@ -16131,9 +16144,11 @@
         const used = Math.min(100, Math.max(0, Math.round(w.used)));
         const even = w.resetsAt && w.mins ? Math.min(100, Math.max(0, 100 - (w.resetsAt - now) / (w.mins * 60000) * 100)) : null;
         const pace = even == null ? '' : used > even + 5 ? 'Ahead of pace' : used < even - 5 ? 'Under pace' : 'On pace';
-        const kinds = Array.from({ length: N }, (_, i) => (i < meterCells(used, N) ? 'on' : ''));
-        return `<div class="uc-win${used >= 70 ? ' warm' : ''}" style="--heat:${quotaHeat(used)}">${row(`<span class="uc-label">${escHtml(w.label)}</span>`, `${used}%`)}`
-          + cells(kinds, even == null ? '' : `<b class="uc-pace" style="left:${even.toFixed(1)}%"></b>`)
+        // Remaining mode flips the number, the filled cells and the even-pace mark; pace and heat stay on usage.
+        const left = usageRemaining(), shown = left ? 100 - used : used, mark = left ? 100 - even : even;
+        const kinds = Array.from({ length: N }, (_, i) => (i < meterCells(shown, N) ? 'on' : ''));
+        return `<div class="uc-win${used >= 70 ? ' warm' : ''}" style="--heat:${quotaHeat(used)}">${row(`<span class="uc-label">${escHtml(w.label)}</span>`, `${shown}%${left ? ' left' : ''}`)}`
+          + cells(kinds, even == null ? '' : `<b class="uc-pace" style="left:${mark.toFixed(1)}%"></b>`)
           + (w.resetsAt || pace ? row(w.resetsAt ? `Resets ${at(w.resetsAt)} · in ${fmtLeft(w.resetsAt - now)}` : '', pace, ' uc-dim') : '') + '</div>';
       }).join('');
       const planName = plan.plan ? `<span class="uc-plan">${escHtml(plan.plan[0].toUpperCase() + plan.plan.slice(1))}</span>` : '';
@@ -22298,7 +22313,7 @@
         applyWorkUsernamePrivacy(document);
         refreshTerminalTabLabels();
       }
-      if (key === 'usageDisplay') renderUsageModal();
+      if (key === 'usageDisplay') { renderUsageModal(); document.querySelectorAll('.thr-ctx-ring').forEach(el => setUsageMeter(el, 'meterPlan', el.dataset.meterPlan && JSON.parse(el.dataset.meterPlan))); }
       if (key === 'markdown') syncChatInputLinks();
       saveState();
     });

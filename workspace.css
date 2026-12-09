@@ -2979,16 +2979,14 @@ img.ws-proc-icon { object-fit:contain; }
    a thread and its side chat panel are shown together with composers of different heights). ── */
 #sbr-thread .thr-flow { padding-bottom:var(--thr-composer-pad, 20px); }
 
-/* ── Chat: a side chat's or subagent's parent thread, a slim bar above the history. Its name truncates; the whole
-   link goes to that thread. Aligned with the history column. ── */
+/* ── Chat: a side chat's or subagent's parent thread, a slim bar above the history: a quiet description, not a link
+   (user pick A). Its name truncates (full name in the tooltip). Aligned with the history column. ── */
 #sbr-thread .thr-parent { display:flex; align-items:center; flex-shrink:0; min-height:36px; padding:4px max(16px, calc((100% - 788px) / 2)); border-bottom:1px solid var(--ui-line); }
 #sbr-thread .thr-parent[hidden] { display:none !important; }
-#sbr-thread .thr-parent-link { display:inline-flex; align-items:center; gap:6px; min-width:0; max-width:100%; height:28px; margin-left:-8px; padding:0 8px; background:transparent; border:0; border-radius:6px !important; font:400 12px var(--ui-font); color:var(--muted-text); cursor:pointer; transition:background-color 140ms, color 140ms; }
-#sbr-thread .thr-parent-link > i { flex-shrink:0; font-size:14px; color:var(--dim-text); transition:color 140ms; }
-#sbr-thread .thr-parent-link > .thr-parent-go { font-size:13px; }
+#sbr-thread .thr-parent-link { display:inline-flex; align-items:center; gap:6px; min-width:0; max-width:100%; height:28px; font:400 12px var(--ui-font); color:var(--muted-text); }
+#sbr-thread .thr-parent-link > i { flex-shrink:0; font-size:14px; color:var(--dim-text); }
 #sbr-thread .thr-parent-kind { flex-shrink:0; color:var(--dim-text); }
-#sbr-thread .thr-parent-name { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-weight:500; color:var(--fg); }
-#sbr-thread .thr-parent-link:hover { background:var(--ui-hover); }
+#sbr-thread .thr-parent-name { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 /* "Use as context" at the bar's right end (a side chat's only way to hand itself to its thread). */
 #sbr-thread .thr-parent-action { display:inline-flex; align-items:center; gap:6px; flex-shrink:0; height:28px; margin:0 -8px 0 auto; padding:0 8px; background:transparent; border:0; border-radius:6px !important; font:500 12px var(--ui-font); color:var(--muted-text); cursor:pointer; transition:background-color 140ms, color 140ms; }
 #sbr-thread .thr-parent-action > i { font-size:14px; }
@@ -3006,9 +3004,6 @@ img.ws-proc-icon { object-fit:contain; }
 @media (prefers-reduced-motion: reduce) { #sbr-thread .thr-parent-icon { transition:none; } }
 #sbr-thread .thr-parent:has(.thr-parent-icon) .thr-parent-action { margin-right:0; }
 
-#sbr-thread .thr-parent-link:hover > i { color:var(--fg); }
-#sbr-thread .thr-parent-link:focus-visible { outline:none; box-shadow:0 0 0 2px var(--bg), 0 0 0 4px color-mix(in srgb,var(--accent) 60%,transparent); }
-@media (prefers-reduced-motion: reduce) { #sbr-thread .thr-parent-link, #sbr-thread .thr-parent-link > i { transition:none; } }
 
 /* ── Chat: side chat context lines (a status line). The other thread's name is a link (truncated); the main thread's
    waiting line has Discard. ── */
@@ -3104,7 +3099,7 @@ body.chat-panel-resizing webview, body.chat-panel-resizing iframe { pointer-even
 #sbr-thread .thr-parent { container-type:inline-size; }
 #sbr-thread .thr-parent-link { flex:0 1 auto; }
 @container (max-width: 460px) {
-  #sbr-thread .thr-parent-kind, #sbr-thread .thr-parent-go, #sbr-thread .thr-parent-action > span { display:none; }
+  #sbr-thread .thr-parent-kind, #sbr-thread .thr-parent-action > span { display:none; }
   #sbr-thread .thr-parent-action { width:28px; padding:0; justify-content:center; }
 }
 /* History scrolled under the composer stays behind it: the strip under the composer (its footer row and bottom
@@ -5083,8 +5078,21 @@ body .thr-composer :is(.thr-reply-x, .thr-reply-text):focus-visible { outline:no
 
 /* Chat find bar: stop short of the floating top-right buttons (.tg-float: 2 × 28px + padding at right:12px). */
 .term-group.tg-chat-view #sbr-thread .thr-find { margin-right:84px; }
+/* A side chat in its own tab: "Show beside the thread" joins that group, first (user pick A). Its top bar and find bar
+   keep clear of the three buttons (3 × 28px + 2 × 2px gap + 4px padding + 12px). */
+.term-group .tg-float .tg-dock-side[hidden] { display:none; }
+/* A chat tab's history starts below the floating corner buttons (top:8px + 32px), so the first message never sits
+   under them. A side chat's top bar already pushes the history down; it keeps clear of the group itself. */
+.term-group.tg-chat-view .term-slot:not(.chat-panel-guest) #sbr-thread:not(:has(.thr-parent:not([hidden]))) .thr-flow { padding-top:48px; }
+.term-group.tg-chat-view .term-slot:not(.chat-panel-guest) #sbr-thread .thr-parent { padding-right:max(84px, calc((100% - 788px) / 2)); }
+.term-group.tg-chat-view:has(.tg-dock-side:not([hidden])) #sbr-thread .thr-find { margin-right:112px; }
+.term-group.tg-chat-view:has(.tg-dock-side:not([hidden])) .term-slot:not(.chat-panel-guest) #sbr-thread .thr-parent { padding-right:max(112px, calc((100% - 788px) / 2)); }
 
 /* Settings → Phone app: firewall row state (check / warning icon) and its Allow button. */
 #settings-modal .mobile-fw.ok > i.ph { color:var(--ui-success); }
 #settings-modal .mobile-fw.bad > i.ph { color:var(--ui-error); }
 #settings-modal .mobile-fw .theme-action-btn { height:28px; padding:0 12px; flex-shrink:0; }
+
+/* Stop icons (Interrupted line, stopped tasks/subagents, Stop/End process buttons): a filled square instead of
+   Lucide's outlined circle-stop (user asked). Drawn in CSS so it keeps the glyph's 1em box and currentColor. */
+.ph.ph-stop-circle::before { content:""; display:block; width:.62em; height:.62em; margin:.19em; background:currentColor; border-radius:2px !important; }
