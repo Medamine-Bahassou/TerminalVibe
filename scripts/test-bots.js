@@ -23,9 +23,12 @@ const root = path.join(__dirname, '..');
   for (const s of TB.SHAPES) {
     for (const f of TB.FACES) {
       const html = TB.renderAvatar({ shape: s.id, face: f.id, accessory: 'halo', color: 'cyan' }, { size: 48 });
-      assert.ok(html.includes('<svg') && html.includes('bot-av'), `${s.id}+${f.id}`);
+      assert.ok(html.includes('viewBox="0 0 16 16"') && html.includes('shape-rendering="crispEdges"'), `${s.id}+${f.id} 8-bit grid`);
+      assert.ok(html.includes('ba-anim-body') && html.includes('ba-face-blink') && html.includes('ba-anim-spark'), `${s.id}+${f.id} 5s anim layers`);
     }
   }
+  const css = fs.readFileSync(path.join(root, 'workspace.css'), 'utf8');
+  assert.ok(css.includes('bot-8bit-hop 5s steps(1, end) infinite'), '5-second 8-bit animation present in CSS');
   const imgHtml = TB.renderAvatar({ customImage: 'data:image/png;base64,iVBORw0KGgo=' }, { size: 32 });
   assert.ok(imgHtml.includes('bot-av-img') && imgHtml.includes('<img'));
   const rnd = TB.randomAvatar();

@@ -9020,7 +9020,7 @@
           <div class="bots-studio-stage">${botAvatarHtml(av, { size: 92 })}</div>
           <div class="bots-studio-preview-info">
             <div class="bots-studio-title">${escHtml(bot.name)}</div>
-            <div class="bots-studio-sub">TerminalVibe signature character · adapts to every theme</div>
+            <div class="bots-studio-sub">Hand-painted 8-bit companion · animates every 5s</div>
             <div class="bots-studio-btns">
               <button type="button" class="bots-btn" data-act="av-random"><i class="ph ph-shuffle" aria-hidden="true"></i>Randomize</button>
               <button type="button" class="bots-btn" data-act="av-upload"><i class="ph ph-upload" aria-hidden="true"></i>Upload image</button>
@@ -9042,7 +9042,7 @@
           <div class="bots-section-head">Character shape</div>
           <div class="bots-pick-grid">
             ${TB.SHAPES.map(s => `<button type="button" class="bots-pick-card${!av.customImage && av.shape === s.id ? ' sel' : ''}" data-av-key="shape" data-av-val="${s.id}">
-              ${botAvatarHtml({ ...av, customImage: undefined, shape: s.id }, { size: 32 })}<span>${escHtml(s.label)}</span>
+              ${botAvatarHtml({ ...av, customImage: undefined, shape: s.id }, { size: 36, static: true })}<span>${escHtml(s.label)}</span>
             </button>`).join('')}
           </div>
         </div>
@@ -9050,7 +9050,7 @@
           <div class="bots-section-head">Expression</div>
           <div class="bots-pick-grid">
             ${TB.FACES.map(f => `<button type="button" class="bots-pick-card${!av.customImage && av.face === f.id ? ' sel' : ''}" data-av-key="face" data-av-val="${f.id}">
-              ${botAvatarHtml({ ...av, customImage: undefined, face: f.id }, { size: 28 })}<span>${escHtml(f.label)}</span>
+              ${botAvatarHtml({ ...av, customImage: undefined, face: f.id }, { size: 32, static: true })}<span>${escHtml(f.label)}</span>
             </button>`).join('')}
           </div>
         </div>
@@ -9058,7 +9058,7 @@
           <div class="bots-section-head">Accessory</div>
           <div class="bots-pick-grid">
             ${TB.ACCESSORIES.map(a => `<button type="button" class="bots-pick-card${!av.customImage && av.accessory === a.id ? ' sel' : ''}" data-av-key="accessory" data-av-val="${a.id}">
-              ${botAvatarHtml({ ...av, customImage: undefined, accessory: a.id }, { size: 28 })}<span>${escHtml(a.label)}</span>
+              ${botAvatarHtml({ ...av, customImage: undefined, accessory: a.id }, { size: 32, static: true })}<span>${escHtml(a.label)}</span>
             </button>`).join('')}
           </div>
         </div>

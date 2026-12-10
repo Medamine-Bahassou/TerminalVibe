@@ -5097,26 +5097,74 @@ body .thr-composer :is(.thr-reply-x, .thr-reply-text):focus-visible { outline:no
    Lucide's outlined circle-stop (user asked). Drawn in CSS so it keeps the glyph's 1em box and currentColor. */
 .ph.ph-stop-circle::before { content:""; display:block; width:.62em; height:.62em; margin:.19em; background:currentColor; border-radius:2px !important; }
 
-/* ── Persistent Bots: signature character avatars (.bot-av), titlebar indicator (#btn-bots),
-   chat tab bar (.thr-bot-bar + .thr-bot-welcome), and Bots Hub modal (#bots-overlay / #bots-modal). ── */
+/* ── Persistent Bots: cute 8-bit painted character avatars (.bot-av), 5s stepped pixel animations,
+   titlebar indicator (#btn-bots), chat tab bar (.thr-bot-bar + .thr-bot-welcome), and Bots Hub modal. ── */
 .bot-av { display:inline-grid; place-items:center; flex:none; line-height:0; user-select:none; }
-.bot-av > svg { display:block; width:100%; height:100%; overflow:visible; }
+.bot-av > svg { display:block; width:100%; height:100%; overflow:visible; image-rendering:pixelated; shape-rendering:crispEdges; }
 .bot-av.bot-av-img { overflow:hidden; border-radius:50% !important; border:1.5px solid color-mix(in srgb, var(--bot-c) 70%, transparent); background:var(--ui-surface); }
 .bot-av.bot-av-img > img { width:100%; height:100%; object-fit:cover; object-position:center; display:block; }
-.bot-av .ba-body { fill:color-mix(in srgb, var(--bot-c) 20%, var(--ui-surface)); stroke:var(--bot-c); stroke-width:2.4; stroke-linejoin:round; }
-.bot-av .ba-screen { fill:color-mix(in srgb, var(--bg) 90%, #000); stroke:color-mix(in srgb, var(--bot-c) 40%, transparent); stroke-width:1.4; }
-.bot-av .ba-trim { fill:color-mix(in srgb, var(--bot-c) 32%, var(--ui-surface)); stroke:var(--bot-c); stroke-width:1.8; stroke-linejoin:round; }
-.bot-av .ba-hi { stroke:color-mix(in srgb, var(--fg) 30%, transparent); stroke-width:1.8; stroke-linecap:round; }
-.bot-av .ba-eye, .bot-av .ba-led { fill:var(--bot-c); }
-.bot-av .ba-glint { fill:var(--bg); }
-.bot-av .ba-eye-stroke { stroke:var(--bot-c); stroke-width:2.5; stroke-linecap:round; stroke-linejoin:round; fill:none; }
-.bot-av .ba-eye-ring { stroke:var(--bot-c); stroke-width:1.8; fill:none; }
-.bot-av .ba-mouth { stroke:var(--bot-c); stroke-width:2; stroke-linecap:round; fill:none; }
-.bot-av .ba-mouth-o { stroke:var(--bot-c); stroke-width:1.9; fill:none; }
-.bot-av .ba-whisker { stroke:color-mix(in srgb, var(--bot-c) 70%, transparent); stroke-width:1.6; stroke-linecap:round; }
-.bot-av .ba-acc-fill { fill:var(--bot-c); stroke:var(--bg); stroke-width:1; stroke-linejoin:round; }
-.bot-av .ba-acc-stroke { stroke:var(--bot-c); stroke-width:2.3; stroke-linecap:round; fill:none; }
-.bot-av .ba-acc-frame { stroke:var(--fg); stroke-width:1.8; fill:color-mix(in srgb, var(--bot-c) 12%, transparent); }
+
+/* 8-bit painted pixel color ramp (theme-proof via --bot-c / --ansi-* tokens) */
+.bot-av-8bit .px-out { fill:color-mix(in srgb, var(--bot-c) 16%, #0c0e16); }
+.bot-av-8bit .px-main { fill:var(--bot-c); }
+.bot-av-8bit .px-light { fill:color-mix(in srgb, var(--bot-c) 58%, #ffffff); }
+.bot-av-8bit .px-shadow { fill:color-mix(in srgb, var(--bot-c) 66%, #141624); }
+.bot-av-8bit .px-cream { fill:color-mix(in srgb, var(--bot-c) 10%, #f7f2e7); }
+.bot-av-8bit .px-screen { fill:color-mix(in srgb, var(--bg) 82%, #090b12); }
+.bot-av-8bit .px-screen2 { fill:color-mix(in srgb, var(--bot-c) 24%, var(--bg)); }
+.bot-av-8bit .px-white { fill:#ffffff; }
+.bot-av-8bit .px-blush { fill:color-mix(in srgb, var(--ansi-red, #f7768e) 76%, #ffb3c6); }
+.bot-av-8bit .px-gold { fill:color-mix(in srgb, var(--ansi-yellow, #e0af68) 82%, #ffe08a); }
+.bot-av-8bit .px-leaf { fill:color-mix(in srgb, var(--ansi-green, #9ece6a) 85%, #a8f08a); }
+.bot-av-8bit .px-gem { fill:var(--ansi-red, #f7768e); }
+.bot-av-8bit .px-shade { fill:color-mix(in srgb, var(--bot-c) 18%, #161822); }
+.bot-av-cream .px-eye { fill:#1b1d2b; }
+.bot-av-cream .px-mouth { fill:#3a3548; }
+.bot-av-screen .px-eye { fill:color-mix(in srgb, var(--bot-c) 82%, #ffffff); }
+.bot-av-screen .px-mouth { fill:var(--bot-c); }
+
+/* Cute 5-second stepped 8-bit animation: calm idle, then a happy pixel hop + ^ ^ blink + corner sparkle every 5s */
+@keyframes bot-8bit-hop {
+  0%, 81%, 100% { transform:translateY(0); }
+  84%, 87% { transform:translateY(-1px); }
+  88%, 90% { transform:translateY(0); }
+  91%, 94% { transform:translateY(-1px); }
+  95% { transform:translateY(0); }
+}
+@keyframes bot-8bit-acc-hop {
+  0%, 82%, 100% { transform:translateY(0); }
+  85%, 88% { transform:translateY(-1.25px); }
+  89%, 91% { transform:translateY(0); }
+  92%, 95% { transform:translateY(-1.25px); }
+  96% { transform:translateY(0); }
+}
+@keyframes bot-8bit-face-idle {
+  0%, 82%, 96%, 100% { opacity:1; }
+  83%, 95% { opacity:0; }
+}
+@keyframes bot-8bit-face-blink {
+  0%, 82%, 96%, 100% { opacity:0; }
+  83%, 95% { opacity:1; }
+}
+@keyframes bot-8bit-sparkle {
+  0%, 83%, 97%, 100% { opacity:0; transform:translateY(0); }
+  85%, 90% { opacity:1; transform:translateY(0); }
+  91%, 95% { opacity:1; transform:translateY(-0.6px); }
+}
+
+.bot-av-8bit .ba-face-blink,
+.bot-av-8bit .ba-anim-spark { opacity:0; }
+.bot-av-8bit:not(.bot-av-static) .ba-anim-body { animation:bot-8bit-hop 5s steps(1, end) infinite; animation-delay:var(--bot-delay, 0s); }
+.bot-av-8bit:not(.bot-av-static) .ba-anim-acc { animation:bot-8bit-acc-hop 5s steps(1, end) infinite; animation-delay:var(--bot-delay, 0s); }
+.bot-av-8bit:not(.bot-av-static) .ba-face-idle { animation:bot-8bit-face-idle 5s steps(1, end) infinite; animation-delay:var(--bot-delay, 0s); }
+.bot-av-8bit:not(.bot-av-static) .ba-face-blink { animation:bot-8bit-face-blink 5s steps(1, end) infinite; animation-delay:var(--bot-delay, 0s); }
+.bot-av-8bit:not(.bot-av-static) .ba-anim-spark { animation:bot-8bit-sparkle 5s steps(1, end) infinite; animation-delay:var(--bot-delay, 0s); }
+.bot-av-8bit.working:not(.bot-av-static) :is(.ba-anim-body, .ba-anim-acc, .ba-face-idle, .ba-face-blink, .ba-anim-spark) { animation-duration:1.6s; }
+@media (prefers-reduced-motion: reduce) {
+  .bot-av-8bit :is(.ba-anim-body, .ba-anim-acc, .ba-face-idle, .ba-face-blink, .ba-anim-spark) { animation:none !important; }
+  .bot-av-8bit .ba-face-idle { opacity:1 !important; }
+  .bot-av-8bit :is(.ba-face-blink, .ba-anim-spark) { opacity:0 !important; }
+}
 
 /* Titlebar Bots button: quiet running ring or tabular unread count. */
 #btn-bots { position:relative; }
