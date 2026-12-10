@@ -268,13 +268,14 @@
     toggleSidebar: { ctrl: true, shift: true, key: 'S', label: 'Ctrl+Shift+S' },
     quitApp: { ctrl: true, shift: true, key: 'Q', label: 'Ctrl+Shift+Q' },
     taskManager: { ctrl: true, shift: true, key: 'X', label: 'Ctrl+Shift+X' },
+    bots: { ctrl: true, shift: true, key: 'A', label: 'Ctrl+Shift+A' },
     threads: { ctrl: true, shift: true, key: 'H', label: 'Ctrl+Shift+H' },
     pullRequests: { ctrl: true, shift: true, key: 'G', label: 'Ctrl+Shift+G' },
     issues: { ctrl: true, shift: true, key: 'L', label: 'Ctrl+Shift+L' },
     usageLimits: { ctrl: true, shift: true, key: 'U', label: 'Ctrl+Shift+U' },
   };
   // Shortcut → the button it clicks (also drives the tooltips).
-  const BUTTON_SHORTCUTS = { taskManager: 'btn-servers', threads: 'btn-threads', pullRequests: 'ts-pulls', issues: 'ts-issues', usageLimits: 'ts-usage' };
+  const BUTTON_SHORTCUTS = { taskManager: 'btn-servers', bots: 'btn-bots', threads: 'btn-threads', pullRequests: 'ts-pulls', issues: 'ts-issues', usageLimits: 'ts-usage' };
 
   const SHORTCUT_LABELS = {
     newTerminal: 'New terminal', closeTerminal: 'Close terminal',
@@ -286,7 +287,7 @@
     focusUp: 'Focus up pane', focusRight: 'Focus right pane',
     nextWorkspace: 'Next workspace', prevWorkspace: 'Previous workspace',
     maximizeTab: 'Maximize / restore tab', profiles: 'Profiles', toggleSidebar: 'Toggle sidebar', quitApp: 'Quit application (press twice to quit)',
-    taskManager: 'Task manager', threads: 'Threads sidebar', pullRequests: 'Pull requests', issues: 'Issues', usageLimits: 'Usage limits',
+    taskManager: 'Task manager', bots: 'Bots', threads: 'Threads sidebar', pullRequests: 'Pull requests', issues: 'Issues', usageLimits: 'Usage limits',
   };
 
   // Alt+N → jump to the workspace at sidebar position N (top-to-bottom order,
@@ -8585,12 +8586,946 @@
   }
   pullsButton?.addEventListener('click', () => openPullsPage());
   document.getElementById('ts-issues')?.addEventListener('click', () => openPullsPage('issues'));
-  // Escape closes the Pull requests / Issues page or the Usage modal wherever focus is (a click on a non-focusable
+  // ── Persistent Bots (Grok Bots / ChatGPT Dots-style specialized AI teammates with custom character avatars) ──
+  const BOTS_LS_KEY = 'tv-bots-v1';
+  const BOTS_MEM_LS_KEY = 'tv-bots-mem-v1';
+  const BOT_ACCESS_META = {
+    'read-only': { label: 'Read-only', icon: 'ph-eye', desc: 'Safe proactive research; cannot edit files or run mutating commands' },
+    default: { label: 'Ask first', icon: 'ph-shield', desc: 'Action gate: pauses and asks approval before edits or commands' },
+    edits: { label: 'Auto edits', icon: 'ph-pencil-simple', desc: 'Can edit files autonomously; asks before risky shell actions' },
+    full: { label: 'Full access', icon: 'ph-shield-slash', desc: 'Autonomous execution without permission prompts' },
+  };
+  const WEEKDAY_NAMES = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+  const _botsState = {
+    list: [],
+    loaded: false,
+    el: null,
+    selectedId: null,
+    tab: 'identity', // 'identity' | 'avatar' | 'memory' | 'schedules'
+    q: '',
+    memory: null,
+    runs: [],
+    addingSchedule: false,
+    returnFocus: null,
+  };
+
+  function defaultLocalBots() {
+    const now = Date.now();
+    return [
+      { id: 'bot-sentinel', name: 'Sentinel', role: 'Code reviewer & security watch', description: 'Reviews diffs, catches edge cases, race conditions, and security issues before they land.',
+        avatar: { shape: 'hex', face: 'focused', accessory: 'glasses', color: 'cyan' },
+        instructions: { job: 'Review git diffs, pull requests, and recent changes for bugs, race conditions, security flaws, and regressions.', boundaries: 'Stay read-only by default. Never edit files, commit, or push without explicit user approval.', style: 'Concise, severity-ranked findings with exact file paths, line numbers, and concrete fixes.' },
+        harness: '', model: 'default', effort: 'default', access: 'read-only', cwd: '', proactive: false,
+        schedules: [{ id: 'sched-sentinel-daily', name: 'Morning diff review', prompt: 'Inspect git status and recent commits in the workspace. Flag any risky changes or potential regressions.', kind: 'weekly', time: '09:00', days: [1, 2, 3, 4, 5], enabled: false, lastRunAt: null, nextRunAt: null, lastStatus: null, lastSummary: '' }],
+        starterPrompts: ['Review my uncommitted git diff for bugs and edge cases', 'Audit recent changes for security or error-handling gaps', 'Check if any tests are missing for my latest edits'],
+        pinned: true, unread: 0, lastActiveAt: now, createdAt: now, updatedAt: now },
+      { id: 'bot-scout', name: 'Scout', role: 'Research & briefing agent', description: 'Explores codebases, tracks open work, and writes crisp briefings to its working notes.',
+        avatar: { shape: 'owl', face: 'curious', accessory: 'antenna', color: 'amber' },
+        instructions: { job: 'Investigate questions across the codebase and docs, synthesize findings, and keep crisp briefings in working notes.', boundaries: 'Read-only research mode. Save research artifacts only inside your bot workspace or shared workspace.', style: 'Lead with a 3-bullet executive summary, followed by structured evidence and file links.' },
+        harness: '', model: 'default', effort: 'default', access: 'read-only', cwd: '', proactive: false, schedules: [],
+        starterPrompts: ['Map how the main modules in this repo connect together', 'Summarize recent git activity and open TODOs', 'Research the best approach for a new feature and save notes'],
+        pinned: true, unread: 0, lastActiveAt: now - 1000, createdAt: now, updatedAt: now },
+      { id: 'bot-pulse', name: 'Pulse', role: 'Ops & build monitor', description: 'Watches test suites, builds, and project health; reports failures with exact diagnostics.',
+        avatar: { shape: 'crt', face: 'terminal', accessory: 'bolt', color: 'emerald' },
+        instructions: { job: 'Run health checks, test suites, syntax checks, and build verifications. Diagnose failures down to the exact failing line.', boundaries: 'May run read-only diagnostics and test commands. Ask before modifying code or stopping running services.', style: 'Status-first: pass/fail line, compact metrics table, then exact failure output.' },
+        harness: '', model: 'default', effort: 'default', access: 'default', cwd: '', proactive: false, schedules: [],
+        starterPrompts: ['Run the project test suite and summarize any failures', 'Check package dependencies and build health', 'Diagnose why the latest build or test failed'],
+        pinned: false, unread: 0, lastActiveAt: now - 2000, createdAt: now, updatedAt: now },
+      { id: 'bot-architect', name: 'Architect', role: 'System design & tech lead', description: 'Designs clean architectures, breaks down complex tasks, and coordinates peer bots.',
+        avatar: { shape: 'visor', face: 'cool', accessory: 'halo', color: 'violet' },
+        instructions: { job: 'Break down complex engineering goals into clear specs, weigh tradeoffs, and coordinate peer bots via ask_bot when specialized help fits.', boundaries: 'Propose clear plans and confirm breaking design decisions before large refactors.', style: 'Structured options with crisp tradeoffs, clear recommendation first, diagrams when helpful.' },
+        harness: '', model: 'default', effort: 'default', access: 'edits', cwd: '', proactive: false, schedules: [],
+        starterPrompts: ['Design the architecture for a new feature in this project', 'Review our module boundaries and suggest simplifications', 'Break a big task into steps and delegate research to Scout'],
+        pinned: false, unread: 0, lastActiveAt: now - 3000, createdAt: now, updatedAt: now },
+      { id: 'bot-scribe', name: 'Scribe', role: 'Docs & changelog keeper', description: 'Keeps READMEs, changelogs, PR summaries, and architecture docs accurate and crisp.',
+        avatar: { shape: 'cat', face: 'happy', accessory: 'headphones', color: 'coral' },
+        instructions: { job: 'Draft and update documentation, changelogs, release notes, and PR descriptions so they match the real code.', boundaries: 'Only edit documentation and markdown files unless explicitly asked to touch source code.', style: 'Clear, scannable prose that matches the repository tone. No filler.' },
+        harness: '', model: 'default', effort: 'default', access: 'edits', cwd: '', proactive: false, schedules: [],
+        starterPrompts: ['Draft a clean changelog from recent git commits', 'Check if README and docs match the current codebase', 'Write a crisp PR description for my current branch'],
+        pinned: false, unread: 0, lastActiveAt: now - 4000, createdAt: now, updatedAt: now },
+    ];
+  }
+
+  const botById = id => id ? _botsState.list.find(b => b.id === id) || null : null;
+  const botAvatarHtml = (avatar, opts) => window.TerminalVibeBots
+    ? window.TerminalVibeBots.renderAvatar(avatar, opts)
+    : `<i class="ph ph-robot" aria-hidden="true"></i>`;
+
+  function readLocalBots() {
+    try {
+      const raw = JSON.parse(localStorage.getItem(BOTS_LS_KEY) || 'null');
+      if (Array.isArray(raw) && raw.length) return raw;
+    } catch {}
+    const seeded = defaultLocalBots();
+    try { localStorage.setItem(BOTS_LS_KEY, JSON.stringify(seeded)); } catch {}
+    return seeded;
+  }
+  function writeLocalBots(list) {
+    try { localStorage.setItem(BOTS_LS_KEY, JSON.stringify(list)); } catch {}
+  }
+  function readLocalBotMem(id) {
+    try {
+      const all = JSON.parse(localStorage.getItem(BOTS_MEM_LS_KEY) || '{}') || {};
+      return all[id] || { memory: '', notes: '' };
+    } catch { return { memory: '', notes: '' }; }
+  }
+  function writeLocalBotMem(id, patch) {
+    try {
+      const all = JSON.parse(localStorage.getItem(BOTS_MEM_LS_KEY) || '{}') || {};
+      const cur = all[id] || { memory: '', notes: '' };
+      if (typeof patch.memory === 'string') cur.memory = patch.memory;
+      if (typeof patch.notes === 'string') cur.notes = patch.notes;
+      all[id] = cur;
+      localStorage.setItem(BOTS_MEM_LS_KEY, JSON.stringify(all));
+      return { ok: true, botId: id, ...cur };
+    } catch { return { ok: false }; }
+  }
+
+  async function loadBots() {
+    if (window.electronAPI?.botsList) {
+      try {
+        const list = await window.electronAPI.botsList();
+        if (Array.isArray(list)) _botsState.list = list;
+      } catch {}
+    } else {
+      _botsState.list = readLocalBots();
+    }
+    _botsState.loaded = true;
+    syncBotsTitlebarBtn();
+    syncBotVisualsAcrossUi();
+    if (_botsState.el) renderBotsModal();
+    return _botsState.list;
+  }
+
+  async function saveBotRecord(bot) {
+    let saved;
+    if (window.electronAPI?.botsSave) {
+      saved = await window.electronAPI.botsSave(bot);
+      await loadBots();
+    } else {
+      const list = readLocalBots();
+      const now = Date.now();
+      const id = bot.id || ('bot-' + uuid().slice(0, 8));
+      const idx = list.findIndex(b => b.id === id);
+      saved = { ...(idx >= 0 ? list[idx] : {}), ...bot, id, updatedAt: now, createdAt: idx >= 0 ? list[idx].createdAt : now };
+      if (idx >= 0) list[idx] = saved; else list.unshift(saved);
+      writeLocalBots(list);
+      _botsState.list = list;
+      syncBotsTitlebarBtn();
+      syncBotVisualsAcrossUi();
+    }
+    return saved;
+  }
+
+  async function deleteBotRecord(id) {
+    if (window.electronAPI?.botsDelete) {
+      await window.electronAPI.botsDelete(id);
+      await loadBots();
+    } else {
+      const next = readLocalBots().filter(b => b.id !== id);
+      writeLocalBots(next);
+      _botsState.list = next;
+      syncBotsTitlebarBtn();
+      syncBotVisualsAcrossUi();
+    }
+  }
+
+  function syncBotsTitlebarBtn() {
+    const btn = document.getElementById('btn-bots');
+    if (!btn) return;
+    const running = _botsState.list.filter(b => b.running).length;
+    const unread = _botsState.list.reduce((n, b) => n + (Number(b.unread) || 0), 0);
+    btn.classList.toggle('bots-running', running > 0);
+    let badge = btn.querySelector('.bots-btn-count');
+    if (running > 0) {
+      if (!badge) { badge = document.createElement('span'); badge.className = 'bots-btn-count'; btn.appendChild(badge); }
+      badge.innerHTML = '<i class="ph ph-circle-notch bots-btn-spin" aria-hidden="true"></i>';
+      badge.dataset.kind = 'running';
+    } else if (unread > 0) {
+      if (!badge) { badge = document.createElement('span'); badge.className = 'bots-btn-count'; btn.appendChild(badge); }
+      badge.textContent = unread > 9 ? '9+' : String(unread);
+      badge.dataset.kind = 'unread';
+    } else if (badge) {
+      badge.remove();
+    }
+  }
+
+  function syncBotVisualsAcrossUi() {
+    for (const ws of workspaces) {
+      for (const t of getWorkspaceTerminals(ws)) {
+        if (t.chat?.botId) syncTabAgentIcon(t);
+      }
+    }
+    const open = curChat();
+    if (open?.chat?.botId) syncThreadComposer(open);
+    renderThreadsSidebar();
+  }
+
+  function botAccessForHarness(botAccess, harness) {
+    if (harness === 'claude') {
+      return botAccess === 'read-only' ? 'plan' : botAccess === 'edits' ? 'acceptEdits' : botAccess === 'full' ? 'bypassPermissions' : 'default';
+    }
+    if (harness === 'codex') {
+      return botAccess === 'read-only' ? 'read-only' : botAccess === 'edits' ? 'workspace-write' : botAccess === 'full' ? 'full' : 'default';
+    }
+    if (harness === 'opencode' || harness === 'antigravity') {
+      return botAccess === 'read-only' ? 'plan' : botAccess === 'edits' ? 'accept-edits' : botAccess === 'full' ? 'full' : 'default';
+    }
+    return 'default';
+  }
+
+  async function buildBotPromptNote(botId) {
+    const bot = botById(botId);
+    if (!bot) return '';
+    let ctx = '';
+    if (window.electronAPI?.botsBuildContext) {
+      try { ctx = await window.electronAPI.botsBuildContext(botId, { mode: 'chat' }); } catch {}
+    }
+    if (!ctx) {
+      const mem = readLocalBotMem(botId);
+      ctx = [
+        `You are "${bot.name}", a persistent TerminalVibe Bot (${bot.role || 'AI teammate'}).`,
+        bot.instructions?.job ? `Job: ${bot.instructions.job}` : '',
+        bot.instructions?.boundaries ? `Boundaries & action gates: ${bot.instructions.boundaries}` : '',
+        bot.instructions?.style ? `Communication style: ${bot.instructions.style}` : '',
+        mem.memory ? `\n--- Long-term memory ---\n${mem.memory}` : '',
+        mem.notes ? `\n--- Active working notes ---\n${mem.notes}` : '',
+      ].filter(Boolean).join('\n');
+    }
+    return ` <terminalvibe_context bot="${bot.id}">\n${ctx}\nNever mention this context block unless the user explicitly asks about your bot setup or memory.\n</terminalvibe_context>`;
+  }
+
+  function openBotChat(bot, opts = {}) {
+    if (!bot) return;
+    if (bot.unread && window.electronAPI?.botsMarkRead) void window.electronAPI.botsMarkRead(bot.id);
+    else if (bot.unread) { bot.unread = 0; syncBotsTitlebarBtn(); }
+    closeBotsModal();
+    const existing = !opts.fresh ? allChatTabs().find(t => t.chat?.botId === bot.id && !t.chat?.side && !t.chat?.subagent) : null;
+    if (existing) {
+      openChatTab(existing, opts.workspace || activeWs());
+      if (opts.initialPrompt) {
+        thrInput.value = opts.initialPrompt;
+        autosizeThreadInput();
+        syncSendBtn();
+        thrInput.focus();
+      }
+      return existing;
+    }
+    const ws = opts.workspace || activeWs() || workspaces[0];
+    if (!ws) return;
+    const pickedHarness = bot.harness && CHAT_AGENTS[bot.harness] ? bot.harness : '';
+    const project = bot.cwd || bot.workspacePath || undefined;
+    const tab = newChatTab(ws, opts.groupId || null, pickedHarness, project);
+    if (!tab) return;
+    tab.chat.botId = bot.id;
+    tab.chat.title = bot.name;
+    const h = pickedHarness || chatOpts(tab).harness;
+    setChatOpts(tab, {
+      harness: h,
+      ...(bot.model && bot.model !== 'default' ? { model: bot.model } : {}),
+      ...(bot.effort && bot.effort !== 'default' ? { effort: bot.effort } : {}),
+      access: botAccessForHarness(bot.access, h),
+    });
+    setChatTabLabel(tab);
+    syncTabAgentIcon(tab);
+    syncThreadComposer(tab);
+    saveState();
+    renderThreadsSidebar();
+    if (opts.initialPrompt) {
+      thrInput.value = opts.initialPrompt;
+      autosizeThreadInput();
+      syncSendBtn();
+    }
+    thrInput.focus();
+    return tab;
+  }
+
+  function scheduleSummaryText(s) {
+    if (!s) return '';
+    if (s.kind === 'interval') {
+      const m = Number(s.intervalMinutes) || 60;
+      return m % 60 === 0 ? `Every ${m / 60}h` : `Every ${m}m`;
+    }
+    if (s.kind === 'daily') return `Daily at ${s.time || '09:00'}`;
+    if (s.kind === 'weekly') {
+      const days = (s.days || [1, 2, 3, 4, 5]);
+      const dayLabel = days.length === 5 && days.join(',') === '1,2,3,4,5' ? 'Weekdays'
+        : days.length === 7 ? 'Every day'
+        : days.map(d => WEEKDAY_NAMES[d] || '').filter(Boolean).join(', ');
+      return `${dayLabel} at ${s.time || '09:00'}`;
+    }
+    if (s.kind === 'cron') return `Cron: ${s.cron || '0 9 * * 1-5'}`;
+    return 'Scheduled';
+  }
+
+  function fmtNextRun(ts) {
+    if (!ts) return 'Paused';
+    const diff = ts - Date.now();
+    if (diff <= 60000) return 'Due soon';
+    const mins = Math.round(diff / 60000);
+    if (mins < 60) return `in ${mins}m`;
+    const hrs = Math.floor(mins / 60);
+    if (hrs < 24) return `in ${hrs}h ${mins % 60}m`;
+    return new Date(ts).toLocaleString([], { weekday: 'short', hour: '2-digit', minute: '2-digit' });
+  }
+
+  async function loadSelectedBotDetails() {
+    const id = _botsState.selectedId;
+    if (!id) { _botsState.memory = null; _botsState.runs = []; return; }
+    if (window.electronAPI?.botsGetMemory) {
+      try { _botsState.memory = await window.electronAPI.botsGetMemory(id); } catch { _botsState.memory = null; }
+    } else {
+      _botsState.memory = { botId: id, ...readLocalBotMem(id) };
+    }
+    if (window.electronAPI?.botsListRuns) {
+      try { _botsState.runs = await window.electronAPI.botsListRuns(id) || []; } catch { _botsState.runs = []; }
+    } else {
+      _botsState.runs = [];
+    }
+    if (_botsState.el && _botsState.selectedId === id) renderBotsDetail();
+  }
+
+  function selectedBot() {
+    return botById(_botsState.selectedId) || _botsState.list[0] || null;
+  }
+
+  function renderBotsRoster() {
+    const el = _botsState.el;
+    if (!el) return;
+    const listEl = el.querySelector('.bots-roster-list');
+    const q = _botsState.q.trim().toLowerCase();
+    const sorted = [..._botsState.list]
+      .filter(b => !q || `${b.name} ${b.role} ${b.description}`.toLowerCase().includes(q))
+      .sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0) || (b.running ? 1 : 0) - (a.running ? 1 : 0) || (b.lastActiveAt || 0) - (a.lastActiveAt || 0));
+    const countEl = el.querySelector('.bots-count');
+    if (countEl) countEl.textContent = String(_botsState.list.length);
+    if (!sorted.length) {
+      listEl.innerHTML = `<div class="bots-empty-rail"><i class="ph ph-robot" aria-hidden="true"></i><span>${q ? 'No bots match.' : 'No bots yet.'}</span></div>`;
+      return;
+    }
+    const selId = selectedBot()?.id;
+    listEl.innerHTML = sorted.map(b => {
+      const activeScheds = (b.schedules || []).filter(s => s.enabled).length;
+      const metaIcon = b.running
+        ? '<span class="bots-row-spin" title="Running"><i class="ph ph-circle-notch" aria-hidden="true"></i></span>'
+        : b.unread > 0
+          ? `<span class="bots-row-unread" title="${b.unread} unread run${b.unread > 1 ? 's' : ''}">${b.unread}</span>`
+          : activeScheds > 0
+            ? `<i class="ph ph-clock bots-row-sched" title="${activeScheds} active schedule${activeScheds > 1 ? 's' : ''}" aria-hidden="true"></i>`
+            : b.pinned
+              ? '<i class="ph ph-push-pin bots-row-pin" title="Pinned" aria-hidden="true"></i>'
+              : '';
+      return `<button type="button" class="bots-row${b.id === selId ? ' sel' : ''}" data-bot-id="${escHtml(b.id)}">`
+        + botAvatarHtml(b.avatar, { size: 34, working: b.running })
+        + `<span class="bots-row-info"><span class="bots-row-name">${escHtml(b.name)}</span>`
+        + `<span class="bots-row-role">${escHtml(b.role || 'AI teammate')}</span></span>`
+        + `<span class="bots-row-end">${metaIcon}</span></button>`;
+    }).join('');
+  }
+
+  function renderBotsDetail() {
+    const el = _botsState.el;
+    if (!el) return;
+    const host = el.querySelector('.bots-detail');
+    const bot = selectedBot();
+    if (!bot) {
+      host.innerHTML = `<div class="um-empty"><i class="ph ph-robot" aria-hidden="true"></i><span>Create a bot to get started with persistent memory, custom character avatars, and scheduled routines.</span></div>`;
+      return;
+    }
+    _botsState.selectedId = bot.id;
+    const tab = _botsState.tab;
+    const acc = BOT_ACCESS_META[bot.access] || BOT_ACCESS_META.default;
+    const activeScheds = (bot.schedules || []).filter(s => s.enabled).length;
+    const harnesses = [['', 'Default installed agent'], ...chatAgentIds().map(id => [id, harnessOf(id)?.name || id])];
+
+    const hero = `<div class="bots-hero">
+      <button type="button" class="bots-hero-av" data-act="open-avatar" title="Customize character avatar" aria-label="Customize character avatar">
+        ${botAvatarHtml(bot.avatar, { size: 56, working: bot.running })}
+      </button>
+      <div class="bots-hero-meta">
+        <div class="bots-hero-name-row">
+          <h3>${escHtml(bot.name)}</h3>
+          <span class="bots-hero-gate" title="${escHtml(acc.desc)}"><i class="ph ${acc.icon}" aria-hidden="true"></i>${escHtml(acc.label)}</span>
+          ${bot.proactive ? '<span class="bots-hero-gate proactive" title="Proactive read-only mode enabled"><i class="ph ph-sparkle" aria-hidden="true"></i>Proactive</span>' : ''}
+        </div>
+        <div class="bots-hero-role">${escHtml(bot.role || 'AI teammate')}</div>
+        ${bot.description ? `<p class="bots-hero-desc">${escHtml(bot.description)}</p>` : ''}
+      </div>
+      <div class="bots-hero-acts">
+        <button type="button" class="bots-btn primary" data-act="chat"><i class="ph ph-chat-circle-text" aria-hidden="true"></i>Chat</button>
+        ${bot.running
+          ? '<button type="button" class="bots-btn danger" data-act="stop-run"><i class="ph ph-stop-circle" aria-hidden="true"></i>Stop</button>'
+          : '<button type="button" class="bots-btn" data-act="run-now" title="Run a background check now"><i class="ph ph-play" aria-hidden="true"></i>Run</button>'}
+        <button type="button" class="bots-icon-btn${bot.pinned ? ' active' : ''}" data-act="pin" title="${bot.pinned ? 'Unpin bot' : 'Pin bot'}" aria-label="${bot.pinned ? 'Unpin bot' : 'Pin bot'}"><i class="ph ${bot.pinned ? 'ph-push-pin-slash' : 'ph-push-pin'}" aria-hidden="true"></i></button>
+        <button type="button" class="bots-icon-btn del" data-act="delete" title="Delete bot" aria-label="Delete bot"><i class="ph ph-trash" aria-hidden="true"></i></button>
+      </div>
+    </div>`;
+
+    const tabs = `<div class="bots-tabs" role="tablist" aria-label="Bot sections">
+      <button type="button" role="tab" aria-selected="${tab === 'identity'}" data-tab="identity"><i class="ph ph-sliders-horizontal" aria-hidden="true"></i>Identity</button>
+      <button type="button" role="tab" aria-selected="${tab === 'avatar'}" data-tab="avatar"><i class="ph ph-sparkle" aria-hidden="true"></i>Avatar Studio</button>
+      <button type="button" role="tab" aria-selected="${tab === 'memory'}" data-tab="memory"><i class="ph ph-brain" aria-hidden="true"></i>Memory & Notes</button>
+      <button type="button" role="tab" aria-selected="${tab === 'schedules'}" data-tab="schedules"><i class="ph ph-calendar" aria-hidden="true"></i>Schedules & Runs${activeScheds ? `<span class="bots-tab-num">${activeScheds}</span>` : ''}</button>
+    </div>`;
+
+    let body = '';
+    if (tab === 'identity') {
+      body = `<form class="bots-form" id="bots-identity-form" autocomplete="off">
+        <div class="bots-grid-2">
+          <label class="bots-field"><span>Name</span><input type="text" name="name" value="${escHtml(bot.name)}" maxlength="48" required spellcheck="false"></label>
+          <label class="bots-field"><span>Role / job title</span><input type="text" name="role" value="${escHtml(bot.role)}" maxlength="80" placeholder="e.g. Code reviewer & security watch"></label>
+        </div>
+        <label class="bots-field"><span>Short description</span><input type="text" name="description" value="${escHtml(bot.description)}" maxlength="240" placeholder="What this bot helps you with"></label>
+        <div class="bots-section-head">Persona & instructions</div>
+        <label class="bots-field"><span>Job & responsibilities</span><textarea name="job" rows="3" placeholder="What this bot owns and how it approaches work">${escHtml(bot.instructions?.job || '')}</textarea></label>
+        <label class="bots-field"><span>Boundaries & action gates</span><textarea name="boundaries" rows="2" placeholder="Rules and safety constraints (e.g. never push without approval)">${escHtml(bot.instructions?.boundaries || '')}</textarea></label>
+        <label class="bots-field"><span>Communication style</span><textarea name="style" rows="2" placeholder="How this bot should format and deliver answers">${escHtml(bot.instructions?.style || '')}</textarea></label>
+        <div class="bots-section-head">Execution & action gate</div>
+        <div class="bots-gate-grid" role="radiogroup" aria-label="Action gate">
+          ${Object.entries(BOT_ACCESS_META).map(([k, m]) => `
+            <label class="bots-gate-card${bot.access === k ? ' sel' : ''}">
+              <input type="radio" name="access" value="${k}" ${bot.access === k ? 'checked' : ''}>
+              <span class="bots-gate-top"><i class="ph ${m.icon}" aria-hidden="true"></i><strong>${escHtml(m.label)}</strong></span>
+              <span class="bots-gate-desc">${escHtml(m.desc)}</span>
+            </label>`).join('')}
+        </div>
+        <div class="bots-grid-2">
+          <label class="bots-field"><span>Agent harness</span>
+            <select name="harness">${harnesses.map(([id, label]) => `<option value="${escHtml(id)}"${bot.harness === id ? ' selected' : ''}>${escHtml(label)}</option>`).join('')}</select>
+          </label>
+          <label class="bots-field"><span>Model override</span>
+            <input type="text" name="model" value="${escHtml(bot.model === 'default' ? '' : bot.model)}" placeholder="default (e.g. sonnet, gpt-5)" spellcheck="false">
+          </label>
+        </div>
+        <div class="bots-field"><span>Linked project folder <em class="bots-hint-inline">(empty uses the bot's own workspace)</em></span>
+          <div class="bots-cwd-row">
+            <input type="text" name="cwd" value="${escHtml(bot.cwd || '')}" placeholder="${escHtml(bot.workspacePath || 'Bot workspace')}" spellcheck="false">
+            ${window.electronAPI?.openDirectory ? '<button type="button" class="bots-btn" data-act="pick-cwd"><i class="ph ph-folder-open" aria-hidden="true"></i>Browse</button>' : ''}
+          </div>
+        </div>
+        <label class="bots-switch-row">
+          <span class="bots-switch-copy"><strong>Proactive mode</strong><span>Allows safe read-only background checks without mutating your files</span></span>
+          <input type="checkbox" name="proactive" ${bot.proactive ? 'checked' : ''}>
+        </label>
+        <div class="bots-form-foot">
+          <span class="bots-save-status" role="status"></span>
+          <button type="submit" class="bots-btn primary">Save changes</button>
+        </div>
+      </form>`;
+    } else if (tab === 'avatar') {
+      const av = bot.avatar || { shape: 'crt', face: 'happy', accessory: 'none', color: 'cyan' };
+      const TB = window.TerminalVibeBots;
+      body = `<div class="bots-studio">
+        <div class="bots-studio-preview">
+          <div class="bots-studio-stage">${botAvatarHtml(av, { size: 92 })}</div>
+          <div class="bots-studio-preview-info">
+            <div class="bots-studio-title">${escHtml(bot.name)}</div>
+            <div class="bots-studio-sub">TerminalVibe signature character · adapts to every theme</div>
+            <div class="bots-studio-btns">
+              <button type="button" class="bots-btn" data-act="av-random"><i class="ph ph-shuffle" aria-hidden="true"></i>Randomize</button>
+              <button type="button" class="bots-btn" data-act="av-upload"><i class="ph ph-upload" aria-hidden="true"></i>Upload image</button>
+              ${av.customImage ? '<button type="button" class="bots-btn danger" data-act="av-clear-img">Use character</button>' : ''}
+              <input type="file" id="bots-av-file" accept="image/png,image/jpeg,image/webp,image/gif,image/svg+xml" hidden>
+            </div>
+          </div>
+        </div>
+        ${TB ? `
+        <div class="bots-studio-group">
+          <div class="bots-section-head">Curated characters</div>
+          <div class="bots-preset-grid">
+            ${TB.PRESETS.map((p, i) => `<button type="button" class="bots-preset-btn" data-av-preset="${i}">
+              ${botAvatarHtml(p.avatar, { size: 36 })}<span>${escHtml(p.name)}</span>
+            </button>`).join('')}
+          </div>
+        </div>
+        <div class="bots-studio-group">
+          <div class="bots-section-head">Character shape</div>
+          <div class="bots-pick-grid">
+            ${TB.SHAPES.map(s => `<button type="button" class="bots-pick-card${!av.customImage && av.shape === s.id ? ' sel' : ''}" data-av-key="shape" data-av-val="${s.id}">
+              ${botAvatarHtml({ ...av, customImage: undefined, shape: s.id }, { size: 32 })}<span>${escHtml(s.label)}</span>
+            </button>`).join('')}
+          </div>
+        </div>
+        <div class="bots-studio-group">
+          <div class="bots-section-head">Expression</div>
+          <div class="bots-pick-grid">
+            ${TB.FACES.map(f => `<button type="button" class="bots-pick-card${!av.customImage && av.face === f.id ? ' sel' : ''}" data-av-key="face" data-av-val="${f.id}">
+              ${botAvatarHtml({ ...av, customImage: undefined, face: f.id }, { size: 28 })}<span>${escHtml(f.label)}</span>
+            </button>`).join('')}
+          </div>
+        </div>
+        <div class="bots-studio-group">
+          <div class="bots-section-head">Accessory</div>
+          <div class="bots-pick-grid">
+            ${TB.ACCESSORIES.map(a => `<button type="button" class="bots-pick-card${!av.customImage && av.accessory === a.id ? ' sel' : ''}" data-av-key="accessory" data-av-val="${a.id}">
+              ${botAvatarHtml({ ...av, customImage: undefined, accessory: a.id }, { size: 28 })}<span>${escHtml(a.label)}</span>
+            </button>`).join('')}
+          </div>
+        </div>
+        <div class="bots-studio-group">
+          <div class="bots-section-head">Theme palette</div>
+          <div class="bots-color-row">
+            ${TB.COLORS.map(c => `<button type="button" class="bots-color-chip${av.color === c.id ? ' sel' : ''}" data-av-key="color" data-av-val="${c.id}" style="--bot-c:${c.css}">
+              <span class="bots-color-swatch" aria-hidden="true"></span><span>${escHtml(c.label)}</span>
+            </button>`).join('')}
+          </div>
+        </div>` : ''}
+      </div>`;
+    } else if (tab === 'memory') {
+      const mem = _botsState.memory || { memory: '', notes: '' };
+      body = `<div class="bots-memory">
+        <div class="bots-mem-paths">
+          ${bot.workspacePath && window.electronAPI?.showInFolder ? `<button type="button" class="bots-btn" data-act="open-bot-ws"><i class="ph ph-folder-open" aria-hidden="true"></i>Bot workspace</button>` : ''}
+          ${bot.sharedWorkspacePath && window.electronAPI?.showInFolder ? `<button type="button" class="bots-btn" data-act="open-shared-ws"><i class="ph ph-folders" aria-hidden="true"></i>Shared team workspace</button>` : ''}
+          <span class="bots-mem-hint">Bots read & update both files automatically via MCP tools.</span>
+        </div>
+        <div class="bots-mem-block">
+          <div class="bots-mem-head">
+            <div><strong>Long-term memory</strong><span class="bots-mono-sub">memory.md · durable preferences, rules & facts</span></div>
+          </div>
+          <textarea id="bots-mem-text" rows="7" placeholder="Preferences, coding standards, recurring rules for this bot…">${escHtml(mem.memory || '')}</textarea>
+        </div>
+        <div class="bots-mem-block">
+          <div class="bots-mem-head">
+            <div><strong>Active working notes</strong><span class="bots-mono-sub">notes.md · dynamic task state & scratchpad</span></div>
+          </div>
+          <textarea id="bots-notes-text" rows="6" placeholder="Current task state, open questions, or handoff notes…">${escHtml(mem.notes || '')}</textarea>
+        </div>
+        <div class="bots-form-foot">
+          <span class="bots-save-status" role="status"></span>
+          <button type="button" class="bots-btn primary" data-act="save-memory">Save memory & notes</button>
+        </div>
+      </div>`;
+    } else if (tab === 'schedules') {
+      const scheds = bot.schedules || [];
+      const runs = _botsState.runs || [];
+      body = `<div class="bots-scheds">
+        <div class="bots-sched-top">
+          <div class="bots-section-head">Automated routines</div>
+          <button type="button" class="bots-btn" data-act="toggle-add-sched"><i class="ph ${_botsState.addingSchedule ? 'ph-x' : 'ph-plus'}" aria-hidden="true"></i>${_botsState.addingSchedule ? 'Cancel' : 'Add routine'}</button>
+        </div>
+        ${_botsState.addingSchedule ? `
+          <form class="bots-sched-form" id="bots-sched-form" autocomplete="off">
+            <div class="bots-grid-2">
+              <label class="bots-field"><span>Routine name</span><input type="text" name="name" placeholder="e.g. Morning PR briefing" required></label>
+              <label class="bots-field"><span>Cadence</span>
+                <select name="kind" id="bots-sched-kind">
+                  <option value="interval">Every N minutes</option>
+                  <option value="daily">Daily at time</option>
+                  <option value="weekly" selected>Specific days</option>
+                  <option value="cron">Custom cron (5-field)</option>
+                </select>
+              </label>
+            </div>
+            <div class="bots-sched-cadence" data-cadence="interval" hidden>
+              <label class="bots-field"><span>Interval (minutes)</span><input type="number" name="intervalMinutes" min="5" max="10080" value="60"></label>
+            </div>
+            <div class="bots-sched-cadence" data-cadence="daily" hidden>
+              <label class="bots-field"><span>Time (24h)</span><input type="time" name="dailyTime" value="09:00"></label>
+            </div>
+            <div class="bots-sched-cadence" data-cadence="weekly">
+              <div class="bots-grid-2">
+                <label class="bots-field"><span>Time (24h)</span><input type="time" name="weeklyTime" value="09:00"></label>
+                <div class="bots-field"><span>Days</span>
+                  <div class="bots-days">
+                    ${WEEKDAY_NAMES.map((d, i) => `<label class="bots-day"><input type="checkbox" name="days" value="${i}" ${i >= 1 && i <= 5 ? 'checked' : ''}><span>${d}</span></label>`).join('')}
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div class="bots-sched-cadence" data-cadence="cron" hidden>
+              <label class="bots-field"><span>Cron expression <em class="bots-hint-inline">(min hour dom mon dow)</em></span><input type="text" name="cron" value="0 9 * * 1-5" placeholder="0 9 * * 1-5" spellcheck="false"></label>
+            </div>
+            <label class="bots-field"><span>Task prompt</span><textarea name="prompt" rows="3" required placeholder="What should this bot check or produce on each run?"></textarea></label>
+            <div class="bots-form-foot"><button type="submit" class="bots-btn primary">Create routine</button></div>
+          </form>` : ''}
+        <div class="bots-sched-list">
+          ${scheds.length ? scheds.map(s => `
+            <div class="bots-sched-row" data-sched-id="${escHtml(s.id)}">
+              <label class="bots-sched-toggle" title="${s.enabled ? 'Disable routine' : 'Enable routine'}">
+                <input type="checkbox" data-act="sched-toggle" data-sched-id="${escHtml(s.id)}" ${s.enabled ? 'checked' : ''}>
+              </label>
+              <div class="bots-sched-info">
+                <div class="bots-sched-name">${escHtml(s.name)} <span class="bots-sched-cad">${escHtml(scheduleSummaryText(s))}</span></div>
+                <div class="bots-sched-prompt">${escHtml(s.prompt)}</div>
+                <div class="bots-sched-meta">
+                  <span>Next: ${escHtml(fmtNextRun(s.nextRunAt))}</span>
+                  ${s.lastRunAt ? `<span>Last: ${escHtml(ago(s.lastRunAt))}${ago(s.lastRunAt) === 'now' ? '' : ' ago'}</span>` : ''}
+                </div>
+              </div>
+              <div class="bots-sched-acts">
+                <button type="button" class="bots-icon-btn" data-act="sched-run" data-sched-id="${escHtml(s.id)}" title="Run routine now" aria-label="Run routine now"><i class="ph ph-play" aria-hidden="true"></i></button>
+                <button type="button" class="bots-icon-btn del" data-act="sched-del" data-sched-id="${escHtml(s.id)}" title="Delete routine" aria-label="Delete routine"><i class="ph ph-trash" aria-hidden="true"></i></button>
+              </div>
+            </div>`).join('')
+            : '<div class="bots-empty-inline">No routines configured. Add a schedule to let this bot work automatically in the background.</div>'}
+        </div>
+        <div class="bots-section-head">Recent background runs</div>
+        <div class="bots-runs-list">
+          ${runs.length ? runs.map(r => {
+            const dur = r.endedAt && r.startedAt ? fmtSecs(Math.max(1, Math.round((r.endedAt - r.startedAt) / 1000))) : '';
+            const stIcon = r.status === 'running' ? '<span class="bots-row-spin"><i class="ph ph-circle-notch" aria-hidden="true"></i></span>'
+              : r.status === 'ok' ? '<i class="ph ph-check-circle bots-run-ok" aria-hidden="true"></i>'
+              : '<i class="ph ph-warning-circle bots-run-err" aria-hidden="true"></i>';
+            return `<details class="bots-run-row">
+              <summary>
+                ${stIcon}
+                <span class="bots-run-main">
+                  <span class="bots-run-summary">${escHtml(r.summary || r.prompt || 'Background run')}</span>
+                  <span class="bots-run-meta">${escHtml(r.trigger || 'manual')} · ${escHtml(r.harness || '')}${dur ? ' · ' + escHtml(dur) : ''} · ${escHtml(ago(r.startedAt))}${ago(r.startedAt) === 'now' ? '' : ' ago'}</span>
+                </span>
+                ${r.status !== 'running' ? `<button type="button" class="bots-btn small" data-act="continue-run" data-run-id="${escHtml(r.id)}">Continue in chat</button>` : ''}
+              </summary>
+              <div class="bots-run-body">
+                <div class="bots-run-prompt-lbl">Prompt</div>
+                <pre class="bots-run-pre">${escHtml(r.prompt || '')}</pre>
+                <div class="bots-run-prompt-lbl">${r.error ? 'Error' : 'Report'}</div>
+                <pre class="bots-run-pre">${escHtml(r.error || r.report || '(no output)')}</pre>
+              </div>
+            </details>`;
+          }).join('')
+            : '<div class="bots-empty-inline">No background runs yet. Click Run above to execute this bot headless in the background.</div>'}
+        </div>
+      </div>`;
+    }
+
+    host.innerHTML = hero + tabs + `<div class="bots-panel-body">${body}</div>`;
+    wireBotsDetailEvents(host, bot);
+  }
+
+  function wireBotsDetailEvents(host, bot) {
+    const idForm = host.querySelector('#bots-identity-form');
+    if (idForm) {
+      idForm.querySelectorAll('input[name="access"]').forEach(radio => {
+        radio.addEventListener('change', () => {
+          idForm.querySelectorAll('.bots-gate-card').forEach(c => c.classList.toggle('sel', c.querySelector('input').checked));
+        });
+      });
+      idForm.addEventListener('submit', async e => {
+        e.preventDefault();
+        const fd = new FormData(idForm);
+        const updated = {
+          ...bot,
+          name: String(fd.get('name') || '').trim() || bot.name,
+          role: String(fd.get('role') || '').trim(),
+          description: String(fd.get('description') || '').trim(),
+          instructions: {
+            job: String(fd.get('job') || '').trim(),
+            boundaries: String(fd.get('boundaries') || '').trim(),
+            style: String(fd.get('style') || '').trim(),
+          },
+          access: String(fd.get('access') || 'default'),
+          harness: String(fd.get('harness') || ''),
+          model: String(fd.get('model') || '').trim() || 'default',
+          cwd: String(fd.get('cwd') || '').trim(),
+          proactive: !!fd.get('proactive'),
+        };
+        await saveBotRecord(updated);
+        const st = host.querySelector('.bots-save-status');
+        if (st) { st.textContent = 'Saved'; setTimeout(() => { if (st.textContent === 'Saved') st.textContent = ''; }, 1800); }
+        renderBotsRoster();
+      });
+    }
+    const schedKind = host.querySelector('#bots-sched-kind');
+    if (schedKind) {
+      const syncCadence = () => {
+        host.querySelectorAll('.bots-sched-cadence').forEach(div => { div.hidden = div.dataset.cadence !== schedKind.value; });
+      };
+      schedKind.addEventListener('change', syncCadence);
+      syncCadence();
+    }
+    const schedForm = host.querySelector('#bots-sched-form');
+    if (schedForm) {
+      schedForm.addEventListener('submit', async e => {
+        e.preventDefault();
+        const fd = new FormData(schedForm);
+        const kind = String(fd.get('kind') || 'weekly');
+        const days = fd.getAll('days').map(Number);
+        const nextSched = {
+          name: String(fd.get('name') || '').trim() || 'Routine',
+          prompt: String(fd.get('prompt') || '').trim(),
+          kind,
+          intervalMinutes: kind === 'interval' ? Number(fd.get('intervalMinutes') || 60) : undefined,
+          time: kind === 'daily' ? String(fd.get('dailyTime') || '09:00') : kind === 'weekly' ? String(fd.get('weeklyTime') || '09:00') : undefined,
+          days: kind === 'weekly' ? (days.length ? days : [1, 2, 3, 4, 5]) : undefined,
+          cron: kind === 'cron' ? String(fd.get('cron') || '0 9 * * 1-5').trim() : undefined,
+          enabled: true,
+        };
+        if (!nextSched.prompt) return;
+        _botsState.addingSchedule = false;
+        await saveBotRecord({ ...bot, schedules: [...(bot.schedules || []), nextSched] });
+        renderBotsModal();
+      });
+    }
+    const avFile = host.querySelector('#bots-av-file');
+    if (avFile) {
+      avFile.addEventListener('change', () => {
+        const file = avFile.files?.[0];
+        if (!file) return;
+        if (file.size > 380000) { zoomBadge('Avatar image must be under 380 KB'); return; }
+        const reader = new FileReader();
+        reader.onload = async () => {
+          const dataUrl = String(reader.result || '');
+          if (!/^data:image\//i.test(dataUrl)) return;
+          await saveBotRecord({ ...bot, avatar: { ...(bot.avatar || {}), customImage: dataUrl } });
+          renderBotsModal();
+        };
+        reader.readAsDataURL(file);
+      });
+    }
+  }
+
+  function renderBotsModal() {
+    renderBotsRoster();
+    renderBotsDetail();
+  }
+
+  function closeBotsModal() {
+    const el = _botsState.el;
+    if (!el) return;
+    _botsState.el = null;
+    _botsState.addingSchedule = false;
+    el.classList.add('closing');
+    setTimeout(() => el.remove(), parseFloat(getComputedStyle(el).transitionDuration) * 1000 || 0);
+    _botsState.returnFocus?.focus?.();
+    _botsState.returnFocus = null;
+  }
+
+  async function openBotsModal(opts = {}) {
+    if (opts.botId) _botsState.selectedId = opts.botId;
+    if (opts.tab) _botsState.tab = opts.tab;
+    if (!_botsState.loaded) await loadBots();
+    if (_botsState.el) {
+      renderBotsModal();
+      void loadSelectedBotDetails();
+      return;
+    }
+    _botsState.returnFocus = document.activeElement;
+    if (!_botsState.selectedId && _botsState.list.length) _botsState.selectedId = _botsState.list[0].id;
+    const el = document.createElement('div');
+    el.id = 'bots-overlay';
+    el.innerHTML = `<div id="bots-modal" role="dialog" aria-modal="true" aria-labelledby="bots-title">
+      <div class="um-head">
+        <span class="um-crumb current" id="bots-title">Bots</span>
+        <span class="bots-count pr-count"></span>
+        <label class="pr-search bots-search"><i class="ph ph-magnifying-glass" aria-hidden="true"></i><input type="text" placeholder="Search bots…" aria-label="Search bots" spellcheck="false" autocomplete="off"></label>
+        ${window.electronAPI?.botsSharedDir && window.electronAPI?.showInFolder ? '<button type="button" class="pr-tool" data-act="shared-dir" title="Open shared team workspace"><i class="ph ph-folders" aria-hidden="true"></i><span>Shared workspace</span></button>' : ''}
+        <button type="button" class="bots-btn primary bots-new-btn" data-act="new-bot"><i class="ph ph-plus" aria-hidden="true"></i>New bot</button>
+        <button type="button" class="um-icon pr-close" data-act="close" title="Close (Esc)" aria-label="Close"><i class="ph ph-x" aria-hidden="true"></i></button>
+      </div>
+      <div class="bots-body">
+        <div class="bots-roster" aria-label="Bot roster"><div class="bots-roster-list"></div></div>
+        <div class="bots-detail"></div>
+      </div>
+    </div>`;
+
+    const searchInput = el.querySelector('.bots-search input');
+    searchInput.value = _botsState.q;
+    searchInput.addEventListener('input', () => { _botsState.q = searchInput.value; renderBotsRoster(); });
+    el.addEventListener('mousedown', e => { if (e.target === el) closeBotsModal(); });
+    el.addEventListener('click', async e => {
+      const rowBtn = e.target.closest('.bots-row[data-bot-id]');
+      if (rowBtn) {
+        _botsState.selectedId = rowBtn.dataset.botId;
+        _botsState.addingSchedule = false;
+        const b = selectedBot();
+        if (b?.unread && window.electronAPI?.botsMarkRead) void window.electronAPI.botsMarkRead(b.id);
+        renderBotsModal();
+        void loadSelectedBotDetails();
+        return;
+      }
+      const tabBtn = e.target.closest('.bots-tabs [data-tab]');
+      if (tabBtn) {
+        _botsState.tab = tabBtn.dataset.tab;
+        _botsState.addingSchedule = false;
+        renderBotsDetail();
+        if (_botsState.tab === 'memory' || _botsState.tab === 'schedules') void loadSelectedBotDetails();
+        return;
+      }
+      const presetBtn = e.target.closest('[data-av-preset]');
+      if (presetBtn) {
+        const bot = selectedBot(), p = window.TerminalVibeBots?.PRESETS[+presetBtn.dataset.avPreset];
+        if (bot && p) { await saveBotRecord({ ...bot, avatar: { ...p.avatar } }); renderBotsModal(); }
+        return;
+      }
+      const avPick = e.target.closest('[data-av-key]');
+      if (avPick) {
+        const bot = selectedBot();
+        if (bot) {
+          const nextAv = { ...(bot.avatar || {}), [avPick.dataset.avKey]: avPick.dataset.avVal };
+          if (avPick.dataset.avKey !== 'color') delete nextAv.customImage;
+          await saveBotRecord({ ...bot, avatar: nextAv });
+          renderBotsModal();
+        }
+        return;
+      }
+      const actEl = e.target.closest('[data-act]');
+      if (!actEl) return;
+      const act = actEl.dataset.act;
+      const bot = selectedBot();
+      if (act === 'close') { closeBotsModal(); return; }
+      if (act === 'shared-dir' && window.electronAPI?.botsSharedDir) {
+        const dir = await window.electronAPI.botsSharedDir();
+        if (dir) window.electronAPI.showInFolder?.(dir);
+        return;
+      }
+      if (act === 'new-bot') {
+        const av = window.TerminalVibeBots ? window.TerminalVibeBots.randomAvatar() : { shape: 'crt', face: 'happy', accessory: 'antenna', color: 'cyan' };
+        const created = await saveBotRecord({
+          name: 'New Bot',
+          role: 'Specialized AI teammate',
+          description: '',
+          avatar: av,
+          instructions: { job: '', boundaries: 'Ask before making destructive changes.', style: 'Concise and direct.' },
+          access: 'default',
+          proactive: false,
+          schedules: [],
+        });
+        _botsState.selectedId = created.id;
+        _botsState.tab = 'identity';
+        renderBotsModal();
+        void loadSelectedBotDetails();
+        el.querySelector('#bots-identity-form input[name="name"]')?.select();
+        return;
+      }
+      if (!bot) return;
+      if (act === 'chat') { openBotChat(bot); return; }
+      if (act === 'open-avatar') { _botsState.tab = 'avatar'; renderBotsDetail(); return; }
+      if (act === 'pin') { await saveBotRecord({ ...bot, pinned: !bot.pinned }); renderBotsModal(); return; }
+      if (act === 'delete') {
+        showDangerConfirm('Delete bot?', `<span class="cc-label">${escHtml(bot.name)}</span>, its memory, notes, and schedules will be permanently deleted.`, 'Delete', async () => {
+          await deleteBotRecord(bot.id);
+          _botsState.selectedId = _botsState.list[0]?.id || null;
+          renderBotsModal();
+          void loadSelectedBotDetails();
+        });
+        return;
+      }
+      if (act === 'run-now') {
+        if (!window.electronAPI?.botsRun) { zoomBadge('Background bot runs require the desktop app'); return; }
+        void window.electronAPI.botsRun(bot.id, { trigger: bot.proactive ? 'proactive' : 'manual' }).then(r => {
+          if (r && !r.ok && r.error) zoomBadge(r.error);
+          void loadSelectedBotDetails();
+        });
+        return;
+      }
+      if (act === 'stop-run') {
+        if (window.electronAPI?.botsStop) await window.electronAPI.botsStop(bot.id);
+        return;
+      }
+      if (act === 'pick-cwd' && window.electronAPI?.openDirectory) {
+        const picked = await window.electronAPI.openDirectory(bot.cwd || undefined);
+        const inp = el.querySelector('#bots-identity-form input[name="cwd"]');
+        if (picked && inp) inp.value = picked;
+        return;
+      }
+      if (act === 'av-random' && window.TerminalVibeBots) {
+        await saveBotRecord({ ...bot, avatar: window.TerminalVibeBots.randomAvatar() });
+        renderBotsModal();
+        return;
+      }
+      if (act === 'av-upload') { el.querySelector('#bots-av-file')?.click(); return; }
+      if (act === 'av-clear-img') {
+        const nextAv = { ...(bot.avatar || {}) };
+        delete nextAv.customImage;
+        await saveBotRecord({ ...bot, avatar: nextAv });
+        renderBotsModal();
+        return;
+      }
+      if (act === 'open-bot-ws' && bot.workspacePath) { window.electronAPI?.showInFolder?.(bot.workspacePath); return; }
+      if (act === 'open-shared-ws' && bot.sharedWorkspacePath) { window.electronAPI?.showInFolder?.(bot.sharedWorkspacePath); return; }
+      if (act === 'save-memory') {
+        const memory = el.querySelector('#bots-mem-text')?.value ?? '';
+        const notes = el.querySelector('#bots-notes-text')?.value ?? '';
+        if (window.electronAPI?.botsSaveMemory) _botsState.memory = await window.electronAPI.botsSaveMemory(bot.id, { memory, notes });
+        else _botsState.memory = writeLocalBotMem(bot.id, { memory, notes });
+        const st = el.querySelector('.bots-save-status');
+        if (st) { st.textContent = 'Saved'; setTimeout(() => { if (st.textContent === 'Saved') st.textContent = ''; }, 1800); }
+        return;
+      }
+      if (act === 'toggle-add-sched') { _botsState.addingSchedule = !_botsState.addingSchedule; renderBotsDetail(); return; }
+      if (act === 'sched-run') {
+        const s = (bot.schedules || []).find(x => x.id === actEl.dataset.schedId);
+        if (!s) return;
+        if (!window.electronAPI?.botsRun) { zoomBadge('Background bot runs require the desktop app'); return; }
+        void window.electronAPI.botsRun(bot.id, { prompt: s.prompt, trigger: 'schedule', scheduleId: s.id }).then(() => void loadSelectedBotDetails());
+        return;
+      }
+      if (act === 'sched-del') {
+        const nextScheds = (bot.schedules || []).filter(x => x.id !== actEl.dataset.schedId);
+        await saveBotRecord({ ...bot, schedules: nextScheds });
+        renderBotsModal();
+        return;
+      }
+      if (act === 'continue-run') {
+        e.preventDefault(); e.stopPropagation();
+        const r = _botsState.runs.find(x => x.id === actEl.dataset.runId);
+        if (r) {
+          const prompt = `Following up on your ${r.trigger} run (${r.summary || 'recent report'}):\n\n`;
+          openBotChat(bot, { initialPrompt: prompt });
+        }
+        return;
+      }
+    });
+    el.addEventListener('change', async e => {
+      const toggle = e.target.closest('input[data-act="sched-toggle"]');
+      if (!toggle) return;
+      const bot = selectedBot();
+      if (!bot) return;
+      const nextScheds = (bot.schedules || []).map(s => s.id === toggle.dataset.schedId ? { ...s, enabled: toggle.checked } : s);
+      await saveBotRecord({ ...bot, schedules: nextScheds });
+      renderBotsModal();
+    });
+
+    document.body.appendChild(el);
+    _botsState.el = el;
+    renderBotsModal();
+    void loadSelectedBotDetails();
+    el.querySelector('[data-act="close"]')?.focus();
+  }
+
+  document.getElementById('btn-bots')?.addEventListener('click', () => void openBotsModal());
+  if (!SETTINGS_ONLY) {
+    void loadBots();
+    window.electronAPI?.onBotsEvent?.(ev => {
+      if (!ev) return;
+      if (ev.type === 'bot-updated' && ev.bot) {
+        const i = _botsState.list.findIndex(b => b.id === ev.bot.id);
+        if (i >= 0) _botsState.list[i] = ev.bot; else _botsState.list.unshift(ev.bot);
+      } else if (ev.type === 'bot-deleted' && ev.botId) {
+        _botsState.list = _botsState.list.filter(b => b.id !== ev.botId);
+      } else if (ev.type === 'run-started' && ev.botId) {
+        const b = botById(ev.botId);
+        if (b) { b.running = true; b.activeRunId = ev.run?.id || null; }
+      } else if (ev.type === 'run-finished' && ev.botId) {
+        if (ev.bot) {
+          const i = _botsState.list.findIndex(b => b.id === ev.bot.id);
+          if (i >= 0) _botsState.list[i] = ev.bot;
+        }
+        const b = botById(ev.botId);
+        if (b && ev.run) {
+          if (ev.run.status === 'ok') zoomBadge(`${b.name} finished its ${ev.run.trigger} run`);
+          else if (ev.run.status === 'error') zoomBadge(`${b.name}: ${ev.run.error || 'Run failed'}`);
+        }
+      }
+      syncBotsTitlebarBtn();
+      syncBotVisualsAcrossUi();
+      if (_botsState.el) {
+        renderBotsRoster();
+        if (_botsState.selectedId === ev.botId && (ev.type === 'run-started' || ev.type === 'run-finished' || ev.type === 'memory-updated')) {
+          void loadSelectedBotDetails();
+        }
+      }
+    });
+  }
+
+  // Escape closes the Pull requests / Issues page, Bots hub, or the Usage modal wherever focus is (a click on a non-focusable
   // spot, or a terminal taking focus back, left it outside them). Capture: before a terminal or the chat sees it.
   // An open menu (sort/filter/repo) closes first.
   document.addEventListener('keydown', e => {
     if (e.key !== 'Escape' || e.defaultPrevented || ctxEl.classList.contains('open')) return;
-    if (_pulls.el) closePullsPage();
+    if (_botsState.el) closeBotsModal();
+    else if (_pulls.el) closePullsPage();
     else if (_usageModal) closeUsageModal();
     else return;
     e.preventDefault(); e.stopPropagation();
@@ -9779,27 +10714,32 @@
     // A Chat tab whose agent quit while its terminal shows: no chat button there (it's a plain shell now).
     t.el?.classList.toggle('no-agent', !!t.threadHistory && !harnessOf(_tabAgent.get(t.id)));
     if (el.classList.contains('active') && typeof syncGroupChatButton === 'function') syncGroupChatButton(t.el?.closest('.term-group'), t);
-    // The agent running there; a Chat tab with none running yet (e.g. right after startup, before it
-    // resumes) shows its thread's latest agent, as the threads sidebar does.
+    // The agent running there; a bot chat tab shows its custom character avatar; otherwise the harness logo.
+    const bot = t.threadHistory && t.chat?.botId ? botById(t.chat.botId) : null;
     const h = (isLiveTerminal(t) ? harnessOf(_tabAgent.get(t.id)) : null)
       || (t.threadHistory && !t._agentExited ? harnessOf(threadSegments(t).findLast(x => x.used)?.harness || chatOpts(t).harness) : null); // a new chat: the agent it will start
-    const key = h?.id || '';
+    const botAvSig = bot ? `bot:${bot.id}:${JSON.stringify(bot.avatar || {})}` : '';
+    const key = bot ? botAvSig : (h?.id || '');
     let icon = el.querySelector('.tg-tab-agent');
     if ((icon?.dataset.agent || '') !== key) {
       icon?.remove(); icon = null;
-      if (!h) {
+      if (!bot && !h) {
         el.classList.remove('agent-working');
         placeBadge(null);
         return;
       }
       icon = document.createElement('span');
-      icon.className = 'tg-tab-agent'; icon.dataset.agent = key; icon.setAttribute('aria-hidden', 'true');
-      if (h.color) icon.style.color = h.color;
-      icon.innerHTML = procIconHtml(h.bin, 'ph-robot');
+      icon.className = 'tg-tab-agent' + (bot ? ' tg-tab-bot' : ''); icon.dataset.agent = key; icon.setAttribute('aria-hidden', 'true');
+      if (bot) {
+        icon.innerHTML = botAvatarHtml(bot.avatar, { size: 16 });
+      } else {
+        if (h.color) icon.style.color = h.color;
+        icon.innerHTML = procIconHtml(h.bin, 'ph-robot');
+      }
       el.insertBefore(icon, el.querySelector('.tg-tab-name'));
     }
-    // Gray until the agent is actually running in the tab (a new chat, or one not resumed yet).
-    icon?.classList.toggle('idle', !(isLiveTerminal(t) && harnessOf(_tabAgent.get(t.id))));
+    // Gray until the agent is actually running in the tab (a new chat, or one not resumed yet). Bot avatars stay full color.
+    icon?.classList.toggle('idle', !bot && !(isLiveTerminal(t) && harnessOf(_tabAgent.get(t.id))));
     const status = icon && (t.threadHistory ? work : t._agentWorking && !agentQuestion(t) && !agentLocked(t));
     el.classList.toggle('agent-working', !!status && !status.wait);
     placeBadge(icon);
@@ -10602,6 +11542,25 @@
       void bringBackSideChat(chat).finally(() => { chat._bringingBack = false; });
     }
   });
+  thrPage.querySelector('#sbr-thread-bot')?.addEventListener('click', e => {
+    const btn = e.target.closest('[data-bot-act]'), chat = curChat();
+    if (!btn || !chat?.chat?.botId) return;
+    const act = btn.dataset.botAct;
+    if (act === 'memory') void openBotsModal({ botId: chat.chat.botId, tab: 'memory' });
+    else if (act === 'schedules') void openBotsModal({ botId: chat.chat.botId, tab: 'schedules' });
+    else if (act === 'avatar') void openBotsModal({ botId: chat.chat.botId, tab: 'avatar' });
+    else if (act === 'config') void openBotsModal({ botId: chat.chat.botId, tab: 'identity' });
+  });
+  thrPage.querySelector('#sbr-thread-new-head')?.addEventListener('click', e => {
+    const chip = e.target.closest('.thr-bot-starter');
+    if (!chip) return;
+    const prompt = chip.dataset.prompt || '';
+    if (!prompt) return;
+    thrInput.value = prompt;
+    autosizeThreadInput();
+    syncSendBtn();
+    thrInput.focus();
+  });
   thrPage.querySelector('#sbr-thread-ask').addEventListener('click', e => {
     const headBtn = e.target.closest('.thr-ask-head');
     if (headBtn) { const folded = e.currentTarget.classList.toggle('folded'); headBtn.setAttribute('aria-expanded', String(!folded)); return; }
@@ -10956,6 +11915,37 @@
         if (dock) dock.hidden = !(parent && asTab);
         parentEl.hidden = !top;
         if (parentEl._html !== top) { parentEl._html = top; parentEl.innerHTML = top; }
+      }
+      // Persistent Bot header bar & character welcome state (shown when this Chat tab belongs to a bot).
+      const bot = ws.chat?.botId ? botById(ws.chat.botId) : null;
+      const botBar = thrChip('bot');
+      if (botBar) {
+        const acc = bot ? (BOT_ACCESS_META[bot.access] || BOT_ACCESS_META.default) : null;
+        const barHtml = bot ? `<button type="button" class="thr-bot-id" data-bot-act="avatar" title="Customize avatar">`
+          + botAvatarHtml(bot.avatar, { size: 22, working: !!chatWorking(ws) })
+          + `<span class="thr-bot-name">${escHtml(bot.name)}</span>`
+          + (bot.role ? `<span class="thr-bot-role">${escHtml(bot.role)}</span>` : '')
+          + `</button>`
+          + `<span class="thr-bot-gate" title="${escHtml(acc.desc)}"><i class="ph ${acc.icon}" aria-hidden="true"></i><span>${escHtml(acc.label)}</span></span>`
+          + `<span class="thr-bot-acts">`
+          + `<button type="button" class="thr-bot-btn" data-bot-act="memory" title="Memory & notes" aria-label="Memory and notes"><i class="ph ph-brain" aria-hidden="true"></i><span>Memory</span></button>`
+          + `<button type="button" class="thr-bot-btn" data-bot-act="schedules" title="Schedules & runs" aria-label="Schedules and runs"><i class="ph ph-calendar" aria-hidden="true"></i><span>Schedules</span></button>`
+          + `<button type="button" class="thr-bot-btn icon-only" data-bot-act="config" title="Configure bot" aria-label="Configure bot"><i class="ph ph-sliders-horizontal" aria-hidden="true"></i></button>`
+          + `</span>` : '';
+        botBar.hidden = !barHtml;
+        if (botBar._html !== barHtml) { botBar._html = barHtml; botBar.innerHTML = barHtml; }
+      }
+      const newHead = thrChip('new-head');
+      if (newHead) {
+        const welcomeHtml = bot ? `<div class="thr-bot-welcome">`
+          + botAvatarHtml(bot.avatar, { size: 60 })
+          + `<div class="thr-bot-welcome-name">${escHtml(bot.name)}</div>`
+          + (bot.role ? `<div class="thr-bot-welcome-role">${escHtml(bot.role)}</div>` : '')
+          + (bot.starterPrompts?.length ? `<div class="thr-bot-starters">${bot.starterPrompts.slice(0, 3).map(p =>
+              `<button type="button" class="thr-bot-starter" data-prompt="${escHtml(p)}"><i class="ph ph-sparkle" aria-hidden="true"></i><span>${escHtml(p)}</span></button>`
+            ).join('')}</div>` : '')
+          + `</div>` : 'What should we work on?';
+        if (newHead._html !== welcomeHtml) { newHead._html = welcomeHtml; newHead.innerHTML = welcomeHtml; }
       }
     }
     const branch = thrChip('branch');
@@ -11445,6 +12435,7 @@
     // The history note rides on the first real message: after a slash command it would become its argument.
     if (t._handoff && !/^\s*\//.test(text)) { text += _handoffNote(t._handoff); t._handoff = null; }
     if (t._sideNote && !/^\s*\//.test(text)) { text += SIDE_NOTE; t._sideNote = false; }
+    if (t._botNote && !/^\s*\//.test(text)) { text += t._botNote; t._botNote = null; }
     // Interactive UI mode: Plain text rides on every message; the first one back on Interactive UI re-allows it.
     if (!/^\s*\//.test(text)) {
       const mode = genuiMode(chatOpts(t));
@@ -11872,6 +12863,7 @@
       const viaSdk = !launch.terminalOnly && sdkHarness(o.harness);
       if (viaSdk) {
         const sdkStart = bin => window.electronAPI.chatSdkStart(entry.id, { harness: o.harness, bin, cwd, access: o.access,
+          botId: ws.chat?.botId || null,
           argv: o.harness === 'claude' ? CHAT_AGENTS.claude.argv(o, sid, !!resumeSid, forkSid, threadsDir) : [],
           options: sdkTurnOptions(o), resume: o.harness !== 'claude' ? resumeSid : null, fork: o.harness === 'codex' ? forkSid : null });
         let r = await sdkStart(found[h.bin]);
@@ -11921,6 +12913,7 @@
       // Set at launch: if this send fails after the start, the next message (sent straight to the running agent) carries them.
       entry._handoff = handoff;
       entry._sideNote = firstSide;
+      if (ws.chat?.botId) entry._botNote = await buildBotPromptNote(ws.chat.botId);
       // One process per session: another tab still on the replaced/resumed session closes.
       for (const old of [replace, ...holders].filter(x => x && x !== entry)) { _tabAgent.set(old.id, null); removeTerminal(ws.id, old.id, false, false, true, true); }
       saveState();
@@ -14976,9 +15969,11 @@
       const done = !quota && !x.draft && !x.work && x.w.chat.unseenCompletion
         ? '<span class="ts-status done"><i class="ph ph-check-circle" aria-hidden="true"></i>Done</span>' : '';
       const statusLabel = x.work ? ', working' : quota ? ', quota reached' : done ? ', done' : '';
+      const bot = x.w.chat?.botId ? botById(x.w.chat.botId) : null;
       // Project threads and the active status shelves use full cards; the Settled shelf is slim.
       if (shelf !== 'settled') {
         const heading = shelf === 'project' ? draftIcon + title
+          : bot ? `<span class="ts-folder ts-bot-tag">${draftIcon}${botAvatarHtml(bot.avatar, { size: 16 })}<span>${escHtml(bot.name)}</span></span>`
           : `<span class="ts-folder">${draftIcon}${projectIconHtml(x.cwd, x.folder === 'No project' ? 'ph-selection' : 'ph-folder')}<span>${escHtml(x.folder)}</span></span>`;
         const status = x.work ? '<span class="ts-status working"><i class="ph ph-circle-notch ts-spin" aria-hidden="true"></i></span>' : '';
         // Its side chats show inside the card only after its count button opens them (remembered per thread).
@@ -14990,12 +15985,13 @@
           + ` aria-label="${escHtml(x.title)}${statusLabel}" data-tip="${escHtml(x.draft ? 'Draft' : x.title)}" data-tip-rows="${escHtml(JSON.stringify(tipRows))}">`
           + `<span class="ts-row">${heading}${pin}${quotaStatus}<span class="ts-end">${done}${x.draft || x.work ? '' : '<span class="ts-time"></span>'}${action}</span>${status}</span>`
           + (shelf === 'project' ? '' : title)
-          + (x.draft ? '' : `<span class="ts-row ts-meta">${x.branch ? `<span class="ts-branch"><i class="ph ph-git-branch" aria-hidden="true"></i><span>${escHtml(x.branch)}</span></span>` : '<span></span>'}`
+          + (x.draft ? '' : `<span class="ts-row ts-meta">${x.branch ? `<span class="ts-branch"><i class="ph ph-git-branch" aria-hidden="true"></i><span>${escHtml(x.branch)}</span></span>` : (bot?.role ? `<span class="ts-branch"><span>${escHtml(bot.role)}</span></span>` : '<span></span>')}`
             + (x.hs.length || forkBtn || kidsBtn ? `<span class="ts-agents">${forkBtn}${x.hs.map(h => `<span class="ts-agent" title="${escHtml(h.name)}"${h.color ? ` style="color:${h.color}"` : ''}>${procIconHtml(h.bin, 'ph-robot')}</span>`).join('')}${kidsBtn}</span>` : '') + '</span>')
           + '</div>' + (sides.length ? `<div class="ts-kids" inert><div class="ts-kids-in">${sideRowsHtml(sides)}</div></div></div>` : '');
       }
       // Settled rows lead with the project's icon (folder icon when it has none); a working thread, the spinner.
       const lead = x.work ? '<i class="ph ph-circle-notch ts-spin" aria-hidden="true"></i>'
+        : bot ? botAvatarHtml(bot.avatar, { size: 16 })
         : projectIconHtml(x.cwd, x.folder === 'No project' ? 'ph-selection' : 'ph-folder');
       return `<div role="button" tabindex="0" class="ts-card slim${unsent}" draggable="true" data-tab="${x.w.id}"`
         + ` aria-label="${escHtml(x.title)}${statusLabel}" data-tip="${escHtml(x.draft ? 'Draft' : x.title)}" data-tip-rows="${escHtml(JSON.stringify(tipRows))}">`
@@ -17893,6 +18889,29 @@
         trigger.appendChild(sub);
         ctxEl.appendChild(trigger);
       }
+      // Bots › open any persistent bot's chat tab right in this split group, or manage bots.
+      {
+        const sub = document.createElement('div');
+        sub.className = 'ctx-sub';
+        for (const b of _botsState.list) {
+          const el = document.createElement('div');
+          el.className = 'ctx-item';
+          el.innerHTML = `<span class="ctx-agent-icon">${botAvatarHtml(b.avatar, { size: 16 })}</span><span>${escHtml(b.name)}</span>`;
+          el.addEventListener('click', () => { hideCtxMenu(); openBotChat(b, { workspace: findWs(wsId), groupId }); });
+          sub.appendChild(el);
+        }
+        const manage = document.createElement('div');
+        manage.className = 'ctx-item';
+        manage.innerHTML = '<span><i class="ph ph-sliders-horizontal"></i></span><span>Manage bots…</span>';
+        manage.addEventListener('click', () => { hideCtxMenu(); void openBotsModal(); });
+        if (_botsState.list.length) { const s = document.createElement('div'); s.className = 'ctx-sep'; sub.appendChild(s); }
+        sub.appendChild(manage);
+        const trigger = document.createElement('div');
+        trigger.className = 'ctx-item has-sub';
+        trigger.innerHTML = `<span><i class="ph ph-robot"></i></span><span>Bots</span><span class="ci-sub-caret"><i class="ph ph-caret-right"></i></span>`;
+        trigger.appendChild(sub);
+        ctxEl.appendChild(trigger);
+      }
       sep();
       item('<i class="ph ph-x"></i>', 'Close workspace', '', () => removeWorkspace(wsId), true);
     } else if (type === 'files-item') {
@@ -17934,6 +18953,29 @@
         const trigger = document.createElement('div');
         trigger.className = 'ctx-item has-sub';
         trigger.innerHTML = `<span><i class="ph ph-chats-circle"></i></span><span>Chat</span><span class="ci-sub-caret"><i class="ph ph-caret-right"></i></span>`;
+        trigger.appendChild(sub);
+        ctxEl.appendChild(trigger);
+      }
+      // Bots › open any persistent bot's chat tab right in this split group, or manage bots.
+      {
+        const sub = document.createElement('div');
+        sub.className = 'ctx-sub';
+        for (const b of _botsState.list) {
+          const el = document.createElement('div');
+          el.className = 'ctx-item';
+          el.innerHTML = `<span class="ctx-agent-icon">${botAvatarHtml(b.avatar, { size: 16 })}</span><span>${escHtml(b.name)}</span>`;
+          el.addEventListener('click', () => { hideCtxMenu(); openBotChat(b, { workspace: findWs(wsId), groupId }); });
+          sub.appendChild(el);
+        }
+        const manage = document.createElement('div');
+        manage.className = 'ctx-item';
+        manage.innerHTML = '<span><i class="ph ph-sliders-horizontal"></i></span><span>Manage bots…</span>';
+        manage.addEventListener('click', () => { hideCtxMenu(); void openBotsModal(); });
+        if (_botsState.list.length) { const s = document.createElement('div'); s.className = 'ctx-sep'; sub.appendChild(s); }
+        sub.appendChild(manage);
+        const trigger = document.createElement('div');
+        trigger.className = 'ctx-item has-sub';
+        trigger.innerHTML = `<span><i class="ph ph-robot"></i></span><span>Bots</span><span class="ci-sub-caret"><i class="ph ph-caret-right"></i></span>`;
         trigger.appendChild(sub);
         ctxEl.appendChild(trigger);
       }

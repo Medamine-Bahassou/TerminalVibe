@@ -38,6 +38,7 @@ if (process.platform === 'win32') {
   cp.fork = (mod, args, opts) => Array.isArray(args) ? realFork(mod, args, { windowsHide: true, ...opts }) : realFork(mod, { windowsHide: true, ...args });
 }
 let agentControl = null;
+let botManager = null;
 const agentRequests = new Map();
 ipcMain.on('agent:result', (event, { id, result, error }) => {
   const pending = agentRequests.get(id);
@@ -2112,6 +2113,30 @@ app.whenReady().then(async () => {
   ipcMain.handle('mobile:new-token', () => mobileServer?.newToken() || null);
   ipcMain.handle('mobile:firewall', () => mobileServer ? mobile.firewallStatus(mobileServer.pairing().port) : null);
   ipcMain.handle('mobile:allow-firewall', () => mobileServer ? mobile.allowFirewall(mobileServer.pairing().port) : null);
+
+  // Persistent Bots engine (Grok Bots / ChatGPT Dots-style AI teammates with memory, schedules & shared workspace).
+  const { BotManager } = require('./bots');
+  botManager = new BotManager(path.join(CONFIG_DIR, 'bots'), {
+    emit: ev => {
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('bots:event', ev);
+    },
+    getEnv: () => terminalEnv(),
+  });
+  botManager.ensureInitialized();
+  botManager.startScheduler();
+  ipcMain.handle('bots:list', () => botManager.list());
+  ipcMain.handle('bots:get', (_e, id) => botManager.get(id));
+  ipcMain.handle('bots:save', (_e, bot) => botManager.save(bot));
+  ipcMain.handle('bots:delete', (_e, id) => botManager.delete(id));
+  ipcMain.handle('bots:mark-read', (_e, id) => botManager.markRead(id));
+  ipcMain.handle('bots:get-memory', (_e, id) => botManager.getMemory(id));
+  ipcMain.handle('bots:save-memory', (_e, id, patch) => botManager.saveMemory(id, patch));
+  ipcMain.handle('bots:list-runs', (_e, id) => botManager.listRuns(id));
+  ipcMain.handle('bots:build-context', (_e, id, opts) => botManager.buildBotContext(id, opts));
+  ipcMain.handle('bots:run', (_e, id, opts) => botManager.runBot(id, opts));
+  ipcMain.handle('bots:stop-run', (_e, runId) => botManager.stopRun(runId));
+  ipcMain.handle('bots:stop', (_e, id) => botManager.stopBot(id));
+  ipcMain.handle('bots:shared-dir', () => botManager.sharedDir());
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
   });
@@ -2166,6 +2191,7 @@ app.on('window-all-closed', () => {
 });
 
 app.on('will-quit', () => {
+  if (botManager) botManager.stopScheduler();
   if (agentControl) agentControl.close();
   ipcMain.emit('terminal:kill-all');
   if (_cliTempProfile) {

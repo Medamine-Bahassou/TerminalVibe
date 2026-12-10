@@ -91,6 +91,9 @@
     <button id="btn-servers" class="titlebar-btn no-drag" title="Task manager" aria-label="Task manager" aria-expanded="false" aria-controls="task-manager">
       <i class="ph ph-square-activity"></i>
     </button>
+    <button id="btn-bots" class="titlebar-btn no-drag" title="Bots" aria-label="Bots" aria-haspopup="dialog">
+      <i class="ph ph-robot"></i>
+    </button>
     <button id="btn-threads" class="titlebar-btn no-drag" title="Threads" aria-label="Toggle threads sidebar" aria-expanded="false" aria-controls="threads-sidebar">
       <i class="ph ph-sidebar-simple" style="transform:scaleX(-1)"></i>
     </button>
@@ -156,6 +159,7 @@
       <button type="button" class="sbr-btn" id="sbr-thread-find-close" title="Close (Esc)" aria-label="Close find"><i class="ph ph-x"></i></button>
     </div>
     <div class="thr-parent" id="sbr-thread-parent" role="navigation" aria-label="Parent thread" hidden></div>
+    <div class="thr-bot-bar" id="sbr-thread-bot" role="region" aria-label="Bot details" hidden></div>
     <div id="sbr-thread-flow" class="thr-flow" tabindex="-1" aria-live="polite" aria-label="Thread messages">
       <div class="thr-queue" id="sbr-thread-queue" aria-label="Queued messages" hidden></div>
     </div>
@@ -1053,6 +1057,7 @@ Examples:
   <script src="vendor/git-diff-view-core.min.js"></script>
   <script src="browser-snapshot.js"></script>
   <script src="proc-icons.js"></script>
+  <script src="bot-avatars.js"></script>
   <script src="vendor/openui.min.js"></script>
   <script src="openui.js"></script>
   <script src="app.js"></script>

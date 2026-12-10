@@ -163,6 +163,25 @@ contextBridge.exposeInMainWorld('electronAPI', {
     ipcRenderer.on('chat-sdk:event', l);
     return () => ipcRenderer.removeListener('chat-sdk:event', l);
   },
+  // Persistent Bots (roster, dual-layer memory, schedules, background runs & shared workspace).
+  botsList: () => ipcRenderer.invoke('bots:list'),
+  botsGet: (id) => ipcRenderer.invoke('bots:get', id),
+  botsSave: (bot) => ipcRenderer.invoke('bots:save', bot),
+  botsDelete: (id) => ipcRenderer.invoke('bots:delete', id),
+  botsMarkRead: (id) => ipcRenderer.invoke('bots:mark-read', id),
+  botsGetMemory: (id) => ipcRenderer.invoke('bots:get-memory', id),
+  botsSaveMemory: (id, patch) => ipcRenderer.invoke('bots:save-memory', id, patch),
+  botsListRuns: (id) => ipcRenderer.invoke('bots:list-runs', id),
+  botsBuildContext: (id, opts) => ipcRenderer.invoke('bots:build-context', id, opts),
+  botsRun: (id, opts) => ipcRenderer.invoke('bots:run', id, opts),
+  botsStopRun: (runId) => ipcRenderer.invoke('bots:stop-run', runId),
+  botsStop: (id) => ipcRenderer.invoke('bots:stop', id),
+  botsSharedDir: () => ipcRenderer.invoke('bots:shared-dir'),
+  onBotsEvent: (cb) => {
+    const l = (_e, d) => cb(d);
+    ipcRenderer.on('bots:event', l);
+    return () => ipcRenderer.removeListener('bots:event', l);
+  },
   // A command or an agent (Claude Code / Codex) response finished in a terminal.
   onTerminalFinished: (cb) => {
     const l = (_e, d) => cb(d);

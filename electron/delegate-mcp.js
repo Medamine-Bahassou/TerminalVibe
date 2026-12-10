@@ -195,6 +195,67 @@ const OPENUI_TOOL = {
   inputSchema: { type: 'object', properties: {} },
   annotations: { title: 'OpenUI guide', readOnlyHint: true, destructiveHint: false, openWorldHint: false },
 };
+
+// Persistent Bots tools (Grok Bots / ChatGPT Dots-style memory, notes & multi-bot handoffs).
+const BOT_TOOLS = [
+  {
+    name: 'list_bots',
+    description: 'List all configured TerminalVibe Bots (persistent AI teammates) with their names, roles, boundaries, and shared workspace path.',
+    inputSchema: { type: 'object', properties: {} },
+    annotations: { title: 'List TerminalVibe bots', readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+  },
+  {
+    name: 'ask_bot',
+    description: 'Hand off a task to a specialized TerminalVibe Bot by name or id. Runs that bot with its own persona, persistent memory, working notes, and action gates, and returns its report.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        bot: { type: 'string', description: 'Target bot name or id (call list_bots first if unsure).' },
+        prompt: { type: 'string', description: 'Task or question to delegate to the bot.' },
+      },
+      required: ['bot', 'prompt'],
+    },
+    annotations: { title: 'Delegate to a bot', readOnlyHint: false, destructiveHint: false, openWorldHint: true },
+  },
+  {
+    name: 'bot_memory_read',
+    description: 'Read a TerminalVibe Bot\'s long-term memory (memory.md) and active working notes (notes.md). Defaults to the current bot when running inside a bot chat.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        bot: { type: 'string', description: 'Optional bot name or id; omit to read the current bot\'s memory.' },
+      },
+    },
+    annotations: { title: 'Read bot memory', readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+  },
+  {
+    name: 'bot_memory_write',
+    description: 'Persist durable rules/preferences to a bot\'s long-term memory (memory.md) or update its active working notes (notes.md). Defaults to the current bot.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        bot: { type: 'string', description: 'Optional bot name or id; omit for the current bot.' },
+        appendMemory: { type: 'string', description: 'A concise durable preference, rule, or fact to append to long-term memory.' },
+        appendNotes: { type: 'string', description: 'An active working note or progress entry to append to notes.md.' },
+        memory: { type: 'string', description: 'Replace full memory.md content (use sparingly; prefer appendMemory).' },
+        notes: { type: 'string', description: 'Replace full notes.md content (e.g. to refresh active working state).' },
+      },
+    },
+    annotations: { title: 'Write bot memory', readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  },
+];
+
+function botStore() {
+  const { BotManager } = require('./bots');
+  const mgr = new BotManager(path.join(dataDir(), 'bots'));
+  mgr.ensureInitialized();
+  return mgr;
+}
+
+function resolveTargetBot(mgr, nameOrId) {
+  const query = nameOrId || process.env.TERMINALVIBE_BOT_ID || '';
+  return query ? mgr.findByNameOrId(query) : null;
+}
 function guideText() {
   const dir = skillDir();
   if (!dir) return null;
@@ -216,12 +277,51 @@ async function handle(msg) {
   if (method === 'tools/list') {
     const readOnly = currentAccess() === 'read-only';
     return send({ id, result: { tools: [{ ...TOOL, annotations: { title: 'Run a subagent', readOnlyHint: readOnly, destructiveHint: !readOnly, openWorldHint: true } },
-      ...(skillDir() ? [GUIDE] : []), OPENUI_TOOL] } });
+      ...(skillDir() ? [GUIDE] : []), OPENUI_TOOL, ...BOT_TOOLS] } });
   }
   if (method === 'tools/call' && params?.name === OPENUI_TOOL.name) return send({ id, result: { content: [{ type: 'text', text: OPENUI_GUIDE }] } });
   if (method === 'tools/call' && params?.name === GUIDE.name) {
     const text = guideText();
     return send({ id, result: { content: [{ type: 'text', text: text || 'The TerminalVibe orchestration skill is not available in this build.' }], isError: !text } });
+  }
+  if (method === 'tools/call' && params?.name === 'list_bots') {
+    const mgr = botStore();
+    const list = mgr.list().map(b => ({
+      id: b.id, name: b.name, role: b.role, description: b.description,
+      access: b.access, proactive: b.proactive, workspacePath: b.workspacePath,
+    }));
+    return send({ id, result: { content: [{ type: 'text', text: JSON.stringify({ sharedWorkspace: mgr.sharedDir(), bots: list }, null, 2) }] } });
+  }
+  if (method === 'tools/call' && params?.name === 'bot_memory_read') {
+    const mgr = botStore();
+    const bot = resolveTargetBot(mgr, params.arguments?.bot);
+    if (!bot) return send({ id, result: { content: [{ type: 'text', text: 'Bot not found. Pass a bot name or id (use list_bots).' }], isError: true } });
+    const mem = mgr.getMemory(bot.id);
+    const out = `# ${bot.name} (${bot.role})\nWorkspace: ${mem.workspacePath}\nShared workspace: ${mem.sharedWorkspacePath}\n\n## Long-term memory (memory.md)\n${mem.memory || '(empty)'}\n\n## Working notes (notes.md)\n${mem.notes || '(empty)'}`;
+    return send({ id, result: { content: [{ type: 'text', text: out }] } });
+  }
+  if (method === 'tools/call' && params?.name === 'bot_memory_write') {
+    const mgr = botStore();
+    const a = params.arguments || {};
+    const bot = resolveTargetBot(mgr, a.bot);
+    if (!bot) return send({ id, result: { content: [{ type: 'text', text: 'Bot not found. Pass a bot name or id (use list_bots).' }], isError: true } });
+    const res = mgr.saveMemory(bot.id, { memory: a.memory, notes: a.notes, appendMemory: a.appendMemory, appendNotes: a.appendNotes });
+    return send({ id, result: { content: [{ type: 'text', text: res.ok ? `Updated memory/notes for ${bot.name}.` : (res.error || 'Could not update memory') }], isError: !res.ok } });
+  }
+  if (method === 'tools/call' && params?.name === 'ask_bot') {
+    const mgr = botStore();
+    const a = params.arguments || {};
+    const bot = mgr.findByNameOrId(a.bot);
+    if (!bot) return send({ id, result: { content: [{ type: 'text', text: `Bot "${a.bot || ''}" not found. Call list_bots to see available bots.` }], isError: true } });
+    const taskPrompt = String(a.prompt || '').trim();
+    if (!taskPrompt) return send({ id, result: { content: [{ type: 'text', text: 'prompt is required' }], isError: true } });
+    const launch = json(process.env.TERMINALVIBE_DELEGATE_LAUNCH || '{}', {});
+    const pickHarness = (bot.harness && launch[bot.harness]) ? bot.harness : Object.keys(HARNESSES).find(h => launch[h]);
+    if (!pickHarness) return send({ id, result: { content: [{ type: 'text', text: 'No agent CLI harness is available to run this bot.' }], isError: true } });
+    const fullPrompt = `${mgr.buildBotContext(bot.id, { mode: 'handoff' })}\n\n--- Handoff task ---\n${taskPrompt}`;
+    const r = await delegate({ harness: pickHarness, prompt: fullPrompt, model: bot.model && bot.model !== 'default' ? bot.model : undefined }, id);
+    const head = `[Bot: ${bot.name} (${bot.role})]\n`;
+    return send({ id, result: { content: [{ type: 'text', text: head + (r.error ? `Bot run failed: ${r.error}` : r.report) }], isError: !!r.error } });
   }
   if (method === 'tools/call') {
     if (params?.name !== TOOL.name) return send({ id, error: { code: -32602, message: `Unknown tool: ${params?.name}` } });

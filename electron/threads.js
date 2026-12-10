@@ -33,7 +33,7 @@ function detectAgents(names, env = process.env, home = os.homedir()) {
 
 const rows = raw => raw.split('\n').map(l => { try { return JSON.parse(l); } catch { return null; } }).filter(r => r && typeof r === 'object');
 // TerminalVibe's handoff context rides on the user's first message (XML tag; older builds used brackets).
-const stripNote = text => text.replace(/\s*<terminalvibe_context\b[\s\S]*?<\/terminalvibe_context>\s*$/, '')
+const stripNote = text => text.replace(/(?:\s*<terminalvibe_context\b[\s\S]*?<\/terminalvibe_context>)+\s*$/, '')
   .replace(/\s*\[TerminalVibe (?:context|thread history): [^\]]*\]\s*$/, '').trim();
 // Threads dropped into a message as context: their notes name the history file and the “title” the text shows.
 const threadRefs = text => {
