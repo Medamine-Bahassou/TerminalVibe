@@ -47,7 +47,7 @@ async function claudeUsage(bin, env) {
     j => j.type === 'control_response' && j.response?.request_id === 'usage' ? (j.response.response || null) : undefined,
     j => { if (j.type === 'control_response' && j.response?.request_id === 'init') email = j.response.response?.account?.email || null; });
   const usage = parseClaudeUsage(res);
-  return usage && { ...usage, email };
+  return usage || email ? { ...(usage || { plan: null, windows: [] }), email } : null;
 }
 const cap = s => s[0].toUpperCase() + s.slice(1);
 function parseClaudeUsage(res) {
@@ -81,7 +81,7 @@ async function codexUsage(bin, env) {
       p.stdin.write(JSON.stringify({ method: 'account/read', id: 3, params: { refreshToken: false } }) + '\n');
     });
   const usage = parseCodexUsage(res);
-  return usage && { ...usage, email };
+  return usage || email ? { ...(usage || { plan: null, windows: [] }), email } : null;
 }
 function parseCodexUsage(res) {
   // The keyed Codex bucket is authoritative when multiple quota pools exist.
@@ -104,10 +104,11 @@ function parseAgyUsage(res) {
     if (o.disabled === true) return;
     const own = pick(o, 'display_name', 'displayName', 'label', 'model_name', 'modelName', 'model', 'name');
     if (typeof own === 'string') name = own;
-    // Quota-summary buckets all share a displayName like "Weekly Limit Remaining": name them by bucketId and window,
+    // Quota-summary buckets all share a displayName like "Weekly Limit Remaining": name them by bucketId/id and window,
     // as t3code does (gemini-* → Gemini, 3p-* → Claude & GPT, one shared pool).
-    if (typeof o.bucketId === 'string') {
-      const id = o.bucketId;
+    const bucketId = typeof o.bucketId === 'string' ? o.bucketId : (typeof o.window === 'string' && typeof o.id === 'string' ? o.id : null);
+    if (bucketId) {
+      const id = bucketId;
       const family = /^gemini-(argon|carbon)-/.test(id) ? `Gemini ${cap(id.split('-')[1])}` : id.startsWith('gemini-') ? 'Gemini' : id.startsWith('3p-') ? 'Claude & GPT' : null;
       const span = o.window === 'weekly' ? 'Weekly' : o.window === '5h' ? 'Session' : own || 'Quota';
       name = family ? `${family} · ${span}` : `${own || id}`;
@@ -131,22 +132,51 @@ function parseAgyUsage(res) {
   })(res);
   return windows.size ? { plan: null, windows: [...windows.values()] } : null;
 }
+// Antigravity stores OAuth credentials in the OS keyring (not a JSON file), so ask it to write this run's
+// log to a temp file and read the authenticated email from there, falling back to the file-backed token.
+function parseAgyLogEmail(log) {
+  if (typeof log !== 'string' || !log) return null;
+  for (const re of [/applyAuthResult:\s*email=([^\s,]+@[^\s,]+)/g, /authenticated successfully as\s+([^\s,]+@[^\s,]+)/g]) {
+    let email = null;
+    for (const m of log.matchAll(re)) email = m[1].replace(/[.,;)]+$/, '');
+    if (email && email.includes('@')) return email;
+  }
+  return null;
+}
 async function agyUsage(bin, env) {
-  const out = await new Promise(resolve => {
-    const p = execFile(bin, ['-p', '/usage', '--output-format', 'json'], { env, timeout: 20000, windowsHide: true, maxBuffer: 4 << 20,
-      shell: process.platform === 'win32' && /\.(cmd|bat)$/i.test(bin) }, (err, stdout) => resolve(err ? '' : stdout));
+  const fs = require('fs'), os = require('os'), path = require('path');
+  const shell = process.platform === 'win32' && /\.(cmd|bat)$/i.test(bin);
+  const logFile = path.join(os.tmpdir(), `tv-agy-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.log`);
+  const run = args => new Promise(resolve => {
+    const p = execFile(bin, args, { env, timeout: 20000, windowsHide: true, maxBuffer: 4 << 20, shell },
+      (err, stdout, stderr) => resolve({ err, stdout: stdout || '', stderr: stderr || '' }));
     p.stdin?.end(); // signed out, it waits for a login code: answer nothing
   });
+  let out = '', err = null, stderr = '', log = '';
+  try {
+    const logArg = shell && /\s/.test(logFile) ? `"${logFile}"` : logFile;
+    let r = await run(['-p', '/usage', '--output-format', 'json', '--log-file', logArg]);
+    if (r.err && /log-file/i.test(r.stderr)) r = await run(['-p', '/usage', '--output-format', 'json']);
+    ({ err, stdout: out, stderr } = r);
+    try { log = fs.readFileSync(logFile, 'utf8'); } catch {}
+  } finally {
+    try { fs.unlinkSync(logFile); } catch {}
+  }
   let res;
   try { res = JSON.parse(out); } catch { res = out.split('\n').map(l => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean); }
-  const usage = parseAgyUsage(res), email = agyEmail();
+  const usage = parseAgyUsage(res);
+  const signedIn = !err && (res?.status === 'SUCCESS' || !!usage);
+  const authFailed = !!err && /auth|logged in|login/i.test(stderr);
+  const email = parseAgyLogEmail(log) || (authFailed ? null : agyEmail(env));
   // No quotas but signed in: still report the account (the Usage modal skips entries without windows).
-  return usage || email ? { ...(usage || { plan: null, windows: [] }), email } : null;
+  if (!usage && !email && !signedIn) return null;
+  return { ...(usage || { plan: null, windows: [] }), email, ...(signedIn && !email ? { signedIn: true } : {}) };
 }
-// The signed-in account, from agy's own login file (read locally; the tokens in it are never used).
-function agyEmail() {
+// Fallback for file-backed OAuth logins (older agy or environments without an OS keyring; tokens are never used).
+function agyEmail(env) {
   try {
-    const file = require('path').join(require('os').homedir(), '.gemini', 'antigravity-cli', 'antigravity-oauth-token');
+    const home = env?.HOME || env?.USERPROFILE || require('os').homedir();
+    const file = require('path').join(home, '.gemini', 'antigravity-cli', 'antigravity-oauth-token');
     const email = JSON.parse(require('fs').readFileSync(file, 'utf8')).id_token_email;
     return typeof email === 'string' && email.includes('@') ? email : null;
   } catch { return null; }
@@ -207,5 +237,18 @@ if (require.main === module) {
   assert.strictEqual(parseCodexUsage({ rateLimits: { primary: { usedPercent: 25, windowDurationMins: 15 } } }).windows[0].label, '15-minute');
   assert.strictEqual(parseCodexUsage({ rateLimits: { primary: { usedPercent: 0, windowDurationMins: 300 } } }).windows[0].used, 0, 'reported zero usage is valid');
   assert.strictEqual(parseAgyUsage({ name: 'Invalid model', remainingFraction: 'unknown' }), null);
+  const v15 = parseAgyUsage({ command: { data: { groups: [
+    { name: 'Gemini Models', buckets: [
+      { id: 'gemini-weekly', name: 'Weekly Limit Remaining', window: 'weekly', remaining_fraction: 0.99 },
+      { id: 'gemini-5h', name: 'Five Hour Limit Remaining', window: '5h', remaining_fraction: 0.95 }] },
+    { name: 'Claude and GPT models', buckets: [
+      { id: '3p-weekly', name: 'Weekly Limit Remaining', window: 'weekly', remaining_fraction: 1 },
+      { id: '3p-5h', name: 'Five Hour Limit Remaining', window: '5h', remaining_fraction: 0.8 }] }] } } });
+  assert.deepStrictEqual(v15.windows.map(w => [w.label, w.used]), [
+    ['Gemini · Weekly', 1], ['Gemini · Session', 5], ['Claude & GPT · Weekly', 0], ['Claude & GPT · Session', 20]]);
+  assert.strictEqual(parseAgyLogEmail('I1209 20:59:42.731045 1 server_oauth.go:251] applyAuthResult: email=user@example.com, authMethod=consumer'), 'user@example.com');
+  assert.strictEqual(parseAgyLogEmail('I1209 20:59:42.731057 1 server_oauth.go:258] OAuth: authenticated successfully as dev@example.org\n'), 'dev@example.org');
+  assert.strictEqual(parseAgyLogEmail('applyAuthResult: email=, authMethod=consumer'), null);
+  assert.strictEqual(parseAgyLogEmail('error getting token source: You are not logged into Antigravity.'), null);
   console.log('usage-limits ok');
 }

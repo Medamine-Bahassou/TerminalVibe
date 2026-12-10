@@ -5096,3 +5096,72 @@ body .thr-composer :is(.thr-reply-x, .thr-reply-text):focus-visible { outline:no
 /* Stop icons (Interrupted line, stopped tasks/subagents, Stop/End process buttons): a filled square instead of
    Lucide's outlined circle-stop (user asked). Drawn in CSS so it keeps the glyph's 1em box and currentColor. */
 .ph.ph-stop-circle::before { content:""; display:block; width:.62em; height:.62em; margin:.19em; background:currentColor; border-radius:2px !important; }
+
+/* ── Collapsed sidebar rail: rounded 30x30 buttons inset 6px from the rail edges with 4px gap. ── */
+#sidebar { --sb-rail-w:43px; }
+body #sidebar:not(.expanded) #sidebar-inner { padding:6px 0; gap:4px; }
+body #sidebar:not(.expanded) .ws-header { width:auto; min-height:0; padding:0; margin:0; }
+body #sidebar:not(.expanded) .ws-header-actions { gap:4px; }
+body #sidebar:not(.expanded) .ws-folder-children { gap:4px; }
+body #sidebar:not(.expanded) .sidebar-actions { padding:0; gap:4px; align-items:center; }
+body #sidebar:not(.expanded) .sb-foot-btns { gap:4px; align-items:center; }
+body #sidebar:not(.expanded) :is(.ws-add, .ws-btn, .sidebar-actions .sa-btn, .sb-foot-btns > button) {
+  width:30px; height:30px; border-radius:6px !important;
+}
+body #sidebar:not(.expanded) :is(.ws-add, .sidebar-actions .sa-btn, .sb-foot-btns > button) > i { font-size:15px; }
+
+/* ── Text loading shimmer: standard calm sweep speed (120% → -20% over 2.4s instead of compressing the sweep into 100% → -150%). ── */
+#sbr-thread .thr-shimmer { animation-duration:2.4s; }
+#threads-sidebar .ts-title.titling { animation-duration:2.4s; }
+@keyframes thr-shimmer { from { background-position:120% 0; } to { background-position:-20% 0; } }
+@keyframes ts-title-sweep { from { background-position:120% 0; } to { background-position:-20% 0; } }
+
+/* ── Composer send button: filled Stop square and filled Resume play triangle. ── */
+:is(#sbr-thread, .thr-snapshot) .thr-send.stop i { width:10px; height:10px; border:0; background:currentColor; border-radius:2.5px !important; font-size:0; }
+:is(#sbr-thread, .thr-snapshot) .thr-send.stop i::before { content:none; }
+:is(#sbr-thread, .thr-snapshot) .thr-send i.ph-play {
+  width:12px; height:12px; font-size:0; background:currentColor; transform:translateX(.5px);
+  -webkit-mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M6 4.75a1.25 1.25 0 0 1 1.9-1.07l12.25 7.25a1.25 1.25 0 0 1 0 2.14L7.9 20.32A1.25 1.25 0 0 1 6 19.25V4.75Z'/%3E%3C/svg%3E") center / contain no-repeat;
+  mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M6 4.75a1.25 1.25 0 0 1 1.9-1.07l12.25 7.25a1.25 1.25 0 0 1 0 2.14L7.9 20.32A1.25 1.25 0 0 1 6 19.25V4.75Z'/%3E%3C/svg%3E") center / contain no-repeat;
+}
+:is(#sbr-thread, .thr-snapshot) .thr-send i.ph-play::before { content:none; }
+
+/* ── Unified app-wide file & folder icon palette (Files tree, tabs, Changes diff, chat thread, @ mentions, snapshots, sidebars). ── */
+:root {
+  --seti-folder:#dcb67a; --seti-yellow:#e5c04b; --seti-blue:#5ca8e6; --seti-cyan:#56c8e0;
+  --seti-orange:#e3824c; --seti-green:#69c183; --seti-teal:#5bc0a8; --seti-red:#e06c75;
+  --seti-purple:#a882dd; --seti-grey:#80929a;
+}
+:root[data-color-scheme="light"] {
+  --seti-folder:#b88428; --seti-yellow:#b58900; --seti-blue:#2574b8; --seti-cyan:#128ca6;
+  --seti-orange:#c95b22; --seti-green:#2e8b52; --seti-teal:#1d8a72; --seti-red:#c43b47;
+  --seti-purple:#7a4eb8; --seti-grey:#64747d;
+}
+body :is(#sbr-thread, #threads-sidebar, .chat-file-panel, .thr-snapshot) i.ph:is(.ft-js, .ft-json, .ft-svg) { color:var(--seti-yellow); }
+body :is(#sbr-thread, #threads-sidebar, .chat-file-panel, .thr-snapshot) i.ph:is(.ft-ts, .ft-css, .ft-py, .ft-c, .ft-md) { color:var(--seti-blue); }
+body :is(#sbr-thread, #threads-sidebar, .chat-file-panel, .thr-snapshot) i.ph:is(.ft-react, .ft-go) { color:var(--seti-cyan); }
+body :is(#sbr-thread, #threads-sidebar, .chat-file-panel, .thr-snapshot) i.ph:is(.ft-html, .ft-rs, .ft-git, .ft-archive) { color:var(--seti-orange); }
+body :is(#sbr-thread, #threads-sidebar, .chat-file-panel, .thr-snapshot) i.ph:is(.ft-vue, .ft-shell, .ft-data) { color:var(--seti-green); }
+body :is(#sbr-thread, #threads-sidebar, .chat-file-panel, .thr-snapshot) i.ph.ft-image { color:var(--seti-teal); }
+body :is(#sbr-thread, #threads-sidebar, .chat-file-panel, .thr-snapshot) i.ph:is(.ft-jvm, .ft-rb, .ft-pdf, .ft-svelte) { color:var(--seti-red); }
+body :is(#sbr-thread, #threads-sidebar, .chat-file-panel, .thr-snapshot) i.ph:is(.ft-php, .ft-config) { color:var(--seti-purple); }
+body :is(#sbr-thread, #threads-sidebar, .chat-file-panel, .thr-snapshot) i.ph.ft-other { color:var(--seti-grey); }
+body :is(#sbr-thread, #threads-sidebar, .chat-file-panel, .thr-snapshot) i.ph.ft-folder { color:var(--seti-folder); }
+body #sidebar.expanded .ws-folder-row:not([data-color]) .ws-folder-icon { color:var(--seti-folder); }
+
+/* ── Chat markdown links: native inline text selection (like T3 Code); icons stay user-select:none via line 2279. ── */
+:is(#sbr-thread, .thr-snapshot) .thr-link { user-select:text; -webkit-user-select:text; }
+
+/* ── Atomic message & composer chips: user-select:none prevents Chromium half-chip drag flicker; JS marks enclosed chips .sel. ── */
+:is(#sbr-thread, .thr-snapshot) :is(.thr-msg-text, .thr-input-links) :is(.thr-inline-ref, .thr-image-ref, .thr-thread-mention, .thr-cite) {
+  user-select:none; -webkit-user-select:none;
+}
+:is(#sbr-thread, .thr-snapshot) :is(.thr-msg-text, .thr-input-links) :is(.thr-inline-ref, .thr-image-ref, .thr-thread-mention, .thr-cite).sel {
+  background:Highlight; color:HighlightText; border-radius:3px !important;
+}
+:is(#sbr-thread, .thr-snapshot) :is(.thr-msg-text, .thr-input-links) :is(.thr-inline-ref, .thr-image-ref, .thr-thread-mention, .thr-cite).sel :is(a, span, small) {
+  color:HighlightText;
+}
+
+/* ── Profile picker pixel identicons (inside .pp-avatar-ph when no custom avatar image is set). ── */
+body .pp-avatar-ph .pp-identicon { display:block; width:35px; height:35px; flex-shrink:0; }

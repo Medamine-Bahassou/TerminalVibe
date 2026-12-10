@@ -1986,8 +1986,9 @@
     if (showWsProcs) refreshAllWorkspaceProcs();
   }
 
+  let _booting = !SETTINGS_ONLY;
   function applyAnimationsSetting() {
-    document.body.classList.toggle('ui-animations', animationsEnabled);
+    document.body.classList.toggle('ui-animations', animationsEnabled && !_booting);
     const toggle = document.getElementById('set-animations');
     if (toggle) toggle.checked = animationsEnabled;
   }
@@ -2048,7 +2049,7 @@
       }
     }
 
-    renderThemeCards();
+    if (SETTINGS_ONLY || settingsOverlay?.classList.contains('open')) renderThemeCards();
     renderSidebar();
     renderPaneArea();
     applyBackground();
@@ -2453,32 +2454,35 @@
   }
 
   // Reverse of collectStateImages: swap { image: id } refs back to data URLs
-  // by reading the image files through the main process.
+  // by reading the image files through the main process in parallel.
   async function resolveStateImages(state) {
     if (!state || typeof state !== 'object') return;
     const api = configApi();
     if (!api || !api.configReadImage) return;
-    const resolve = async (ref) => {
-      if (!isImgRef(ref)) return ref;
-      const dataUrl = await api.configReadImage(ref.image);
-      return dataUrl || '';
+    const tasks = [];
+    const queue = (obj, key) => {
+      const ref = obj?.[key];
+      if (!isImgRef(ref)) return;
+      tasks.push(api.configReadImage(ref.image).then(dataUrl => { obj[key] = dataUrl || ''; }));
     };
-    const walkLayout = async (node) => {
+    const needBg = state.backgroundMode && state.backgroundMode !== 'none';
+    const walkLayout = (node) => {
       if (!node || typeof node !== 'object') return;
-      if (Array.isArray(node.terminals)) {
-        for (const t of node.terminals) { if (t && isImgRef(t.bgImage)) t.bgImage = await resolve(t.bgImage); }
+      if (needBg && Array.isArray(node.terminals)) {
+        for (const t of node.terminals) if (t) queue(t, 'bgImage');
       }
-      if (Array.isArray(node.children)) for (const c of node.children) await walkLayout(c);
+      if (Array.isArray(node.children)) for (const c of node.children) walkLayout(c);
     };
-    if (isImgRef(state.globalBackgroundImage)) state.globalBackgroundImage = await resolve(state.globalBackgroundImage);
+    if (needBg) queue(state, 'globalBackgroundImage');
     if (Array.isArray(state.workspaces)) {
       for (const ws of state.workspaces) {
         if (!ws) continue;
-        if (isImgRef(ws.icon)) ws.icon = await resolve(ws.icon);
-        if (isImgRef(ws.bgImage)) ws.bgImage = await resolve(ws.bgImage);
-        if (ws.layout) await walkLayout(ws.layout);
+        queue(ws, 'icon');
+        if (needBg) queue(ws, 'bgImage');
+        if (ws.layout) walkLayout(ws.layout);
       }
     }
+    if (tasks.length) await Promise.all(tasks);
   }
 
   // Writes image files first (so refs never dangle), then the state itself to
@@ -2523,6 +2527,7 @@
     if (SETTINGS_ONLY) {
       const settings = {
         theme: currentThemeName,
+        ...(typeof currentTheme !== 'undefined' && currentTheme?.bg ? { bootBg: currentTheme.bg } : {}),
         colorScheme: currentColorScheme,
         fontSize: currentFontSize,
         fontFamily: currentFontFamily,
@@ -2567,6 +2572,7 @@
     const key = STATE_KEY;
     const state = {
       theme: currentThemeName,
+      ...(typeof currentTheme !== 'undefined' && currentTheme?.bg ? { bootBg: currentTheme.bg } : {}),
       colorScheme: currentColorScheme,
       fontSize: currentFontSize,
       fontFamily: currentFontFamily,
@@ -2620,20 +2626,21 @@
     return persistStateToStorage(state, key);
   }
 
+  let _bootDiskState;
   async function restoreState() {
     try {
       const key = STATE_KEY;
-      let raw = null;
-      {
+      let state = _bootDiskState !== undefined ? _bootDiskState : null;
+      _bootDiskState = undefined;
+      if (!state) {
         const api = configApi();
-        if (api && api.configReadState) {
-          const diskState = await api.configReadState();
-          if (diskState) raw = JSON.stringify(diskState);
-        }
+        if (api && api.configReadState) state = await api.configReadState();
       }
-      if (!raw) raw = localStorage.getItem(key);
-      if (!raw) return false;
-      const state = JSON.parse(raw);
+      if (!state) {
+        const raw = localStorage.getItem(key);
+        if (!raw) return false;
+        state = JSON.parse(raw);
+      }
       await resolveStateImages(state);
 
       if (['system', 'light', 'dark'].includes(state.colorScheme)) currentColorScheme = state.colorScheme;
@@ -2878,6 +2885,54 @@
     });
   }
 
+  const PROFILE_IDENTICON_COLORS = [
+    '#5b9cf6', '#e5559f', '#e85a3c', '#34c789', '#ebb038', '#9d74f7',
+    '#36bfd4', '#f0843c', '#84cc3b', '#f05d7b', '#6f7cf7', '#2ec4b6',
+  ];
+
+  // Deterministic 5x5 horizontally symmetric pixel identicon for profiles without a custom image.
+  function profileIdenticonSvg(seed) {
+    let h = 2166136261 >>> 0;
+    const s = String(seed || 'profile');
+    for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619) >>> 0; }
+    const next = () => {
+      h = (h + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(h ^ (h >>> 15), 1 | h);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+    const color = PROFILE_IDENTICON_COLORS[Math.floor(next() * PROFILE_IDENTICON_COLORS.length)];
+    let bits = null;
+    for (let attempt = 0; attempt < 16; attempt++) {
+      const cand = [];
+      let count = 0, rows = 0, halfCols = 0;
+      for (let y = 0; y < 5; y++) {
+        let rowLit = false;
+        for (let x = 0; x < 3; x++) {
+          const on = next() < 0.5;
+          cand.push(on);
+          if (on) {
+            rowLit = true;
+            count += x === 2 ? 1 : 2;
+            halfCols |= 1 << x;
+          }
+        }
+        if (rowLit) rows++;
+      }
+      bits = cand;
+      if (count >= 9 && count <= 17 && rows >= 4 && (halfCols & (halfCols - 1)) !== 0) break;
+    }
+    let rects = '';
+    for (let y = 0; y < 5; y++) {
+      for (let x = 0; x < 3; x++) {
+        if (!bits[y * 3 + x]) continue;
+        rects += `<rect x="${x}" y="${y}" width="1" height="1"/>`;
+        if (x < 2) rects += `<rect x="${4 - x}" y="${y}" width="1" height="1"/>`;
+      }
+    }
+    return `<svg class="pp-identicon" viewBox="0 0 5 5" width="35" height="35" shape-rendering="crispEdges" aria-hidden="true"><g fill="${color}">${rects}</g></svg>`;
+  }
+
   function renderProfilePicker(meta, current, onPick) {
     const wrap = document.getElementById('profile-picker');
     const grid = document.getElementById('pp-grid');
@@ -2894,7 +2949,7 @@
       } else {
         const ph = document.createElement('div');
         ph.className = 'pp-avatar-ph';
-        ph.innerHTML = '<i class="ph ph-user"></i>';
+        ph.innerHTML = profileIdenticonSvg(p.id || p.name);
         box.appendChild(ph);
       }
       const name = document.createElement('div');
@@ -8365,8 +8420,11 @@
     try {
       const cached = JSON.parse(localStorage.getItem(usageCacheKey));
       const entries = Object.entries(cached || {}).filter(([id, usage]) =>
-        usageProviderIds.includes(id) && Array.isArray(usage?.windows) && usage.windows.length &&
-        usage.windows.every(w => typeof w?.label === 'string' && Number.isFinite(w.used)));
+        usageProviderIds.includes(id) && (
+          (Array.isArray(usage?.windows) && usage.windows.length &&
+            usage.windows.every(w => typeof w?.label === 'string' && Number.isFinite(w.used))) ||
+          (typeof usage?.email === 'string' && usage.email) || usage?.signedIn === true
+        ));
       return entries.length ? Object.fromEntries(entries) : null;
     } catch { return null; }
   }
@@ -8382,6 +8440,10 @@
       try { localStorage.setItem(usageCacheKey, JSON.stringify(_usageLimits)); } catch {}
     }
     if (_usageModal) renderUsageModal();
+    if (typeof curChat === 'function') {
+      const tab = curChat();
+      if (tab) { syncUsageRing(tab); renderQuotaResume(tab); }
+    }
     return _usageLimits;
   }
   const usageRemaining = () => threadSettings.usageDisplay === 'remaining';
@@ -8598,6 +8660,12 @@
   if (!SETTINGS_ONLY && window.electronAPI?.usageLimits) {
     _usageLimits = readUsageCache();
     if (usageButton) usageButton.parentElement.hidden = false;
+    setInterval(() => {
+      if (!document.hidden && (!_usageAt || Date.now() - _usageAt >= 55000)) void refreshUsageLimits(true, true);
+    }, 60000);
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden && (!_usageAt || Date.now() - _usageAt >= 60000)) void refreshUsageLimits(true, true);
+    });
   }
 
   // A terminal running an agent becomes a Chat tab over that agent (the chat button in its tab bar).
@@ -8657,7 +8725,7 @@
   const _chatAttachmentStats = new Map();
   const fmtBytes = n => n < 1024 ? `${n} B` : n < 1048576 ? `${Math.round(n / 1024)} KB` : `${(n / 1048576).toFixed(1)} MB`;
   function chatImageLinkHtml(file, attrs = '', extraClass = '') {
-    const icon = file.image ? 'ph-image' : typeof linkFileIcon === 'function' ? linkFileIcon(file.name || file.path || '') : 'ph-file';
+    const icon = file.image ? 'ph-image ft-image' : typeof linkFileIcon === 'function' ? linkFileIcon(file.name || file.path || '') : 'ph-file';
     return `<a href="#" class="thr-image-ref ${extraClass}" data-path="${escHtml(file.path || '')}" ${attrs} data-tip="${escHtml(file.name)}" data-tip-wrap><span class="thr-inline-image-icon">${file.image && file.preview ? `<img src="${escHtml(file.preview)}" alt="">` : `<i class="ph ${icon}" aria-hidden="true"></i>`}</span><span>${escHtml(file.name)}</span><small class="thr-img-size" data-size-path="${escHtml(file.path || '')}">${file.size ? escHtml(fmtBytes(file.size).replace(' ', '')) : ''}</small></a>`;
   }
   function queuedMessageTextHtml(message) {
@@ -8730,7 +8798,7 @@
         .replace(/(^|\s)@((?:\.{1,2}|~)?[\w.-]*[\\/][^\s<]*|[\w-]+\.[\w]+(?::\d+)?)(?=$|[\s,;!?)])/g, (all, pre, p) => {
           const name = p.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || p, file = name.replace(/:\d+$/, ''); // "app.js:12": a diff comment's line
           const dir = /[\\/]$/.test(p) || !/\.\w+$/.test(file);
-          return `${pre}<span class="thr-inline-ref"><a href="#" class="thr-at-ref" data-path="${p}" title="${p}"><i class="ph ${dir ? 'ph-folder' : linkFileIcon(file)}" aria-hidden="true"></i><span>${name}</span></a></span>`;
+          return `${pre}<span class="thr-inline-ref"><a href="#" class="thr-at-ref" data-path="${p}" title="${p}"><i class="ph ${dir ? 'ph-folder ft-folder' : linkFileIcon(file)}" aria-hidden="true"></i><span>${name}</span></a></span>`;
         })).join('');
     return { html, paths };
   }
@@ -9028,8 +9096,8 @@
       renderChatBottomTabs(owner);
     });
     header.addEventListener('dblclick', e => { const t = tabAt(e.target); if (t && !e.target.closest('.chat-bottom-tab-x, input')) renameChatBottomTerm(owner, t); });
-    header.addEventListener('mousedown', e => { if (e.button === 1 && tabAt(e.target)) e.preventDefault(); }); // no middle-click autoscroll
-    header.addEventListener('auxclick', e => { const t = e.button === 1 && tabAt(e.target); if (t) closeChatBottomTerm(owner, t); });
+    header.addEventListener('mousedown', e => { if (e.button === 1 && tabAt(e.target)) { e.preventDefault(); _suppressPasteUntil = Date.now() + 300; } }); // no middle-click autoscroll/paste
+    header.addEventListener('auxclick', e => { const t = e.button === 1 && tabAt(e.target); if (t) { e.preventDefault(); e.stopPropagation(); _suppressPasteUntil = Date.now() + 300; closeChatBottomTerm(owner, t); } });
     header.addEventListener('keydown', e => { // tablist arrows; Delete closes
       const t = tabAt(e.target), list = owner._bottomTerms;
       if (!t) return;
@@ -9070,7 +9138,7 @@
   }, true);
   // An agent finished its turn: update the chat now, not on the next poll.
   function chatAgentIdle(entry) {
-    void refreshUsageLimits().then(() => { if (curChat() === entry) renderQuotaResume(entry); });
+    void refreshUsageLimits(true, true);
     if (curChat() !== entry || !thrPage.offsetParent) return;
     _flowSig = '';
     refreshThreadFlow(entry);
@@ -9531,8 +9599,10 @@
     });
     strip.addEventListener('auxclick', e => {
       const tab = e.button === 1 && e.target.closest('.cfp-tab');
-      if (tab?.dataset.side) closeSideChatTab(hostOf(), tab.dataset.side);
-      else if (tab) { closeChatPanelTab(hostOf(), tab._page); }
+      if (!tab) return;
+      e.preventDefault(); e.stopPropagation(); _suppressPasteUntil = Date.now() + 300;
+      if (tab.dataset.side) closeSideChatTab(hostOf(), tab.dataset.side);
+      else closeChatPanelTab(hostOf(), tab._page);
     });
     strip.addEventListener('contextmenu', e => {
       const tab = e.target.closest('.cfp-tab');
@@ -10015,11 +10085,12 @@
     // Saving scrollTop is a free read; computing bottom needs clientHeight/scrollHeight layout
     // reads of the whole transcript, so keep the switch's critical path layout-free and defer it.
     if (!tab || tab.el?.style.display === 'none' || !flow.dataset.seen) return;
-    tab._scrollState = { top: flow.scrollTop };
+    const prev = tab._scrollState, top = flow.scrollTop;
+    tab._scrollState = { top, bottom: !!(prev?.bottom && top >= prev.top) };
     requestAnimationFrame(() => {
       if (tab._scrollState && tab._scrollState.top === flow.scrollTop &&
           tab.el?.style.display !== 'none' && flow.dataset.seen) {
-        tab._scrollState.bottom = flow.scrollHeight - flow.scrollTop - flow.clientHeight <= 1;
+        tab._scrollState.bottom = flow.scrollHeight - flow.scrollTop - flow.clientHeight <= 2;
       }
     });
   }
@@ -10125,14 +10196,16 @@
         const height = entry.borderBoxSize?.[0]?.blockSize ?? target.offsetHeight;
         if (!height || !flow) continue;
         const live = surface === thrPage;
+        // Measure whether the user was at the bottom BEFORE changing --thr-composer-pad (which changes scrollHeight).
+        const atBottom = live && (!!_curChat?._scrollState?.bottom || !flow.dataset.seen || flow.scrollHeight - flow.scrollTop - flow.clientHeight <= 2);
         surface.style.setProperty('--thr-composer-pad', height + 12 + 'px');
         // Hidden snapshots are inert; measuring their transcript's scrollHeight only forces the
         // whole history to lay out. Their scroll position is restored when they become the live flow.
         if (!live) continue;
-        // Also trust the last scroll event: content can grow in the same frame as the composer (a reply
-        // streaming in, the side-chat bubble appearing), so the live check alone misses "was at the bottom".
-        const atBottom = !!_curChat?._scrollState?.bottom || flow.scrollHeight - flow.scrollTop - flow.clientHeight <= 2;
-        if (atBottom) flow.scrollTop = flow.scrollHeight;
+        if (atBottom) {
+          flow.scrollTop = flow.scrollHeight;
+          if (_curChat && flow.dataset.seen) _curChat._scrollState = { top: flow.scrollTop, bottom: true };
+        }
         syncScrollEnd();
       }
     });
@@ -10442,15 +10515,13 @@
   }
   if (!SETTINGS_ONLY) loadChatAgents().then(({ found }) => {
     if (found?.zcode) loadZcodeModels()?.then(() => syncThreadComposer(curChat()));
-    // Soft background prime: no picker interaction and no loading state, just a warm cache for when it's opened.
+    // Soft background prime: only when an active chat actually uses OpenCode, after startup settles.
     setTimeout(() => {
       if (!found?.opencode || !window.electronAPI?.chatSdkModels) return;
       const ws = activeWs(), tabs = getWorkspaceTerminals(ws || {});
-      const cwds = [...new Set(tabs.filter(t => t.threadHistory).map(chatCwd).filter(Boolean))];
-      const fallback = ws?.cwd || tabs.find(t => t.cwd)?.cwd;
-      if (fallback) cwds.push(fallback);
+      const cwds = [...new Set(tabs.filter(t => t.threadHistory && chatOpts(t).harness === 'opencode').map(chatCwd).filter(Boolean))];
       for (const cwd of cwds) loadOpenCodeModels(found.opencode, cwd);
-    }, 0);
+    }, 4000);
   });
   // Settings > Providers changed (enabled, binary path): look the agents up again.
   function reloadChatAgents() {
@@ -10645,6 +10716,21 @@
       if (!toggle) tray._q = '';
     }
   }
+  let _thrDown = null;
+  onThreadPage('mousedown', e => { _thrDown = e.target.closest('#sbr-thread-flow') ? { x: e.clientX, y: e.clientY } : null; });
+  // Native word selection stops at hyphens, slashes and dots, so double-clicking inline code or a link selects the whole token (like T3 Code).
+  onThreadPage('dblclick', e => {
+    const target = e.target.closest?.('#sbr-thread-flow .thr-msg-text :is(code:not(pre code), .thr-link)');
+    if (!target) return;
+    const sel = window.getSelection();
+    if (!sel) return;
+    const range = document.createRange();
+    range.selectNodeContents(target);
+    const first = target.firstElementChild;
+    if (first && first.matches('i, img, .thr-favicon')) range.setStartAfter(first);
+    sel.removeAllRanges();
+    sel.addRange(range);
+  });
   onThreadPage('click', e => {
     if (!e.target.closest('#sbr-thread-flow')) return;
     const mention = e.target.closest('.thr-thread-mention');
@@ -10682,9 +10768,12 @@
       if (index < 0) openChatAttachment({ path: b.dataset.path });
       else openClaudeRefViewer(null, gallery[index].ref, '', gallery[index].src, { gallery, index });
     }
-    const href = e.target.closest('button.thr-link')?.dataset.href;
-    if (!href) return;
+    const link = e.target.closest('.thr-link[data-href]');
+    if (!link) return;
     e.preventDefault();
+    if (e.detail > 1 || !window.getSelection()?.isCollapsed) return;
+    if (e.detail > 0 && _thrDown && Math.hypot(e.clientX - _thrDown.x, e.clientY - _thrDown.y) >= 4) return;
+    const href = link.dataset.href;
     if (/^https?:/i.test(href)) { openChatWebLink(href, e.shiftKey); return; }
     const { path, line } = chatLinkPath(href);
     if (/\.(png|jpe?g|gif|webp|bmp)$/i.test(path)) openClaudeRefViewer(null, { kind: 'file', path, label: path.split(/[\\/]/).pop() }, '');
@@ -10703,7 +10792,7 @@
         if (!a.isConnected) return;
         if (!kind) { (a.closest('.thr-inline-ref') || a).replaceWith('@' + a.dataset.path); return; }
         const name = a.lastElementChild?.textContent || '';
-        a.querySelector('i').className = `ph ${kind === 'dir' ? 'ph-folder' : linkFileIcon(name.replace(/:\d+$/, ''))}`;
+        a.querySelector('i').className = `ph ${kind === 'dir' ? 'ph-folder ft-folder' : linkFileIcon(name.replace(/:\d+$/, ''))}`;
       });
     }
   }).observe(thrPage, { childList: true, subtree: true });
@@ -10714,7 +10803,7 @@
     if (r?.text == null && (!attachment || r?.error === 'Not a file')) { window.electronAPI?.showInFolder?.(path); return; }
     if (r?.text == null) {
       const reveal = window.electronAPI?.showInFolder ? '<button type="button" class="cfp-empty-btn" data-act="reveal">Show in folder</button>' : '';
-      openChatPanel(owner, { title: path.split(/[\\/]/).pop(), path, sub: path.split(/[\\/]/).slice(-2).join('/'),
+      openChatPanel(owner, { title: path.split(/[\\/]/).pop(), path, sub: path.split(/[\\/]/).slice(-2).join('/'), icon: linkFileIcon(path),
         rows: `<div class="cfp-empty"><i class="ph ph-warning-circle" aria-hidden="true"></i><span>${escHtml(r?.error || 'Couldn’t read this file')}</span>${reveal}</div>` });
       return;
     }
@@ -10726,7 +10815,7 @@
     citeBtn.hidden = true; // the menu takes over (its "Cite selection" does the same)
     const img = e.target.closest('img.thr-img');
     if (img?.dataset.path) { e.preventDefault(); showCtxMenu(e, 'chat-image', img); return; }
-    const href = e.target.closest('button.thr-link')?.dataset.href;
+    const href = e.target.closest('.thr-link[data-href]')?.dataset.href;
     if (href) { e.preventDefault(); showCtxMenu(e, 'chat-link', href); return; }
     // A chip in a sent or received message: the same menu as the composer's chips, without Remove.
     const chip = sentChatReference(e.target);
@@ -11038,7 +11127,7 @@
       return;
     }
     if (e.target.closest('.thr-proc-chip')) {
-      const href = e.target.closest('button.thr-link')?.dataset.href;
+      const href = e.target.closest('.thr-link[data-href]')?.dataset.href;
       if (href && /^https?:/i.test(href)) openChatWebLink(href, e.shiftKey);
       return;
     }
@@ -11457,12 +11546,14 @@
       const turn = _turns.get(t.id);
       if (turn) turn.sentAt = Date.now();
       const o = chatOpts(t);
-      window.electronAPI.chatSdkSetAccess(t.id, o.access);
-      if (t._chatCfg) t._chatCfg.access = o.access;
-      // Codex, OpenCode and Antigravity take model and effort per turn: the session (and its history label) follows the picks.
-      if (['codex', 'opencode', 'antigravity'].includes(_tabAgent.get(t.id))) {
-        if (t._chatCfg) Object.assign(t._chatCfg, { model: o.model, effort: o.effort, fast: o.fast });
-        if (t._chatSeg) Object.assign(t._chatSeg, { model: o.model, effort: o.effort });
+      if (!steer) {
+        window.electronAPI.chatSdkSetAccess(t.id, o.access);
+        if (t._chatCfg) t._chatCfg.access = o.access;
+        // Codex, OpenCode and Antigravity take model and effort per turn: the session (and its history label) follows the picks.
+        if (['codex', 'opencode', 'antigravity'].includes(_tabAgent.get(t.id))) {
+          if (t._chatCfg) Object.assign(t._chatCfg, { model: o.model, effort: o.effort, fast: o.fast });
+          if (t._chatSeg) Object.assign(t._chatSeg, { model: o.model, effort: o.effort });
+        }
       }
       return (async () => {
         const images = files.filter(file => file.image && file.path);
@@ -12124,7 +12215,7 @@
     if (file.preview) cacheThreadImage(path, file.preview);
     if (file.size) _thrImgSize.set(path, file.size);
     const preview = file.preview || _thrImgCache.get(path), size = file.size || _thrImgSize.get(path);
-    const icon = image ? 'ph-image' : linkFileIcon(path);
+    const icon = image ? 'ph-image ft-image' : linkFileIcon(path);
     return `<a href="#" class="thr-image-ref thr-img-link" tabindex="${tabIndex}" data-path="${escHtml(path)}" data-tip="${escHtml(name)}" data-tip-wrap><span class="thr-inline-image-icon">${image && preview ? `<img src="${escHtml(preview)}" alt="">` : `<i class="ph ${icon}" aria-hidden="true"></i>`}</span><span class="thr-img-link-name">${escHtml(name)}</span><small class="thr-img-size" data-size-path="${escHtml(path)}">${size ? escHtml(fmtBytes(size).replace(' ', '')) : ''}</small></a>`;
   }
   // draftTab: the chat whose composer holds this not-yet-sent file; only then can an image be annotated.
@@ -12194,7 +12285,7 @@
         + `${linkIconHtml(file.url)}<span>${escHtml(file.url)}</span></a></span>`;
       // An @ mention: the file or folder's icon and name; sent as typed (@path), the agents resolve it.
       if (file.at) return `<span class="thr-inline-ref" contenteditable="false" data-mention="${escHtml(part)}"><a href="#" class="thr-at-ref" tabindex="${tabIndex}" title="${escHtml(file.path)}">`
-        + `<i class="ph ${file.dir ? 'ph-folder' : linkFileIcon(file.name.replace(/:\d+$/, ''))}" aria-hidden="true"></i><span>${escHtml(file.name)}</span></a></span>`;
+        + `<i class="ph ${file.dir ? 'ph-folder ft-folder' : linkFileIcon(file.name.replace(/:\d+$/, ''))}" aria-hidden="true"></i><span>${escHtml(file.name)}</span></a></span>`;
       if (file.thread) return `<span class="thr-inline-ref" contenteditable="false" data-mention="${escHtml(part)}"><a href="#" class="thr-cite-ref thr-thread-ref" tabindex="${tabIndex}" title="Thread: ${escHtml(file.name)}">`
         + `<i class="ph ph-chats-circle" aria-hidden="true"></i><span>${escHtml(file.name)}</span></a></span>`;
       const label = file.cite ? file.cite.replace(/\s+/g, ' ').slice(0, 42) + (file.cite.replace(/\s+/g, ' ').length > 42 ? '…' : '') : file.name;
@@ -12484,7 +12575,47 @@
       thrInput.focus = options => {
         syncChatInputLinks(); editor.focus(options); restoreChatEditorSelection(editor);
       };
-      document.addEventListener('selectionchange', () => { rememberChatEditorSelection(editor); openMdTokens(editor); });
+      const syncComposerChipSel = () => {
+        const chips = editor.querySelectorAll('.thr-inline-ref');
+        if (!chips.length) return;
+        const sel = window.getSelection();
+        const r = sel && !sel.isCollapsed && sel.rangeCount ? sel.getRangeAt(0) : null;
+        const inside = r && editor.contains(r.startContainer) && editor.contains(r.endContainer);
+        const chipRange = inside ? document.createRange() : null;
+        for (const chip of chips) {
+          let on = false;
+          if (inside) {
+            chipRange.selectNode(chip);
+            on = r.compareBoundaryPoints(Range.START_TO_START, chipRange) <= 0
+              && r.compareBoundaryPoints(Range.END_TO_END, chipRange) >= 0;
+          }
+          chip.classList.toggle('sel', on);
+        }
+      };
+      document.addEventListener('selectionchange', () => { rememberChatEditorSelection(editor); openMdTokens(editor); syncComposerChipSel(); });
+      // Triple-click selects the full line (quadruple-click: whole draft) including any atomic chips on it.
+      editor.addEventListener('mousedown', e => {
+        if (e.button !== 0 || e.detail < 3 || !editor.querySelector('.thr-inline-ref')) return;
+        e.preventDefault();
+        editor.focus({ preventScroll: true });
+        const v = thrInput.value;
+        let start = 0, end = v.length;
+        if (e.detail === 3) {
+          let pos = thrInput.selectionStart;
+          const caret = document.caretRangeFromPoint?.(e.clientX, e.clientY);
+          if (caret && editor.contains(caret.startContainer)) {
+            const prefix = document.createRange(); prefix.selectNodeContents(editor);
+            prefix.setEnd(caret.startContainer, caret.startOffset);
+            pos = chatEditorText(prefix.cloneContents()).length;
+          }
+          start = v.lastIndexOf('\n', pos - 1) + 1;
+          const nl = v.indexOf('\n', pos);
+          end = nl < 0 ? v.length : nl;
+        }
+        thrInput.setSelectionRange(start, end);
+        restoreChatEditorSelection(editor);
+        syncComposerChipSel();
+      });
       // Live markdown re-renders the editor, which drops the browser's undo: keep our own (typing bursts).
       const hist = { undo: [], redo: [], at: 0, chat: null };
       const snap = () => ({ v: thrInput.value, s: thrInput.selectionStart, e: thrInput.selectionEnd, files: _chatFiles.map(file => ({ ...file })) });
@@ -12638,7 +12769,7 @@
   };
   let _complete = null; // { kind, start, end, query, items, index }
   const chatCompleteHarness = ws => chatWorking(ws) && liveThreadAgent(ws) ? _tabAgent.get(ws.id) : chatOpts(ws).harness;
-  const chatHasSkills = harness => ['codex', 'claude', 'opencode', 'antigravity'].includes(harness);
+  const chatHasSkills = harness => ['codex', 'claude', 'opencode', 'antigravity', 'zcode'].includes(harness);
   const SKILL_SOURCES = {
     personal: ['ph-user', 'Personal'], app: ['ph-squares-four', 'App'], system: ['ph-gear', 'System'],
     project: ['ph-folder', 'Project'], account: ['ph-cloud', 'Account'],
@@ -12741,8 +12872,7 @@
       source = catalog.items;
       const skillsCommand = trig.kind === 'slash' && /^\/skills$/i.test(thrInput.value) && chatHasSkills(harness);
       if (trig.kind === 'slash') {
-        if (skillsCommand) skillCatalog = chatCatalog('skill', harness, cwd, ws.id);
-        else if (showSkillsInSlash(harness)) skillCatalog = chatCatalogs.get(JSON.stringify(['skill', harness, cwd]));
+        if (skillsCommand || showSkillsInSlash(harness)) skillCatalog = chatCatalog('skill', harness, cwd, ws.id);
         if (showSkillsInSlash(harness)) slashSkills = skillCatalog?.items;
       }
       loading = !!(trig.kind === 'skill' ? catalog.pending : skillsCommand && skillCatalog?.pending);
@@ -12771,7 +12901,7 @@
   function renderChatComplete() {
     const c = _complete;
     thrComplete.innerHTML = c.items.map((it, i) => {
-      const icon = c.kind === 'skill' ? 'ph-lightning' : c.kind === 'slash' ? (it.custom || it.skill ? 'ph-lightning' : 'ph-terminal') : it.dir ? 'ph-folder' : linkFileIcon(it.rel);
+      const icon = c.kind === 'skill' ? 'ph-lightning' : c.kind === 'slash' ? (it.custom || it.skill ? 'ph-lightning' : 'ph-terminal') : it.dir ? 'ph-folder ft-folder' : linkFileIcon(it.rel);
       const name = c.kind === 'at' ? it.rel.slice(it.rel.lastIndexOf('/') + 1) : (c.kind === 'skill' ? '$' : '/') + it.name;
       const meta = c.kind === 'at' ? it.rel.slice(0, Math.max(0, it.rel.lastIndexOf('/'))) : it.description || '';
       const isSkill = c.kind === 'skill' || it.skill;
@@ -12898,7 +13028,7 @@
     const initialRows = 200, batchSize = 600;
     let first = maxLn > 1000 && linked ? Math.max(0, line - 1 - initialRows / 2) : 0;
     let last = maxLn > 1000 ? Math.min(maxLn, first + initialRows) : maxLn;
-    const page = openChatPanel(owner, { title, path: file, sub: file.split(/[\\/]/).slice(-2).join('/'),
+    const page = openChatPanel(owner, { title, path: file, sub: file.split(/[\\/]/).slice(-2).join('/'), icon: linkFileIcon(file),
       rows: renderRows(first, last), line: linked ? line - first : 0, maxLn });
     if (!page || (first === 0 && last === maxLn)) return;
     const code = page.querySelector('.cfp-code');
@@ -13131,7 +13261,7 @@
     const root = chatCwd(owner);
     if (!root || !window.electronAPI?.listDir) return;
     const name = root.split(/[\\/]/).filter(Boolean).pop() || root;
-    const page = openChatPanel(owner, { key: 'files', title: 'Files', icon: 'ph-folder', sub: root,
+    const page = openChatPanel(owner, { key: 'files', title: 'Files', icon: 'ph-folder ft-folder', sub: root,
       html: `<div class="cfp-head cfx-head"><span class="cfp-title">${escHtml(name)}</span><span class="cfp-path" title="${escHtml(root)}"><bdi>${escHtml(root)}</bdi></span>`
         + '<button type="button" class="cfp-icon" data-fx="collapse" aria-label="Collapse folders" data-tip="Collapse folders"><i class="ph ph-arrows-in-line-vertical" aria-hidden="true"></i></button>'
         + '<button type="button" class="cfp-icon" data-fx="refresh" aria-label="Refresh" data-tip="Refresh"><i class="ph ph-arrow-clockwise" aria-hidden="true"></i></button></div>'
@@ -13140,7 +13270,7 @@
     const body = page.querySelector('.cfx-body');
     let status = {};
     const rowHtml = (e, depth) => `<div class="cfx-item" role="treeitem"${e.dir ? ' aria-expanded="false"' : ''} data-path="${escHtml(e.path)}" style="--d:${depth}" title="${escHtml(e.path)}">`
-      + `<i class="ph ${e.dir ? 'ph-caret-right' : ''} cfx-caret" aria-hidden="true"></i><i class="ph ${e.dir ? 'ph-folder' : linkFileIcon(e.name)}" aria-hidden="true"></i>`
+      + `<i class="ph ${e.dir ? 'ph-caret-right' : ''} cfx-caret" aria-hidden="true"></i><i class="ph ${e.dir ? 'ph-folder ft-folder' : linkFileIcon(e.name)}" aria-hidden="true"></i>`
       + `<span class="cfx-name">${escHtml(e.name)}</span>${status[e.path] ? `<span class="cfx-git" data-git="${status[e.path]}">${status[e.path]}</span>` : ''}</div>`;
     const load = async (dir, after, depth) => {
       const list = await window.electronAPI.listDir(dir).catch(() => null);
@@ -13152,7 +13282,7 @@
       const open = item.getAttribute('aria-expanded') === 'true';
       item.setAttribute('aria-expanded', String(!open));
       item.querySelector('.cfx-caret').className = `ph ${open ? 'ph-caret-right' : 'ph-caret-down'} cfx-caret`;
-      item.querySelector('.cfx-caret + i').className = `ph ${open ? 'ph-folder' : 'ph-folder-open'}`;
+      item.querySelector('.cfx-caret + i').className = `ph ${open ? 'ph-folder' : 'ph-folder-open'} ft-folder`;
       if (open) item.nextElementSibling?.classList.contains('cfx-group') && item.nextElementSibling.remove();
       else await load(item.dataset.path, item, +item.style.getPropertyValue('--d') + 1);
     };
@@ -13414,7 +13544,13 @@
       else if (tab && e.target.closest('.cfp-tab-x')) closeChatPanelTab(owner, tab._page);
       else if (tab) { activateChatPanelTab(tab._page); tab.focus(); }
     });
-    panel.addEventListener('auxclick', e => { const tab = e.button === 1 && e.target.closest('.cfp-tab'); if (tab?.dataset.side) closeSideChatTab(owner, tab.dataset.side); else if (tab?._page) closeChatPanelTab(owner, tab._page); });
+    panel.addEventListener('auxclick', e => {
+      const tab = e.button === 1 && e.target.closest('.cfp-tab');
+      if (!tab) return;
+      e.preventDefault(); e.stopPropagation(); _suppressPasteUntil = Date.now() + 300;
+      if (tab.dataset.side) closeSideChatTab(owner, tab.dataset.side);
+      else if (tab._page) closeChatPanelTab(owner, tab._page);
+    });
     const strip = panel.querySelector('.cfp-tabs');
     bindTabDrag(strip, '.cfp-tab', (a, b, after) => moveCombinedTab(owner, a, b, after));
     strip.addEventListener('wheel', e => { if (!e.deltaX && e.deltaY) { strip.scrollLeft += e.deltaY; e.preventDefault(); } }, { passive: false });
@@ -13627,7 +13763,7 @@
     const page = e.target.closest?.('#sbr-thread, .thr-snapshot');
     if (!page) return;
     e.preventDefault(); e.stopPropagation();
-    const next = Math.round(Math.max(0.7, Math.min(1.6, _chatZoom * (e.deltaY < 0 ? 1.1 : 1 / 1.1))) * 100) / 100;
+    const next = Math.round(Math.max(0.7, Math.min(1.6, _chatZoom + (e.deltaY < 0 ? 0.05 : -0.05))) * 20) / 20;
     if (next === _chatZoom) return;
     const flow = page.querySelector('.thr-flow'), atBottom = flow && flow.scrollHeight - flow.scrollTop - flow.clientHeight <= 1;
     _chatZoom = next;
@@ -14036,7 +14172,13 @@
   // A mouse click must not leave a changed-files row focused (it stayed lit, with a white outline after the next key). Keyboard clicks (detail 0) keep focus.
   onThreadPage('click', e => { if (e.detail) e.target.closest?.('.thr-changes-head, .thr-change > summary, .thr-diff-btn')?.blur(); });
   for (const event of ['load', 'toggle']) onThreadPage(event, e => {
-    if (e.target.closest?.('#sbr-thread-flow')) scheduleScrollEnd();
+    const flow = e.target.closest?.('#sbr-thread-flow');
+    if (!flow) return;
+    if (event === 'load' && _curChat?._scrollState?.bottom) {
+      flow.scrollTop = flow.scrollHeight;
+      _curChat._scrollState = { top: flow.scrollTop, bottom: true };
+    }
+    scheduleScrollEnd();
   }, true);
   scrollEndBtn?.addEventListener('click', () => {
     const flowEl = threadPart(thrPage, 'flow');
@@ -14117,6 +14259,7 @@
   }
   function readScheduleClockTime() {
     const { clockHour, clockMinute, clockPeriod } = scheduleForm.elements;
+    if (!Number.isFinite(clockHour.valueAsNumber) || !Number.isFinite(clockMinute.valueAsNumber)) return '';
     const hour = clockHour.valueAsNumber % 12 + (clockPeriod.value === 'PM' ? 12 : 0);
     return formatScheduleNumber(hour) + ':' + formatScheduleNumber(clockMinute.valueAsNumber);
   }
@@ -14151,12 +14294,14 @@
     const button = e.target.closest('[data-timer-step]');
     if (!button) return;
     const input = scheduleForm.elements[button.dataset.timerField];
+    if (!Number.isFinite(input.valueAsNumber)) input.value = '0';
     if (button.dataset.timerStep === '1') input.stepUp(); else input.stepDown();
     input.value = formatScheduleNumber(input.valueAsNumber);
     input.dispatchEvent(new Event('input', { bubbles: true }));
   });
   function nextScheduleClockTime(now, time) {
-    const [hours, minutes] = time.split(':').map(Number);
+    const [hours, minutes] = String(time || '').split(':').map(Number);
+    if (!Number.isFinite(hours) || !Number.isFinite(minutes)) return NaN;
     const next = new Date(now);
     next.setHours(hours, minutes, 0, 0);
     if (+next <= now) {
@@ -14236,8 +14381,9 @@
     const { hours, minutes, seconds, clockMinute } = scheduleForm.elements;
     const useClock = scheduleMode === 'clock';
     const now = Date.now();
+    const num = el => Number.isFinite(el.valueAsNumber) ? el.valueAsNumber : 0;
     const sendAt = useClock ? nextScheduleClockTime(now, readScheduleClockTime())
-      : now + (hours.valueAsNumber * 3600 + minutes.valueAsNumber * 60 + seconds.valueAsNumber) * 1000;
+      : now + (num(hours) * 3600 + num(minutes) * 60 + num(seconds)) * 1000;
     if (!Number.isFinite(new Date(sendAt).getTime()) || sendAt <= now) {
       const field = useClock ? clockMinute : seconds;
       field.setCustomValidity(useClock ? 'Choose a valid clock time.' : 'Enter a countdown greater than zero.');
@@ -14248,6 +14394,7 @@
     if (!text) { scheduleDialog.close(); return; }
     ws.chat ||= { createdAt: now };
     ws.chat.opts ??= chatOpts(ws);
+    if (!ws.chat.queuedMessages?.length) delete ws.chat.queuePaused;
     (ws.chat.queuedMessages ||= []).push({ id: uuid(), typed, files, text, sendAt, scheduleMode, at: now });
     scheduleDialog.close();
     clearChatDraft(ws);
@@ -14430,6 +14577,7 @@
     const message = { id: uuid(), text, typed, files, at: Date.now(), after: _turns.get(ws.id)?.sentAt || Date.now() }, working = !!chatWorking(ws);
     // Ctrl+Enter with messages already queued (e.g. a paused queue) adds to the end of that queue.
     if (((working || ws.chat.queuedMessages?.length) && _chatCtrl) || _chatStarting.has(ws.id) || _chatSending.has(ws.id)) {
+      if (!ws.chat.queuedMessages?.length) delete ws.chat.queuePaused;
       (ws.chat.queuedMessages ||= []).push(message);
       clearChatDraft(ws); renderChatQueue(ws); saveState();
     } else {
@@ -14530,6 +14678,23 @@
   }
   const _turnDiffs = new Map(); // "from..to" -> files ('pending' while loading)
   const _turnEnding = new Set(); // snapshots whose end state is being taken
+  function prefetchTurnDiffs(ws) {
+    const snaps = ws?.chat?.snaps;
+    if (!snaps?.length || !window.electronAPI?.gitTurnDiff) return null;
+    const jobs = [];
+    for (let k = 0; k < snaps.length; k++) {
+      const s = snaps[k], to = s.to || snaps[k + 1]?.from;
+      if (!s.from || !to) continue;
+      const key = s.from + '..' + to;
+      if (_turnDiffs.has(key)) continue;
+      _turnDiffs.set(key, 'pending');
+      jobs.push(window.electronAPI.gitTurnDiff(s.cwd, s.from, to).then(
+        files => _turnDiffs.set(key, files || []),
+        () => _turnDiffs.set(key, [])
+      ));
+    }
+    return jobs.length ? Promise.all(jobs) : null;
+  }
   function turnGitFiles(ws, promptTs, nextTs) {
     const snaps = ws.chat?.snaps, ts = Date.parse(promptTs);
     if (!snaps?.length || !ts || !window.electronAPI?.gitTurnDiff) return null;
@@ -14545,24 +14710,41 @@
     if (!s || s.at < ts - 60000) return null;
     s.promptTs ??= ts;
     if (nextTs && snapOf(Date.parse(nextTs)) === k) return 'later'; // the next prompt is a mid-turn message of the same turn
-    // Diffs land in bursts when a chat opens: one refresh for all of them, not one per turn.
-    const rerender = () => {
+    // Wait until all in-flight diffs for this chat finish, then do a single re-render (and skip if none had changes).
+    const flushDiffs = () => {
+      if (ws._diffPending > 0 || !ws._diffDirty) return;
+      ws._diffDirty = false;
       clearTimeout(ws._diffRerender);
-      ws._diffRerender = setTimeout(() => { _flowSig = ''; if (curChat() === ws) refreshThreadFlow(ws); }, 50);
+      ws._diffRerender = setTimeout(() => { _flowSig = ''; if (curChat() === ws) refreshThreadFlow(ws); }, 20);
     };
     const to = s.to || snaps[k + 1]?.from;
     if (!to) {
       if (chatWorking(ws)) return null; // its end state is taken once the agent is done
       if (!_turnEnding.has(s)) {
         _turnEnding.add(s);
-        window.electronAPI.gitSnapshot(s.cwd).then(tree => { if (tree) { s.to = tree; saveState(); rerender(); } }, () => {}).finally(() => _turnEnding.delete(s));
+        ws._diffPending = (ws._diffPending || 0) + 1;
+        window.electronAPI.gitSnapshot(s.cwd).then(tree => {
+          if (tree) { s.to = tree; saveState(); ws._diffDirty = true; }
+        }, () => {}).finally(() => {
+          _turnEnding.delete(s);
+          ws._diffPending = Math.max(0, (ws._diffPending || 1) - 1);
+          flushDiffs();
+        });
       }
       return null;
     }
     const key = s.from + '..' + to, hit = _turnDiffs.get(key);
     if (hit) return hit === 'pending' ? null : hit;
     _turnDiffs.set(key, 'pending');
-    window.electronAPI.gitTurnDiff(s.cwd, s.from, to).then(files => { _turnDiffs.set(key, files || []); rerender(); }, () => _turnDiffs.set(key, []));
+    ws._diffPending = (ws._diffPending || 0) + 1;
+    window.electronAPI.gitTurnDiff(s.cwd, s.from, to).then(files => {
+      const list = files || [];
+      _turnDiffs.set(key, list);
+      if (list.length) ws._diffDirty = true;
+    }, () => _turnDiffs.set(key, [])).finally(() => {
+      ws._diffPending = Math.max(0, (ws._diffPending || 1) - 1);
+      flushDiffs();
+    });
     return null;
   }
   // The git diff is the whole folder's: another chat working in it at the same time adds its changes too. Then only
@@ -14609,10 +14791,13 @@
       const newTurn = !steer || !_turns.has(ws.id);
       if (newTurn) { _turns.set(ws.id, { since: Date.now(), awaitingPrompt: true }); if (ws.chat.lastFailed) { delete ws.chat.lastFailed; syncTabAgentIcon(ws); } }
       if (curChat() === ws) {
-        const atBottom = flow.scrollHeight - flow.scrollTop - flow.clientHeight <= 1;
+        const atBottom = !!ws._scrollState?.bottom || flow.scrollHeight - flow.scrollTop - flow.clientHeight <= 2;
         flow.querySelector('.thr-empty')?.remove();
         flow.querySelectorAll('.thr-pending').forEach(el => el.remove());
-        flow.insertAdjacentHTML('beforeend', pendingHtml(ws, [...flow.querySelectorAll(':scope > .thr-seg')].at(-1)?.dataset.head || ''));
+        const queueBox = flow.querySelector(':scope > .thr-queue');
+        const html = pendingHtml(ws, [...flow.querySelectorAll(':scope > .thr-seg')].at(-1)?.dataset.head || '');
+        if (queueBox) queueBox.insertAdjacentHTML('beforebegin', html);
+        else flow.insertAdjacentHTML('beforeend', html);
         flow.querySelectorAll('.thr-pending img.thr-img').forEach(bindThreadImage);
         flow.querySelectorAll('.thr-pending .thr-oui-answer').forEach(fillOpenuiAnswer);
         lockPassedOpenui(flow);
@@ -14701,7 +14886,7 @@
     if (snapshot) renderChatQueue(ws, snapshot);
   }
   async function sendQueuedMessage(ws, id, steer = !!chatWorking(ws), completionAt = 0) {
-    if (_queueDraining.has(ws.id) || _chatSending.has(ws.id) || ws._editingQueued) return;
+    if (_queueDraining.has(ws.id) || _chatSending.has(ws.id) || _chatStarting.has(ws.id) || ws._editingQueued) return;
     const message = ws.chat?.queuedMessages?.find(m => m.id === id);
     if (!message) return;
     _queueDraining.add(ws.id);
@@ -14710,8 +14895,10 @@
       if (await deliverChatMessage(ws, message, steer)) {
         if (completionAt) ws._queueCompletionAt = completionAt;
         ws.chat.queuedMessages = ws.chat.queuedMessages.filter(m => m.id !== id);
+        if (!ws.chat.queuedMessages.length) delete ws.chat.queuePaused;
         // Each remaining message waits for the newly dispatched turn, not an old completion.
-        ws.chat.queuedMessages.forEach(m => { if (!m.sendAt) m.after = Math.max(m.after, nextAfter + 1); });
+        ws.chat.queuedMessages.forEach(m => { if (!m.sendAt) m.after = Math.max(m.after || 0, nextAfter + 1); });
+        if (message.sendAt && typeof renderThreadsSidebar === 'function') renderThreadsSidebar();
       } else ws.chat.queuePaused = true;
       updateChatQueue(ws); saveState();
     } finally { _queueDraining.delete(ws.id); }
@@ -14781,9 +14968,17 @@
     if (button.dataset.queueAct === 'remove') {
       if (ws._editingQueued === id) finishQueuedEdit(ws, false);
       ws.chat.queuedMessages = ws.chat.queuedMessages.filter(m => m.id !== id);
+      if (!ws.chat.queuedMessages.length) delete ws.chat.queuePaused;
       if (message?.sendAt) { syncThreadComposer(ws); renderThreadsSidebar(); }
     }
-    else ws.chat.queuePaused = !ws.chat.queuePaused;
+    else {
+      ws.chat.queuePaused = !ws.chat.queuePaused;
+      // Unpausing while the agent is already idle: don't stay blocked on an older after/completion timestamp.
+      if (!ws.chat.queuePaused && !chatWorking(ws)) {
+        ws._queueCompletionAt = 0;
+        for (const m of ws.chat.queuedMessages || []) if (!m.sendAt) m.after = 0;
+      }
+    }
     updateChatQueue(ws); saveState();
   });
   async function drainChatQueue(ws) {
@@ -14794,7 +14989,7 @@
       message.sendAt > 0 && message.sendAt <= now && (!earliest || message.sendAt < earliest.sendAt) ? message : earliest, null);
     if (due && !ws._resuming && !ws._cliView && !chatWorking(ws)) { await sendQueuedMessage(ws, due.id, false); return; }
     const first = queue.find(message => !message.sendAt);
-    if (!first) return;
+    if (!first || ws._resuming || ws._cliView) return;
     const t = liveThreadAgent(ws);
     if (!t) return; // Never send a queued prompt to a shell or restart a closed agent automatically.
     const harness = _tabAgent.get(t.id);
@@ -14848,8 +15043,9 @@
   // A project's own icon (favicon / app icon, found by the main process like T3 Code), else the folder icon.
   // Looked up once per folder per session; the sidebar and composer update when one arrives.
   const _projIcons = new Map(); // cwd -> { value: dataUrl | null } (value absent while loading)
+  let _tsIconTimer = 0;
   function projectIconHtml(cwd, fallback = 'ph-folder') {
-    const folderIcon = `<i class="ph ${fallback}" aria-hidden="true"></i>`;
+    const folderIcon = `<i class="ph ${fallback === 'ph-folder' ? 'ph-folder ft-folder' : fallback}" aria-hidden="true"></i>`;
     if (!cwd || chatFolderName(cwd) === 'No project' || !window.electronAPI?.projectIcon) return folderIcon;
     let entry = _projIcons.get(cwd);
     if (!entry) {
@@ -14862,7 +15058,7 @@
             button.firstElementChild.outerHTML = projectIconHtml(cwd);
           }
         });
-        renderThreadsSidebar();
+        if (!_tsIconTimer) _tsIconTimer = setTimeout(() => { _tsIconTimer = 0; renderThreadsSidebar(); }, 50);
       }, () => { entry.value = null; });
     }
     return entry.value ? `<img class="ts-proj-icon" src="${entry.value}" alt="" aria-hidden="true">` : folderIcon;
@@ -15200,7 +15396,7 @@
     tsAside.inert = !tsOpen;
     document.getElementById('btn-threads')?.setAttribute('aria-expanded', String(tsOpen));
     if (!tsLeft) try { localStorage.setItem('tv-threads-sidebar', tsOpen ? '1' : ''); } catch {}
-    if (tsOpen) renderThreadsSidebar();
+    if (tsOpen && !_booting) renderThreadsSidebar();
     if (!document.body.classList.contains('ui-animations')) tsSettle();
   }
   tsAside.addEventListener('transitionend', e => { if (e.target === tsAside && e.propertyName === 'width') { releaseTermFits(); tsSettle(); } });
@@ -15237,15 +15433,18 @@
     sash.addEventListener('pointermove', move); sash.addEventListener('pointerup', up);
   });
   document.getElementById('btn-threads')?.addEventListener('click', () => setThreadsSidebar(!tsOpen));
-  try { if (!SETTINGS_ONLY && localStorage.getItem('tv-threads-sidebar')) setThreadsSidebar(true); } catch {}
-  try { const place = localStorage.getItem('tv-threads-place'); if (place === 'left' || place === 'swap') { tsPlace.value = place; if (!SETTINGS_ONLY) placeThreads(place); } } catch {}
+  try {
+    const place = localStorage.getItem('tv-threads-place');
+    if (!SETTINGS_ONLY && (place === 'left' || place === 'swap')) { tsPlace.value = place; placeThreads(place); }
+    else if (!SETTINGS_ONLY && localStorage.getItem('tv-threads-sidebar')) setThreadsSidebar(true);
+  } catch {}
   // The Settings window shares localStorage; follow its change here.
   if (!SETTINGS_ONLY) window.addEventListener('storage', e => {
     if (e.key !== 'tv-threads-place') return;
     tsPlace.value = e.newValue || 'right';
     placeThreads(tsPlace.value);
   });
-  setInterval(renderThreadsSidebar, 1000); // working timers and statuses; selection updates on activation
+  setInterval(() => { if (!document.hidden) renderThreadsSidebar(); }, 1000); // working timers and statuses; selection updates on activation
 
   // ── Syntax highlighting (shell, JSON) for tool calls and code blocks: escaped spans, colors from the terminal theme ──
   const tk = (cls, t) => `<span class="tk-${cls}">${escHtml(t)}</span>`;
@@ -15342,17 +15541,24 @@
     ini: 'ini', toml: 'ini', yml: 'ini', yaml: 'ini', png: 'png', jpg: 'jpg', jpeg: 'jpg', gif: 'image', webp: 'image', bmp: 'image', zip: 'archive', gz: 'archive', tar: 'archive' };
   // Its color group (an ft-* class, colored in workspace.css); any other file gets ft-other.
   const FILE_COLORS = Object.fromEntries(Object.entries({
-    js: 'js mjs cjs', ts: 'ts mts cts tsx jsx', html: 'html htm xml', css: 'css scss sass less', py: 'py', rs: 'rs',
+    js: 'js mjs cjs', ts: 'ts mts cts', react: 'jsx tsx', html: 'html htm xml', css: 'css scss sass less', py: 'py', rs: 'rs',
     c: 'c h cpp cc hpp cs', go: 'go', jvm: 'java kt kts scala', rb: 'rb', php: 'php', shell: 'sh bash zsh fish ps1 bat cmd',
-    json: 'json jsonc json5', config: 'yml yaml toml ini env conf lock cfg', md: 'md mdx txt rst', data: 'csv tsv sql db',
-    vue: 'vue', svelte: 'svelte', pdf: 'pdf', image: 'png jpg jpeg gif webp bmp svg ico', archive: 'zip gz tar rar 7z',
+    json: 'json jsonc json5', config: 'yml yaml toml ini env conf lock cfg npmrc nvmrc eslintrc prettierrc babelrc editorconfig dockerignore',
+    git: 'gitignore gitattributes gitmodules gitkeep', md: 'md mdx txt rst', data: 'csv tsv sql db sqlite',
+    vue: 'vue', svelte: 'svelte', pdf: 'pdf', svg: 'svg', image: 'png jpg jpeg gif webp bmp ico', archive: 'zip gz tar rar 7z',
   }).flatMap(([group, exts]) => exts.split(' ').map(ext => [ext, group])));
   const linkFileIcon = href => {
     const path = href.replace(/#.*$/, '').replace(/:\d+(:\d+)?$/, '');
     if (/[\\/]$/.test(path)) return 'ph-folder ft-folder';
-    const ext = (path.match(/\.(\w+)$/) || [])[1]?.toLowerCase();
+    const base = path.split(/[\\/]/).pop().toLowerCase();
+    const ext = (base.match(/\.(\w+)$/) || [])[1];
     const icon = /^json[c5]?$/.test(ext) ? 'ph-brackets-curly' : FILE_ICONS[ext] ? 'ph-file-' + FILE_ICONS[ext] : ext ? 'ph-file-code' : 'ph-file';
-    return `${icon} ft-${FILE_COLORS[ext] || 'other'}`;
+    const group = FILE_COLORS[ext]
+      || (/^\.env(\.|$)|(?:^|[.-])lock$/.test(base) ? 'config'
+        : /^dockerfile(\.|$)/.test(base) ? 'ts'
+        : /^makefile$/.test(base) ? 'shell'
+        : /^license(\.|$)/.test(base) ? 'md' : 'other');
+    return `${icon} ft-${group}`;
   };
   // A link's icon: web links show the site's /favicon.ico (the globe when it has none), paths their file type.
   const _faviconMissing = new Set(); // hosts whose favicon failed: straight to the globe on re-render
@@ -15399,7 +15605,7 @@
   // a dialog listing them all. ──
   function replySources(msg) {
     const seen = new Map();
-    msg.querySelectorAll('.thr-msg-text button.thr-link[data-href], .thr-msg-text a[href^="http"]').forEach(el => {
+    msg.querySelectorAll('.thr-msg-text .thr-link[data-href], .thr-msg-text a[href^="http"]').forEach(el => {
       const href = el.dataset.href || el.getAttribute('href');
       if (!/^https?:\/\//i.test(href)) return;
       const key = href.replace(/[/#]+$/, '');
@@ -15515,16 +15721,35 @@
     }
     return kids(el);
   }
+  const INLINE_COPY_ANCESTOR = 'strong, b, em, del, s, .thr-link, .thr-image-ref, .thr-skill-ref, .thr-cite';
   function mdFromRange(range, scope) {
-    let fragment = range.cloneContents();
-    // cloneContents omits shared ancestors, including a link when only its label is selected.
     let ancestor = range.commonAncestorContainer;
     if (ancestor.nodeType !== Node.ELEMENT_NODE) ancestor = ancestor.parentElement;
-    while (ancestor && ancestor !== scope && scope.contains(ancestor)) {
-      const wrapper = ancestor.cloneNode(false);
-      wrapper.append(fragment);
-      fragment = wrapper;
-      ancestor = ancestor.parentElement;
+    // Copying inside a code block copies raw code text without adding ``` fences (like T3 Code).
+    const pre = ancestor?.closest('pre');
+    if (pre && scope.contains(pre)) return range.toString();
+    let fragment = range.cloneContents();
+    // Wrap only shared inline ancestors (links, bold/italic) — never block containers like ul/li/blockquote/h1..h6
+    // unless the cloned fragment itself consists of their direct child items (e.g. multiple selected <li>s).
+    const hasLi = [...fragment.children].some(c => c.nodeName === 'LI');
+    const hasTr = [...fragment.children].some(c => c.nodeName === 'TR');
+    if (hasLi && ancestor && (ancestor.nodeName === 'UL' || ancestor.nodeName === 'OL') && scope.contains(ancestor)) {
+      const list = ancestor.cloneNode(false);
+      list.append(fragment);
+      fragment = list;
+    } else if (hasTr && ancestor?.closest('table') && scope.contains(ancestor.closest('table'))) {
+      const table = ancestor.closest('table').cloneNode(false);
+      table.append(fragment);
+      fragment = table;
+    } else {
+      while (ancestor && ancestor !== scope && scope.contains(ancestor)) {
+        if (ancestor.matches(INLINE_COPY_ANCESTOR)) {
+          const wrapper = ancestor.cloneNode(false);
+          wrapper.append(fragment);
+          fragment = wrapper;
+        }
+        ancestor = ancestor.parentElement;
+      }
     }
     // A collapsed section (Worked for…, thinking, steps) copies nothing of what it hides.
     for (const d of fragment.querySelectorAll?.('details:not([open])') || []) [...d.childNodes].forEach(c => { if (c.nodeName !== 'SUMMARY') c.remove(); });
@@ -15592,7 +15817,7 @@
           if (destination !== undefined) href = destinations[Number(destination)];
           if (bare) { href = label = bare; }
           const tip = /^https?:/i.test(href) ? href : href.split(/[\\/]/).filter(Boolean).at(-1) || href;
-          const link = label ? `<button type="button" class="thr-link" data-href="${href}" title="${tip}">${linkIconHtml(href)}${label}</button>` : '';
+          const link = label ? `<a href="#" class="thr-link" draggable="false" data-href="${href}" title="${tip}">${linkIconHtml(href)}${label}</a>` : '';
           const raw = href.replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
           // ![alt](https://…) and ![alt](data:image/…) are shown inline, never fetched until the markdown says so; a failed load falls back to the alt text.
           if (bang && !bare && (/^https?:\/\//i.test(raw) || /^data:image\/(png|jpe?g|gif|webp);base64,/i.test(raw)))
@@ -16040,12 +16265,9 @@
     const el = threadPart(surface, 'ctx');
     if (!el) return;
     const h = harnessOf(chatOpts(ws).harness), u = h && _usageLimits?.[h.id];
-    if (window.electronAPI?.usageLimits && h && usageProviderIds.includes(h.id) && Date.now() - _usageRingAskAt > 5 * 60000) {
-      _usageRingAskAt = Date.now(); // at most every 5 min from here (a refresh starts the agent's CLI)
-      void refreshUsageLimits().then(() => {
-        const tab = curChat();
-        if (tab) { syncUsageRing(tab); renderQuotaResume(tab); }
-      });
+    if (window.electronAPI?.usageLimits && h && usageProviderIds.includes(h.id) && Date.now() - _usageRingAskAt > 60000) {
+      _usageRingAskAt = Date.now();
+      void refreshUsageLimits();
     }
     const windows = (u?.windows || []).filter(w => Number.isFinite(w.used));
     setUsageMeter(el, 'meterPlan', windows.length ? { name: h.name, bin: h.bin, plan: u.plan || '', windows } : null);
@@ -16179,6 +16401,7 @@
       if (flow._historyLoad === load) delete flow._historyLoad;
     }
   }
+  let _bootChatPrefetch = null;
   async function loadThreadFlow(ws, surface, flow, storeId) {
     const api = window.electronAPI;
     const segs = threadSegments(ws);
@@ -16190,29 +16413,37 @@
     if (segs.length && !api?.threadHistory) note = 'The history preview needs the desktop app.';
     else if (segs.length) {
       const meta = threadMeta(ws);
+      const pref = _bootChatPrefetch && _bootChatPrefetch.id === ws.id && _bootChatPrefetch.storeId === storeId ? _bootChatPrefetch : null;
+      if (pref) _bootChatPrefetch = null;
+      // Start the full transcript read immediately in parallel with the saved preview so switching/booting never pays both serially.
+      let fullDone = false;
+      const fullPromise = (pref?.full || api.threadHistory(meta)).then(
+        res => { fullDone = true; return { ok: true, res }; },
+        () => { fullDone = true; return { ok: false }; }
+      );
       if (!flow.firstElementChild) {
         flow.innerHTML = '<div class="thr-empty" role="status"><span class="tv-loading-spinner" aria-hidden="true"></span><span>Loading conversation…</span></div>';
       }
-      if (!flow._historyPreviewTried && !flow.dataset.seen && api.threadHistoryPreview
+      if (!flow._historyPreviewTried && !flow.dataset.seen && (pref?.preview || api.threadHistoryPreview)
         && !ws.chat?.side && !pendingMessages(ws).length && !chatWorking(ws)
         && (!ws._scrollState || ws._scrollState.bottom)) {
         flow._historyPreviewTried = true;
-        const cached = await api.threadHistoryPreview(meta).catch(() => null);
+        const cached = await (pref?.preview || api.threadHistoryPreview(meta)).catch(() => null);
         if (!current()) return;
-        if (cached?.length && !flow.dataset.seen && !pendingMessages(ws).length && !chatWorking(ws)) {
+        // Skip the intermediate preview render if the full history is already ready.
+        if (!fullDone && cached?.length && !flow.dataset.seen && !pendingMessages(ws).length && !chatWorking(ws)) {
           renderThreadFlow(ws, surface, flow, segs, cached, '', true);
-          // Show the saved tail before parsing or rendering the full transcript.
-          if (!document.hidden) await new Promise(resolve => {
-            const timeout = setTimeout(() => { cancelAnimationFrame(frame); resolve(); }, 64);
-            let frame = requestAnimationFrame(() => {
-              frame = requestAnimationFrame(() => { clearTimeout(timeout); resolve(); });
-            });
+          // Yield a single frame so the saved tail paints immediately while fullPromise finishes.
+          if (!document.hidden && !fullDone) await new Promise(resolve => {
+            const timeout = setTimeout(() => { cancelAnimationFrame(frame); resolve(); }, 32);
+            const frame = requestAnimationFrame(() => { clearTimeout(timeout); resolve(); });
           });
           if (!current()) return;
         }
       }
-      try { hist = await api.threadHistory(meta); }
-      catch { note = 'Could not read the history.'; }
+      const full = await fullPromise;
+      if (full.ok) hist = full.res;
+      else note = 'Could not read the history.';
     }
     if (!current()) return;
     if (note && flow._showingHistoryPreview) return;
@@ -16266,12 +16497,12 @@
       saveState();
     });
     // A sent message is in the transcript: the user message at or after it was sent, starting with its text.
-    const inTranscript = (text, at, afterTs = 0, beforeTs = Infinity) => {
+    const inTranscript = (text, at, afterTs = 0, beforeTs = Infinity, claimed = null) => {
       // (Hidden notes, e.g. a dropped thread's, never reach the transcript's text.)
       const head = text.replace(/\s*<terminalvibe_context\b[\s\S]*?<\/terminalvibe_context>\s*$/, '').replace(/\s+/g, ' ').trim().slice(0, 60)
         .replace(/^[/$]/, ''); // a sent "/skill" can come back as "$skill" in the transcript
       for (const segment of hist) {
-        const match = segment.items.find(m => m.role === 'user' && !m.stopped && (Date.parse(m.ts) || Infinity) >= at - 5000
+        const match = segment.items.find(m => m.role === 'user' && !m.stopped && (!claimed || !claimed.has(m)) && (Date.parse(m.ts) || Infinity) >= at - 5000
           && (!afterTs || Date.parse(m.ts) > afterTs) && (beforeTs === Infinity || Date.parse(m.ts) < beforeTs)
           && String(m.text || '').replace(/\s+/g, ' ').includes(head));
         if (match) return match;
@@ -16321,9 +16552,10 @@
       resumed.add(ts);
       if (!preview && !entry.ts) { entry.ts = ts; saveState(); }
     }
-    const working = !!chatWorking(ws);
+    const working = !!chatWorking(ws), claimed = new Set();
     const remaining = pending.filter(pend => {
-      const got = inTranscript(pend.text, pend.at, pend.afterTs);
+      const got = inTranscript(pend.text, pend.at, pend.afterTs, Infinity, claimed);
+      if (got) claimed.add(got);
       if (got && pend.resume) {
         pend.resumeTs = got.ts;
         resumed.add(got.ts);
@@ -16349,7 +16581,7 @@
     const sigP = sig + '|r' + [...resumed].join(',') + '|p' + remaining.length + (working ? '|w' : '') + (awaitingTurnPrompt ? '|awaiting-prompt' : '') + '|c' + ctx.key;
     if (sigP === (surface === thrPage ? _flowSig : flow.dataset.signature)) return;
     if (surface === thrPage) _flowSig = sigP; else flow.dataset.signature = sigP;
-    const atBottom = flow.scrollHeight - flow.scrollTop - flow.clientHeight <= 1;
+    const atBottom = !!ws._scrollState?.bottom || flow.scrollHeight - flow.scrollTop - flow.clientHeight <= 2;
     const scrollTop = flow.scrollTop;
     const distanceFromBottom = replacingPreview ? flow.scrollHeight - flow.clientHeight - scrollTop : 0;
     ws._usedModel = { harness: segs.at(-1)?.harness, model: hist[segs.length - 1]?.usedModel || null }; // for pendingHtml's headers
@@ -16768,7 +17000,7 @@
       const d = _chatDiffs.get(b.closest('.thr-changes').dataset.diffKey);
       if (d) openChatDiffPanel(ws, d.files, d.cwd, b.closest('.thr-changes').dataset.diffKey);
     }));
-    flow.append(content);
+    if (content._mount) content._mount(); else flow.append(content);
     lockPassedOpenui(flow);
     refreshAgentProcCards();
     renderChatErrors(ws, flow);
@@ -16781,14 +17013,25 @@
     }
     newImages.forEach(img => bindThreadImage(img, img.matches('.thr-msg.user[data-key] > .thr-images .thr-img')));
     observeThreadImages(flow);
-    if (!flow.dataset.seen && ws._scrollState && !ws._scrollState.bottom) { flow.scrollTop = ws._scrollState.top; flow.dataset.seen = '1'; } // back where it was
+    // Apply prompt-rail padding and composer padding BEFORE measuring bottom so post-render observers don't shift scroll.
+    if (surface === thrPage) {
+      renderPromptNav();
+      if (!surface.style.getPropertyValue('--thr-composer-pad')) {
+        const cw = surface.querySelector('.thr-composer-wrap');
+        if (cw?.offsetHeight) surface.style.setProperty('--thr-composer-pad', cw.offsetHeight + 12 + 'px');
+      }
+    }
+    const wasSeen = !!flow.dataset.seen;
+    if (!wasSeen && ws._scrollState && !ws._scrollState.bottom) { flow.scrollTop = ws._scrollState.top; flow.dataset.seen = '1'; } // back where it was
     else {
       const bottom = Math.max(0, flow.scrollHeight - flow.clientHeight);
-      const restoredTop = atBottom || !flow.dataset.seen ? bottom
-        : replacingPreview ? bottom - distanceFromBottom : scrollTop;
+      const pinBottom = atBottom || !wasSeen || (replacingPreview && distanceFromBottom <= 2);
+      const restoredTop = pinBottom ? bottom
+        : replacingPreview ? Math.max(0, bottom - distanceFromBottom) : scrollTop;
       // Assigning the current position cancels an in-flight smooth scroll.
       if (flow.scrollTop !== restoredTop) flow.scrollTop = restoredTop;
       flow.dataset.seen = '1';
+      if (surface === thrPage) ws._scrollState = { top: flow.scrollTop, bottom: pinBottom };
     }
     if (surface === thrPage) syncScrollEnd();
   }
@@ -16879,9 +17122,49 @@
     // A selection across messages copies them as a transcript of their original markdown.
     if (!flow._copyBound) {
       flow._copyBound = true;
-      // Chips are user-select:all (selected whole in a drag); a plain click on one must not select it.
+      // Atomic message chips use user-select:none so Chromium never cuts them in half or flickers during drag;
+      // mark any chip completely enclosed by the selection range with .sel so it highlights cleanly as one unit.
+      if (!document._tvChipSelBound) {
+        document._tvChipSelBound = true;
+        const CHIP_SEL = '.thr-inline-ref, .thr-image-ref, .thr-thread-mention, .thr-cite';
+        const selectedChips = new Set();
+        const clearChips = () => { for (const c of selectedChips) c.classList.remove('sel'); selectedChips.clear(); };
+        document.addEventListener('selectionchange', () => {
+          const sel = window.getSelection();
+          if (!sel || sel.isCollapsed || !sel.rangeCount) { if (selectedChips.size) clearChips(); return; }
+          const r = sel.getRangeAt(0);
+          const root = r.commonAncestorContainer.nodeType === Node.ELEMENT_NODE ? r.commonAncestorContainer : r.commonAncestorContainer.parentElement;
+          const host = root?.closest?.('.thr-flow');
+          if (!host) { if (selectedChips.size) clearChips(); return; }
+          const next = new Set();
+          const chipRange = document.createRange();
+          const candidates = root.querySelectorAll ? root.querySelectorAll(CHIP_SEL) : [];
+          for (const chip of candidates) {
+            if (!chip.closest('.thr-msg-text')) continue;
+            // Only mark the outermost chip when one wraps another (e.g. .thr-inline-ref > .thr-image-ref).
+            if (chip.parentElement?.closest(CHIP_SEL)) continue;
+            chipRange.selectNode(chip);
+            if (r.compareBoundaryPoints(Range.START_TO_START, chipRange) <= 0
+              && r.compareBoundaryPoints(Range.END_TO_END, chipRange) >= 0) next.add(chip);
+          }
+          for (const c of selectedChips) if (!next.has(c)) { c.classList.remove('sel'); selectedChips.delete(c); }
+          for (const c of next) if (!selectedChips.has(c)) { c.classList.add('sel'); selectedChips.add(c); }
+        });
+      }
+      // Triple-click selects the entire paragraph/item including any leading, middle, or trailing atomic chips
+      // (Chromium's native triple-click stops at inline-flex / user-select:none chip boundaries).
       flow.addEventListener('mousedown', e => {
-        if (e.button === 0 && !e.shiftKey && e.target.closest?.('.thr-msg-text :is(.thr-inline-ref, .thr-image-ref, .thr-thread-mention, .thr-cite)')) e.preventDefault();
+        if (e.button !== 0 || e.detail < 3) return;
+        const msg = e.target.closest?.('.thr-msg-text');
+        if (!msg || e.target.closest('pre')) return;
+        const block = e.target.closest('p, li, blockquote, .thr-h, td, th') || msg;
+        if (!block.querySelector('.thr-inline-ref, .thr-image-ref, .thr-thread-mention, .thr-cite')) return;
+        e.preventDefault();
+        const range = document.createRange();
+        range.selectNodeContents(block);
+        const sel = window.getSelection();
+        sel.removeAllRanges();
+        sel.addRange(range);
       });
       flow.addEventListener('copy', e => {
         const sel = getSelection();
@@ -17024,6 +17307,7 @@
     ws.chat ||= { createdAt: Date.now() };
     const message = { id: uuid(), text, typed: text, files, at: Date.now(), after: _turns.get(ws.id)?.sentAt || Date.now() };
     if (chatWorking(ws) || _chatStarting.has(ws.id) || _chatSending.has(ws.id)) {
+      if (!ws.chat.queuedMessages?.length) delete ws.chat.queuePaused;
       (ws.chat.queuedMessages ||= []).push(message);
       renderChatQueue(ws); saveState();
       return;
@@ -17146,8 +17430,10 @@
       if (mode === 'schedule') {
         if (!(sendAt > Date.now())) throw new Error('Choose a time in the future');
         w.chat.opts ??= chatOpts(w);
+        if (!w.chat.queuedMessages?.length) delete w.chat.queuePaused;
         (w.chat.queuedMessages ||= []).push({ ...message, sendAt, scheduleMode: scheduleMode === 'clock' ? 'clock' : 'countdown' });
       } else if (mode === 'queue' || _chatStarting.has(w.id) || _chatSending.has(w.id)) {
+        if (!w.chat.queuedMessages?.length) delete w.chat.queuePaused;
         (w.chat.queuedMessages ||= []).push(message);
       } else if (!await deliverChatMessage(w, message, mode === 'steer' && !!chatWorking(w))) {
         (w.chat.queuedMessages ||= []).unshift(message); w.chat.queuePaused = true;
@@ -17221,7 +17507,7 @@
       if (catalog.items === undefined) await catalog.pending;
       let skillItems = [];
       if (kind === 'slash' && showSkillsInSlash(harness)) {
-        const sc = chatCatalogs.get(JSON.stringify(['skill', harness, cwd]));
+        const sc = chatCatalog('skill', harness, cwd, w.id);
         if (sc?.items === undefined && sc?.pending) await sc.pending;
         skillItems = (sc?.items || []).map(skill => ({ ...skill, skill: true }));
       }
@@ -17356,11 +17642,18 @@
     async queue(id, act, msgId) {
       const w = mobileThread(id), message = w.chat?.queuedMessages?.find(m => m.id === msgId);
       if (act === 'send') { if (message) await sendQueuedMessage(w, msgId); return true; }
-      if (act === 'pause') w.chat.queuePaused = !w.chat.queuePaused;
+      if (act === 'pause') {
+        w.chat.queuePaused = !w.chat.queuePaused;
+        if (!w.chat.queuePaused && !chatWorking(w)) {
+          w._queueCompletionAt = 0;
+          for (const m of w.chat.queuedMessages || []) if (!m.sendAt) m.after = 0;
+        }
+      }
       else if (!message) return null;
       else {
         if (w._editingQueued === msgId) finishQueuedEdit(w, false);
         w.chat.queuedMessages = w.chat.queuedMessages.filter(m => m.id !== msgId);
+        if (!w.chat.queuedMessages.length) delete w.chat.queuePaused;
       }
       updateChatQueue(w); saveState(); renderThreadsSidebar();
       return act === 'edit' ? message.text : true;
@@ -17423,6 +17716,32 @@
   };
   function updateThreadHistory(flow, chunks) {
     const previous = flow._historyChunks || [];
+    // Same chunk count (e.g. an earlier turn's git diff card resolved): patch only the changed chunk(s) in place
+    // so unchanged turns keep their DOM, images, and scroll position without collapsing scrollHeight.
+    if (previous.length === chunks.length && previous.length > 0
+      && previous.every(c => c.nodes.every(node => node.parentNode === flow))) {
+      const edits = [], kept = previous.slice(), batch = document.createDocumentFragment();
+      const template = document.createElement('template');
+      for (let i = 0; i < chunks.length; i++) {
+        if (previous[i].html === chunks[i]) continue;
+        template.innerHTML = chunks[i];
+        const nodes = [...template.content.childNodes];
+        kept[i] = { html: chunks[i], nodes };
+        edits.push({ index: i, oldNodes: previous[i].nodes, nodes });
+        batch.append(template.content);
+      }
+      flow._historyChunks = kept;
+      batch._mount = () => {
+        for (const { index, oldNodes, nodes } of edits) {
+          const anchor = oldNodes[0]
+            || kept.slice(index + 1).flatMap(c => c.nodes).find(n => n.parentNode === flow)
+            || flow.querySelector(':scope > .thr-queue, :scope > .thr-working') || null;
+          for (const n of nodes) flow.insertBefore(n, anchor);
+          for (const n of oldNodes) n.remove();
+        }
+      };
+      return batch;
+    }
     let first = 0;
     while (first < chunks.length && previous[first]?.html === chunks[first]
       && previous[first].nodes.every(node => node.parentNode === flow)) first++;
@@ -20756,8 +21075,18 @@
   // ── Settings > Providers (T3 Code's layout): a list of the agent CLIs beside the selected one's editor.
   // Overrides live in the main process (electron/providers.js) and apply to chats started after a change.
   const PROVIDER_CONFIG_ENV = { claude: ['CLAUDE_CONFIG_DIR', '~/.claude'], codex: ['CODEX_HOME', '~/.codex'] };
-  let _prov = null, _provSelected = null, _provLoading = false, _provEmails = {};
+  let _prov = null, _provSelected = null, _provLoading = false, _provUsageLoading = false, _provUsageSeq = 0, _provNeedsFreshUsage = false, _provAccounts = {};
   const _provEmailShown = new Set();
+  const provAccountsFrom = limits => Object.fromEntries(Object.entries(limits || {})
+    .map(([id, u]) => [id, typeof u?.email === 'string' && u.email ? u.email : (u?.signedIn || u?.windows?.length ? true : null)])
+    .filter(([, v]) => v));
+  function cacheUsageLimits(limits) {
+    if (!limits || !Object.keys(limits).length) return;
+    _usageLimits = { ..._usageLimits, ...limits };
+    _usageAt = Date.now();
+    try { localStorage.setItem(usageCacheKey, JSON.stringify(_usageLimits)); } catch {}
+    if (_usageModal) renderUsageModal();
+  }
   const provHarnesses = () => THREAD_HARNESSES.filter(h => !h.retired)
     .sort((a, b) => !_prov?.agents[a.bin]?.path - !_prov?.agents[b.bin]?.path); // installed first, stable
   const provCfg = id => (_prov.config[id] ||= {});
@@ -20774,20 +21103,44 @@
     const api = window.electronAPI, panel = document.getElementById('providers-panel');
     if (!api?.providersStatus) { panel.innerHTML = '<div class="prov-empty">Provider settings need the desktop app.</div>'; return; }
     if (_provLoading) return;
+    const forceUsage = fresh || _provNeedsFreshUsage;
+    _provNeedsFreshUsage = false;
     _provLoading = true; drawProvidersHead(); if (!_prov) panel.innerHTML = '<div class="prov-empty"><i class="ph ph-circle-notch prov-spin" aria-hidden="true"></i>Checking providers…</div>';
+    let bgUsage = null, usageSeq = 0;
     try {
-      // The account comes with the usage read (it spawns the CLIs): cached unless refreshing.
-      const [status, usage] = await Promise.all([api.providersStatus(THREAD_HARNESSES.map(h => h.bin)), fresh && api.usageLimits ? api.usageLimits(true).catch(() => null) : null]);
+      // The account comes with the usage read (main process caches for 1 min; Refresh bypasses cache).
+      const cached = _usageLimits || readUsageCache();
+      if (api.usageLimits) {
+        usageSeq = ++_provUsageSeq;
+        _provUsageLoading = true;
+        bgUsage = api.usageLimits(forceUsage).catch(() => null);
+      }
+      const [status, usage] = await Promise.all([api.providersStatus(THREAD_HARNESSES.map(h => h.bin)), forceUsage ? bgUsage : null]);
       const keep = _prov?.config; // edits made while it loaded win
       _prov = { ...status, config: keep || status.config || {}, at: Date.now() };
-      _provEmails = Object.fromEntries(Object.entries(usage || _usageLimits || readUsageCache() || {}).map(([id, u]) => [id, u?.email]).filter(([, e]) => e));
+      if (forceUsage && usageSeq === _provUsageSeq) {
+        _provUsageLoading = false;
+        if (usage) { _provAccounts = provAccountsFrom(usage); cacheUsageLimits(usage); }
+        else _provAccounts = provAccountsFrom(cached);
+      } else {
+        _provAccounts = provAccountsFrom(cached);
+      }
       document.getElementById('providers-status').textContent = '';
     } catch (e) {
+      if (usageSeq === _provUsageSeq) _provUsageLoading = false;
       document.getElementById('providers-status').textContent = `Could not check providers: ${e.message}`;
     } finally { _provLoading = false; }
     if (!_prov) { panel.innerHTML = '<div class="prov-empty">Could not read providers.</div>'; drawProvidersHead(); return; }
     if (!provHarnesses().some(h => h.id === _provSelected)) _provSelected = provHarnesses()[0].id;
     drawProviders();
+    if (!forceUsage && bgUsage) {
+      bgUsage.then(usage => {
+        if (usageSeq !== _provUsageSeq) return;
+        _provUsageLoading = false;
+        if (usage) { _provAccounts = provAccountsFrom(usage); cacheUsageLimits(usage); }
+        if (_prov && document.querySelector('#providers-panel .prov-ed-status')) drawProviderStatus();
+      });
+    }
   }
   function drawProvidersHead() {
     const btn = document.getElementById('providers-refresh');
@@ -20833,7 +21186,8 @@
     void saveProviders(false);
   });
   function drawProviderStatus() {
-    const h = harnessOf(_provSelected), a = _prov.agents[h.bin] || {}, st = provState(h), email = _provEmails[h.id], shown = _provEmailShown.has(h.id);
+    const h = harnessOf(_provSelected), a = _prov.agents[h.bin] || {}, st = provState(h), acct = _provAccounts[h.id], email = typeof acct === 'string' ? acct : '', shown = _provEmailShown.has(h.id);
+    const checking = _provUsageLoading && !acct && a.path && provOn(h) && usageProviderIds.includes(h.id);
     const row = (label, value) => value ? `<div class="prov-kv"><span class="prov-label">${label}</span><span class="prov-value">${value}</span></div>` : '';
     document.querySelector('#providers-panel .prov-ed-status').innerHTML =
       `<div class="prov-ed-head"><span class="prov-logo" style="--prov-color:${h.color || 'var(--fg)'}">${procIconHtml(h.bin, 'ph-robot')}</span><span class="prov-ed-title">${escHtml(h.name)}</span>${provSwitch(h, provOn(h))}</div>`
@@ -20841,11 +21195,14 @@
       + row('Path', a.path ? `<code>${escHtml(a.path)}</code>` : '')
       + row('Version', a.version ? `<code>${escHtml(a.version)}</code>` : '')
       + row('Account', email ? `<button type="button" class="prov-email" data-act="email" data-id="${h.id}" aria-pressed="${shown}" title="Click to ${shown ? 'hide' : 'reveal'} email">${escHtml(email)}</button>`
+        : acct === true ? '<i class="ph ph-check-circle prov-success" aria-hidden="true"></i>Signed in'
+        : checking ? '<i class="ph ph-circle-notch prov-spin prov-dim" aria-hidden="true"></i><span class="prov-dim">Checking…</span>'
         : a.path && provOn(h) && PROV_LOGIN[h.id] ? `<button type="button" class="prov-add" data-act="login" title="Opens the CLI's own sign-in in a new terminal tab"><i class="ph ph-sign-in" aria-hidden="true"></i>Sign in</button>` : '');
   }
   // Each CLI's own sign-in, run in a terminal tab (they're interactive: a browser link, a pasted code).
   const PROV_LOGIN = { claude: ['auth', 'login'], codex: ['login'], antigravity: [], opencode: ['auth', 'login'], 'cursor-agent': ['login'] };
   function startProviderLogin(h) {
+    _provNeedsFreshUsage = true;
     const bin = _prov?.agents[h.bin]?.path || _chatAgentsFound?.[h.bin] || h.bin;
     const quoted = shellQuote(bin);
     // PowerShell uses the call operator to run a quoted executable path.
@@ -22779,11 +23136,17 @@
   document.addEventListener('mousedown', e => {
     if (e.button === 1) {
       _handleTabMiddleClick(e); _handleWsMiddleClick(e);
-      // Middle-click anywhere outside a terminal would paste into the focused one
-      if (!e.defaultPrevented && !e.target.closest('.term-slot')) {
-        e.preventDefault(); e.stopPropagation();
-        _suppressPasteUntil = Date.now() + 200;
+      // Middle-click anywhere outside a terminal, text field, or embedded browser would paste into the focused input/terminal
+      if (!e.defaultPrevented && !e.target.closest('.xterm, webview, iframe') && !isTextField(e.target)) {
+        e.preventDefault();
+        _suppressPasteUntil = Date.now() + 300;
       }
+    }
+  }, true);
+  document.addEventListener('mouseup', e => {
+    if (e.button === 1 && !e.target.closest('.xterm, webview, iframe') && !isTextField(e.target)) {
+      e.preventDefault();
+      _suppressPasteUntil = Date.now() + 300;
     }
   }, true);
   document.addEventListener('auxclick', e => {
@@ -22923,8 +23286,28 @@
       if (!SETTINGS_ONLY) {
         await profileGate();
       }
-      await loadCustomThemes();
+      const api = configApi();
+      const [, diskState] = await Promise.all([
+        loadCustomThemes(),
+        api?.configReadState ? api.configReadState().catch(() => null) : Promise.resolve(null),
+      ]);
+      _bootDiskState = diskState;
       restored = await restoreState();
+      // Start loading the active chat's preview + full history immediately in parallel with layout/theme/xterm boot.
+      if (restored && !SETTINGS_ONLY && window.electronAPI?.threadHistory) {
+        const ws = activeWs();
+        const activeChat = ws && getWorkspaceTerminals(ws).find(t => t.id === ws.activeTermId && t.threadHistory && !t._cliView && threadSegments(t).length);
+        if (activeChat) {
+          const meta = threadMeta(activeChat);
+          const diffs = prefetchTurnDiffs(activeChat);
+          _bootChatPrefetch = {
+            id: activeChat.id,
+            storeId: activeChat.chat?.storeId,
+            preview: window.electronAPI.threadHistoryPreview ? window.electronAPI.threadHistoryPreview(meta).catch(() => null) : null,
+            full: diffs ? Promise.all([window.electronAPI.threadHistory(meta), diffs.catch(() => {})]).then(([h]) => h) : window.electronAPI.threadHistory(meta),
+          };
+        }
+      }
       applySidebarMode();
       applyTheme(currentThemeName); // Also renders the sidebar and workspace pane.
       paneRendered = true;
@@ -22940,6 +23323,7 @@
           renderPaneArea();
         }
       }
+      if (tsOpen) renderThreadsSidebar();
       if (isDesktop()) connectNativePTY();
       else {
         // Build the initial pane while the socket connects so the splash never
@@ -22949,10 +23333,29 @@
         }
         connectWS();
       }
+      // Mount and hydrate the active chat right away so its messages are already painted when the splash lifts.
+      if (!SETTINGS_ONLY) {
+        syncThreadPanel();
+        const flow = thrPage?.querySelector('.thr-flow');
+        if (flow?._historyLoad?.promise) {
+          await Promise.race([flow._historyLoad.promise.catch(() => {}), new Promise(r => setTimeout(r, 150))]);
+        }
+      }
     } catch (bootErr) {
       console.error('[BOOT-ERROR]', bootErr);
     } finally {
-      document.getElementById('splash')?.classList.add('hide');
+      // Release splash once the final restored layout has painted, then enable UI animations on the next frame
+      // so sidebars, drawers and splits never animate/glitch into place on startup.
+      let released = false;
+      const finishBoot = () => {
+        if (released) return;
+        released = true;
+        document.getElementById('splash')?.classList.add('hide');
+        _booting = false;
+        requestAnimationFrame(() => applyAnimationsSetting());
+      };
+      requestAnimationFrame(finishBoot);
+      setTimeout(finishBoot, 60);
     }
 
     // Settings live in a separate Electron window; re-apply on any change
