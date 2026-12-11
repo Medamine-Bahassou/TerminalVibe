@@ -4875,6 +4875,7 @@
     if (opts.label || sshHost) entry.pinLabel = true;
     if (opts.shell) entry.shell = opts.shell;
     if (opts.threadHistory) entry.threadHistory = true;
+    if (opts.chat) entry.chat = opts.chat;
 
     if (!wsp.layout) {
       wsp.layout = {
@@ -5002,7 +5003,7 @@
     sendControl({ type: 'create', id, cols: slot.cols, rows: slot.rows, cwd, inheritFromId: previous?.id, argv: entry.argv || [] });
     requestAnimationFrame(() => fitTerm(entry));
 
-    saveState();
+    if (!opts.skipSave) saveState();
     return entry;
   }
 
@@ -9677,17 +9678,27 @@
       const ws = destination || activeWs() || findWs(tab.workspaceId) || workspaces.find(w => w.cwd && w.cwd === tab.cwd);
       if (!ws) return;
       if (activeWsId !== ws.id) activateWorkspace(ws.id);
-      const reopened = addTerminal(ws.id, null, { label: tab.label || 'Chat', cwd: tab.cwd, threadHistory: true });
+      const chat = { ...tab.chat, storeId: tab.chat.storeId || tab.id };
+      const reopened = addTerminal(ws.id, null, { label: tab.label || 'Chat', cwd: tab.cwd, threadHistory: true, chat, skipSave: true });
       if (!reopened) return;
-      reopened.chat = { ...tab.chat, storeId: tab.chat.storeId || tab.id };
+      reopened.chat = chat;
+      reopened._chatShellUnused = true;
       reopened._draft = tab._draft ?? tab.chat?.draft ?? ''; reopened._files = tab._files || tab.chat?.draftFiles || [];
       reopened._scrollState = tab._scrollState;
       closedThreads = closedThreads.filter(t => t !== tab);
+      if (typeof document !== 'undefined') {
+        const card = document.querySelector(`#ts-list .ts-card[data-tab="${tab.id}"]`);
+        if (card) card.dataset.tab = reopened.id;
+      }
       openChatTab(reopened, destination);
-      thrInput.value = reopened._draft; _chatFiles = reopened._files;
-      autosizeThreadInput(); renderChatFiles(); restoreThreadScroll(reopened);
+      if (thrInput.value !== reopened._draft || _chatFiles !== reopened._files) {
+        thrInput.value = reopened._draft; _chatFiles = reopened._files;
+        autosizeThreadInput(); renderChatFiles();
+      }
+      if (typeof thrPage === 'undefined' || thrPage?.querySelector?.('.thr-flow')?.dataset.seen) restoreThreadScroll(reopened);
       saveState();
-      renderThreadsSidebar();
+      if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => renderThreadsSidebar());
+      else renderThreadsSidebar();
       return;
     }
     let ws = wsOf(tab);
@@ -14292,16 +14303,26 @@
   function findCitationRange(citation, flow) {
     return findCitationRangeIn(citation, flow) || (mountCitedDetails(citation, flow) ? findCitationRange(citation, flow) : null);
   }
-  // A collapsed work group keeps its messages in a <template> (fillLazyDetails), out of the DOM the search walks:
+  // A collapsed work group keeps its messages in a <template> or lazy map (fillLazyDetails), out of the DOM the search walks:
   // mount the groups holding the cited message or text. → whether any was mounted.
   function mountCitedDetails(citation, flow) {
     const source = citation.source || {}, fold = t => t.replace(/\s/g, ''), needle = fold(source.text || citation.cite || '');
     let mounted = false;
     for (const details of flow.querySelectorAll('details[data-key]')) {
       const content = details.querySelector(':scope > template')?.content;
-      if (!content || !((source.key && content.querySelector(`[data-key="${CSS.escape(source.key)}"]`)) || (needle && fold(content.textContent).includes(needle)))) continue;
-      fillLazyDetails(details);
-      mounted = true;
+      if (content) {
+        if (!((source.key && content.querySelector(`[data-key="${CSS.escape(source.key)}"]`)) || (needle && fold(content.textContent).includes(needle)))) continue;
+        fillLazyDetails(details);
+        mounted = true;
+        continue;
+      }
+      if (!details.dataset.filled && flow._lazy?.has(details.dataset.key)) {
+        const meta = flow._lazyMeta?.get(details.dataset.key);
+        if (!meta) continue;
+        if (source.key ? !meta.keys?.has(source.key) : !meta.hasText) continue;
+        fillLazyDetails(details);
+        mounted = true;
+      }
     }
     return mounted;
   }
@@ -15356,8 +15377,9 @@
         ? `<div class="thr-queued-schedule"><i class="ph ph-timer" aria-hidden="true"></i><span data-countdown-at="${m.sendAt}" role="timer" aria-label="Time remaining"></span></div>`
         : m.sendAt ? `<div class="thr-queued-schedule"><i class="ph ph-clock" aria-hidden="true"></i><span>Scheduled for ${escHtml(new Date(m.sendAt).toLocaleString())}</span></div>` : '';
       const previews = (m.files || []).map((file, i) => !file.image ? '' : `<button type="button" class="thr-queued-preview" data-queue-act="preview" data-file-i="${i}" aria-label="Preview ${escHtml(file.name)}">${file.preview ? `<img src="${escHtml(file.preview)}" alt="${escHtml(file.name)}">` : '<i class="ph ph-image" aria-hidden="true"></i>'}</button>`).join('');
-      return `<div class="thr-queued-message thr-msg user" data-queue-id="${escHtml(m.id)}"${reorder ? ' draggable="true" aria-roledescription="draggable message"' : ''}><div class="thr-queued-bubble">${schedule}${previews ? `<div class="thr-queued-images">${previews}</div>` : ''}<div class="thr-queued-text">${label}</div></div>`
-        + `<div class="thr-queued-actions">${m.at ? `<span class="thr-time" title="Queued ${escHtml(new Date(m.at).toLocaleString())}">${clockTime(m.at)}</span>` : ''}<button type="button" data-queue-act="send" aria-label="Send queued message now"><i class="ph ph-arrow-up" aria-hidden="true"></i><span>Send now</span></button><button type="button" data-queue-act="edit" aria-label="Edit queued message"><i class="ph ph-pencil-simple" aria-hidden="true"></i></button><button type="button" data-queue-act="remove" aria-label="Remove queued message"><i class="ph ph-x" aria-hidden="true"></i></button></div></div>`;
+      const grip = reorder ? '<span class="thr-queued-grip" draggable="true" title="Drag to reorder" aria-label="Drag to reorder"><i class="ph ph-dots-six-vertical" aria-hidden="true"></i></span>' : '';
+      return `<div class="thr-queued-message thr-msg user" data-queue-id="${escHtml(m.id)}"><div class="thr-queued-row"><div class="thr-queued-bubble">${schedule}${previews ? `<div class="thr-queued-images">${previews}</div>` : ''}<div class="thr-queued-text">${label}</div></div>${grip}</div>`
+        + `<div class="thr-queued-actions">${m.at ? `<span class="thr-time" title="Queued ${escHtml(new Date(m.at).toLocaleString())}">${clockTime(m.at)}</span>` : ''}<button type="button" data-queue-act="send" aria-label="Send queued message now"><i class="ph ph-arrow-up" aria-hidden="true"></i><span>Send now</span></button><button type="button" data-queue-act="copy" aria-label="Copy queued message"><i class="ph ph-copy" aria-hidden="true"></i></button><button type="button" data-queue-act="edit" aria-label="Edit queued message"><i class="ph ph-pencil-simple" aria-hidden="true"></i></button><button type="button" data-queue-act="remove" aria-label="Remove queued message"><i class="ph ph-x" aria-hidden="true"></i></button></div></div>`;
     }).join('');
     const moved = box.parentElement !== flow || box !== flow.lastElementChild;
     const changed = box._queueHtml !== html || box.hidden !== !queue.length;
@@ -15400,29 +15422,40 @@
   let _queueDrag = null; // { ws, id }
   const clearQueueDrop = () => thrPage.querySelectorAll('.thr-queued-message:is(.drop-before, .drop-after)').forEach(el => el.classList.remove('drop-before', 'drop-after'));
   onThreadPage('dragstart', e => {
-    const row = e.target.closest?.('.thr-queued-message[draggable="true"]'), ws = curChat();
+    const row = e.target.closest?.('.thr-queued-grip')?.closest('.thr-queued-message'), ws = curChat();
     if (!row || !ws?.chat || !thrPage.contains(row)) return;
     if (_queueDraining.has(ws.id) || _chatSending.has(ws.id)) { e.preventDefault(); return; }
     _queueDrag = { ws, id: row.dataset.queueId };
     e.dataTransfer.setData(QUEUE_DRAG, row.dataset.queueId);
     e.dataTransfer.effectAllowed = 'move';
+    const bubble = row.querySelector('.thr-queued-bubble'), br = bubble.getBoundingClientRect();
+    e.dataTransfer.setDragImage(bubble, e.clientX - br.left, e.clientY - br.top); // drag the bubble, not just the grip
     row.classList.add('dragging');
   });
+  // Like the workspace list: the queued message nearest the pointer's Y is the target, wherever the pointer is on
+  // the page (gaps, margins, above or below the queue), so the drag never goes dead.
+  const queueDropTarget = y => {
+    let row = null, best = Infinity;
+    for (const el of thrPage.querySelectorAll('#sbr-thread-queue .thr-queued-message')) {
+      const r = el.getBoundingClientRect(), dist = y < r.top ? r.top - y : y > r.bottom ? y - r.bottom : 0;
+      if (dist < best) { best = dist; row = el; }
+    }
+    if (!row || row.dataset.queueId === _queueDrag.id) return null;
+    const r = row.getBoundingClientRect();
+    return { row, before: y < r.top + r.height / 2 };
+  };
   onThreadPage('dragover', e => {
     if (!_queueDrag) return;
     e.preventDefault();
-    const row = e.target.closest?.('.thr-queued-message');
-    e.dataTransfer.dropEffect = row ? 'move' : 'none';
+    const target = queueDropTarget(e.clientY);
+    e.dataTransfer.dropEffect = target ? 'move' : 'none';
     clearQueueDrop();
-    if (!row || row.dataset.queueId === _queueDrag.id) return;
-    const r = row.getBoundingClientRect();
-    row.classList.add(e.clientY < r.top + r.height / 2 ? 'drop-before' : 'drop-after');
+    target?.row.classList.add(target.before ? 'drop-before' : 'drop-after');
   });
   onThreadPage('drop', e => {
     if (!_queueDrag) return;
     e.preventDefault(); e.stopPropagation();
-    const row = e.target.closest?.('.thr-queued-message'), { ws, id } = _queueDrag;
-    const before = !!row?.classList.contains('drop-before');
+    const { ws, id } = _queueDrag, target = queueDropTarget(e.clientY), row = target?.row, before = !!target?.before;
     clearQueueDrop();
     if (!row || row.dataset.queueId === id || ws !== curChat()) return;
     const list = ws.chat.queuedMessages || [], moving = list.find(m => m.id === id);
@@ -15454,6 +15487,12 @@
     }
     if (button.dataset.queueAct === 'edit' && message) {
       beginQueuedEdit(ws, message);
+      return;
+    }
+    if (button.dataset.queueAct === 'copy') {
+      if (message) void copyPrivateText(message.typed || message.text || '').catch(() => {});
+      button.innerHTML = '<i class="ph ph-check" aria-hidden="true"></i>';
+      setTimeout(() => { button.innerHTML = '<i class="ph ph-copy" aria-hidden="true"></i>'; }, 1200);
       return;
     }
     if (button.dataset.queueAct === 'remove') {
@@ -15783,6 +15822,50 @@
     if (act === 'parent') { const p = findThreadByKey(tab.chat?.forkOf); if (p) openChatTab(p); return; }
     openChatTab(tab);
   });
+  // Prefetch thread history on hover (debounced) or pointerdown so clicking opens instantaneously.
+  let _tsHoverTimer = null, _tsHoverId = null;
+  tsList.addEventListener('pointerover', e => {
+    const c = e.target.closest?.('.ts-card:not(.draft)');
+    const id = c?.dataset.tab || null;
+    if (id === _tsHoverId) return;
+    _tsHoverId = id;
+    clearTimeout(_tsHoverTimer);
+    if (!id) return;
+    _tsHoverTimer = setTimeout(() => {
+      const tab = findChatThread(id);
+      if (tab) prefetchThread(tab);
+    }, 45);
+  });
+  tsList.addEventListener('pointerleave', () => { clearTimeout(_tsHoverTimer); _tsHoverId = null; });
+  tsList.addEventListener('pointerdown', e => {
+    if (e.button !== 0 && e.button !== 1) return;
+    const c = e.target.closest?.('.ts-card:not(.draft)');
+    const tab = c && findChatThread(c.dataset.tab);
+    if (tab) prefetchThread(tab, true);
+  });
+  // Also prefetch unloaded Chat tabs when hovering or pressing them in the tab bar.
+  let _tabHoverTimer = null, _tabHoverId = null;
+  const _paneAreaPrefetch = document.getElementById('pane-area');
+  if (_paneAreaPrefetch) {
+    _paneAreaPrefetch.addEventListener('pointerover', e => {
+      const tabEl = e.target.closest?.('.tg-tab[data-termid]');
+      const id = tabEl?.dataset.termid || null;
+      if (id === _tabHoverId) return;
+      _tabHoverId = id;
+      clearTimeout(_tabHoverTimer);
+      if (!id) return;
+      _tabHoverTimer = setTimeout(() => {
+        const found = findTermById(id);
+        if (found?.term?.threadHistory) prefetchThread(found.term);
+      }, 45);
+    });
+    _paneAreaPrefetch.addEventListener('pointerdown', e => {
+      if (e.button !== 0) return;
+      const tabEl = e.target.closest?.('.tg-tab[data-termid]');
+      const found = tabEl && findTermById(tabEl.dataset.termid);
+      if (found?.term?.threadHistory) prefetchThread(found.term, true);
+    });
+  }
   // Middle-click a thread: open it as a tab (a closed thread reopens in a new tab) without autoscroll or paste.
   tsList.addEventListener('mousedown', e => { if (e.button === 1 && e.target.closest('.ts-card')) e.preventDefault(); });
   tsList.addEventListener('auxclick', e => {
@@ -16073,10 +16156,11 @@
     img.onerror = () => resolve(false);
     img.src = src;
   });
+  let _faviconRev = 0;
   const loadFavicon = (host, origin) => {
     if (!_favicons.has(host)) _favicons.set(host, window.electronAPI.faviconGet(origin)
       .then(async src => src ? { src, mono: await faviconMono(src) } : null).catch(() => null)
-      .then(f => { _favicons.get(host).value = f; return f; }));
+      .then(f => { _favicons.get(host).value = f; _faviconRev++; return f; }));
     return _favicons.get(host);
   };
   const linkIconHtml = href => {
@@ -16287,8 +16371,17 @@
   }
   // Escape first, then the markdown agents use: fences (highlighted by their language tag), `code`, **bold**,
   // *italic*, ~~strike~~, links, headings, lists, > quotes, tables and --- rules.
+  const _mdLiteCache = new Map();
   function mdLite(text) {
     text = String(text);
+    const cacheable = text.length <= 40000;
+    const cacheKey = cacheable ? `${_faviconRev}\u0000${chatCwd(curChat()) || ''}\u0000${text}` : '';
+    if (cacheable && _mdLiteCache.has(cacheKey)) {
+      const hit = _mdLiteCache.get(cacheKey);
+      _mdLiteCache.delete(cacheKey);
+      _mdLiteCache.set(cacheKey, hit);
+      return hit;
+    }
     // `code` spans are cut out first so their contents never turn into emphasis.
     // `code` spans become placeholders first, so their contents never turn into emphasis or links, while emphasis
     // can still wrap them (**Create `media.html`**); they are put back as <code> at the end.
@@ -16424,7 +16517,12 @@
         + (svg ? '<button type="button" class="thr-svg-toggle" title="Show code" aria-label="Show code"><i class="ph ph-code" aria-hidden="true"></i></button>' : '') + '</div>';
       last = end;
     }
-    return out + inline(text.slice(last));
+    const rendered = out + inline(text.slice(last));
+    if (cacheable) {
+      if (_mdLiteCache.size >= 400) _mdLiteCache.delete(_mdLiteCache.keys().next().value);
+      _mdLiteCache.set(cacheKey, rendered);
+    }
+    return rendered;
   }
   const toolIcon = n => /view_?image|image_?view|screenshot/i.test(n) ? 'ph-eye' : /bash|shell|exec|command|terminal/i.test(n) ? 'ph-terminal' : /read|view|cat/i.test(n) ? 'ph-file-text'
     : /\bapply_patch$/i.test(n) ? 'ph-note-pencil' : /edit|write|patch|update|create/i.test(n) ? 'ph-note-pencil' : /grep|glob|search|find|list/i.test(n) ? 'ph-magnifying-glass'
@@ -16472,8 +16570,10 @@
     return command + (shell && tool.output !== undefined
       ? `<pre class="thr-tool-output" tabindex="0" role="region" aria-label="Command output">${escHtml(tool.output || 'No output')}</pre>` : '');
   }
-  function applyWorkUsernamePrivacy(root) {
+  function applyWorkUsernamePrivacy(root, fromDecorate = false) {
     const hidden = threadSettings.usernames === 'blur';
+    if (hidden && !fromDecorate) { decorateWorkUsernames(root); return; }
+    if (!hidden && !_workUsernameRecords.size) return;
     for (const span of root.querySelectorAll('.thr-work-username')) {
       const record = [..._workUsernameRecords.values()].find(r => r.mask === span.dataset.usernameMask);
       if (!record || span.dataset.usernameHidden === String(hidden)) continue;
@@ -16523,7 +16623,7 @@
         _workUsernameMarkup.set(span, original);
       }
     }
-    applyWorkUsernamePrivacy(root);
+    applyWorkUsernamePrivacy(root, true);
   }
 
   function syncChatInterruption(tab, history) {
@@ -16914,6 +17014,59 @@
     }
   }
   let _bootChatPrefetch = null;
+  let _historySinceUnsupported = false;
+  function invokeThreadHistorySince(meta, rev = null) {
+    const api = window.electronAPI;
+    if (!api?.threadHistorySince || _historySinceUnsupported) return null;
+    return api.threadHistorySince(meta, rev).catch(err => {
+      if (/No handler registered/i.test(String(err?.message || err || ''))) {
+        _historySinceUnsupported = true;
+        return api.threadHistory(meta).then(segments => ({ segments, rev: null }));
+      }
+      throw err;
+    });
+  }
+  const _threadPrefetch = new Map(); // storeId/tabId -> { at, preview, full, fullDone, fullRes, rev }
+  function prefetchThread(tab, eagerFull = false) {
+    const api = window.electronAPI;
+    if (!tab?.threadHistory || !api?.threadHistory) return;
+    if (curChat() === tab && thrPage?.querySelector?.('.thr-flow')?.dataset.seen) return;
+    if (tab.el?.querySelector?.(':scope > .thr-snapshot .thr-flow[data-seen]')) return;
+    const segs = threadSegments(tab);
+    if (!segs.length) return;
+    const key = tab.chat?.storeId || tab.id;
+    const now = Date.now();
+    let entry = _threadPrefetch.get(key);
+    const startFull = e => {
+      if (e.full) return;
+      const sinceReq = invokeThreadHistorySince(e.meta, null);
+      const req = sinceReq
+        ? sinceReq.then(r => { e.rev = r?.rev || null; return r?.segments || []; })
+        : api.threadHistory(e.meta);
+      e.full = req.then(
+        res => { e.fullDone = true; e.fullRes = res; return { ok: true, res, rev: e.rev }; },
+        () => { e.fullDone = true; if (_threadPrefetch.get(key) === e) _threadPrefetch.delete(key); return { ok: false }; }
+      );
+      if (typeof prefetchTurnDiffs === 'function') prefetchTurnDiffs(tab);
+    };
+    if (entry && now - entry.at < 8000) {
+      if (eagerFull) startFull(entry);
+      return;
+    }
+    const meta = threadMeta(tab);
+    entry = { at: now, meta, preview: null, full: null, fullDone: false, fullRes: null, rev: null };
+    if (_threadPrefetch.size >= 8) _threadPrefetch.delete(_threadPrefetch.keys().next().value);
+    _threadPrefetch.set(key, entry);
+    if (api.threadHistoryPreview && !tab.chat?.side && !pendingMessages(tab).length && !chatWorking(tab)) {
+      entry.preview = api.threadHistoryPreview(meta).catch(() => null);
+      // Wait for preview to finish before starting full sync so preview never contends on the main process.
+      entry.preview.finally(() => {
+        if (_threadPrefetch.get(key) === entry) startFull(entry);
+      });
+    } else {
+      startFull(entry);
+    }
+  }
   async function loadThreadFlow(ws, surface, flow, storeId) {
     const api = window.electronAPI;
     const segs = threadSegments(ws);
@@ -16925,37 +17078,113 @@
     if (segs.length && !api?.threadHistory) note = 'The history preview needs the desktop app.';
     else if (segs.length) {
       const meta = threadMeta(ws);
-      const pref = _bootChatPrefetch && _bootChatPrefetch.id === ws.id && _bootChatPrefetch.storeId === storeId ? _bootChatPrefetch : null;
-      if (pref) _bootChatPrefetch = null;
-      // Start the full transcript read immediately in parallel with the saved preview so switching/booting never pays both serially.
-      let fullDone = false;
-      const fullPromise = (pref?.full || api.threadHistory(meta)).then(
-        res => { fullDone = true; return { ok: true, res }; },
-        () => { fullDone = true; return { ok: false }; }
-      );
-      if (!flow.firstElementChild) {
-        flow.innerHTML = '<div class="thr-empty" role="status"><span class="tv-loading-spinner" aria-hidden="true"></span><span>Loading conversation…</span></div>';
-      }
-      if (!flow._historyPreviewTried && !flow.dataset.seen && (pref?.preview || api.threadHistoryPreview)
-        && !ws.chat?.side && !pendingMessages(ws).length && !chatWorking(ws)
-        && (!ws._scrollState || ws._scrollState.bottom)) {
-        flow._historyPreviewTried = true;
-        const cached = await (pref?.preview || api.threadHistoryPreview(meta)).catch(() => null);
+      const cacheKey = storeId || ws.id;
+      const bootPref = _bootChatPrefetch && _bootChatPrefetch.id === ws.id && _bootChatPrefetch.storeId === storeId ? _bootChatPrefetch : null;
+      if (bootPref) _bootChatPrefetch = null;
+      const hoverPref = !bootPref ? _threadPrefetch.get(cacheKey) : null;
+      if (hoverPref && Date.now() - hoverPref.at < 8000) _threadPrefetch.delete(cacheKey);
+      const pref = bootPref || (hoverPref && Date.now() - hoverPref.at < 8000 ? hoverPref : null);
+      // Fast path for steady-state polling: ask main process if this thread's history changed before transferring MBs.
+      const isWarmPoll = !!flow.dataset.seen && !pref && !!api.threadHistorySince && !_historySinceUnsupported
+        && flow._historyRev && flow._historyRevTab === ws && flow._historyRevStore === storeId;
+      if (isWarmPoll) {
+        const res = await invokeThreadHistorySince(meta, flow._historyRev).catch(() => null);
         if (!current()) return;
-        // Skip the intermediate preview render if the full history is already ready.
-        if (!fullDone && cached?.length && !flow.dataset.seen && !pendingMessages(ws).length && !chatWorking(ws)) {
-          renderThreadFlow(ws, surface, flow, segs, cached, '', true);
-          // Yield a single frame so the saved tail paints immediately while fullPromise finishes.
-          if (!document.hidden && !fullDone) await new Promise(resolve => {
-            const timeout = setTimeout(() => { cancelAnimationFrame(frame); resolve(); }, 32);
-            const frame = requestAnimationFrame(() => { clearTimeout(timeout); resolve(); });
-          });
-          if (!current()) return;
+        if (res?.unchanged) {
+          const hasSig = surface === thrPage ? !!_flowSig : !!flow.dataset.signature;
+          if (hasSig) {
+            const pending = pendingMessages(ws);
+            const working = !!chatWorking(ws);
+            const awaiting = !!_turns.get(ws.id)?.awaitingPrompt || pending.some(p => !p.steer);
+            const ctxKey = typeof contextLines === 'function' ? contextLines(ws).key : '';
+            const live = typeof liveThreadAgent === 'function' && liveThreadAgent(ws) ? 1 : 0;
+            const localKey = `${segs.length}|${pending.length}|${working ? 1 : 0}|${awaiting ? 1 : 0}|${live}|${ctxKey}|${ws.chat?.resumes?.length || 0}|${ws.chat?.stopped?.length || 0}`;
+            if (flow._lastPollLocalKey === localKey) return;
+          }
+          // Forced refresh (_flowSig cleared, e.g. git diffs resolved) or local state changed: reuse cached segments if we have them.
+          if (flow._lastSegments) {
+            renderThreadFlow(ws, surface, flow, segs, flow._lastSegments, '');
+            return;
+          }
+        } else if (res && Array.isArray(res.segments)) {
+          flow._historyRev = res.rev || null;
+          flow._historyRevTab = ws;
+          flow._historyRevStore = storeId;
+          flow._lastSegments = res.segments;
+          renderThreadFlow(ws, surface, flow, segs, res.segments, '');
+          return;
         }
       }
-      const full = await fullPromise;
-      if (full.ok) hist = full.res;
-      else note = 'Could not read the history.';
+      const fetchFull = () => {
+        if (pref?.full && (!pref.fullDone || pref.fullRes)) {
+          return pref.full.then(
+            r => (r && typeof r === 'object' && 'ok' in r) ? r : { ok: true, res: r },
+            () => ({ ok: false })
+          );
+        }
+        const sinceReq = invokeThreadHistorySince(meta, null);
+        if (sinceReq) {
+          return sinceReq.then(
+            r => ({ ok: true, res: r?.segments || [], rev: r?.rev || null }),
+            () => ({ ok: false })
+          );
+        }
+        return api.threadHistory(meta).then(
+          res => ({ ok: true, res }),
+          () => ({ ok: false })
+        );
+      };
+      // If hover/boot prefetch already finished loading full history, render it immediately on frame 1 (no spinner, no preview).
+      if (pref?.fullDone && pref.fullRes) {
+        hist = pref.fullRes;
+        flow._historyRev = pref.rev || null;
+        flow._historyRevTab = ws;
+        flow._historyRevStore = storeId;
+        flow._lastSegments = hist;
+        flow._historyPreviewTried = true;
+      } else {
+        let fullDone = false, fullPromise = null;
+        const startFull = () => {
+          if (fullPromise) return fullPromise;
+          fullPromise = fetchFull().then(r => { fullDone = true; return r; });
+          return fullPromise;
+        };
+        const wantPreview = !flow._historyPreviewTried && !flow.dataset.seen && (pref?.preview || api.threadHistoryPreview)
+          && !ws.chat?.side && !pendingMessages(ws).length && !chatWorking(ws)
+          && (!ws._scrollState || ws._scrollState.bottom);
+        if (!flow.firstElementChild) {
+          flow.innerHTML = '<div class="thr-empty" role="status"><span class="tv-loading-spinner" aria-hidden="true"></span><span>Loading conversation…</span></div>';
+        }
+        if (wantPreview) {
+          flow._historyPreviewTried = true;
+          // Let preview return first so full sync doesn't block the main-process event loop ahead of it.
+          const cached = await (pref?.preview || api.threadHistoryPreview(meta)).catch(() => null);
+          if (!current()) return;
+          startFull();
+          // Skip the intermediate preview render if the full history is already ready.
+          if (!fullDone && cached?.length && !flow.dataset.seen && !pendingMessages(ws).length && !chatWorking(ws)) {
+            renderThreadFlow(ws, surface, flow, segs, cached, '', true);
+            // Yield a single frame so the saved tail paints immediately while fullPromise finishes.
+            if (!document.hidden && !fullDone) await new Promise(resolve => {
+              const timeout = setTimeout(() => { cancelAnimationFrame(frame); resolve(); }, 32);
+              const frame = requestAnimationFrame(() => { clearTimeout(timeout); resolve(); });
+            });
+            if (!current()) return;
+          }
+        } else {
+          startFull();
+        }
+        const full = await fullPromise;
+        if (full.ok) {
+          hist = full.res;
+          if (full.rev) {
+            flow._historyRev = full.rev;
+            flow._historyRevTab = ws;
+            flow._historyRevStore = storeId;
+          }
+          flow._lastSegments = hist;
+        } else note = 'Could not read the history.';
+      }
     }
     if (!current()) return;
     if (note && flow._showingHistoryPreview) return;
@@ -17091,6 +17320,7 @@
     const awaitingTurnPrompt = !!_turns.get(ws.id)?.awaitingPrompt || remaining.some(p => !p.steer);
     const ctx = contextLines(ws);
     const sigP = sig + '|r' + [...resumed].join(',') + '|p' + remaining.length + (working ? '|w' : '') + (awaitingTurnPrompt ? '|awaiting-prompt' : '') + '|c' + ctx.key;
+    flow._lastPollLocalKey = `${segs.length}|${remaining.length}|${working ? 1 : 0}|${awaitingTurnPrompt ? 1 : 0}|${liveThreadAgent(ws) ? 1 : 0}|${ctx.key}|${t?.resumes?.length || 0}|${t?.stopped?.length || 0}`;
     if (sigP === (surface === thrPage ? _flowSig : flow.dataset.signature)) return;
     if (surface === thrPage) _flowSig = sigP; else flow.dataset.signature = sigP;
     const atBottom = !!ws._scrollState?.bottom || flow.scrollHeight - flow.scrollTop - flow.clientHeight <= 2;
@@ -17133,7 +17363,8 @@
       forkNote = `<div class="thr-note thr-fork-note"><i class="ph ph-git-fork" aria-hidden="true"></i>Forked from ${escHtml(from?.chat?.title || from?.label || 'a deleted thread')}</div>`;
     }
     const texts = new Map(); // data-key -> raw message text, for the copy buttons
-    const lazy = new Map(); // data-key -> body of a collapsed tool call or diff, built when it opens
+    const lazy = new Map(); // data-key -> body of a collapsed turn, thought, tool call or diff, built when it opens
+    const lazyMeta = new Map(); // data-key -> citation lookup hints for collapsed turns
     const lazyBody = (key, html) => { lazy.set(key, html); return ''; };
     let lastHead = '';
     // Every header resolves "default" to the transcript's model the same way, so one model never shows as two
@@ -17237,10 +17468,10 @@
           ? `<div class="${cls}" data-key="${key}" data-ts="${Date.parse(m.ts) || 0}">${m.stopped ? '<span class="thr-pending-kind">Stopped</span>' : (m.steered || t?.steered?.includes(m.ts)) ? '<span class="thr-pending-kind">Steered</span>' : ''}${imgs}${user.html ? `<div class="thr-bubble"><div class="thr-msg-text">${user.html}</div></div>` : ''}${actions}</div>`
           : `<div class="${cls}" data-key="${key}"${signIn ? ' data-claude-sign-in' : ''}><div class="thr-msg-text">${mdLite(quotaError ? String(m.text).replace(/^\s*⚠\uFE0F?\s*/, '') : m.text)}</div>${extra}${actions}</div>`;
       };
-      // The agent's thinking: "Thought" with a one-line peek, opening to the whole text.
+      // The agent's thinking: "Thought" with a one-line peek, opening to the whole text (rendered lazily when opened).
       const thoughtHtml = (m, key) => `<details class="thr-thought" data-key="${key}"><summary><i class="ph ph-brain" aria-hidden="true"></i>`
         + `<span class="thr-thought-label">Thought</span><span class="thr-thought-peek">${escHtml(m.text.replace(/\s+/g, ' ').slice(0, 140))}</span><i class="ph ph-caret-down thr-thought-caret" aria-hidden="true"></i></summary>`
-        + `<div class="thr-thought-text">${mdLite(m.text)}</div></details>`;
+        + lazyBody(key, () => `<div class="thr-thought-text">${mdLite(m.text)}</div>`) + '</details>';
       // A question the agent asked (AskUserQuestion): one row per question, like a thought, opening to the answer given.
       const qaHtml = (m, key) => m.qa.map((x, n) => `<details class="thr-qa" data-key="${key}:q${n}">`
         + `<summary><i class="ph ph-chat-circle-dots" aria-hidden="true"></i><span class="thr-qa-q">${escHtml(x.question)}</span>`
@@ -17373,9 +17604,13 @@
         }
         else if (steps.length) {
           const tk = 'turn:' + i + ':' + prompt.j;
+          const completed = !running || e < list.length;
+          const subsDone = !running;
+          const stepPrefix = i + ':' + prompt.j;
+          lazyMeta.set(tk, { keys: new Set(steps.map(x => i + ':' + x.j)), hasText: steps.some(x => x.m.role === 'assistant') });
           html += `<details class="thr-turn" data-key="${tk}"><summary><span>${took || 'Steps'}</span><i class="ph ph-caret-right thr-turn-caret" aria-hidden="true"></i></summary>`
             // A chunk a steered prompt followed is over: its tools stop shimmering (a subagent it started may still run).
-            + `<div class="thr-turn-steps">${stepsHtml(steps, i + ':' + prompt.j, !running || e < list.length, changedFiles, undefined, !running)}</div></details>`;
+            + lazyBody(tk, () => `<div class="thr-turn-steps">${stepsHtml(steps, stepPrefix, completed, changedFiles, undefined, subsDone)}</div>`) + '</details>';
         } else if (took) html += `<div class="thr-worked">${took}</div>`;
         const changes = changesHtml(changedFiles, 'chg:' + i + ':' + prompt.j);
         html += fin >= 0 ? msgHtml(rest[fin].m, i + ':' + rest[fin].j, true, changes) : changes;        // A turn the user stopped ends with a status line (Claude Code's "[Request interrupted by user]").
@@ -17410,109 +17645,20 @@
     });
     const newImages = content.querySelectorAll('img.thr-img');
     // Keep the open states on replaced rows, without making a toggle invalidate cached markup.
+    flow._ownerTab = ws;
     flow._lazy = lazy;
+    flow._lazyMeta = lazyMeta;
+    flow._texts = texts;
     expandThreadDetails(content, details => {
       details.open = details.matches('.thr-turn-live') ? !folded.has(details.dataset.key) : open.has(details.dataset.key);
       return details.open || mountedTools.has(details.dataset.key);
     }, lazy);
     const newOutputs = content.querySelectorAll('.thr-tool-output');
-    decorateWorkUsernames(content);
-    flow._texts = texts;
+    if (typeof threadSettings === 'undefined' || threadSettings.usernames === 'blur') decorateWorkUsernames(content);
     hydrateChatAttachmentSizes(content);
     bindThreadCopy(flow);
-    content.querySelectorAll('.thr-copy').forEach(b => b.addEventListener('click', async () => {
-      let text = b.closest('.thr-flow')?._texts?.get(b.closest('.thr-msg').dataset.key) || '';
-      // A long paste was sent as an attached file: copy its text back in place of the path.
-      const pasted = [...text.matchAll(/(['"]?)((?:~|[A-Za-z]:)?[\\/][^'"\n]*?pasted-\d+-lines\.txt)\1/g)];
-      for (const [all, , path] of pasted) {
-        const r = await window.electronAPI?.readAttachmentPreview?.(path).catch(() => null);
-        if (r?.text != null) text = text.replace(all, r.text);
-      }
-      // A prompt with an image: its text plus the (first) image, so other apps can paste the picture too.
-      // The picture comes from its file: a thumbnail scrolled out of view may not have loaded yet.
-      const img = b.closest('.thr-msg').querySelector('img.thr-img[data-path]'), path = img?.dataset.path;
-      if (path) {
-        void (async () => {
-          const r = await window.electronAPI?.readImageFile?.(path).catch(() => null);
-          const pic = new Image();
-          pic.src = r?.data ? `data:${r.mediaType};base64,${r.data}` : img.src;
-          await pic.decode();
-          const c = Object.assign(document.createElement('canvas'), { width: pic.naturalWidth, height: pic.naturalHeight });
-          c.getContext('2d').drawImage(pic, 0, 0);
-          const blob = await new Promise(res => c.toBlob(res, 'image/png'));
-          // Rich-text apps take the HTML: the words with the picture in place of its path. Plain ones take text or image.
-          const [before, ...after] = text.split(path), tag = `<img src="${c.toDataURL('image/png')}">`;
-          const html = after.length ? escHtml(await privateClipboardText(before)) + tag + escHtml(await privateClipboardText(after.join(path)))
-            : `${escHtml(await privateClipboardText(text))}<br>${tag}`;
-          await navigator.clipboard.write([new ClipboardItem({ 'text/plain': new Blob([await privateClipboardText(text)], { type: 'text/plain' }),
-            'text/html': new Blob([html], { type: 'text/html' }), 'image/png': blob })]);
-        })().catch(() => copyPrivateText(text).catch(() => {}));
-      } else void copyPrivateText(text).catch(() => {});
-      b.innerHTML = '<i class="ph ph-check" aria-hidden="true"></i>';
-      b.setAttribute('aria-label', 'Copied');
-      setTimeout(() => { b.innerHTML = '<i class="ph ph-copy" aria-hidden="true"></i>'; b.setAttribute('aria-label', 'Copy message'); }, 1200);
-    }));
-    hydrateFavicons(content);
-    content.querySelectorAll('img.thr-favicon[data-host]').forEach(img => {
-      const fail = () => { _faviconMissing.add(img.dataset.host); img.outerHTML = '<i class="ph ph-globe" aria-hidden="true"></i>'; };
-      if (img.complete && !img.naturalWidth) fail(); else img.addEventListener('error', fail, { once: true });
-    });
-    content.querySelectorAll('.thr-table-copy').forEach(b => b.addEventListener('click', () => {
-      void copyPrivateText(b.dataset.md).catch(() => {});
-      b.innerHTML = '<i class="ph ph-check" aria-hidden="true"></i>';
-      setTimeout(() => { b.innerHTML = '<i class="ph ph-copy" aria-hidden="true"></i>'; }, 1200);
-    }));
-    // An SVG block shows its picture first; the toggle flips the container between the picture and its code.
-    content.querySelectorAll('.thr-svg-toggle').forEach(b => b.addEventListener('click', () => {
-      const wrap = b.closest('.thr-svg-wrap'), code = wrap.dataset.view !== 'code';
-      wrap.dataset.view = code ? 'code' : 'preview';
-      const label = code ? 'Preview' : 'Show code';
-      b.title = label; b.setAttribute('aria-label', label);
-      b.innerHTML = `<i class="ph ${code ? 'ph-eye' : 'ph-code'}" aria-hidden="true"></i>`;
-    }));
-    renderMermaidBlocks(content);
-    // A diagram/SVG preview pans by dragging, zooms with the wheel (toward the cursor), and resets on double-click.
-    content.querySelectorAll('.thr-svg-wrap > .thr-svg-preview').forEach(box => {
-      let x = 0, y = 0, z = 1;
-      const apply = () => { const img = box.querySelector('img'); if (img) img.style.transform = `translate(${x}px, ${y}px) scale(${z})`; };
-      box.addEventListener('pointerdown', e => {
-        if (e.button !== 0) return;
-        e.preventDefault();
-        const sx = e.clientX - x, sy = e.clientY - y;
-        box.setPointerCapture(e.pointerId);
-        box.classList.add('dragging');
-        const move = ev => { x = ev.clientX - sx; y = ev.clientY - sy; apply(); };
-        box.addEventListener('pointermove', move);
-        box.addEventListener('pointerup', () => { box.removeEventListener('pointermove', move); box.classList.remove('dragging'); }, { once: true });
-      });
-      box.addEventListener('wheel', e => {
-        e.preventDefault();
-        const r = box.getBoundingClientRect(), cx = e.clientX - r.left - r.width / 2, cy = e.clientY - r.top - r.height / 2;
-        const nz = Math.min(8, Math.max(0.25, z * Math.exp(-e.deltaY * 0.002)));
-        x = cx - (cx - x) * nz / z; y = cy - (cy - y) * nz / z; z = nz;
-        apply();
-      }, { passive: false });
-      box.addEventListener('dblclick', () => { x = y = 0; z = 1; apply(); });
-    });
-    content.querySelectorAll('.thr-code-run').forEach(b => b.addEventListener('click', () => {
-      runInChatTerminal(ws, b.parentElement.querySelector(':scope > .thr-code').textContent);
-    }));
-    content.querySelectorAll('.thr-code-copy').forEach(b => b.addEventListener('click', () => {
-      void copyPrivateText(b.previousElementSibling.textContent).catch(() => {});
-      b.innerHTML = '<i class="ph ph-check" aria-hidden="true"></i>';
-      setTimeout(() => { b.innerHTML = '<i class="ph ph-copy" aria-hidden="true"></i>'; }, 1200);
-    }));
-    const ouiClaimed = new Set();
-    content.querySelectorAll('.oui-host').forEach(host => mountOpenui(ws, host, ouiClaimed));
-    content.querySelectorAll('.thr-oui-answer').forEach(fillOpenuiAnswer);
-    content.querySelectorAll('.thr-msg.assistant').forEach(addSourcesButton); // after the OpenUI blocks: their links count
-    content.querySelectorAll('.thr-fork[data-item]').forEach(b => b.addEventListener('click', () => forkChatAt(ws, Number(b.dataset.seg), Number(b.dataset.item))));
-    content.querySelectorAll('.thr-reply-btn').forEach(b => b.addEventListener('click', () => replyToMessage(ws, b.closest('.thr-msg'), b.dataset.agent)));
-    content.querySelectorAll('.thr-sub[data-sub-call]').forEach(b => b.addEventListener('click', () => openSubagentThread(ws, b.dataset)));
-    content.querySelectorAll('.thr-diff-btn').forEach(b => b.addEventListener('click', () => {
-      const d = _chatDiffs.get(b.closest('.thr-changes').dataset.diffKey);
-      if (d) openChatDiffPanel(ws, d.files, d.cwd, b.closest('.thr-changes').dataset.diffKey);
-    }));
+    bindThreadFlowClicks(flow);
+    hydrateThreadSubtree(content, ws, true);
     if (content._mount) content._mount(); else flow.append(content);
     lockPassedOpenui(flow);
     refreshAgentProcCards();
@@ -17727,17 +17873,148 @@
     if (template) {
       const list = template.content.firstElementChild;
       template.replaceWith(template.content);
-      decorateWorkUsernames(list);
+      if (typeof threadSettings === 'undefined' || threadSettings.usernames === 'blur') decorateWorkUsernames(list);
       return list;
     }
-    // Build tool output and diffs on demand to avoid highlighting hidden content.
+    // Build collapsed turns, thoughts, tool output and diffs on demand to avoid parsing/highlighting hidden content.
     const html = !details.dataset.filled && lazy?.get(details.dataset.key);
     if (!html) return;
     details.dataset.filled = '1';
     details.insertAdjacentHTML('beforeend', html());
-    decorateWorkUsernames(details);
-    details.querySelectorAll('img.thr-img').forEach(bindThreadImage);
+    if (typeof threadSettings === 'undefined' || threadSettings.usernames === 'blur') decorateWorkUsernames(details);
+    details.querySelectorAll('img.thr-img').forEach(img => bindThreadImage(img));
+    const flow = details.closest('.thr-flow');
+    if (flow && (details.matches('.thr-turn') || details.matches('.thr-thought'))) {
+      hydrateThreadSubtree(details, flow._ownerTab, false);
+      observeThreadImages(flow);
+    }
     return details;
+  }
+  function hydrateThreadSubtree(root, ws, isFullBatch) {
+    if (typeof hydrateFavicons === 'function') hydrateFavicons(root);
+    root.querySelectorAll('img.thr-favicon[data-host]').forEach(img => {
+      const fail = () => { _faviconMissing.add(img.dataset.host); if (typeof _faviconRev === 'number') _faviconRev++; img.outerHTML = '<i class="ph ph-globe" aria-hidden="true"></i>'; };
+      if (img.complete && !img.naturalWidth) fail(); else img.addEventListener('error', fail, { once: true });
+    });
+    if (typeof renderMermaidBlocks === 'function') renderMermaidBlocks(root);
+    // A diagram/SVG preview pans by dragging, zooms with the wheel (toward the cursor), and resets on double-click.
+    root.querySelectorAll('.thr-svg-wrap > .thr-svg-preview').forEach(box => {
+      if (box._svgBound) return;
+      box._svgBound = true;
+      let x = 0, y = 0, z = 1;
+      const apply = () => { const img = box.querySelector('img'); if (img) img.style.transform = `translate(${x}px, ${y}px) scale(${z})`; };
+      box.addEventListener('pointerdown', e => {
+        if (e.button !== 0) return;
+        e.preventDefault();
+        const sx = e.clientX - x, sy = e.clientY - y;
+        box.setPointerCapture(e.pointerId);
+        box.classList.add('dragging');
+        const move = ev => { x = ev.clientX - sx; y = ev.clientY - sy; apply(); };
+        box.addEventListener('pointermove', move);
+        box.addEventListener('pointerup', () => { box.removeEventListener('pointermove', move); box.classList.remove('dragging'); }, { once: true });
+      });
+      box.addEventListener('wheel', e => {
+        e.preventDefault();
+        const r = box.getBoundingClientRect(), cx = e.clientX - r.left - r.width / 2, cy = e.clientY - r.top - r.height / 2;
+        const nz = Math.min(8, Math.max(0.25, z * Math.exp(-e.deltaY * 0.002)));
+        x = cx - (cx - x) * nz / z; y = cy - (cy - y) * nz / z; z = nz;
+        apply();
+      }, { passive: false });
+      box.addEventListener('dblclick', () => { x = y = 0; z = 1; apply(); });
+    });
+    if (ws && typeof mountOpenui === 'function') {
+      const ouiClaimed = new Set();
+      root.querySelectorAll('.oui-host').forEach(host => mountOpenui(ws, host, ouiClaimed));
+    }
+    if (typeof fillOpenuiAnswer === 'function') root.querySelectorAll('.thr-oui-answer').forEach(fillOpenuiAnswer);
+    if (typeof addSourcesButton === 'function') root.querySelectorAll('.thr-msg.assistant').forEach(addSourcesButton);
+    if (!isFullBatch && typeof hydrateChatAttachmentSizes === 'function') hydrateChatAttachmentSizes(root);
+  }
+  function bindThreadFlowClicks(flow) {
+    if (flow._delegatedClicks) return;
+    flow._delegatedClicks = true;
+    flow.addEventListener('click', async e => {
+      const target = e.target;
+      const copyBtn = target.closest?.('.thr-copy');
+      if (copyBtn && flow.contains(copyBtn)) {
+        let text = flow._texts?.get(copyBtn.closest('.thr-msg')?.dataset.key) || '';
+        const pasted = [...text.matchAll(/(['"]?)((?:~|[A-Za-z]:)?[\\/][^'"\n]*?pasted-\d+-lines\.txt)\1/g)];
+        for (const [all, , p] of pasted) {
+          const r = await window.electronAPI?.readAttachmentPreview?.(p).catch(() => null);
+          if (r?.text != null) text = text.replace(all, r.text);
+        }
+        const img = copyBtn.closest('.thr-msg')?.querySelector('img.thr-img[data-path]'), imgPath = img?.dataset.path;
+        if (imgPath) {
+          void (async () => {
+            const r = await window.electronAPI?.readImageFile?.(imgPath).catch(() => null);
+            const pic = new Image();
+            pic.src = r?.data ? `data:${r.mediaType};base64,${r.data}` : img.src;
+            await pic.decode();
+            const c = Object.assign(document.createElement('canvas'), { width: pic.naturalWidth, height: pic.naturalHeight });
+            c.getContext('2d').drawImage(pic, 0, 0);
+            const blob = await new Promise(res => c.toBlob(res, 'image/png'));
+            const [before, ...after] = text.split(imgPath), tag = `<img src="${c.toDataURL('image/png')}">`;
+            const html = after.length ? escHtml(await privateClipboardText(before)) + tag + escHtml(await privateClipboardText(after.join(imgPath)))
+              : `${escHtml(await privateClipboardText(text))}<br>${tag}`;
+            await navigator.clipboard.write([new ClipboardItem({ 'text/plain': new Blob([await privateClipboardText(text)], { type: 'text/plain' }),
+              'text/html': new Blob([html], { type: 'text/html' }), 'image/png': blob })]);
+          })().catch(() => copyPrivateText(text).catch(() => {}));
+        } else void copyPrivateText(text).catch(() => {});
+        copyBtn.innerHTML = '<i class="ph ph-check" aria-hidden="true"></i>';
+        copyBtn.setAttribute('aria-label', 'Copied');
+        setTimeout(() => { copyBtn.innerHTML = '<i class="ph ph-copy" aria-hidden="true"></i>'; copyBtn.setAttribute('aria-label', 'Copy message'); }, 1200);
+        return;
+      }
+      const tableCopy = target.closest?.('.thr-table-copy');
+      if (tableCopy && flow.contains(tableCopy)) {
+        void copyPrivateText(tableCopy.dataset.md).catch(() => {});
+        tableCopy.innerHTML = '<i class="ph ph-check" aria-hidden="true"></i>';
+        setTimeout(() => { tableCopy.innerHTML = '<i class="ph ph-copy" aria-hidden="true"></i>'; }, 1200);
+        return;
+      }
+      const svgToggle = target.closest?.('.thr-svg-toggle');
+      if (svgToggle && flow.contains(svgToggle)) {
+        const wrap = svgToggle.closest('.thr-svg-wrap'), code = wrap.dataset.view !== 'code';
+        wrap.dataset.view = code ? 'code' : 'preview';
+        const label = code ? 'Preview' : 'Show code';
+        svgToggle.title = label; svgToggle.setAttribute('aria-label', label);
+        svgToggle.innerHTML = `<i class="ph ${code ? 'ph-eye' : 'ph-code'}" aria-hidden="true"></i>`;
+        return;
+      }
+      const codeRun = target.closest?.('.thr-code-run');
+      if (codeRun && flow.contains(codeRun)) {
+        if (flow._ownerTab) runInChatTerminal(flow._ownerTab, codeRun.parentElement.querySelector(':scope > .thr-code').textContent);
+        return;
+      }
+      const codeCopy = target.closest?.('.thr-code-copy');
+      if (codeCopy && flow.contains(codeCopy)) {
+        void copyPrivateText(codeCopy.previousElementSibling.textContent).catch(() => {});
+        codeCopy.innerHTML = '<i class="ph ph-check" aria-hidden="true"></i>';
+        setTimeout(() => { codeCopy.innerHTML = '<i class="ph ph-copy" aria-hidden="true"></i>'; }, 1200);
+        return;
+      }
+      const replyBtn = target.closest?.('.thr-reply-btn');
+      if (replyBtn && flow.contains(replyBtn)) {
+        if (flow._ownerTab) replyToMessage(flow._ownerTab, replyBtn.closest('.thr-msg'), replyBtn.dataset.agent);
+        return;
+      }
+      const forkBtn = target.closest?.('.thr-fork[data-item]');
+      if (forkBtn && flow.contains(forkBtn)) {
+        if (flow._ownerTab) forkChatAt(flow._ownerTab, Number(forkBtn.dataset.seg), Number(forkBtn.dataset.item));
+        return;
+      }
+      const subBtn = target.closest?.('.thr-sub[data-sub-call]');
+      if (subBtn && flow.contains(subBtn)) {
+        if (flow._ownerTab) openSubagentThread(flow._ownerTab, subBtn.dataset);
+        return;
+      }
+      const diffBtn = target.closest?.('.thr-diff-btn');
+      if (diffBtn && flow.contains(diffBtn)) {
+        const key = diffBtn.closest('.thr-changes')?.dataset.diffKey;
+        const d = key && _chatDiffs.get(key);
+        if (d && flow._ownerTab) openChatDiffPanel(flow._ownerTab, d.files, d.cwd, key);
+      }
+    });
   }
   document.addEventListener('toggle', e => {
     if (e.target.open && e.target.matches?.('details[data-key]')) fillLazyDetails(e.target);
@@ -18254,6 +18531,34 @@
         }
       };
       return batch;
+    }
+    // Prepend path (e.g. full history replacing a tail preview): keep matching trailing chunks in place
+    // so visible recent messages and images never tear down or re-decode.
+    if (previous.length > 0 && previous.length < chunks.length && previous[0]?.html !== chunks[0]
+      && previous.every(c => c.nodes.every(node => node.parentNode === flow))) {
+      let tail = 0;
+      while (tail < previous.length && previous[previous.length - 1 - tail].html === chunks[chunks.length - 1 - tail]) tail++;
+      if (tail > 0) {
+        const keptTail = previous.slice(previous.length - tail);
+        const dropHead = previous.slice(0, previous.length - tail);
+        const addCount = chunks.length - tail;
+        const prepended = [];
+        const batch = document.createDocumentFragment();
+        const template = document.createElement('template');
+        for (let i = 0; i < addCount; i++) {
+          template.innerHTML = chunks[i];
+          const nodes = [...template.content.childNodes];
+          prepended.push({ html: chunks[i], nodes });
+          batch.append(template.content);
+        }
+        flow._historyChunks = [...prepended, ...keptTail];
+        batch._mount = () => {
+          const anchor = keptTail[0].nodes[0] || null;
+          for (const chunk of prepended) for (const n of chunk.nodes) flow.insertBefore(n, anchor);
+          for (const chunk of dropHead) for (const n of chunk.nodes) n.remove();
+        };
+        return batch;
+      }
     }
     let first = 0;
     while (first < chunks.length && previous[first]?.html === chunks[first]
@@ -22356,8 +22661,22 @@
         <label class="tm-search"><i class="ph ph-magnifying-glass" aria-hidden="true"></i><input type="text" placeholder="Filter by name, port or PID" aria-label="Filter processes" spellcheck="false" autocomplete="off"></label>
         <div class="tm-seg" role="radiogroup" aria-label="Show">${['All', 'Servers', 'Agents'].map((l, i) => `<button type="button" role="radio" data-kind="${l.toLowerCase()}" aria-checked="${!i}">${l}</button>`).join('')}</div>
         <div class="tm-seg tm-view" role="radiogroup" aria-label="View"><button type="button" role="radio" data-view="list" aria-checked="true" title="List" aria-label="List"><i class="ph ph-list"></i></button><button type="button" role="radio" data-view="graph" aria-checked="false" title="Memory map" aria-label="Memory map"><i class="ph ph-layout-dashboard"></i></button></div>
-        <div class="tm-totals"><span>CPU <b data-total="cpu">–</b></span><span>Memory <b data-total="mem">–</b></span></div>
+        <div class="tm-totals"><span>60s live</span></div>
         <button type="button" class="tm-close" title="Close" aria-label="Close"><i class="ph ph-x"></i></button></div>
+      <div class="tm-ribbon" aria-label="Live telemetry">
+        <div class="tm-rcell">
+          <div class="tm-rinfo"><div class="tm-rtop"><span class="tm-rlabel">CPU</span><span class="tm-rval" data-sys="cpu">–</span></div><span class="tm-rsub">Terminals <span data-total="cpu">–</span></span></div>
+          <svg class="tm-rspark" data-spark="cpu" viewBox="0 0 108 36" preserveAspectRatio="none" aria-hidden="true"></svg>
+        </div>
+        <div class="tm-rcell">
+          <div class="tm-rinfo"><div class="tm-rtop"><span class="tm-rlabel">Memory</span><span class="tm-rval" data-sys="mem">–</span></div><span class="tm-rsub"><span data-sys="mempct"></span>Terminals <span data-total="mem">–</span></span></div>
+          <svg class="tm-rspark" data-spark="mem" viewBox="0 0 108 36" preserveAspectRatio="none" aria-hidden="true"></svg>
+        </div>
+        <div class="tm-rcell">
+          <div class="tm-rinfo"><div class="tm-rtop"><span class="tm-rlabel">Processes</span><span class="tm-rval" data-sys="procs">0</span></div><span class="tm-rsub" data-sys="procs-sub">0 ports · idle</span></div>
+          <svg class="tm-rspark" data-spark="term" viewBox="0 0 72 36" preserveAspectRatio="none" aria-hidden="true"></svg>
+        </div>
+      </div>
       <div class="tm-cols"><span class="tm-c-name">Name</span><button type="button" class="tm-c-cpu" data-sort="cpu">CPU</button><button type="button" class="tm-c-mem" data-sort="mem">Memory</button><span class="tm-c-port">Port</span><span class="tm-c-act"></span></div>
       <div class="tm-list" role="listbox" aria-label="Processes" aria-live="polite"></div>
       <div class="tm-graph"><div class="tm-graph-main"><div class="tm-graph-head"><span>Memory map</span><span class="tm-graph-hint">Area = memory</span></div><div class="tm-map"></div>
@@ -22366,11 +22685,17 @@
         <div class="tm-legend" role="listbox" aria-label="Processes"></div></div>
       <div class="tm-foot"><span class="tm-keys"><kbd>↑↓</kbd>Move<kbd>↵</kbd>Open<kbd>⇧↵</kbd>Go to tab<kbd>Del</kbd>End</span><span class="tm-note" role="status"></span><button type="button" class="tm-done">Close</button></div></div>`;
     const list = overlay.querySelector('.tm-list'), input = overlay.querySelector('.tm-search input');
-    let tasks = null, error = '', kind = 'all', sort = 'mem', poll = null, loading = false, selPid = null, lastShape = '', view = 'list', legendShape = '';
+    let tasks = null, system = null, error = '', kind = 'all', sort = 'mem', poll = null, loading = false, selPid = null, lastShape = '', view = 'list', legendShape = '';
     const folded = new Set();
     const map = overlay.querySelector('.tm-map'), legend = overlay.querySelector('.tm-legend'), chart = overlay.querySelector('.tm-chart');
+    const sparks = {
+      cpu: overlay.querySelector('[data-spark="cpu"]'),
+      mem: overlay.querySelector('[data-spark="mem"]'),
+      term: overlay.querySelector('[data-spark="term"]'),
+    };
     const HISTORY = 40; // 60 s at POLL_MS
     const history = []; // [{ pid: cpu% }] oldest first; only collected while open
+    const sysHistory = []; // [{ cpu, memPct, termCpu }] oldest first; always collected while open, even when idle
     // One color per process, never shared: its logo's brand color, else (or if taken/too dark) the next free hue.
     const colors = new Map();
     const rgb = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16));
@@ -22426,15 +22751,22 @@
       if (loading) return;
       loading = true;
       try {
-        if (window.electronAPI?.listTasks) tasks = await window.electronAPI.listTasks();
+        let payload;
+        if (window.electronAPI?.listTasks) payload = await window.electronAPI.listTasks();
         else {
           const response = await fetch('/api/tasks');
           if (!response.ok) throw new Error('Could not list processes.');
-          tasks = (await response.json()).tasks;
+          payload = await response.json();
         }
+        tasks = Array.isArray(payload) ? payload : (payload?.tasks || []);
+        system = !Array.isArray(payload) && payload?.system ? payload.system : null;
         error = '';
         history.push(Object.fromEntries(tasks.map(t => [t.pid, t.cpu])));
         if (history.length > HISTORY) history.shift();
+        const termCpu = tasks.filter(t => where(t.termId)).reduce((s, t) => s + t.cpu, 0);
+        const memPct = system?.memTotal ? system.memUsed / system.memTotal * 100 : 0;
+        sysHistory.push({ cpu: system ? system.cpu : termCpu, memPct, termCpu });
+        if (sysHistory.length > HISTORY) sysHistory.shift();
         for (const pid of colors.keys()) if (!tasks.some(t => t.pid === pid)) colors.delete(pid);
       } catch (e) {
         console.warn('[tasks]', e);
@@ -22442,14 +22774,55 @@
       } finally { loading = false; }
       if (overlay.style.display !== 'none') render();
     };
+    const renderSpark = (svg, vals, kindName, maxV, idleOnly) => {
+      const vb = svg.viewBox.baseVal, w = vb.width || 108, h = vb.height || 36;
+      const mid = (h / 2).toFixed(1), baseY = (h - 1).toFixed(1);
+      let out = `<line class="tm-spark-grid" x1="0" y1="${mid}" x2="${w}" y2="${mid}"/>`
+        + `<line class="tm-spark-base" x1="0" y1="${baseY}" x2="${w}" y2="${baseY}"/>`;
+      const n = vals.length;
+      if (idleOnly) {
+        out += `<line class="tm-spark-idle" x1="0" y1="${(h - 1.5).toFixed(1)}" x2="${w}" y2="${(h - 1.5).toFixed(1)}"/>`;
+        svg.innerHTML = out;
+        return;
+      }
+      if (n) {
+        const yOf = v => (h - 1.5 - (Math.min(Math.max(v, 0), maxV) / maxV) * (h - 5)).toFixed(1);
+        const pts = n === 1
+          ? [[(w - 6).toFixed(1), yOf(vals[0])], [w.toFixed(1), yOf(vals[0])]]
+          : vals.map((v, i) => [(((HISTORY - n + i) / (HISTORY - 1)) * w).toFixed(1), yOf(v)]);
+        const line = pts.map(([x, y], i) => (i ? 'L' : 'M') + x + ',' + y).join(' ');
+        const area = `${line} L${pts[pts.length - 1][0]},${h} L${pts[0][0]},${h} Z`;
+        out += `<path class="tm-spark-area tm-spark-${kindName}" d="${area}"/><path class="tm-spark-line tm-spark-${kindName}" d="${line}"/>`;
+      }
+      svg.innerHTML = out;
+    };
+    const renderRibbon = live => {
+      const termCpu = live.reduce((s, t) => s + t.cpu, 0);
+      const termMem = live.reduce((s, t) => s + t.mem, 0);
+      const ports = live.reduce((s, t) => s + t.ports.length, 0);
+      overlay.querySelector('[data-total="cpu"]').textContent = fmtCpu(termCpu);
+      overlay.querySelector('[data-total="mem"]').textContent = fmtMem(termMem);
+      overlay.querySelector('[data-sys="cpu"]').textContent = tasks || system ? fmtCpu(system ? system.cpu : termCpu) : '–';
+      overlay.querySelector('[data-sys="mem"]').textContent = tasks || system ? fmtMem(system ? system.memUsed : termMem) : '–';
+      overlay.querySelector('[data-sys="mempct"]').textContent = system?.memTotal ? `${Math.round(system.memUsed / system.memTotal * 100)}% · ` : '';
+      overlay.querySelector('[data-sys="procs"]').textContent = String(live.length);
+      overlay.querySelector('[data-sys="procs-sub"]').textContent = `${ports} port${ports === 1 ? '' : 's'} · ${live.length ? 'active' : 'idle'}`;
+      const cpuVals = sysHistory.map(s => s.cpu);
+      const memVals = sysHistory.map(s => s.memPct);
+      const termVals = sysHistory.map(s => s.termCpu);
+      const cpuCeil = Math.min(100, Math.max(25, ...cpuVals) * 1.15);
+      const termCeil = Math.min(100, Math.max(25, ...termVals) * 1.15);
+      renderSpark(sparks.cpu, cpuVals, 'cpu', cpuCeil, false);
+      renderSpark(sparks.mem, memVals, 'mem', 100, false);
+      renderSpark(sparks.term, termVals, 'term', termCeil, !live.length && !termVals.some(v => v > 0));
+    };
     const render = () => {
       const q = input.value.trim().toLowerCase();
       const shown = (tasks || []).map(task => ({ task, at: where(task.termId) })).filter(({ task, at }) => at
         && (kind !== 'servers' || task.ports.length) && (kind !== 'agents' || AGENT_RE.test(task.name))
         && (!q || `${task.name} ${task.command} ${task.pid} ${task.ports.map(p => p.port).join(' ')} ${at.t.label || ''}`.toLowerCase().includes(q)));
       const live = (tasks || []).filter(t => where(t.termId));
-      overlay.querySelector('[data-total="cpu"]').textContent = fmtCpu(live.reduce((s, t) => s + t.cpu, 0));
-      overlay.querySelector('[data-total="mem"]').textContent = fmtMem(live.reduce((s, t) => s + t.mem, 0));
+      renderRibbon(live);
       overlay.querySelectorAll('[data-sort]').forEach(b => b.classList.toggle('on', b.dataset.sort === sort));
       const maxMem = Math.max(1, ...shown.map(x => x.task.mem));
       overlay.querySelector('.tm-dlg').classList.toggle('graph', view === 'graph' && shown.length > 0);

@@ -35,6 +35,7 @@ app.whenReady().then(async () => {
     const showConfirm = (msg, ok, cancel, opts) => { confirmed = { msg, opts }; ok(); };
     const escHtml = s => String(s).replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';');
     const procIconHtml = () => '<i class="ph ph-terminal-window"></i>';
+    const wsIconMini = () => '';
     const activeWs = () => workspaces[0], addBrowserTab = (ws, g, url) => { opened = url; }, openExternalUrl = () => {};
     let ctx = null; const showCtxMenu = (e, type, d) => { ctx = { type, ...d }; };
     const activateWorkspace = id => { activated = [id]; }, activateTerminal = (w, t) => activated.push(t);
@@ -99,9 +100,11 @@ app.whenReady().then(async () => {
     button.click(); await wait(20);
     overlay.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
     check(overlay.style.display === 'none' && document.activeElement === button, 'Escape closes and restores focus');
-    data = []; button.click(); await wait(20);
+    data = { tasks: [], system: { cpu: 14.2, memUsed: 10.8 * 1024 ** 3, memTotal: 32 * 1024 ** 3, cores: 12 } }; button.click(); await wait(20);
     check(overlay.textContent.includes('Nothing is running'), 'Empty state');
-    return 'PASS: task manager grouping, sorting, filters, folding, keyboard, end/open/go-to-tab, escape and empty state';
+    check(overlay.querySelector('[data-sys="cpu"]').textContent === '14%' && overlay.querySelector('[data-sys="mem"]').textContent === '10.8 GB' && overlay.querySelector('[data-sys="procs"]').textContent === '0', 'Live ribbon measures system telemetry when idle');
+    check(overlay.querySelectorAll('.tm-ribbon svg path, .tm-ribbon svg .tm-spark-idle').length >= 3, 'Live sparklines render in empty state');
+    return 'PASS: task manager grouping, sorting, filters, folding, keyboard, end/open/go-to-tab, escape, live ribbon and empty state';
   })()`));
   if (shot) {
     await new Promise(r => setTimeout(r, 300));

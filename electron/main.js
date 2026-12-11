@@ -678,7 +678,10 @@ ipcMain.handle('shell:open-in-vscode', async (_e, target) => {
 ipcMain.handle('servers:list', () => listRunningServers(process.pid));
 ipcMain.handle('servers:kill', (_e, { pid, port } = {}) => killServer(pid, port));
 const taskRoots = () => [...ptys].map(([id, t]) => ({ id, pid: t.pid })).concat(require('./chat-sdk').sessionRoots());
-ipcMain.handle('tasks:list', () => require('./tasks').listTasks(taskRoots()));
+ipcMain.handle('tasks:list', async () => {
+  const tasksMod = require('./tasks');
+  return { tasks: await tasksMod.listTasks(taskRoots()), system: tasksMod.systemStats() };
+});
 ipcMain.handle('tasks:end', (_e, pid) => require('./tasks').endTask(pid, taskRoots()));
 // Processes a chat's agent left running (agent-procs.js): its live agent and the tab's terminal are skipped.
 const chatRoots = id => [require('./chat-sdk').sessionPid(id), ptys.get(id)?.pid || null];
@@ -1213,6 +1216,7 @@ ipcMain.handle('usage:stats', async (_e, view, fresh) => {
 });
 ipcMain.handle('threads:save-attachment', (_e, id, name, bytes) => require('./threads').saveThreadAttachment(id, name, bytes));
 ipcMain.handle('threads:history', (_e, query) => require('./threads').threadHistory(query));
+ipcMain.handle('threads:history-since', (_e, query, rev) => require('./threads').threadHistorySince(query, rev));
 ipcMain.handle('threads:history-preview', (_e, query) => require('./threads').threadHistoryPreview(query));
 ipcMain.handle('threads:subagent-status', (_e, query, call) => require('./threads').subagentStatus(query, call));
 ipcMain.handle('threads:handoff', (_e, query) => require('./threads').writeHandoff(query));

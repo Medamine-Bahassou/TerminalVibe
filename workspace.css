@@ -263,7 +263,7 @@ body #sidebar .sidebar-actions .sa-btn:focus-visible { outline:none; box-shadow:
 .tg-tab.active,body:not(.roundless) .tg-tab.active { background:var(--bg); color:var(--fg); font-weight:500; }
 .focused-group .tg-tab.active,body:not(.roundless) .focused-group .tg-tab.active { box-shadow:inset 0 -2px var(--accent); }
 .tg-tab:hover { background:var(--ui-hover); color:var(--fg); }
-.tg-tab-close { width:20px; height:20px; border-radius:4px; opacity:0; }
+.tg-tab-close { width:20px; height:20px; border-radius:50%; opacity:0; }
 .tg-tab:hover .tg-tab-close,.tg-tab:focus-within .tg-tab-close { opacity:1; }
 .tg-tab-close:hover { background:var(--ui-hover); color:var(--ui-error) !important; }
 .tg-btn { width:24px; height:24px; border-radius:4px; }
@@ -570,7 +570,7 @@ body .tg-btn, body .titlebar-btn { border-radius:6px !important; transition:back
 body .tg-btn { width:26px; height:26px; }
 body .tg-btn:hover, body .titlebar-btn:hover { background:var(--ui-hover); color:var(--fg); }
 body .tg-btn:active, body .titlebar-btn:active { background:color-mix(in srgb,var(--ui-hover) 70%,var(--fg) 8%); }
-body .tg-tab-close { border-radius:4px !important; transition:background-color 150ms, color 150ms; }
+body .tg-tab-close { border-radius:50% !important; transition:background-color 150ms, color 150ms; }
 body .tg-tab-close:hover { background:color-mix(in srgb,var(--ui-error) 16%,transparent); color:var(--ui-error) !important; }
 
 /* Maximized group: an accent frame around the whole pane (header + terminal),
@@ -3126,7 +3126,14 @@ body .titlebar-btn:is([aria-expanded="true"], [aria-pressed="true"]):hover { bac
 
 /* ── Queued messages: drag one above or below another to reorder (two or more queued). The dragged one fades;
    an accent line marks where it lands. ── */
-#sbr-thread .thr-queued-message[draggable="true"] .thr-queued-bubble { cursor:grab; }
+/* Only the grip at the bubble's right starts a drag, so the bubble's text stays selectable. */
+#sbr-thread .thr-queued-row { display:flex; align-items:center; justify-content:flex-end; gap:4px; max-width:85%; min-width:0; }
+#sbr-thread .thr-queued-row > .thr-queued-bubble { max-width:none; }
+#sbr-thread .thr-queued-grip { display:grid; place-items:center; flex:none; width:20px; height:28px; color:var(--dim-text); cursor:grab; transition:color 150ms ease; }
+#sbr-thread .thr-queued-grip:hover { color:var(--fg); }
+#sbr-thread .thr-queued-grip:active { cursor:grabbing; }
+#sbr-thread .thr-queued-grip i { font-size:14px; line-height:1; }
+@media (prefers-reduced-motion:reduce) { #sbr-thread .thr-queued-grip { transition:none; } }
 #sbr-thread .thr-queued-message.dragging { opacity:.45; }
 #sbr-thread .thr-queued-message.drop-before { box-shadow:inset 0 2px 0 var(--accent); }
 #sbr-thread .thr-queued-message.drop-after { box-shadow:inset 0 -2px 0 var(--accent); }
@@ -5365,6 +5372,42 @@ body.show-emails #providers-panel .prov-email:hover {
 :is(#sbr-thread, .thr-snapshot) .thr-link .thr-link-lead > i.ph-globe { color:var(--muted-text); }
 :is(#sbr-thread, .thr-snapshot) .thr-link .thr-link-lead > :is(i, img, .thr-favicon) { user-select:none; -webkit-user-select:none; }
 :is(#sbr-thread, .thr-snapshot) .thr-link .thr-link-lead > .thr-favicon.mono { background-color:currentColor; -webkit-mask:var(--icon) center / contain no-repeat; mask:var(--icon) center / contain no-repeat; }
+
+/* ── Task manager compact telemetry ribbon (Option C): always-visible 3-cell live sparkline strip above the process list
+   measuring system CPU, system memory, and terminal process activity even when 0 processes are running. ── */
+#task-manager .tm-ribbon { display:grid; grid-template-columns:1fr 1fr 0.85fr; border-bottom:1px solid var(--ui-line); background:color-mix(in srgb,var(--bg) 97%,var(--fg)); flex:none; }
+#task-manager .tm-dlg.graph .tm-ribbon { display:none; }
+#task-manager .tm-rcell { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:10px 16px; min-width:0; }
+#task-manager .tm-rcell:first-child { padding-left:20px; }
+#task-manager .tm-rcell:last-child { padding-right:20px; }
+#task-manager .tm-rcell + .tm-rcell { border-left:1px solid var(--ui-line); }
+#task-manager .tm-rinfo { display:flex; flex-direction:column; gap:2px; min-width:0; }
+#task-manager .tm-rtop { display:flex; align-items:baseline; gap:6px; white-space:nowrap; }
+#task-manager .tm-rlabel { font-size:11.5px; font-weight:500; color:var(--muted-text); }
+#task-manager .tm-rval { font-size:14px; font-weight:600; color:var(--fg); font-variant-numeric:tabular-nums; }
+#task-manager .tm-rsub { font-size:11px; color:var(--dim-text); font-variant-numeric:tabular-nums; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+#task-manager .tm-rspark { display:block; width:108px; height:36px; flex:none; overflow:visible; }
+#task-manager .tm-rcell:last-child .tm-rspark { width:72px; }
+#task-manager .tm-spark-grid { stroke:color-mix(in srgb,var(--fg) 10%,transparent); stroke-width:1; stroke-dasharray:2 3; vector-effect:non-scaling-stroke; }
+#task-manager .tm-spark-base { stroke:var(--ui-line); stroke-width:1; vector-effect:non-scaling-stroke; }
+#task-manager .tm-spark-line { fill:none; stroke-width:1.5; stroke-linejoin:round; vector-effect:non-scaling-stroke; }
+#task-manager .tm-spark-area.tm-spark-cpu { fill:color-mix(in srgb,var(--ansi-blue, var(--accent)) 16%,transparent); }
+#task-manager .tm-spark-line.tm-spark-cpu { stroke:var(--ansi-blue, var(--accent)); }
+#task-manager .tm-spark-area.tm-spark-mem { fill:color-mix(in srgb,var(--ansi-green, var(--ui-success)) 16%,transparent); }
+#task-manager .tm-spark-line.tm-spark-mem { stroke:var(--ansi-green, var(--ui-success)); }
+#task-manager .tm-spark-area.tm-spark-term { fill:color-mix(in srgb,var(--ansi-cyan, var(--accent)) 16%,transparent); }
+#task-manager .tm-spark-line.tm-spark-term { stroke:var(--ansi-cyan, var(--accent)); }
+#task-manager .tm-spark-idle { fill:none; stroke:var(--ansi-cyan, var(--muted-text)); stroke-width:1.25; stroke-dasharray:3 3; vector-effect:non-scaling-stroke; }
+@media (max-width: 760px) {
+  #task-manager .tm-rcell { padding:8px 12px; gap:8px; }
+  #task-manager .tm-rcell:first-child { padding-left:16px; }
+  #task-manager .tm-rcell:last-child { padding-right:16px; }
+  #task-manager .tm-rspark { width:64px; }
+  #task-manager .tm-rcell:last-child .tm-rspark { width:48px; }
+}
+@media (max-width: 600px) {
+  #task-manager .tm-rspark { display:none; }
+}
 
 /* ── Chat UI background image: painted above var(--bg) and behind messages/composer on both the live chat page
    (#sbr-thread) and inactive split snapshots (.thr-snapshot). ── */

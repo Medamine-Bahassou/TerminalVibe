@@ -1,6 +1,7 @@
 'use strict';
 // Task manager: what runs inside each TerminalVibe terminal, with CPU, memory and listening ports.
 // One row per process the terminal's shell started (its whole subtree summed into it).
+const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { execFile } = require('child_process');
@@ -125,7 +126,42 @@ function buildTasks(roots, table, listeners, now = Date.now()) {
   return tasks;
 }
 
+// Whole-machine CPU % (delta between samples) and RAM usage so the Processes telemetry ribbon stays live when idle.
+let prevSysCpu = null;
+function readCpuTotals() {
+  let idle = 0, total = 0;
+  for (const c of os.cpus()) {
+    const t = c.times;
+    idle += t.idle;
+    total += t.user + t.nice + t.sys + t.idle + t.irq;
+  }
+  return { idle, total };
+}
+function readMemUsage() {
+  if (process.platform === 'linux') {
+    try {
+      const text = fs.readFileSync('/proc/meminfo', 'utf8');
+      const kb = k => { const m = new RegExp(`^${k}:\\s+(\\d+)`, 'm').exec(text); return m ? +m[1] * 1024 : null; };
+      const total = kb('MemTotal'), avail = kb('MemAvailable');
+      if (total && avail != null) return { memUsed: Math.max(0, total - avail), memTotal: total };
+    } catch {}
+  }
+  const total = os.totalmem();
+  return { memUsed: Math.max(0, total - os.freemem()), memTotal: total };
+}
+function systemStats() {
+  const now = readCpuTotals();
+  let cpu = 0;
+  if (prevSysCpu) {
+    const dt = now.total - prevSysCpu.total;
+    if (dt > 0) cpu = Math.max(0, Math.min(100, (1 - (now.idle - prevSysCpu.idle) / dt) * 100));
+  }
+  prevSysCpu = now;
+  return { cpu, ...readMemUsage(), cores: CPUS };
+}
+
 async function listTasks(roots) {
+  if (!prevSysCpu) prevSysCpu = readCpuTotals();
   const [table, listeners] = await Promise.all([processTable(), allServers().catch(() => [])]);
   return buildTasks(roots.filter(r => r && r.pid > 1), table, listeners);
 }
@@ -144,7 +180,7 @@ async function endTask(pid, roots, self = process.pid) {
   for (const p of tree.reverse()) try { process.kill(p, 'SIGTERM'); } catch {}
 }
 
-module.exports = { listTasks, endTask, buildTasks, parsePs, parseWin, parseCpuTime, displayName };
+module.exports = { listTasks, endTask, systemStats, buildTasks, parsePs, parseWin, parseCpuTime, displayName };
 
 if (require.main === module) {
   const assert = require('assert');
@@ -170,5 +206,7 @@ if (require.main === module) {
   const reused = parseWin(['30|1|1|0|500|pwsh.exe|pwsh', '31|30|1|0|100|node.exe|node old.js', '32|30|1|0|600|node.exe|node new.js',
     '40|1|1|0|700|wsl.exe|wsl.exe -d Ubuntu'].join('\n'));
   assert.deepEqual(buildTasks([{ id: 'w', pid: 30 }, { id: 'l', pid: 40 }], reused, []).map(t => t.name), ['new'], 'orphans of a reused pid and idle WSL tabs add no rows');
-  console.log('PASS: tasks parsing, subtree sums, CPU deltas, ports');
+  const sys = systemStats();
+  assert.ok(sys.cpu >= 0 && sys.cpu <= 100 && sys.memTotal > 0 && sys.memUsed >= 0 && sys.cores >= 1, 'systemStats returns valid host telemetry');
+  console.log('PASS: tasks parsing, subtree sums, CPU deltas, ports, system stats');
 }

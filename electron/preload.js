@@ -119,6 +119,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   chatModels: () => ipcRenderer.invoke('chat:models'),
   saveThreadAttachment: (id, name, bytes) => ipcRenderer.invoke('threads:save-attachment', id, name, bytes),
   threadHistory: (query) => ipcRenderer.invoke('threads:history', query),
+  threadHistorySince: (query, rev) => ipcRenderer.invoke('threads:history-since', query, rev),
   threadHistoryPreview: (query) => ipcRenderer.invoke('threads:history-preview', query),
   threadSubagentStatus: (query, call) => ipcRenderer.invoke('threads:subagent-status', query, call),
   threadHandoff: (query) => ipcRenderer.invoke('threads:handoff', query),

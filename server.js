@@ -111,7 +111,7 @@ const appServer = http.createServer((req, res) => {
     const roots = Object.entries(SESSIONS).map(([id, s]) => ({ id, pid: s?._proc?.pid || 0 }));
     if (parsed.pathname === '/api/tasks') {
       if (req.method !== 'GET') { res.writeHead(405); res.end(JSON.stringify({ error: 'Use GET' })); return; }
-      tasks.listTasks(roots).then(list => res.end(JSON.stringify({ tasks: list })), error => {
+      tasks.listTasks(roots).then(list => res.end(JSON.stringify({ tasks: list, system: tasks.systemStats() })), error => {
         console.error('[tasks]', error.message);
         res.writeHead(500); res.end(JSON.stringify({ error: 'Could not list processes.' }));
       });

@@ -28,7 +28,27 @@ function detectAgents(names, env = process.env, home = os.homedir()) {
   return out;
 }
 
-const rows = raw => raw.split('\n').map(l => { try { return JSON.parse(l); } catch { return null; } }).filter(r => r && typeof r === 'object');
+function parseRows(raw, filter) {
+  const out = [];
+  for (let start = 0; start < raw.length;) {
+    let end = raw.indexOf('\n', start);
+    if (end < 0) end = raw.length;
+    if (end > start) {
+      const line = raw.slice(start, end);
+      if (!filter || filter(line)) {
+        try {
+          const row = JSON.parse(line);
+          if (row && typeof row === 'object') out.push(row);
+        } catch {}
+      }
+    }
+    start = end + 1;
+  }
+  return out;
+}
+const isClaudeRow = l => l.includes('"user"') || l.includes('"assistant"') || l.includes('"cost-state"') || l.includes('"queued_command"');
+const isCodexRow = l => l.includes('"event_msg"') || l.includes('"session_meta"') || l.includes('"turn_context"') || l.includes('"response_item"');
+const isAgyContextRow = l => l.includes('"PLANNER_RESPONSE"');
 // TerminalVibe's handoff context rides on the user's first message (XML tag; older builds used brackets).
 const stripNote = text => text.replace(/\s*<terminalvibe_context\b[\s\S]*?<\/terminalvibe_context>\s*$/, '')
   .replace(/\s*\[TerminalVibe (?:context|thread history): [^\]]*\]\s*$/, '').trim();
@@ -111,22 +131,24 @@ function addImages(items, start, ts, images) {
 // The whole transcript, so a long thread keeps its middle (a cut-out middle ran a turn on into a much later one and
 // lost the prompts the chat places its lines by). Transcripts only grow: after the first read, only new bytes are parsed.
 const PARSED_BYTES = 96 * 1024 * 1024; // the cache holds at most this much transcript (its rows), newest files kept
-async function parseFile(file, parse) {
+async function parseFile(file, parse, filter = null) {
   const st = await fs.promises.stat(file);
   const hit = parsed.get(file);
-  if (hit && hit.size === st.size && hit.mtimeMs === st.mtimeMs) return hit.result;
-  const grew = hit && hit.ino === st.ino && st.size > hit.size;
+  if (hit && hit.size === st.size && hit.mtimeMs === st.mtimeMs && hit.parse === parse) return hit.result;
+  const grew = hit && hit.ino === st.ino && st.size > hit.size && hit.parse === parse && hit.filter === filter;
   const from = grew ? hit.size : 0;
   const chunk = Buffer.alloc(st.size - from);
   const handle = await fs.promises.open(file, 'r');
   try { await handle.read(chunk, 0, chunk.length, from); } finally { await handle.close(); }
   // A line still being written waits (as bytes, so a split UTF-8 character stays whole) for the rest of it.
   const buf = grew ? Buffer.concat([hit.rest, chunk]) : chunk, cut = buf.lastIndexOf(10) + 1;
-  const all = (grew ? hit.rows : []).concat(rows(buf.subarray(0, cut).toString()));
+  const added = cut > 0 ? parseRows(buf.subarray(0, cut).toString(), filter) : [];
+  const all = grew ? (added.length ? hit.rows.concat(added) : hit.rows) : added;
   const rest = buf.subarray(cut);
-  const result = parse(rest.length ? all.concat(rows(rest.toString())) : all); // a last line without its newline still counts
+  const tail = rest.length ? parseRows(rest.toString(), filter) : [];
+  const result = parse(tail.length ? all.concat(tail) : all); // a last line without its newline still counts
   parsed.delete(file);
-  parsed.set(file, { size: st.size, mtimeMs: st.mtimeMs, ino: st.ino, rows: all, rest, result });
+  parsed.set(file, { size: st.size, mtimeMs: st.mtimeMs, ino: st.ino, parse, filter, rows: all, rest, result });
   let bytes = 0;
   for (const e of parsed.values()) bytes += e.size;
   for (const [k, e] of parsed) {
@@ -134,6 +156,14 @@ async function parseFile(file, parse) {
     parsed.delete(k); bytes -= e.size;
   }
   return result;
+}
+async function fileStamp(file) {
+  try { const st = await fs.promises.stat(file); return { path: file, size: st.size, mtimeMs: st.mtimeMs }; }
+  catch { return { path: file, size: -1, mtimeMs: 0 }; }
+}
+async function dirStamp(dir) {
+  try { const st = await fs.promises.stat(dir); return { path: dir, dir: true, mtimeMs: st.mtimeMs }; }
+  catch { return { path: dir, dir: true, mtimeMs: -1 }; }
 }
 
 function toolOutput(value) {
@@ -362,32 +392,58 @@ function parseCodex(list) {
 }
 
 const claudeFiles = new Map(); // sessionId -> transcript path
-async function claudeFile(sessionId, home) {
+const claudeMissing = new Map(); // cacheKey -> { at, dirMtime }
+async function claudeFile(sessionId, home, cwd) {
   let file = claudeFiles.get(sessionId);
-  if (file && fs.existsSync(file)) return file;
+  if (file) {
+    try { await fs.promises.access(file); return file; } catch { claudeFiles.delete(sessionId); }
+  }
   const projects = path.join(process.env.CLAUDE_CONFIG_DIR || path.join(home, '.claude'), 'projects');
-  let folders = []; try { folders = await fs.promises.readdir(projects); } catch {}
-  file = folders.map(f => path.join(projects, f, sessionId + '.jsonl')).find(f => fs.existsSync(f));
-  if (file) claudeFiles.set(sessionId, file);
-  return file || null;
+  if (cwd) {
+    const direct = path.join(projects, path.resolve(cwd).replace(/[^a-zA-Z0-9]/g, '-'), sessionId + '.jsonl');
+    try { await fs.promises.access(direct); claudeFiles.set(sessionId, direct); return direct; } catch {}
+  }
+  const missKey = projects + '\0' + sessionId;
+  const miss = claudeMissing.get(missKey);
+  let projMtime = 0;
+  if (miss && Date.now() - miss.at < 10000) {
+    try { projMtime = (await fs.promises.stat(projects)).mtimeMs; } catch { return null; }
+    if (projMtime === miss.dirMtime) return null;
+  }
+  let folders = []; try { folders = await fs.promises.readdir(projects); } catch { return null; }
+  const found = (await Promise.all(folders.map(async f => {
+    const p = path.join(projects, f, sessionId + '.jsonl');
+    try { await fs.promises.access(p); return p; } catch { return null; }
+  }))).find(Boolean);
+  if (found) {
+    claudeMissing.delete(missKey);
+    claudeFiles.set(sessionId, found);
+    return found;
+  }
+  if (!projMtime) try { projMtime = (await fs.promises.stat(projects)).mtimeMs; } catch {}
+  if (claudeMissing.size >= 128) claudeMissing.delete(claudeMissing.keys().next().value);
+  claudeMissing.set(missKey, { at: Date.now(), dirMtime: projMtime });
+  return null;
 }
 async function claudeSegment({ sessionId, cwd, since, exclude = [], subagent }, home) {
   if (!sessionId && cwd) sessionId = await findClaudeSession(cwd, since, exclude, home);
   if (!/^[\w-]{8,64}$/.test(sessionId || '')) return { items: [] };
-  const file = await claudeFile(sessionId, home);
+  const file = await claudeFile(sessionId, home, cwd);
   if (!file) return { sessionId, items: [] };
   const dir = path.join(path.dirname(file), sessionId, 'subagents');
   // A subagent's thread (seg.subagent = the Agent call's id): its own transcript, read only.
   if (subagent) {
     const meta = (await subagentMetas(dir)).find(x => x.toolUseId === subagent);
-    const items = meta ? await parseFile(meta.file, parseSidechain).catch(() => []) : [];
+    const items = meta ? await parseFile(meta.file, parseSidechain, isClaudeRow).catch(() => []) : [];
     await claudeSubagents(items, dir);
     return { sessionId, items };
   }
-  const items = await parseFile(file, parseClaude);
+  const items = await parseFile(file, parseClaude, isClaudeRow);
   await claudeSubagents(items, dir);
   await backgroundTails(items);
-  return { sessionId, items, ...(items.last ? { ctx: claudeContext(items.last, items.session) } : {}) };
+  const bgFiles = items.filter(x => x.bg?.status === 'running' && x.bg.file).map(x => fileStamp(x.bg.file));
+  const src = { files: [await fileStamp(file), await dirStamp(dir), ...(await Promise.all(bgFiles))] };
+  return { sessionId, items, ...(items.last ? { ctx: claudeContext(items.last, items.session) } : {}), _src: src };
 }
 const parseSidechain = list => parseClaude(list, true);
 // A running background command's latest output (Claude Code writes it to <session>/tasks/<id>.output): the last
@@ -425,7 +481,7 @@ async function claudeSubagents(items, dir) {
     if (agent.status === 'running' && meta.finished) agent.status = 'completed';
     // The row shows the latest step; the steps themselves open in the subagent's own thread.
     try {
-      const all = await parseFile(meta.file, parseSidechain), x = all.length > 1 ? all.at(-1) : null; // [0] is the prompt
+      const all = await parseFile(meta.file, parseSidechain, isClaudeRow), x = all.length > 1 ? all.at(-1) : null; // [0] is the prompt
       agent.last = x && { role: x.role, name: x.name, summary: x.summary, text: x.text?.slice(0, 300), ts: x.ts, steps: all.length };
     } catch {}
   }));
@@ -462,34 +518,69 @@ async function findClaudeSession(cwd, since, exclude, home) {
 // in this cwd that started after the segment launched.
 // shortcut: two Codex sessions started in the same folder at once can swap, read the id from the Codex app-server if that becomes scriptable.
 const codexFiles = new Map();
+const codexMissing = new Map(); // cacheKey -> { at, todayDir, todayMtime }
+const codexDayDir = (root, d) => path.join(root, String(d.getFullYear()), String(d.getMonth() + 1).padStart(2, '0'), String(d.getDate()).padStart(2, '0'));
 async function codexSegment({ sessionId, cwd, since, exclude = [] }, home) {
   const root = path.join(process.env.CODEX_HOME || path.join(home, '.codex'), 'sessions');
   const cacheKey = sessionId && path.join(root, sessionId);
   const cachedFile = cacheKey && codexFiles.get(cacheKey);
   if (cachedFile) {
-    const result = await parseFile(cachedFile, parseCodex).catch(() => null);
+    const result = await parseFile(cachedFile, parseCodex, isCodexRow).catch(() => null);
     if (result) {
       const { id, cwd, ...history } = result;
-      return { sessionId: id || sessionId, ...history };
+      return { sessionId: id || sessionId, ...history, _src: { files: [await fileStamp(cachedFile)] } };
     }
     codexFiles.delete(cacheKey);
   }
+  const now = new Date();
+  const todayDir = codexDayDir(root, now);
+  if (cacheKey) {
+    const miss = codexMissing.get(cacheKey);
+    if (miss && Date.now() - miss.at < 10000 && miss.todayDir === todayDir) {
+      const mtime = await fs.promises.stat(todayDir).then(s => s.mtimeMs, () => -1);
+      if (mtime === miss.todayMtime) return { sessionId, items: [] };
+    }
+  }
   const start = new Date(Math.max(0, (Number(since) || Date.now()) - 86400000));
+  const dirs = [];
+  for (let d = new Date(start.getFullYear(), start.getMonth(), start.getDate()); d <= now; d.setDate(d.getDate() + 1)) {
+    dirs.push(codexDayDir(root, d));
+  }
+  // When sessionId is known, its rollout lives in the day it started: check the start days first.
   const files = [];
-  for (let d = new Date(start.getFullYear(), start.getMonth(), start.getDate()); d <= new Date(); d.setDate(d.getDate() + 1)) {
-    const dir = path.join(root, String(d.getFullYear()), String(d.getMonth() + 1).padStart(2, '0'), String(d.getDate()).padStart(2, '0'));
-    let names = []; try { names = await fs.promises.readdir(dir); } catch { continue; }
-    for (const name of names) if (name.endsWith('.jsonl') && (!sessionId || name.includes(sessionId))) files.push(path.join(dir, name));
+  if (sessionId && dirs.length > 3) {
+    const head = dirs.slice(0, 3);
+    const tail = dirs.slice(3);
+    for (const batch of [head, tail]) {
+      const listed = await Promise.all(batch.map(dir => fs.promises.readdir(dir).then(names => ({ dir, names }), () => null)));
+      for (const entry of listed) {
+        if (!entry) continue;
+        for (const name of entry.names) if (name.endsWith('.jsonl') && name.includes(sessionId)) files.push(path.join(entry.dir, name));
+      }
+      if (files.length) break;
+    }
+  } else {
+    const listed = await Promise.all(dirs.map(dir => fs.promises.readdir(dir).then(names => ({ dir, names }), () => null)));
+    for (const entry of listed) {
+      if (!entry) continue;
+      for (const name of entry.names) if (name.endsWith('.jsonl') && (!sessionId || name.includes(sessionId))) files.push(path.join(entry.dir, name));
+    }
   }
   const stats = await Promise.all(files.map(f => fs.promises.stat(f).then(s => ({ f, t: s.mtimeMs }), () => null)));
   for (const { f } of stats.filter(s => s && (sessionId || s.t >= (Number(since) || 0))).sort((a, b) => b.t - a.t)) {
-    const res = await parseFile(f, parseCodex).catch(() => null);
+    const res = await parseFile(f, parseCodex, isCodexRow).catch(() => null);
     if (!res || (!sessionId && (path.resolve(res.cwd || '') !== path.resolve(cwd || '') || exclude.includes(res.id)))) continue;
     if (res.id || cacheKey) {
+      codexMissing.delete(path.join(root, res.id || sessionId));
       if (codexFiles.size >= 128) codexFiles.delete(codexFiles.keys().next().value);
       codexFiles.set(path.join(root, res.id || sessionId), f);
     }
-    return { sessionId: res.id || sessionId, items: res.items, ...(res.turnState ? { turnState: res.turnState } : {}), ...(res.ctx ? { ctx: res.ctx } : {}), ...(res.model ? { model: res.model } : {}) };
+    return { sessionId: res.id || sessionId, items: res.items, ...(res.turnState ? { turnState: res.turnState } : {}), ...(res.ctx ? { ctx: res.ctx } : {}), ...(res.model ? { model: res.model } : {}), _src: { files: [await fileStamp(f)] } };
+  }
+  if (cacheKey) {
+    const todayMtime = await fs.promises.stat(todayDir).then(s => s.mtimeMs, () => -1);
+    if (codexMissing.size >= 128) codexMissing.delete(codexMissing.keys().next().value);
+    codexMissing.set(cacheKey, { at: Date.now(), todayDir, todayMtime });
   }
   return { sessionId, items: [] };
 }
@@ -562,15 +653,45 @@ function parseAcp(list) {
 // OpenCode 2.x run in a terminal records nothing for TerminalVibe: read its own database. Without a known id,
 // take the session in this folder used since the segment launched (none until the first prompt).
 // shortcut: two OpenCode sessions started in the same folder at once can swap.
-function openCodeTranscript({ sessionId, cwd, since, exclude = [] }, home) {
-  const file = path.join((home === os.homedir() && process.env.XDG_DATA_HOME) || path.join(home, '.local', 'share'), 'opencode', 'opencode.db');
-  if (!fs.existsSync(file)) return { sessionId, items: [] };
+const openCodeCache = new Map(); // key -> { stamp, timeUpdated, result }
+const openCodeDbPath = home => path.join((home === os.homedir() && process.env.XDG_DATA_HOME) || path.join(home, '.local', 'share'), 'opencode', 'opencode.db');
+async function openCodeDbStamp(file) {
+  try {
+    const [st, wal] = await Promise.all([fs.promises.stat(file), fs.promises.stat(file + '-wal').catch(() => null)]);
+    return `${st.ino}:${st.size}:${st.mtimeMs}:${wal ? `${wal.size}:${wal.mtimeMs}` : ''}`;
+  } catch { return null; }
+}
+async function openCodeTranscript({ sessionId, cwd, since, exclude = [] }, home) {
+  const file = openCodeDbPath(home);
+  const stamp = await openCodeDbStamp(file);
+  if (!stamp) return { sessionId, items: [], _db: { path: file, stamp: null } };
+  const key = `${file}\0${sessionId || ''}\0${sessionId ? '' : `${path.resolve(cwd || '')}:${Number(since) || 0}:${exclude.join(',')}`}`;
+  const cached = openCodeCache.get(key);
+  if (cached && cached.stamp === stamp) return { ...cached.result, _db: { path: file, stamp } };
   let db;
   try {
     db = new (require('node:sqlite').DatabaseSync)(file, { readOnly: true });
-    const id = sessionId || (cwd && db.prepare('SELECT id FROM session_v2 WHERE directory = ? AND parent_id IS NULL AND time_updated >= ? ORDER BY time_updated DESC')
-      .all(path.resolve(cwd), Number(since) || 0).find(r => !exclude.includes(r.id))?.id);
-    if (!id) return { sessionId: null, items: [] };
+    let id = sessionId, timeUpdated = null;
+    if (id) {
+      const metaRow = db.prepare('SELECT time_updated FROM session_v2 WHERE id = ?').get(id);
+      timeUpdated = metaRow?.time_updated ?? null;
+      if (cached && cached.timeUpdated === timeUpdated) {
+        cached.stamp = stamp;
+        return { ...cached.result, _db: { path: file, stamp } };
+      }
+      if (!metaRow) {
+        const result = { sessionId: id, items: [] };
+        if (openCodeCache.size >= 64) openCodeCache.delete(openCodeCache.keys().next().value);
+        openCodeCache.set(key, { stamp, timeUpdated: null, result });
+        return { ...result, _db: { path: file, stamp } };
+      }
+    } else if (cwd) {
+      const row = db.prepare('SELECT id, time_updated FROM session_v2 WHERE directory = ? AND parent_id IS NULL AND time_updated >= ? ORDER BY time_updated DESC')
+        .all(path.resolve(cwd), Number(since) || 0).find(r => !exclude.includes(r.id));
+      id = row?.id || null;
+      timeUpdated = row?.time_updated ?? null;
+    }
+    if (!id) return { sessionId: null, items: [], _db: { path: file, stamp } };
     const list = [];
     for (const row of db.prepare("SELECT type, time_created, data FROM session_message WHERE session_id = ? AND type IN ('user', 'assistant') ORDER BY seq").all(id)) {
       let data; try { data = JSON.parse(row.data); } catch { continue; }
@@ -587,7 +708,10 @@ function openCodeTranscript({ sessionId, cwd, since, exclude = [] }, home) {
         }
       }
     }
-    return { sessionId: id, items: parseAcp(list) };
+    const result = { sessionId: id, items: parseAcp(list) };
+    if (openCodeCache.size >= 64) openCodeCache.delete(openCodeCache.keys().next().value);
+    openCodeCache.set(key, { stamp, timeUpdated, result });
+    return { ...result, _db: { path: file, stamp } };
   } catch (err) {
     console.error('[threads] opencode history', err.message);
     return { sessionId, items: [] };
@@ -596,14 +720,19 @@ function openCodeTranscript({ sessionId, cwd, since, exclude = [] }, home) {
 
 async function acpSegment(seg, home) {
   const known = /^[\w-]{8,64}$/.test(seg.sessionId || '') ? seg.sessionId : null;
-  const own = seg.harness === 'opencode' ? openCodeTranscript({ ...seg, sessionId: known }, home) : null;
+  const own = seg.harness === 'opencode' ? await openCodeTranscript({ ...seg, sessionId: known }, home) : null;
   // An Antigravity session run in the terminal (no id recorded) has no history TerminalVibe can read.
   const sessionId = known || own?.sessionId;
   if (!sessionId) return { items: [], ...(own ? {} : { unsupported: true }) };
   const agyFile = seg.harness === 'antigravity' ? agyTranscriptFile(sessionId, home) : null;
-  const agyCtx = agyFile && fs.existsSync(agyFile) ? await parseFile(agyFile, parseAgyContext).catch(() => null) : null;
   const file = acpFile(sessionId, home);
-  if (!fs.existsSync(file)) return { sessionId, items: own?.items || [], ...(agyCtx ? { ctx: agyCtx, ...(agyCtx.model ? { model: agyCtx.model } : {}) } : {}) };
+  const [agyStamp, acpStamp] = await Promise.all([
+    agyFile ? fileStamp(agyFile) : Promise.resolve(null),
+    fileStamp(file),
+  ]);
+  const agyCtx = agyStamp && agyStamp.size >= 0 ? await parseFile(agyFile, parseAgyContext, isAgyContextRow).catch(() => null) : null;
+  const src = { files: [acpStamp, ...(agyStamp ? [agyStamp] : [])], ...(own?._db ? { db: own._db } : {}) };
+  if (acpStamp.size < 0) return { sessionId, items: own?.items || [], ...(agyCtx ? { ctx: agyCtx, ...(agyCtx.model ? { model: agyCtx.model } : {}) } : {}), _src: src };
   let items = await parseFile(file, parseAcp);
   const acpCtx = items.ctx || null, acpMax = items.ctxMax || 0;
   // A terminal session continued in the chat: what was said before the chat started recording comes first.
@@ -620,7 +749,7 @@ async function acpSegment(seg, home) {
     ? { ...agyCtx, max: acpCtx?.max || acpMax || agyCtx.max,
         ...(acpCtx?.session?.cost != null ? { session: { ...agyCtx.session, cost: acpCtx.session.cost } } : {}) }
     : acpCtx;
-  return { sessionId, items, ...(ctx ? { ctx } : {}), ...(ctx?.model ? { model: ctx.model } : {}) };
+  return { sessionId, items, ...(ctx ? { ctx } : {}), ...(ctx?.model ? { model: ctx.model } : {}), _src: src };
 }
 
 async function readSegment(seg = {}, home = os.homedir()) {
@@ -629,6 +758,7 @@ async function readSegment(seg = {}, home = os.homedir()) {
     : ['antigravity', 'opencode', 'zcode'].includes(seg.harness) ? await acpSegment(seg, home)
     : { items: [], unsupported: true };
   await delegatedSubagents(r.items, home);
+  if (r._src && r.items.some(x => (x.bg?.status === 'running' && !x.bg.file) || x.agent?.status === 'running')) delete r._src;
   return r;
 }
 
@@ -732,23 +862,55 @@ async function saveImages(dir, items) {
 
 const written = new Map(); // dir -> metadata and parsed item references from the last write
 const savedHistories = new Map();
-async function readSavedHistory(dir) {
+const latestHistoryCache = new Map(); // dir -> { rev, metaKey, items, segments }
+let historyRevSeq = 0;
+const HISTORY_CACHE_LIMIT = 64;
+async function readSavedRecord(dir) {
   const file = path.join(dir, 'history.json');
   try {
     const stat = await fs.promises.stat(file);
     const stamp = `${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
     const cached = savedHistories.get(dir);
-    if (cached?.stamp === stamp) return cached.segments;
+    if (cached?.stamp === stamp) return cached;
     const raw = await fs.promises.readFile(file, 'utf8');
-    const saved = JSON.parse(raw).segments;
-    const segments = Array.isArray(saved) ? saved : [];
-    if (savedHistories.size >= 16) savedHistories.delete(savedHistories.keys().next().value);
-    savedHistories.set(dir, { stamp, segments, raw });
-    return segments;
+    const data = JSON.parse(raw);
+    const segments = Array.isArray(data?.segments) ? data.segments : [];
+    const sources = data?.sources && typeof data.sources === 'object' ? data.sources : null;
+    if (savedHistories.size >= HISTORY_CACHE_LIMIT) savedHistories.delete(savedHistories.keys().next().value);
+    const rec = { stamp, size: stat.size, segments, sources, raw };
+    savedHistories.set(dir, rec);
+    return rec;
   } catch {
     savedHistories.delete(dir);
-    return [];
+    return { stamp: null, size: 0, segments: [], sources: null, raw: null };
   }
+}
+async function sourceFresh(src, old) {
+  if (!src || !old?.items?.length) return false;
+  if (old.items.some(x => (x.bg?.status === 'running' && !x.bg.file) || x.agent?.status === 'running')) return false;
+  if (Array.isArray(src.files)) {
+    const checks = await Promise.all(src.files.map(async f => {
+      if (f.dir) {
+        const cur = await dirStamp(f.path);
+        return cur.mtimeMs === f.mtimeMs;
+      }
+      const cur = await fileStamp(f.path);
+      return cur.size === f.size && cur.mtimeMs === f.mtimeMs;
+    }));
+    if (!checks.every(Boolean)) return false;
+  }
+  if (src.db) {
+    const cur = await openCodeDbStamp(src.db.path);
+    if (cur !== src.db.stamp) return false;
+  }
+  return true;
+}
+function buildPreviewSegments(segments) {
+  if (!segments.some(s => s.items.length)) return null;
+  const full = latestItems(segments, MAX_ITEMS);
+  return latestItems(segments, PREVIEW_ITEMS).map((segment, i) => ({
+    ...segment, previewOffset: (segment.trimmed || 0) - (full[i].trimmed || 0),
+  }));
 }
 
 // Refresh a thread's folder from the agents' transcripts and return its full history.
@@ -756,24 +918,51 @@ async function readSavedHistory(dir) {
 async function syncThread(meta = {}, home = os.homedir(), root = threadsRoot(home)) {
   const dir = threadDir(meta.id, root);
   const segs = (Array.isArray(meta.segments) ? meta.segments : []).slice(-20);
-  const saved = await readSavedHistory(dir);
+  const savedRec = await readSavedRecord(dir);
+  const saved = savedRec.segments;
+  const savedSources = savedRec.sources;
   const fresh = new Array(segs.length);
+  const sources = {};
   const claimed = segs.map(s => s.sessionId).filter(Boolean);
+  let allReused = segs.length > 0;
   // Segments that already know their sessionId (or are frozen) are independent: read them in parallel.
   const ready = [];
   for (let i = 0; i < segs.length; i++) {
     const s = segs[i];
     if (s.frozen) { fresh[i] = { items: [], ...(s.unsupported ? { unsupported: true } : {}) }; continue; }
     if (s.sessionId) {
-      ready.push(readSegment({ ...s, exclude: claimed }, home).catch(() => ({ items: [] }))
-        .then(async f => { fresh[i] = { ...f, items: await saveImages(dir, f.items) }; }));
+      const segKey = `${s.harness}:${s.since ?? ''}:${s.sessionId}`;
+      const old = saved.find(x => x.since === s.since && x.harness === s.harness);
+      const oldSrc = savedSources?.[segKey];
+      ready.push((async () => {
+        if (oldSrc && await sourceFresh(oldSrc, old)) {
+          sources[segKey] = oldSrc;
+          fresh[i] = {
+            sessionId: old.sessionId || s.sessionId,
+            items: old.items,
+            ...(old.usedModel ? { model: old.usedModel } : {}),
+            ...(old.turnState ? { turnState: old.turnState } : {}),
+            ...(old.ctx ? { ctx: old.ctx } : {}),
+            _reused: true,
+          };
+          return;
+        }
+        allReused = false;
+        const f = await readSegment({ ...s, exclude: claimed }, home).catch(() => ({ items: [] }));
+        if (f._src && f.items.length) sources[segKey] = f._src;
+        fresh[i] = { ...f, items: await saveImages(dir, f.items) };
+      })());
+    } else {
+      allReused = false;
     }
   }
   if (ready.length) await Promise.all(ready);
   for (let i = 0; i < segs.length; i++) {
     if (fresh[i]) continue;
+    allReused = false;
     const f = await readSegment({ ...segs[i], exclude: claimed }, home).catch(() => ({ items: [] }));
     if (f.sessionId && !claimed.includes(f.sessionId)) claimed.push(f.sessionId);
+    if (f._src && f.items.length && f.sessionId) sources[`${segs[i].harness}:${segs[i].since ?? ''}:${f.sessionId}`] = f._src;
     fresh[i] = { ...f, items: await saveImages(dir, f.items) };
   }
   const merged = segs.map((s, i) => {
@@ -781,25 +970,54 @@ async function syncThread(meta = {}, home = os.homedir(), root = threadsRoot(hom
     const f = fresh[i];
     const items = f.items.length || !old ? f.items : old.items;
     return { harness: s.harness, sessionId: f.sessionId || s.sessionId || old?.sessionId || null, since: s.since,
-      model: s.model || null, usedModel: f.model || f.ctx?.model || null, effort: s.effort || null, handoff: !!s.handoff, ...(s.frozen ? { frozen: true } : {}), ...(f.unsupported ? { unsupported: true } : {}), ...(f.turnState ? { turnState: f.turnState } : {}), ...(f.ctx ? { ctx: f.ctx } : {}), items };
+      model: s.model || null, usedModel: f.model || f.ctx?.model || (f.items.length ? null : old?.usedModel || null), effort: s.effort || null, handoff: !!s.handoff, ...(s.frozen ? { frozen: true } : {}), ...(f.unsupported ? { unsupported: true } : {}), ...(f.turnState ? { turnState: f.turnState } : {}), ...(f.ctx ? { ctx: f.ctx } : {}), items };
   });
   const thread = { id: meta.id, title: String(meta.title || 'New thread'), projectId: meta.projectId || null, cwd: meta.cwd || null,
     createdAt: meta.createdAt || null, segments: merged.map(({ items, unsupported, ...s }) => s) };
   const items = merged.map(s => s.items);
   const metadata = JSON.stringify(thread);
   const prior = written.get(dir);
+  const canSkipSerialize = allReused && savedRec.raw && savedRec.segments.length === merged.length
+    && (!prior || prior.metadata === metadata)
+    && (prior?.threadExists || fs.existsSync(path.join(dir, 'thread.json')));
+  if (canSkipSerialize) {
+    if (!prior) {
+      if (written.size >= HISTORY_CACHE_LIMIT) written.delete(written.keys().next().value);
+      written.set(dir, { metadata, items, history: savedRec.raw, threadExists: true });
+    }
+    return merged;
+  }
   if (prior?.metadata !== metadata || !items.every((list, i) => list === prior.items[i] || (!list.length && !prior.items[i].length))) {
-    const history = JSON.stringify({ segments: merged.map(({ unsupported, ...s }) => s) });
-    const unchangedOnDisk = !prior && savedHistories.get(dir)?.raw === history && fs.existsSync(path.join(dir, 'thread.json'));
+    const cleanSegments = merged.map(({ unsupported, ...s }) => s);
+    const hasSources = Object.keys(sources).length > 0;
+    const history = JSON.stringify(hasSources ? { segments: cleanSegments, sources } : { segments: cleanSegments });
+    const unchangedOnDisk = !prior && savedRec.raw === history && fs.existsSync(path.join(dir, 'thread.json'));
     if (!unchangedOnDisk && (prior?.metadata !== metadata || prior.history !== history)) {
       await fs.promises.mkdir(dir, { recursive: true });
-      await Promise.all([
+      const writes = [
         fs.promises.writeFile(path.join(dir, 'thread.json'), JSON.stringify(thread, null, 2)),
         fs.promises.writeFile(path.join(dir, 'history.json'), history),
-      ]);
+      ];
+      if (history.length > 128 * 1024) {
+        const preview = buildPreviewSegments(merged);
+        if (preview) {
+          writes.push(fs.promises.writeFile(path.join(dir, 'preview.json'), JSON.stringify({
+            historySize: Buffer.byteLength(history),
+            keys: merged.map(s => `${s.harness}:${s.since ?? ''}`),
+            preview,
+          })));
+        }
+      }
+      await Promise.all(writes);
+      try {
+        const st = await fs.promises.stat(path.join(dir, 'history.json'));
+        const stamp = `${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
+        if (savedHistories.size >= HISTORY_CACHE_LIMIT) savedHistories.delete(savedHistories.keys().next().value);
+        savedHistories.set(dir, { stamp, size: st.size, segments: cleanSegments, sources: hasSources ? sources : null, raw: history });
+      } catch {}
     }
-    if (written.size >= 16) written.delete(written.keys().next().value);
-    written.set(dir, { metadata, items, history });
+    if (written.size >= HISTORY_CACHE_LIMIT) written.delete(written.keys().next().value);
+    written.set(dir, { metadata, items, history, threadExists: true });
   }
   return merged;
 }
@@ -817,26 +1035,64 @@ function latestItems(segments, budget) {
 }
 // Read the saved tail without waiting for the agents' transcripts or writing files.
 async function threadHistoryPreview(meta, home = os.homedir(), root = threadsRoot(home)) {
-  const saved = await readSavedHistory(threadDir(meta.id, root));
-  const segments = (Array.isArray(meta.segments) ? meta.segments : []).slice(-20).map(s => {
-    const old = saved.find(x => x.since === s.since && x.harness === s.harness);
-    return old || { items: [] };
-  });
-  if (!segments.some(s => s.items.length)) return null;
-  const full = latestItems(segments, MAX_ITEMS);
-  return latestItems(segments, PREVIEW_ITEMS).map((segment, i) => ({
-    ...segment, previewOffset: (segment.trimmed || 0) - (full[i].trimmed || 0),
-  }));
+  const dir = threadDir(meta.id, root);
+  const segs = (Array.isArray(meta.segments) ? meta.segments : []).slice(-20);
+  if (!segs.length) return null;
+  // Fast path 1: already cached in memory and unchanged on disk.
+  const cached = savedHistories.get(dir);
+  const historyFile = path.join(dir, 'history.json');
+  let historyStat = null;
+  try { historyStat = await fs.promises.stat(historyFile); } catch { savedHistories.delete(dir); return null; }
+  const stamp = `${historyStat.ino}:${historyStat.size}:${historyStat.mtimeMs}:${historyStat.ctimeMs}`;
+  if (cached?.stamp === stamp) {
+    const segments = segs.map(s => cached.segments.find(x => x.since === s.since && x.harness === s.harness) || { items: [] });
+    return buildPreviewSegments(segments);
+  }
+  // Fast path 2: read tiny preview.json written alongside large history.json files.
+  if (historyStat.size > 128 * 1024) {
+    try {
+      const p = JSON.parse(await fs.promises.readFile(path.join(dir, 'preview.json'), 'utf8'));
+      const keys = segs.map(s => `${s.harness}:${s.since ?? ''}`);
+      if (p && p.historySize === historyStat.size && Array.isArray(p.keys) && p.keys.length === keys.length
+        && p.keys.every((k, i) => k === keys[i]) && Array.isArray(p.preview)) {
+        return p.preview;
+      }
+    } catch {}
+  }
+  const saved = (await readSavedRecord(dir)).segments;
+  const segments = segs.map(s => saved.find(x => x.since === s.since && x.harness === s.harness) || { items: [] });
+  return buildPreviewSegments(segments);
 }
 
 const historyReads = new Map();
-async function threadHistory(meta, home = os.homedir(), root = threadsRoot(home)) {
+async function threadHistoryWithRev(meta, home = os.homedir(), root = threadsRoot(home)) {
   const key = JSON.stringify([root, home, meta]);
   if (historyReads.has(key)) return historyReads.get(key);
-  const result = syncThread(meta, home, root).then(segments => latestItems(segments, MAX_ITEMS))
-    .finally(() => historyReads.delete(key));
+  const result = syncThread(meta, home, root).then(merged => {
+    const dir = threadDir(meta.id, root);
+    const prev = latestHistoryCache.get(dir);
+    const items = merged.map(s => s.items);
+    const segMeta = merged.map(s => `${s.sessionId || ''}|${s.usedModel || ''}|${s.turnState?.status || ''}|${s.turnState?.at || ''}|${s.ctx?.used || 0}|${s.ctx?.max || 0}`).join(';');
+    if (prev && prev.metaKey === key && prev.segMeta === segMeta
+      && prev.items.length === items.length && prev.items.every((list, i) => list === items[i])) {
+      return { rev: prev.rev, segments: prev.segments };
+    }
+    const segments = latestItems(merged, MAX_ITEMS);
+    const rev = ++historyRevSeq;
+    if (latestHistoryCache.size >= HISTORY_CACHE_LIMIT) latestHistoryCache.delete(latestHistoryCache.keys().next().value);
+    latestHistoryCache.set(dir, { rev, metaKey: key, segMeta, items, segments });
+    return { rev, segments };
+  }).finally(() => historyReads.delete(key));
   historyReads.set(key, result);
   return result;
+}
+async function threadHistory(meta, home = os.homedir(), root = threadsRoot(home)) {
+  return (await threadHistoryWithRev(meta, home, root)).segments;
+}
+async function threadHistorySince(meta, rev, home = os.homedir(), root = threadsRoot(home)) {
+  const res = await threadHistoryWithRev(meta, home, root);
+  if (rev && res.rev === rev) return { unchanged: true, rev: res.rev };
+  return res;
 }
 
 // Live state of one subagent call, used by that subagent's own thread view to show its working row. Reuses the
@@ -918,11 +1174,12 @@ async function deleteThread(id, home = os.homedir(), root = threadsRoot(home)) {
   const dir = threadDir(id, root);
   written.delete(dir);
   savedHistories.delete(dir);
+  latestHistoryCache.delete(dir);
   await fs.promises.rm(dir, { recursive: true, force: true });
   return true;
 }
 
-module.exports = { detectAgents, saveThreadAttachment, syncThread, threadHistory, threadHistoryPreview, subagentStatus, writeHandoff, forkThread, deleteThread, toolSummary, toolOutput, parseClaude, parseCodex, parseAcp, acpFile, fileChange };
+module.exports = { detectAgents, saveThreadAttachment, syncThread, threadHistory, threadHistorySince, threadHistoryPreview, subagentStatus, writeHandoff, forkThread, deleteThread, toolSummary, toolOutput, parseClaude, parseCodex, parseAcp, acpFile, fileChange };
 
 if (require.main === module) {
   const assert = require('assert');
