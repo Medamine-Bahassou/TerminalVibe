@@ -1010,6 +1010,8 @@
   let backgroundMode = 'none';       // 'none' | 'per-tab' | 'per-workspace' | 'global'
   let globalBackgroundImage = '';    // data URL for global bg
   let backgroundOpacity = 0.85;       // 0..1
+  let chatBackgroundImage = '';       // data URL for chat UI bg
+  let chatBackgroundOpacity = 0.85;   // 0..1 (1 = solid theme bg, 0 = full image)
   let animationsEnabled = true;
   let settingsCategory = 'general'; // last-opened settings category (deep-link via openSettings(cat))
   let searchEngine = 'google';        // 'google' | 'duckduckgo' | 'brave' | 'bing' | 'yahoo' | 'startpage' | 'custom'
@@ -2211,6 +2213,17 @@
         applyTermBgImage(t, wsp);
       }
     }
+
+    applyChatBackground();
+  }
+
+  function applyChatBackground() {
+    const hasChatBg = !!chatBackgroundImage;
+    const alpha = hasChatBg ? Math.max(0, Math.min(1, 1 - chatBackgroundOpacity)) : 0;
+    const root = document.documentElement;
+    root.style.setProperty('--tv-chat-bg-image', hasChatBg ? cssUrl(chatBackgroundImage) : 'none');
+    root.style.setProperty('--tv-chat-bg-image-opacity', String(alpha));
+    document.body.classList.toggle('has-chat-bg', hasChatBg);
   }
 
   function applyTermBgImage(entry, wsp) {
@@ -2330,6 +2343,12 @@
   function setGlobalBackgroundImage(dataUrl) {
     globalBackgroundImage = dataUrl;
     applyBackground();
+    saveState();
+  }
+
+  function setChatBackgroundImage(dataUrl) {
+    chatBackgroundImage = dataUrl || '';
+    applyChatBackground();
     saveState();
   }
 
@@ -2514,6 +2533,8 @@
     };
     if (isDataUrl(state.globalBackgroundImage)) state.globalBackgroundImage = { image: add(state.globalBackgroundImage) };
     else keepRef(state.globalBackgroundImage);
+    if (isDataUrl(state.chatBackgroundImage)) state.chatBackgroundImage = { image: add(state.chatBackgroundImage) };
+    else keepRef(state.chatBackgroundImage);
     if (Array.isArray(state.workspaces)) {
       for (const ws of state.workspaces) {
         if (!ws) continue;
@@ -2548,6 +2569,7 @@
       if (Array.isArray(node.children)) for (const c of node.children) walkLayout(c);
     };
     if (needBg) queue(state, 'globalBackgroundImage');
+    queue(state, 'chatBackgroundImage');
     if (Array.isArray(state.workspaces)) {
       for (const ws of state.workspaces) {
         if (!ws) continue;
@@ -2624,6 +2646,8 @@
         backgroundMode,
         globalBackgroundImage,
         backgroundOpacity,
+        chatBackgroundImage,
+        chatBackgroundOpacity,
         shortcuts: customShortcuts,
         searchEngine,
         customSearchUrl,
@@ -2670,6 +2694,8 @@
       backgroundMode,
       globalBackgroundImage,
       backgroundOpacity,
+      chatBackgroundImage,
+      chatBackgroundOpacity,
       searchEngine,
       customSearchUrl,
       defaultTerminalPath,
@@ -2753,6 +2779,9 @@
       if (state.backgroundMode) backgroundMode = state.backgroundMode;
       if (state.globalBackgroundImage) globalBackgroundImage = state.globalBackgroundImage;
       if (state.backgroundOpacity !== undefined) backgroundOpacity = state.backgroundOpacity;
+      chatBackgroundImage = typeof state.chatBackgroundImage === 'string' ? state.chatBackgroundImage : '';
+      chatBackgroundOpacity = (typeof state.chatBackgroundOpacity === 'number' && !Number.isNaN(state.chatBackgroundOpacity))
+        ? Math.max(0, Math.min(1, state.chatBackgroundOpacity)) : 0.85;
       if (state.searchEngine) searchEngine = state.searchEngine;
       if (state.customSearchUrl) customSearchUrl = state.customSearchUrl;
       if (state.defaultTerminalPath !== undefined) defaultTerminalPath = state.defaultTerminalPath;
@@ -3131,6 +3160,7 @@
     const ids = workspaces.map(w => w.id);
     for (const id of ids) { try { _removeWorkspace(id); } catch (e) { console.error('teardown ws', id, e); } }
     workspaces = []; closedThreads = []; folders = []; sideOrder = []; activeWsId = null; _wsDomCache = {};
+    chatBackgroundImage = ''; chatBackgroundOpacity = 0.85;
   }
 
   function apiProfilesSwitch(p) {
@@ -21978,6 +22008,9 @@
       if (state.backgroundMode) backgroundMode = state.backgroundMode;
       if (state.globalBackgroundImage) globalBackgroundImage = state.globalBackgroundImage;
       if (state.backgroundOpacity !== undefined) backgroundOpacity = state.backgroundOpacity;
+      chatBackgroundImage = typeof state.chatBackgroundImage === 'string' ? state.chatBackgroundImage : '';
+      chatBackgroundOpacity = (typeof state.chatBackgroundOpacity === 'number' && !Number.isNaN(state.chatBackgroundOpacity))
+        ? Math.max(0, Math.min(1, state.chatBackgroundOpacity)) : 0.85;
       if (state.searchEngine) searchEngine = state.searchEngine;
       if (state.customSearchUrl) customSearchUrl = state.customSearchUrl;
       if (state.defaultTerminalPath !== undefined) defaultTerminalPath = state.defaultTerminalPath;
@@ -22298,6 +22331,13 @@
   const bgClearBtn = document.getElementById('bg-image-clear');
   const bgPerTabNote = document.getElementById('bg-per-tab-note');
   const bgControlsRow = document.getElementById('bg-image-controls');
+  const chatBgOpacityWrap = document.getElementById('chat-bg-opacity-wrap');
+  const chatBgOpacitySlider = document.getElementById('set-chat-bg-opacity');
+  const chatBgOpacityVal = document.getElementById('set-chat-bg-opacity-val');
+  const chatBgUploadArea = document.getElementById('set-chat-bg-image-area');
+  const chatBgFileInput = document.getElementById('set-chat-bg-image-input');
+  const chatBgPreview = chatBgUploadArea?.querySelector('.bg-upload-preview');
+  const chatBgClearBtn = document.getElementById('chat-bg-image-clear');
 
   // Settings-window bootstrap: skip the entire terminal/browser layer.
   if (SETTINGS_ONLY) { settingsOnlyBoot(); return; }
@@ -23274,6 +23314,21 @@
     bgOpacitySlider.value = Math.round(backgroundOpacity * 100);
     bgOpacityVal.textContent = Math.round(backgroundOpacity * 100) + '%';
     updateBgUploadPreview();
+    refreshChatBgSettingsUI();
+  }
+
+  function refreshChatBgSettingsUI() {
+    if (!chatBgUploadArea) return;
+    const hasImage = !!chatBackgroundImage;
+    chatBgUploadArea.classList.toggle('has-image', hasImage);
+    if (chatBgPreview) {
+      if (hasImage) chatBgPreview.src = chatBackgroundImage;
+      else chatBgPreview.removeAttribute('src');
+    }
+    if (chatBgOpacityWrap) chatBgOpacityWrap.style.display = hasImage ? '' : 'none';
+    const pct = Math.round(chatBackgroundOpacity * 100);
+    if (chatBgOpacitySlider) chatBgOpacitySlider.value = pct;
+    if (chatBgOpacityVal) chatBgOpacityVal.textContent = pct + '%';
   }
 
   // Background mode change
@@ -23318,6 +23373,46 @@
     }
     refreshBgSettingsUI();
   });
+
+  if (chatBgOpacitySlider) {
+    chatBgOpacitySlider.addEventListener('input', () => {
+      chatBackgroundOpacity = parseInt(chatBgOpacitySlider.value, 10) / 100;
+      if (chatBgOpacityVal) chatBgOpacityVal.textContent = Math.round(chatBackgroundOpacity * 100) + '%';
+      applyChatBackground();
+      saveState();
+    });
+  }
+
+  if (chatBgUploadArea && chatBgFileInput) {
+    chatBgUploadArea.addEventListener('click', (e) => {
+      if (e.target.closest('.bg-clear-btn')) return;
+      chatBgFileInput.click();
+    });
+    chatBgUploadArea.addEventListener('keydown', (e) => {
+      if (e.target.closest('.bg-clear-btn')) return;
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        chatBgFileInput.click();
+      }
+    });
+    chatBgFileInput.addEventListener('change', (e) => {
+      const file = e.target.files[0];
+      if (!file) return;
+      loadBgImageFromFile(file, (dataUrl) => {
+        setChatBackgroundImage(dataUrl);
+        refreshChatBgSettingsUI();
+      });
+      e.target.value = '';
+    });
+  }
+
+  if (chatBgClearBtn) {
+    chatBgClearBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      setChatBackgroundImage('');
+      refreshChatBgSettingsUI();
+    });
+  }
 
   // Import directly into the gallery; selection follows the same path as built-ins.
   document.getElementById('theme-import-input').addEventListener('change', async e => {

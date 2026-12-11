@@ -5365,3 +5365,61 @@ body.show-emails #providers-panel .prov-email:hover {
 :is(#sbr-thread, .thr-snapshot) .thr-link .thr-link-lead > i.ph-globe { color:var(--muted-text); }
 :is(#sbr-thread, .thr-snapshot) .thr-link .thr-link-lead > :is(i, img, .thr-favicon) { user-select:none; -webkit-user-select:none; }
 :is(#sbr-thread, .thr-snapshot) .thr-link .thr-link-lead > .thr-favicon.mono { background-color:currentColor; -webkit-mask:var(--icon) center / contain no-repeat; mask:var(--icon) center / contain no-repeat; }
+
+/* ── Chat UI background image: painted above var(--bg) and behind messages/composer on both the live chat page
+   (#sbr-thread) and inactive split snapshots (.thr-snapshot). ── */
+:is(#sbr-thread, .thr-snapshot) { isolation:isolate; }
+:is(#sbr-thread, .thr-snapshot)::before {
+  content:'';
+  position:absolute;
+  inset:0;
+  background-image:var(--tv-chat-bg-image, none);
+  background-size:cover;
+  background-position:center;
+  background-repeat:no-repeat;
+  opacity:var(--tv-chat-bg-image-opacity, 0);
+  pointer-events:none;
+  z-index:-1;
+  transition:opacity 150ms ease;
+}
+body.has-chat-bg :is(#sbr-thread, .thr-snapshot):not(.thr-new) .thr-composer-wrap { background:transparent; }
+body #settings-modal .bg-upload-area.compact:focus-visible {
+  outline:none;
+  box-shadow:0 0 0 2px var(--bg), 0 0 0 4px color-mix(in srgb,var(--accent) 60%,transparent);
+}
+@media (prefers-reduced-motion: reduce) {
+  :is(#sbr-thread, .thr-snapshot)::before { transition:none; }
+}
+
+/* ── Chat message scroll fade: top/bottom gradient mask (matching .thr-tool-list), keeping the scrollbar strip
+   unmasked and letting the background stay seamless behind the composer and its footer. ── */
+@property --thr-flow-fade-top { syntax:"<length>"; inherits:false; initial-value:0px; }
+@property --thr-flow-fade-bottom { syntax:"<length>"; inherits:false; initial-value:0px; }
+@supports (animation-timeline: scroll(self)) {
+  :is(#sbr-thread, .thr-snapshot) .thr-turn:not(.thr-turn-live) > .thr-turn-steps,
+  :is(#sbr-thread, .thr-snapshot) .thr-turn-live > .thr-turn-scroll {
+    mask-image:linear-gradient(to bottom, transparent, black var(--thr-tool-fade-top),
+      black calc(100% - var(--thr-tool-fade-bottom)), transparent);
+    animation:thr-tool-scroll-fade auto linear both;
+    animation-timeline:scroll(self);
+  }
+  :is(#sbr-thread, .thr-snapshot):not(.thr-new) .thr-composer-wrap { background:transparent; }
+  :is(#sbr-thread, .thr-snapshot):not(.thr-new) .thr-flow {
+    --thr-flow-cut-bottom:max(0px, calc(var(--thr-composer-pad, 46px) - 44px));
+    mask-image:
+      linear-gradient(to bottom,
+        transparent,
+        black var(--thr-flow-fade-top),
+        black calc(100% - var(--thr-flow-cut-bottom) - var(--thr-flow-fade-bottom)),
+        transparent calc(100% - var(--thr-flow-cut-bottom))),
+      linear-gradient(to right, transparent calc(100% - 14px), black calc(100% - 14px));
+    mask-composite:add;
+    animation:thr-flow-scroll-fade auto linear both;
+    animation-timeline:scroll(self);
+  }
+  @keyframes thr-flow-scroll-fade {
+    0% { --thr-flow-fade-top:0px; --thr-flow-fade-bottom:28px; }
+    1%, 99% { --thr-flow-fade-top:28px; --thr-flow-fade-bottom:28px; }
+    100% { --thr-flow-fade-top:28px; --thr-flow-fade-bottom:0px; }
+  }
+}
