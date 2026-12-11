@@ -5250,15 +5250,97 @@
     requestAnimationFrame(() => setTimeout(run, 0));
   }
 
-  // Close several tabs with one confirmation, only when one of them is busy (running, locked, or a page).
-  async function runningTabProcess(tab) {
-    if (tab?._sdk?.alive) return harnessOf(tab._sdk.harness)?.name || 'Agent';
-    if (tab && _chatStarting.has(tab.id)) return 'Starting agent';
-    if (isLiveTerminal(tab) && !tab._agentExited && _tabAgent.get(tab.id)) return harnessOf(_tabAgent.get(tab.id))?.name || 'Agent';
+  // Extract a short process name from a command string (mirrors electron/proc.js).
+  const _CLOSE_INTERP_RE = /^(node|nodejs|python[\d.]*|ruby|perl|php|deno|bun|lua)$/i;
+  const _CLOSE_EXT_RE = /\.(m?js|cjs|ts|py|rb|pl|php|lua|sh|exe)$/i;
+  function shortProcCommandName(command) {
+    const argv = String(command || '').trim().match(/"[^"]*"|'[^']*'|\S+/g)?.map(a => a.replace(/^['"]|['"]$/g, '')) || [];
+    if (!argv.length) return 'Process';
+    const base = argv[0].replace(/^.*[\\/]/, '').replace(/\.exe$/i, '');
+    if (!_CLOSE_INTERP_RE.test(base)) return base || 'Process';
+    for (let i = 1; i < argv.length; i++) {
+      const a = argv[i];
+      if (a === '-m' && argv[i + 1]) return argv[i + 1];
+      if (a === '-e' || a === '-c' || a.startsWith('-')) continue;
+      const name = a.replace(/^.*[\\/]/, '').replace(_CLOSE_EXT_RE, '');
+      if (name) return name;
+    }
+    return base || 'Process';
+  }
+  function procUrlPort(url) {
+    try { const p = new URL(url).port; return p ? ':' + p : ''; } catch { return ''; }
+  }
+  // Collect the processes currently running inside a tab so Close tab? can identify them.
+  async function collectTabProcesses(tab) {
+    const list = [], seenPids = new Set();
+    const push = item => {
+      if (!item) return;
+      if (item.pid && seenPids.has(item.pid)) return;
+      if (item.pid) seenPids.add(item.pid);
+      list.push(item);
+    };
+    let coveredMain = false;
+    if (tab?._sdk?.alive) {
+      coveredMain = true;
+      const h = harnessOf(tab._sdk.harness), name = h?.name || 'Agent';
+      const state = tab._sdk.busy ? 'Working' : tab._sdk.ask ? 'Waiting for answer' : '';
+      const model = tab._chatCfg?.model || tab._chatSeg?.model || '';
+      push({ name, iconKey: h?.bin || tab._sdk.harness, agent: true, color: h?.color || null, tooltip: [name, state, model].filter(Boolean).join(' · ') });
+    } else if (tab && _chatStarting.has(tab.id)) {
+      coveredMain = true;
+      const h = tab._chatCfg?.harness ? harnessOf(tab._chatCfg.harness) : null;
+      push({ name: h ? `Starting ${h.name}` : 'Starting agent', iconKey: h?.bin || '', agent: !!h, color: h?.color || null, fallback: 'ph-circle-notch', tooltip: 'Agent session is starting' });
+    } else if (isLiveTerminal(tab) && !tab._agentExited && _tabAgent.get(tab.id)) {
+      coveredMain = true;
+      const bin = _tabAgent.get(tab.id), h = harnessOf(bin), name = h?.name || bin || 'Agent';
+      push({ name, iconKey: h?.bin || bin, agent: true, color: h?.color || null, tooltip: `${name} · Terminal session` });
+    }
     // A new chat's hidden shell has never accepted terminal input. Avoid a
     // fresh system process scan (slow on Windows) just to close that chat.
-    if (tab?.threadHistory && tab._chatShellUnused && !tab._cliView) return null;
-    return isLiveTerminal(tab) ? checkTerminalRunning(tab.id, true) : null;
+    if (!coveredMain && isLiveTerminal(tab) && !(tab?.threadHistory && tab._chatShellUnused && !tab._cliView)) {
+      const info = await checkTerminalRunningInfo(tab.id, true).catch(() => ({ name: 'unknown' }));
+      if (info) {
+        if (!info.name || info.name === 'unknown') {
+          push({ name: null, unknown: true });
+        } else {
+          const h = THREAD_HARNESSES.find(x => x.bin === info.name);
+          const name = h?.name || info.name;
+          const cmd = info.command && info.command !== name ? info.command : name;
+          push({ name, iconKey: h?.bin || info.name, agent: !!h, color: h?.color || null, pid: info.pid || null, tooltip: [cmd, info.pid ? `PID ${info.pid}` : ''].filter(Boolean).join(' · ') });
+        }
+      }
+    }
+    // Chat background servers (e.g. dev servers started by the agent).
+    const bgProcs = tab?.id ? _chatProcs.get(tab.id)?.procs : null;
+    if (bgProcs?.length) {
+      for (const p of bgProcs) {
+        const name = shortProcCommandName(p.command);
+        const port = procUrlPort(p.urls?.[0]);
+        push({ name, iconKey: name, meta: port, pid: p.pid || null, tooltip: [p.command, ...(p.urls || []), p.pid ? `PID ${p.pid}` : ''].filter(Boolean).join(' · ') });
+      }
+    }
+    // Chat bottom terminals (Ctrl+J): disposed when the chat tab closes.
+    const liveBottom = (tab?._bottomTerms || []).filter(isLiveTerminal);
+    if (liveBottom.length) {
+      const btInfos = await Promise.all(liveBottom.map(bt => checkTerminalRunningInfo(bt.id, true).catch(() => null)));
+      for (const info of btInfos) {
+        if (!info) continue;
+        if (!info.name || info.name === 'unknown') {
+          push({ name: 'Bottom terminal', fallback: 'ph-terminal-window', tooltip: 'Running process in bottom terminal' });
+        } else {
+          const h = THREAD_HARNESSES.find(x => x.bin === info.name);
+          const name = h?.name || info.name;
+          const cmd = info.command && info.command !== name ? info.command : name;
+          push({ name, iconKey: h?.bin || info.name, agent: !!h, color: h?.color || null, pid: info.pid || null, tooltip: [cmd, 'Bottom terminal', info.pid ? `PID ${info.pid}` : ''].filter(Boolean).join(' · ') });
+        }
+      }
+    }
+    return list;
+  }
+  // Close several tabs with one confirmation, only when one of them is busy (running, locked, or a page).
+  async function runningTabProcess(tab) {
+    const procs = await collectTabProcesses(tab);
+    return procs.length ? (procs.find(p => p.name)?.name || 'unknown') : null;
   }
   async function closeTabs(wsId, ids, confirmed) {
     const wsp = findWs(wsId);
@@ -5270,11 +5352,13 @@
     };
     if (confirmed) return go();
     const entries = getWorkspaceTerminals(wsp).filter(t => ids.includes(t.id));
-    const running = await Promise.all(entries.map(t => runningTabProcess(t).catch(() => 'unknown')));
-    const busy = entries.filter((t, i) => running[i] || t.locked || browserHasContent(t));
+    const running = await Promise.all(entries.map(t => collectTabProcesses(t).catch(() => [{ name: null, unknown: true }])));
+    const busy = entries.filter((t, i) => running[i].length || t.locked || browserHasContent(t));
     if (!busy.length) return go();
+    const known = running.flat().filter(p => p && !p.unknown && p.name);
     showDangerConfirm(`Close ${ids.length} tab${ids.length > 1 ? 's' : ''}?`,
-      `${busy.map(t => `<span class="cc-label">${escHtml(t.label || 'Tab')}</span>`).join(', ')} ${busy.length > 1 ? 'are' : 'is'} still running, locked or showing a page.`,
+      `${busy.map(t => `<span class="cc-label">${escHtml(t.label || 'Tab')}</span>`).join(', ')} ${busy.length > 1 ? 'are' : 'is'} still running, locked or showing a page.` +
+      (known.length ? `<div class="cc-procs">${renderCloseProcChips(known)}</div>` : ''),
       'Close tabs', go);
   }
 
@@ -5324,18 +5408,19 @@
         return;
       }
 
-      if (entry?._sdk?.alive || _chatStarting.has(termId) || isLiveTerminal(entry)) {
+      if (entry?._sdk?.alive || _chatStarting.has(termId) || isLiveTerminal(entry) || entry?._bottomTerms?.some(isLiveTerminal) || _chatProcs.get(termId)?.procs?.length) {
         if (_processCheckPending.has(termId)) return;
         _processCheckPending.add(termId);
         const restore = beginTabClose(wsp, entry);
-        runningTabProcess(entry).catch(() => 'unknown').then(running => {
+        collectTabProcesses(entry).catch(() => [{ name: null, unknown: true }]).then(procs => {
           _processCheckPending.delete(termId);
           if (!getWorkspaceTerminals(wsp).includes(entry)) { restore(); return; }
-          if (running) {
+          if (procs.length) {
             const closesWorkspace = getWorkspaceTerminals(wsp).length <= 1;
             showCloseConfirm(entry.label, closesWorkspace,
               () => removeTerminal(wsId, termId, skipRender, skipPtyClose, true, true),
-              () => { restore(); _closeLockConfirmed.delete(termId); });
+              () => { restore(); _closeLockConfirmed.delete(termId); },
+              procs);
           } else {
             removeTerminal(wsId, termId, skipRender, skipPtyClose, false, true);
           }
@@ -19340,10 +19425,41 @@
     try { localStorage.setItem('tv-dontask-' + key, '1'); } catch { }
   }
 
-  function showCloseConfirm(label, closesWorkspace, callback, onCancel) {
+  function renderCloseProcChips(procs) {
+    const MAX_CHIPS = 6;
+    const shown = procs.slice(0, MAX_CHIPS);
+    const extra = procs.slice(MAX_CHIPS);
+    let html = shown.map(p => {
+      const agentAttr = p.color ? ` style="--agent-color:${escHtml(p.color)}"` : '';
+      const tipAttr = p.tooltip ? ` data-tip="${escHtml(p.tooltip)}"` : '';
+      const meta = p.meta ? `<span class="cc-proc-meta">${escHtml(p.meta)}</span>` : '';
+      return `<span class="cc-proc${p.agent || p.color ? ' cc-proc-agent' : ''}"${agentAttr}${tipAttr}>${procIconHtml(p.iconKey || p.name, p.fallback || 'ph-terminal-window')}<span class="cc-proc-name">${escHtml(p.name)}</span>${meta}</span>`;
+    }).join('');
+    if (extra.length) {
+      const moreTip = extra.map(p => p.tooltip || p.name).join(', ');
+      html += `<span class="cc-proc cc-proc-more" data-tip="${escHtml(moreTip)}">+${extra.length}</span>`;
+    }
+    return html;
+  }
+
+  function formatCloseConfirmMessage(label, closesWorkspace, procs) {
+    const known = (Array.isArray(procs) ? procs : []).filter(p => p && !p.unknown && p.name);
+    if (!known.length) {
+      return `<span class="cc-label">${escHtml(label)}</span> is running a process.` +
+        (closesWorkspace ? ' Closing it will terminate the process and remove the workspace.' : ' Closing it will terminate the process.');
+    }
+    const lead = known.length === 1
+      ? `<span class="cc-label">${escHtml(label)}</span> is running:`
+      : `<span class="cc-label">${escHtml(label)}</span> is running ${known.length} processes:`;
+    const tail = known.length === 1
+      ? (closesWorkspace ? 'Closing it will terminate the process and remove the workspace.' : 'Closing it will terminate the process.')
+      : (closesWorkspace ? 'Closing it will terminate them and remove the workspace.' : 'Closing it will terminate them.');
+    return `${lead}<div class="cc-procs">${renderCloseProcChips(known)}</div>${tail}`;
+  }
+
+  function showCloseConfirm(label, closesWorkspace, callback, onCancel, procs) {
     showDangerConfirm('Close tab?',
-      `<span class="cc-label">${escHtml(label)}</span> is running a process.` +
-      (closesWorkspace ? ' Closing it will terminate the process and remove the workspace.' : ' Closing it will terminate the process.'),
+      formatCloseConfirmMessage(label, closesWorkspace, procs),
       'Close tab', callback, onCancel);
   }
 
@@ -19555,19 +19671,19 @@
   }
 
   // Ask the backend whether a real process (excluding the idle shell) is
-  // running inside the PTY. Resolves null when idle, otherwise the process
-  // name (or 'unknown' when we can't tell, so we never silently kill a busy
+  // running inside the PTY. Resolves null when idle, otherwise { name, pid, command }
+  // (or { name: 'unknown' } when we can't tell, so we never silently kill a busy
   // session).
   // fresh: Windows reads a process table up to seconds old; guards that act on the answer ask for a new one.
-  function checkTerminalRunning(termId, fresh = false) {
+  function checkTerminalRunningInfo(termId, fresh = false) {
     return new Promise((resolve) => {
       if (isDesktop() && window.electronAPI && window.electronAPI.terminalHasRunningProcess) {
         window.electronAPI.terminalHasRunningProcess(termId, fresh)
           .then(info => {
-            if (info && typeof info === 'object') resolve(info.running ? (info.name || 'unknown') : null);
-            else resolve(info ? 'unknown' : null); // legacy boolean backends
+            if (info && typeof info === 'object') resolve(info.running ? { name: info.name || 'unknown', pid: info.pid || null, command: info.command || null } : null);
+            else resolve(info ? { name: 'unknown', pid: null, command: null } : null); // legacy boolean backends
           })
-          .catch(() => resolve('unknown'));
+          .catch(() => resolve({ name: 'unknown', pid: null, command: null }));
         return;
       }
       if (ws && ws.readyState === WebSocket.OPEN) {
@@ -19578,20 +19694,24 @@
             if (msg && msg.type === 'hasprocess' && msg.id === termId) {
               clearTimeout(timer);
               ws.removeEventListener('message', onMsg);
-              resolve(msg.running ? (msg.name || 'unknown') : null);
+              resolve(msg.running ? { name: msg.name || 'unknown', pid: msg.pid || null, command: msg.command || null } : null);
             }
           } catch { }
         };
         const timer = setTimeout(() => {
           ws.removeEventListener('message', onMsg);
-          resolve('unknown');
+          resolve({ name: 'unknown', pid: null, command: null });
         }, 1500);
         ws.addEventListener('message', onMsg);
         ws.send(JSON.stringify({ type: 'hasprocess', id: termId }));
         return;
       }
-      resolve('unknown');
+      resolve({ name: 'unknown', pid: null, command: null });
     });
+  }
+
+  function checkTerminalRunning(termId, fresh = false) {
+    return checkTerminalRunningInfo(termId, fresh).then(info => info ? info.name : null);
   }
 
   /* ═══════════════════════════════════════════════════════════════

@@ -12,7 +12,10 @@ const DEFAULT_PORT = 7690;
 const MAX_BODY = 30 * 1024 * 1024; // a few phone photos as base64
 // The phone renders OpenUI with the desktop's own renderer (openui.js + its CSS) in a web view: /openui/ serves that page
 // and only these public app files from dist/ (no token: they hold no user data).
-const DIST = path.join(__dirname, '..', 'dist');
+const ROOT = path.join(__dirname, '..');
+const DIST = path.join(ROOT, 'dist');
+const readDistOrRoot = async rel =>
+  await fs.promises.readFile(path.join(DIST, rel)).catch(() => fs.promises.readFile(path.join(ROOT, rel)).catch(() => null));
 const OPENUI_FILES = /^(openui\.js|vendor\/openui\.min\.js|vendor\/highlight\.min\.js|style\.css|workspace\.css|vendor\/lucide\/[\w.-]+|fonts\/[\w.-]+)$/;
 const STATIC_TYPES = { '.js': 'text/javascript', '.css': 'text/css; charset=utf-8', '.woff2': 'font/woff2', '.woff': 'font/woff', '.ttf': 'font/ttf', '.svg': 'image/svg+xml' };
 const OPENUI_PAGE = path.join(__dirname, 'mobile-openui.html');
@@ -87,7 +90,7 @@ function start({ getWindow, configDir }) {
           // No-store: the injected TV_OPTS (theme) must never be served from a stale cached page.
           res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' }); return res.end(page);
         }
-        const data = /^vendor\/xterm\/[\w.-]+$/.test(rel) && await fs.promises.readFile(path.join(DIST, rel)).catch(() => null);
+        const data = /^vendor\/xterm\/[\w.-]+$/.test(rel) && await readDistOrRoot(rel);
         if (!data) return json(req, res, 404, { error: 'Not found' });
         res.writeHead(200, { 'Content-Type': STATIC_TYPES[path.extname(rel)] || 'application/octet-stream', 'Cache-Control': 'max-age=3600' });
         return res.end(data);
@@ -95,7 +98,7 @@ function start({ getWindow, configDir }) {
       if (parts[0] === 'openui' && req.method === 'GET') {
         const rel = parts.slice(1).join('/');
         if (!rel) { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(await fs.promises.readFile(OPENUI_PAGE)); }
-        const data = OPENUI_FILES.test(rel) && await fs.promises.readFile(path.join(DIST, rel)).catch(() => null);
+        const data = OPENUI_FILES.test(rel) && await readDistOrRoot(rel);
         if (!data) return json(req, res, 404, { error: 'Not found' });
         res.writeHead(200, { 'Content-Type': STATIC_TYPES[path.extname(rel)] || 'application/octet-stream', 'Cache-Control': 'max-age=3600' });
         return res.end(data);

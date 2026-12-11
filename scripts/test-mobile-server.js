@@ -40,10 +40,10 @@ srv.on('listening', async () => {
     assert.equal((await fetch(base + '/ping', { headers: H })).status, 401);
     assert.equal((await fetch(base + '/ping', { headers: { Authorization: `Bearer ${fresh.token}` } })).status, 200);
     assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, 'mobile.json'), 'utf8')), { port, token: fresh.token });
-    r = await fetch(`http://127.0.0.1:${port}/a2ui/`); assert.equal(r.status, 200); assert.match(await r.text(), /tvMount/);
-    assert.equal((await fetch(`http://127.0.0.1:${port}/a2ui/a2ui.js`)).status, 200);
-    assert.equal((await fetch(`http://127.0.0.1:${port}/a2ui/app.js`)).status, 404);
-    assert.equal((await fetch(`http://127.0.0.1:${port}/a2ui/..%2Fpackage.json`)).status, 404);
+    r = await fetch(`http://127.0.0.1:${port}/openui/`); assert.equal(r.status, 200); assert.match(await r.text(), /tvMount/);
+    assert.equal((await fetch(`http://127.0.0.1:${port}/openui/openui.js`)).status, 200);
+    assert.equal((await fetch(`http://127.0.0.1:${port}/openui/app.js`)).status, 404);
+    assert.equal((await fetch(`http://127.0.0.1:${port}/openui/..%2Fpackage.json`)).status, 404);
     log('mobile-server: ok');
   } catch (e) { console.error(e); process.exitCode = 1; }
   finally { srv.close(); fs.rmSync(dir, { recursive: true, force: true }); }
