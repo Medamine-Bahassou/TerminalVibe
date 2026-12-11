@@ -14,7 +14,7 @@ const url = require("url");
 const os = require("os");
 const { WebSocketServer } = require("ws");
 const pty = require("node-pty");
-const { hasRunningProcess, runningProcessInfo, processWorkingDirectory } = require("./electron/proc");
+const { hasRunningProcess, runningProcessInfo, runningProcessDetails, processWorkingDirectory } = require("./electron/proc");
 const { startAgentControl, validateLaunch, dispatchWithCapabilities, canReplaceSession } = require('./electron/agent-control');
 const { listRunningServers, killServer } = require('./electron/servers');
 const { terminalEnv } = require('./electron/terminal-env');
@@ -460,8 +460,8 @@ wss.on("connection", (ws) => {
           const sid = msg.id || "";
           const session = SESSIONS[sid];
           const pid = session && session._proc ? session._proc.pid : 0;
-          const info = runningProcessInfo(pid);
-          ws.send(JSON.stringify({ type: "hasprocess", id: sid, running: info.running, name: info.name }));
+          const info = runningProcessDetails(pid);
+          ws.send(JSON.stringify({ type: "hasprocess", id: sid, running: info.running, name: info.name, pid: info.pid || null, command: info.command || null }));
           break;
         }
         case "ping":

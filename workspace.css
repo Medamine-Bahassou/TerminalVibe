@@ -5262,3 +5262,13 @@ body .pp-avatar-ph .pp-identicon { display:block; width:35px; height:35px; flex-
 #usage-modal .um-note code { font:11.5px var(--mono-font); }
 @media (max-width:900px) { #usage-modal .um-overview { grid-template-columns:minmax(0,1fr); } #usage-modal .um-range { margin-left:0; } }
 @media (prefers-reduced-motion: reduce) { #usage-modal :is(.um-seg button, .um-crumb-btn) { transition:none; } }
+
+/* Close-confirm inline process chips (Option A): quiet --ui-hover chips with process/harness icon
+   and optional mono port/count; full command and PID appear in the tooltip. */
+#close-confirm-modal .cc-procs { display:flex; flex-wrap:wrap; align-items:center; gap:6px; margin:8px 0; }
+body #close-confirm-modal .cc-proc { display:inline-flex; align-items:center; gap:5px; max-width:100%; min-height:22px; padding:2px 7px; background:var(--ui-hover); border:1px solid var(--ui-line); border-radius:6px !important; color:var(--fg); font:500 12px/16px var(--ui-font); cursor:default; }
+#close-confirm-modal .cc-proc .ws-proc-icon { flex-shrink:0; width:12px; height:12px; font-size:12px; line-height:1; fill:currentColor; color:var(--muted-text); }
+#close-confirm-modal .cc-proc.cc-proc-agent .ws-proc-icon { color:var(--agent-color, var(--fg)); }
+#close-confirm-modal .cc-proc-name { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+#close-confirm-modal .cc-proc-meta { font:400 11px/16px var(--mono-font); color:var(--dim-text); font-variant-numeric:tabular-nums; flex-shrink:0; }
+#close-confirm-modal .cc-proc-more { color:var(--muted-text); font-variant-numeric:tabular-nums; }

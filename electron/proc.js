@@ -35,6 +35,13 @@ const SHELL_RE = /^(bash|zsh|sh|fish|dash|ash|ksh|tcsh|csh|pwsh|powershell|cmd|w
 const INTERP_RE = /^(node|nodejs|python|python3|python2|ruby|perl|php|deno|bun|lua)$/;
 const SCRIPT_EXT_RE = /\.(js|mjs|cjs|ts|py|rb|pl|lua|php|sh)$/i;
 
+function readCmdline(pid) {
+  const cmdline = readProc(`/proc/${pid}/cmdline`);
+  if (!cmdline) return null;
+  const text = cmdline.split('\0').filter(Boolean).join(' ').trim();
+  return text || null;
+}
+
 // Resolve a display-friendly process name from argv when /proc/<pid>/comm
 // only reveals the interpreter ("node", "python" etc). Reads cmdline to
 // find the script/module the user actually ran.
@@ -218,10 +225,18 @@ function refreshWindowsProcessTable() {
   }).finally(() => { _winRefresh = null; });
 }
 
+// Includes foreground pid + full command line (Linux) for tooltips when closing a tab.
+function runningProcessDetails(pid) {
+  const info = runningProcessInfo(pid);
+  if (!info.running || process.platform !== 'linux') return info;
+  const fg = foregroundPid(pid);
+  return fg ? { ...info, pid: fg, command: readCmdline(fg) } : info;
+}
+
 // Guards that stop an agent or type into it need the processes as of now, not a table up to seconds old.
 async function runningProcessInfoFresh(pid) {
   if (process.platform === 'win32') await refreshWindowsProcessTable();
-  return runningProcessInfo(pid);
+  return runningProcessDetails(pid);
 }
 
 function windowsProcessTable() {
@@ -307,4 +322,4 @@ function foregroundPid(pid) {
   return tpgid > 1 ? tpgid : null;
 }
 
-module.exports = { hasRunningProcess, runningProcessInfo, runningProcessInfoFresh, refreshWindowsProcessTable, processWorkingDirectory, foregroundPid };
+module.exports = { hasRunningProcess, runningProcessInfo, runningProcessDetails, runningProcessInfoFresh, refreshWindowsProcessTable, processWorkingDirectory, foregroundPid };
