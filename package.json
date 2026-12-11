@@ -49,6 +49,7 @@
     "lucide-static": "^1.77.0",
     "mermaid": "^11.17.2",
     "node-pty": "^1.0.0",
+    "qrcode-generator": "^2.0.4",
     "simple-icons": "^16.28.0",
     "split.js": "^1.6.5",
     "ws": "^8.18.0",

@@ -314,6 +314,90 @@ function listOpenCodeSkills(cwd, home = os.homedir(), env = process.env) {
     ...listAgentSkills(cwd, home),
   ]);
 }
+function antigravityConfigDir(home = os.homedir(), env = process.env) {
+  const gemini = env.GEMINI_DIR ? (path.isAbsolute(env.GEMINI_DIR) ? env.GEMINI_DIR : path.join(home, env.GEMINI_DIR)) : path.join(home, '.gemini');
+  return path.join(gemini, 'config');
+}
+function isDir(full, entry) {
+  return entry.isDirectory() || (entry.isSymbolicLink() && !!fs.statSync(full, { throwIfNoEntry: false })?.isDirectory());
+}
+function readAntigravityPluginManifest(dir) {
+  for (const rel of ['plugin.json', path.join('.antigravity-plugin', 'plugin.json'), path.join('.gemini-plugin', 'plugin.json')]) {
+    const manifest = readJson(path.join(dir, rel));
+    if (manifest && typeof manifest === 'object') return manifest;
+  }
+  return null;
+}
+// Enabled Antigravity plugins from workspace (.agents/plugins, .agent/plugins) and global (~/.gemini/config/plugins).
+function listAntigravityPlugins(cwd, home = os.homedir(), env = process.env) {
+  const globalRoot = antigravityConfigDir(home, env);
+  const wsRoots = [...projectDirs(cwd, home, '.agents'), ...projectDirs(cwd, home, '.agent')];
+  // config.json `plugins.<dirName>.enabled` overrides plugin.json `disabled: true`; workspace overrides global.
+  const overrides = Object.assign({}, readJson(path.join(globalRoot, 'config.json'))?.plugins,
+    ...[...wsRoots].reverse().map(dir => readJson(path.join(dir, 'config.json'))?.plugins));
+  const scan = (root, scope) => {
+    const pluginsDir = path.join(root, 'plugins');
+    let entries = [];
+    try { entries = fs.readdirSync(pluginsDir, { withFileTypes: true }); } catch { return []; }
+    const out = [];
+    for (const e of entries) {
+      if (e.name.startsWith('.')) continue;
+      const dir = path.join(pluginsDir, e.name);
+      if (!isDir(dir, e)) continue;
+      const manifest = readAntigravityPluginManifest(dir);
+      const override = overrides?.[e.name]?.enabled;
+      const enabled = typeof override === 'boolean' ? override : manifest?.disabled !== true;
+      if (!enabled) continue;
+      out.push({ id: e.name, name: String(manifest?.name || e.name), dir, scope, manifest });
+    }
+    return out;
+  };
+  return [...wsRoots.flatMap(dir => scan(dir, 'project')), ...scan(globalRoot, 'global')];
+}
+function antigravityPluginSkills(plugins) {
+  const out = [];
+  for (const p of plugins) {
+    const dirs = [...new Set(['skills', ...[].concat(p.manifest?.skills || [])].map(s => path.resolve(p.dir, s)))];
+    for (const d of dirs) {
+      for (const item of skills(d)) out.push({ ...item, source: 'app', plugin: p.name });
+    }
+  }
+  return out;
+}
+function listAntigravitySkills(cwd, home = os.homedir(), env = process.env) {
+  const globalRoot = antigravityConfigDir(home, env);
+  const from = (dir, source) => skills(path.join(dir, 'skills')).map(item => ({ ...item, source }));
+  const plugins = listAntigravityPlugins(cwd, home, env);
+  const wsPlugins = plugins.filter(p => p.scope === 'project');
+  const globalPlugins = plugins.filter(p => p.scope === 'global');
+  return dedupeSkills([
+    ...projectDirs(cwd, home, '.agents').flatMap(dir => from(dir, 'project')),
+    ...projectDirs(cwd, home, '.agent').flatMap(dir => from(dir, 'project')),
+    ...antigravityPluginSkills(wsPlugins),
+    ...from(globalRoot, 'personal'),
+    ...from(path.join(home, '.agents'), 'personal'),
+    ...from(path.join(home, '.agent'), 'personal'),
+    ...antigravityPluginSkills(globalPlugins),
+  ]);
+}
+// Antigravity MCP servers from global ~/.gemini/config/mcp_config.json and enabled global/workspace plugins.
+function listAntigravityMcpServers(cwd, home = os.homedir(), env = process.env) {
+  const globalRoot = antigravityConfigDir(home, env);
+  const plugins = listAntigravityPlugins(cwd, home, env);
+  const out = {};
+  const addFrom = (file, meta) => {
+    const servers = readJson(file)?.mcpServers;
+    if (!servers || typeof servers !== 'object' || Array.isArray(servers)) return;
+    for (const [name, cfg] of Object.entries(servers)) {
+      if (!cfg || typeof cfg !== 'object' || cfg.disabled === true) continue;
+      out[name] = { ...cfg, ...meta, path: file };
+    }
+  };
+  addFrom(path.join(globalRoot, 'mcp_config.json'), { source: 'personal' });
+  for (const p of plugins.filter(p => p.scope === 'global')) addFrom(path.join(p.dir, 'mcp_config.json'), { source: 'app', plugin: p.name });
+  for (const p of [...plugins.filter(p => p.scope === 'project')].reverse()) addFrom(path.join(p.dir, 'mcp_config.json'), { source: 'project', plugin: p.name });
+  return out;
+}
 function claudeCustomCommands(cwd, home, config) {
   const from = (dir, source) => [...mdCommands(path.join(dir, 'commands')), ...skills(path.join(dir, 'skills'))]
     .map(item => ({ ...item, source }));
@@ -340,6 +424,8 @@ function listCommands(harness, cwd, home = os.homedir(), env = process.env) {
     own = [...claudeCustomCommands(cwd, home, config), ...listAgentSkills(cwd, home)];
   } else if (harness === 'codex') {
     own = mdCommands(path.join(env.CODEX_HOME || path.join(home, '.codex'), 'prompts')).map(c => ({ ...c, name: 'prompts:' + c.name, source: 'personal' }));
+  } else if (harness === 'antigravity') {
+    own = listAntigravitySkills(cwd, home, env).map(c => ({ ...c, skill: true }));
   }
   const seen = new Set(['model', 'effort']); // the chat's model picker sets these
   // The chat's own: a side question opens a side chat (forked from this one) instead of the TUI overlay.
@@ -348,7 +434,7 @@ function listCommands(harness, cwd, home = os.homedir(), env = process.env) {
   return [...own.map(c => ({ ...c, custom: true })), ...chat, ...(BUILTIN[harness] || [])].filter(c => !seen.has(c.name) && seen.add(c.name));
 }
 
-module.exports = { listFiles, listCommands, listClaudeSkills, listOpenCodeSkills, listAgentSkills, dedupeSkills };
+module.exports = { listFiles, listCommands, listClaudeSkills, listOpenCodeSkills, listAntigravitySkills, listAntigravityPlugins, listAntigravityMcpServers, listAgentSkills, dedupeSkills };
 
 if (require.main === module) {
   const assert = require('assert');
@@ -424,6 +510,48 @@ if (require.main === module) {
     const merged = dedupeSkills([{ name: 'shared-one', description: '' }, ...listAgentSkills(project, home)]);
     assert.equal(merged.filter(s => s.name === 'shared-one').length, 1, 'dedupe merges existing entry without redundancy');
     assert.equal(merged.find(s => s.name === 'shared-one')?.description, 'From dot-agent', 'dedupe enriches missing metadata');
+    // Antigravity: standalone (~/.gemini/config/skills, ~/.agents/skills), global plugin (~/.gemini/config/plugins/<p>/skills),
+    // workspace plugin (<ws>/.agents/plugins/<p>/skills), disabled-plugin filtering, and plugin MCP server discovery.
+    fs.mkdirSync(path.join(home, '.gemini', 'config', 'skills', 'gem-standalone'), { recursive: true });
+    fs.writeFileSync(path.join(home, '.gemini', 'config', 'skills', 'gem-standalone', 'SKILL.md'), '---\ndescription: Global Gemini skill\n---\n');
+    const gPlug = path.join(home, '.gemini', 'config', 'plugins', 'context-mode');
+    fs.mkdirSync(path.join(gPlug, 'skills', 'ctx-doctor'), { recursive: true });
+    fs.mkdirSync(path.join(gPlug, 'skills', 'ctx-stats'), { recursive: true });
+    fs.writeFileSync(path.join(gPlug, 'plugin.json'), JSON.stringify({ name: 'context-mode' }));
+    fs.writeFileSync(path.join(gPlug, 'skills', 'ctx-doctor', 'SKILL.md'), '---\ndescription: Run diagnostics\n---\n');
+    fs.writeFileSync(path.join(gPlug, 'skills', 'ctx-stats', 'SKILL.md'), '---\ndescription: Show stats\n---\n');
+    fs.writeFileSync(path.join(gPlug, 'mcp_config.json'), JSON.stringify({ mcpServers: { 'context-mode': { command: 'node', args: ['server.mjs'] } } }));
+    const gDisabled = path.join(home, '.gemini', 'config', 'plugins', 'disabled-plug');
+    fs.mkdirSync(path.join(gDisabled, 'skills', 'hidden-skill'), { recursive: true });
+    fs.writeFileSync(path.join(gDisabled, 'plugin.json'), JSON.stringify({ name: 'disabled-plug', disabled: true }));
+    fs.writeFileSync(path.join(gDisabled, 'skills', 'hidden-skill', 'SKILL.md'), '---\ndescription: Hidden\n---\n');
+    fs.writeFileSync(path.join(gDisabled, 'mcp_config.json'), JSON.stringify({ mcpServers: { hidden: { command: 'nope' } } }));
+    const gTurnedOff = path.join(home, '.gemini', 'config', 'plugins', 'turned-off');
+    fs.mkdirSync(path.join(gTurnedOff, 'skills', 'off-skill'), { recursive: true });
+    fs.writeFileSync(path.join(gTurnedOff, 'plugin.json'), JSON.stringify({ name: 'turned-off' }));
+    fs.writeFileSync(path.join(gTurnedOff, 'skills', 'off-skill', 'SKILL.md'), '---\ndescription: Off\n---\n');
+    fs.writeFileSync(path.join(home, '.gemini', 'config', 'config.json'), JSON.stringify({ plugins: { 'turned-off': { enabled: false } } }));
+    fs.writeFileSync(path.join(home, '.gemini', 'config', 'mcp_config.json'), JSON.stringify({ mcpServers: { globalMcp: { url: 'https://example.test/mcp' } } }));
+    const wsPlug = path.join(project, '.agents', 'plugins', 'team-kit');
+    fs.mkdirSync(path.join(wsPlug, 'skills', 'ws-plugin-skill'), { recursive: true });
+    fs.writeFileSync(path.join(wsPlug, 'plugin.json'), JSON.stringify({ name: 'team-kit' }));
+    fs.writeFileSync(path.join(wsPlug, 'skills', 'ws-plugin-skill', 'SKILL.md'), '---\ndescription: Workspace plugin skill\n---\n');
+    fs.writeFileSync(path.join(wsPlug, 'mcp_config.json'), JSON.stringify({ mcpServers: { teamMcp: { command: 'team-mcp' } } }));
+    const agySkills = listAntigravitySkills(project, home, {});
+    assert.equal(agySkills.find(s => s.name === 'gem-standalone')?.source, 'personal');
+    assert.equal(agySkills.find(s => s.name === 'ctx-doctor')?.source, 'app');
+    assert.equal(agySkills.find(s => s.name === 'ctx-doctor')?.plugin, 'context-mode');
+    assert.equal(agySkills.find(s => s.name === 'ctx-stats')?.description, 'Show stats');
+    assert.equal(agySkills.find(s => s.name === 'ws-plugin-skill')?.plugin, 'team-kit');
+    assert(!agySkills.some(s => s.name === 'hidden-skill' || s.name === 'off-skill'), 'disabled Antigravity plugins are skipped');
+    const agyCmds = listCommands('antigravity', project, home, {});
+    assert(agyCmds.some(c => c.name === 'ctx-doctor' && c.skill), 'Antigravity slash commands include plugin skills');
+    assert(agyCmds.some(c => c.name === 'ws-plugin-skill' && c.skill), 'Antigravity slash commands include workspace plugin skills');
+    const agyMcps = listAntigravityMcpServers(project, home, {});
+    assert.deepEqual(Object.keys(agyMcps).sort(), ['context-mode', 'globalMcp', 'teamMcp']);
+    assert.equal(agyMcps['context-mode'].plugin, 'context-mode');
+    assert.equal(agyMcps.teamMcp.source, 'project');
+    assert.equal(agyMcps.globalMcp.source, 'personal');
     fs.rmSync(home, { recursive: true, force: true });
     console.log('PASS: chat @ file lists and slash commands');
   })().catch(e => { console.error(e); process.exitCode = 1; });

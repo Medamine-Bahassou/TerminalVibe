@@ -37,6 +37,9 @@ cp(path.join(root, 'node_modules/@melloware/coloris/dist/coloris.min.css'), path
 // highlight.js (common languages) for chat code blocks
 cp(path.join(root, 'node_modules/@highlightjs/cdn-assets/highlight.min.js'), path.join(vendor, 'highlight.min.js'));
 
+// qrcode-generator for Settings → Advanced → Phone app pairing QR
+cp(path.join(root, 'node_modules/qrcode-generator/dist/qrcode.js'), path.join(vendor, 'qrcode.js'));
+
 // Lucide icon font + ph-* aliases
 require('./build-icons.js');
 

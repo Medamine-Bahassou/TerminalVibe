@@ -173,7 +173,7 @@ async function managerOf(id, bin, env) {
   const windows = process.platform === 'win32';
   if (!windows && !isSystemBin(bin)) return {};
   const run = (file, args) => new Promise(resolve => {
-    execFile(file, args, { env: { ...env, LC_ALL: 'C' }, timeout: 4000 }, (err, out) => resolve(err ? null : String(out).trim()));
+    execFile(file, args, { env: { ...env, LC_ALL: 'C' }, timeout: 4000, windowsHide: true }, (err, out) => resolve(err ? null : String(out).trim()));
   });
   const has = name => ['/usr/bin', '/bin', '/usr/sbin'].some(dir => fs.existsSync(path.join(dir, name)));
   let real = bin;

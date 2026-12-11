@@ -336,7 +336,7 @@
             <path d="M6 6l12 12M6 18L18 6" />
           </svg>
         </button>
-        <h2 class="settings-breadcrumb text-[12.5px] font-semibold text-[var(--fg)] m-0">Settings <span aria-hidden="true">/</span> <span id="settings-category-title">Appearance</span></h2>
+        <h2 class="settings-breadcrumb text-[12.5px] font-semibold text-[var(--fg)] m-0">Settings <span aria-hidden="true">/</span> <span id="settings-category-title">General</span></h2>
       </div>
       <div class="settings-layout flex flex-1 min-h-0 overflow-hidden">
         <div
@@ -346,66 +346,163 @@
             <p class="settings-search-status" role="status"></p>
             <div class="settings-search-matches"></div>
           </div>
-          <div
-            class="settings-cat-btn flex items-center w-full gap-2.5 px-3.5 py-2.5 cursor-pointer text-[12.5px] text-[var(--muted-text)] font-medium transition-all duration-150 select-none"
-            data-cat="general">
-            <i class="ph ph-gear-six shrink-0"></i>
-            <span>General</span>
+          <div class="settings-nav-group">
+            <div class="settings-nav-group-label">App</div>
+            <div
+              class="settings-cat-btn flex items-center w-full gap-2.5 px-3.5 py-2.5 cursor-pointer text-[12.5px] text-[var(--muted-text)] font-medium transition-all duration-150 select-none"
+              data-cat="general">
+              <i class="ph ph-gear-six shrink-0"></i>
+              <span>General</span>
+            </div>
+            <div
+              class="settings-cat-btn flex items-center w-full gap-2.5 px-3.5 py-2.5 cursor-pointer text-[12.5px] text-[var(--muted-text)] font-medium transition-all duration-150 select-none"
+              data-cat="appearance">
+              <i class="ph ph-sun shrink-0"></i>
+              <span>Appearance</span>
+            </div>
+            <div
+              class="settings-cat-btn flex items-center w-full gap-2.5 px-3.5 py-2.5 cursor-pointer text-[12.5px] text-[var(--muted-text)] font-medium transition-all duration-150 select-none"
+              data-cat="terminal">
+              <i class="ph ph-terminal-window shrink-0"></i>
+              <span>Terminal</span>
+            </div>
+            <div
+              class="settings-cat-btn flex items-center w-full gap-2.5 px-3.5 py-2.5 cursor-pointer text-[12.5px] text-[var(--muted-text)] font-medium transition-all duration-150 select-none"
+              data-cat="shortcuts">
+              <i class="ph ph-keyboard shrink-0"></i>
+              <span>Shortcuts</span>
+            </div>
           </div>
-          <div
-            class="settings-cat-btn flex items-center w-full gap-2.5 px-3.5 py-2.5 cursor-pointer text-[12.5px] text-[var(--muted-text)] font-medium transition-all duration-150 select-none"
-            data-cat="threads">
-            <i class="ph ph-chats-circle shrink-0"></i>
-            <span>Threads</span>
+          <div class="settings-nav-group">
+            <div class="settings-nav-group-label">Agents</div>
+            <div
+              class="settings-cat-btn flex items-center w-full gap-2.5 px-3.5 py-2.5 cursor-pointer text-[12.5px] text-[var(--muted-text)] font-medium transition-all duration-150 select-none"
+              data-cat="threads">
+              <i class="ph ph-chats-circle shrink-0"></i>
+              <span>Threads</span>
+            </div>
+            <div class="settings-cat-btn flex items-center w-full gap-2.5 px-3.5 py-2.5 cursor-pointer text-[12.5px] text-[var(--muted-text)] font-medium transition-all duration-150 select-none" data-cat="providers">
+              <i class="ph ph-robot shrink-0"></i>
+              <span>Providers</span>
+            </div>
+            <div class="settings-cat-btn flex items-center w-full gap-2.5 px-3.5 py-2.5 cursor-pointer text-[12.5px] text-[var(--muted-text)] font-medium transition-all duration-150 select-none" data-cat="skills">
+              <i class="ph ph-sparkle shrink-0"></i>
+              <span>Skills</span>
+            </div>
           </div>
-          <div
-            class="settings-cat-btn flex items-center w-full gap-2.5 px-3.5 py-2.5 cursor-pointer text-[12.5px] text-[var(--muted-text)] font-medium transition-all duration-150 select-none"
-            data-cat="appearance">
-            <i class="ph ph-sun shrink-0"></i>
-            <span>Appearance</span>
-          </div>
-          <div
-            class="settings-cat-btn flex items-center w-full gap-2.5 px-3.5 py-2.5 cursor-pointer text-[12.5px] text-[var(--muted-text)] font-medium transition-all duration-150 select-none"
-            data-cat="terminal">
-            <i class="ph ph-terminal-window shrink-0"></i>
-            <span>Terminal</span>
-          </div>
-          <div
-            class="settings-cat-btn flex items-center w-full gap-2.5 px-3.5 py-2.5 cursor-pointer text-[12.5px] text-[var(--muted-text)] font-medium transition-all duration-150 select-none"
-            data-cat="shortcuts">
-            <i class="ph ph-keyboard shrink-0"></i>
-            <span>Shortcuts</span>
-          </div>
-          <div class="settings-cat-btn flex items-center w-full gap-2.5 px-3.5 py-2.5 cursor-pointer text-[12.5px] text-[var(--muted-text)] font-medium transition-all duration-150 select-none" data-cat="providers">
-            <i class="ph ph-robot shrink-0"></i>
-            <span>Providers</span>
-          </div>
-          <div class="settings-cat-btn flex items-center w-full gap-2.5 px-3.5 py-2.5 cursor-pointer text-[12.5px] text-[var(--muted-text)] font-medium transition-all duration-150 select-none" data-cat="skills">
-            <i class="ph ph-sparkle shrink-0"></i>
-            <span>Skills</span>
-          </div>
-          <div
-            class="settings-cat-btn flex items-center w-full gap-2.5 px-3.5 py-2.5 cursor-pointer text-[12.5px] text-[var(--muted-text)] font-medium transition-all duration-150 select-none"
-            data-cat="advanced">
-            <i class="ph ph-faders-horizontal shrink-0"></i>
-            <span>Advanced</span>
+          <div class="settings-nav-group">
+            <div class="settings-nav-group-label">System</div>
+            <div
+              class="settings-cat-btn flex items-center w-full gap-2.5 px-3.5 py-2.5 cursor-pointer text-[12.5px] text-[var(--muted-text)] font-medium transition-all duration-150 select-none"
+              data-cat="advanced">
+              <i class="ph ph-faders-horizontal shrink-0"></i>
+              <span>Advanced</span>
+            </div>
           </div>
         </div>
         <div class="settings-content flex-1 p-4 px-6 overflow-y-auto relative">
           <!-- General -->
           <div class="settings-section active select-none" data-cat="general">
-            <div class="settings-section-label mt-0 mb-1.5 ml-1">Behavior
-            </div>
-            <div
-              class="bg-[color-mix(in_srgb,var(--bg)_70%,rgba(255,255,255,0.02))] border border-[var(--border)]  mb-3 flex flex-col">
+            <div class="settings-section-label mt-0 mb-1.5 ml-1">Privacy</div>
+            <div id="streamer-mode-card" data-streamer-on="false"
+              class="settings-card streamer-card bg-[color-mix(in_srgb,var(--bg)_70%,rgba(255,255,255,0.02))] border border-[var(--border)] mb-3 flex flex-col">
               <div
-                data-setting class="flex items-center justify-between px-3 py-2.5 border-b border-[var(--border)] gap-4 hover:bg-white/[0.01]">
-                <div class="flex flex-col gap-1">
-                  <span class="text-[12.5px] font-medium text-[var(--fg)]">Open terminal links in</span>
-                  <span class="text-[11px] text-[var(--muted-text)] leading-tight max-w-[280px]">Where web links from a
-                    terminal open on Ctrl+click. Ctrl+Shift+click uses the other option</span>
+                data-setting="streamer mode privacy blur hide redact screen share recording broadcast"
+                class="settings-row streamer-master-row flex items-center justify-between px-3 py-2.5 gap-4">
+                <div class="settings-row-copy flex flex-col">
+                  <label for="set-streamer-mode" class="settings-row-title text-[12.5px] font-medium text-[var(--fg)]">Streamer mode</label>
+                  <span class="settings-row-desc text-[11px] text-[var(--muted-text)] leading-tight">Hide emails, usernames, IPs, and pairing keys while streaming, screen-sharing, or taking screenshots</span>
                 </div>
-                <div class="flex-1 flex items-center justify-end gap-3">
+                <div class="flex items-center justify-end gap-3 shrink-0">
+                  <label class="inline-flex items-center cursor-pointer">
+                    <input type="checkbox" class="sr-only peer" id="set-streamer-mode" role="switch" aria-label="Streamer mode">
+                    <div
+                      class="relative w-9 h-5 bg-white/10 rounded-full peer-focus:outline-none peer-focus:ring-4 peer-focus:ring-[color-mix(in_srgb,var(--accent)_40%,transparent)] peer peer-checked:after:translate-x-full rtl:peer-checked:after:-translate-x-full after:content-[''] after:absolute after:top-[2px] after:start-[2px] after:bg-white after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-[var(--accent)]">
+                    </div>
+                  </label>
+                </div>
+              </div>
+              <div class="settings-subrows">
+                <div
+                  data-setting="streamer mode privacy blur hide email emails address terminal usage account"
+                  class="settings-row settings-subrow flex items-center justify-between gap-4">
+                  <div class="settings-row-copy flex flex-col">
+                    <label for="set-hide-emails" class="settings-row-title text-[12.5px] font-medium text-[var(--fg)]">Blur email addresses</label>
+                    <span class="settings-row-desc text-[11px] text-[var(--muted-text)] leading-tight">Blur emails in terminals, Usage Limits, and provider accounts. Click any blurred email to reveal it</span>
+                  </div>
+                  <div class="flex items-center justify-end gap-3 shrink-0">
+                    <label class="inline-flex items-center cursor-pointer">
+                      <input type="checkbox" class="sr-only peer" id="set-hide-emails" role="switch" aria-label="Blur email addresses">
+                      <div
+                        class="relative w-9 h-5 bg-white/10 rounded-full peer-focus:outline-none peer-focus:ring-4 peer-focus:ring-[color-mix(in_srgb,var(--accent)_40%,transparent)] peer peer-checked:after:translate-x-full rtl:peer-checked:after:-translate-x-full after:content-[''] after:absolute after:top-[2px] after:start-[2px] after:bg-white after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-[var(--accent)]">
+                      </div>
+                    </label>
+                  </div>
+                </div>
+                <div
+                  data-setting="streamer mode privacy blur hide username usernames path work details redact copy"
+                  class="settings-row settings-subrow flex items-center justify-between gap-4">
+                  <div class="settings-row-copy flex flex-col">
+                    <label for="set-thread-usernames" class="settings-row-title text-[12.5px] font-medium text-[var(--fg)]">Blur usernames</label>
+                    <span class="settings-row-desc text-[11px] text-[var(--muted-text)] leading-tight">Blur home-directory usernames in terminals, tab titles, and thread work details, and redact on copy</span>
+                  </div>
+                  <div class="flex items-center justify-end gap-3 shrink-0">
+                    <label class="inline-flex items-center cursor-pointer">
+                      <input type="checkbox" class="sr-only peer" id="set-thread-usernames" role="switch" aria-label="Blur usernames">
+                      <div
+                        class="relative w-9 h-5 bg-white/10 rounded-full peer-focus:outline-none peer-focus:ring-4 peer-focus:ring-[color-mix(in_srgb,var(--accent)_40%,transparent)] peer peer-checked:after:translate-x-full rtl:peer-checked:after:-translate-x-full after:content-[''] after:absolute after:top-[2px] after:start-[2px] after:bg-white after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-[var(--accent)]">
+                      </div>
+                    </label>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="settings-section-label mt-4 mb-1.5 ml-1">Notifications</div>
+            <div
+              class="settings-card bg-[color-mix(in_srgb,var(--bg)_70%,rgba(255,255,255,0.02))] border border-[var(--border)] mb-3 flex flex-col">
+              <div
+                data-setting class="settings-row flex items-center justify-between px-3 py-2.5 gap-4 hover:bg-white/[0.01]">
+                <div class="flex flex-col gap-1">
+                  <label for="set-notify-finish" class="settings-row-title text-[12.5px] font-medium text-[var(--fg)]">Notify when a command or agent finishes</label>
+                  <span class="settings-row-desc text-[11px] text-[var(--muted-text)] leading-tight">When a command ends or Claude Code / Codex finishes a response in an inactive tab</span>
+                </div>
+                <div class="flex items-center justify-end gap-3 shrink-0">
+                  <label class="inline-flex items-center cursor-pointer">
+                    <input type="checkbox" class="sr-only peer" id="set-notify-finish" role="switch">
+                    <div
+                      class="relative w-9 h-5 bg-white/10 rounded-full peer-focus:outline-none peer-focus:ring-4 peer-focus:ring-[color-mix(in_srgb,var(--accent)_40%,transparent)] peer peer-checked:after:translate-x-full rtl:peer-checked:after:-translate-x-full after:content-[''] after:absolute after:top-[2px] after:start-[2px] after:bg-white after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-[var(--accent)]">
+                    </div>
+                  </label>
+                </div>
+              </div>
+              <div
+                data-setting class="settings-row flex items-center justify-between px-3 py-2.5 gap-4 hover:bg-white/[0.01]">
+                <div class="flex flex-col gap-1">
+                  <label for="set-notify-sound" class="settings-row-title text-[12.5px] font-medium text-[var(--fg)]">Notification sound</label>
+                  <span class="settings-row-desc text-[11px] text-[var(--muted-text)] leading-tight">Play a chime for agent questions and finish notifications</span>
+                </div>
+                <div class="flex items-center justify-end gap-3 shrink-0">
+                  <label class="inline-flex items-center cursor-pointer">
+                    <input type="checkbox" class="sr-only peer" id="set-notify-sound" role="switch">
+                    <div
+                      class="relative w-9 h-5 bg-white/10 rounded-full peer-focus:outline-none peer-focus:ring-4 peer-focus:ring-[color-mix(in_srgb,var(--accent)_40%,transparent)] peer peer-checked:after:translate-x-full rtl:peer-checked:after:-translate-x-full after:content-[''] after:absolute after:top-[2px] after:start-[2px] after:bg-white after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-[var(--accent)]">
+                    </div>
+                  </label>
+                </div>
+              </div>
+            </div>
+
+            <div class="settings-section-label mt-4 mb-1.5 ml-1">Browser &amp; links</div>
+            <div
+              class="settings-card bg-[color-mix(in_srgb,var(--bg)_70%,rgba(255,255,255,0.02))] border border-[var(--border)] mb-3 flex flex-col">
+              <div
+                data-setting class="settings-row flex items-center justify-between px-3 py-2.5 gap-4 hover:bg-white/[0.01]">
+                <div class="flex flex-col gap-1">
+                  <span class="settings-row-title text-[12.5px] font-medium text-[var(--fg)]">Open terminal links in</span>
+                  <span class="settings-row-desc text-[11px] text-[var(--muted-text)] leading-tight">Where web links from a terminal open on Ctrl+click. Ctrl+Shift+click uses the other option</span>
+                </div>
+                <div class="flex items-center justify-end gap-3 shrink-0">
                   <select id="set-link-target" class="native-select-hidden">
                     <option value="tab">Browser tab</option>
                     <option value="external">System browser</option>
@@ -413,45 +510,12 @@
                   <div class="custom-dropdown" data-for="set-link-target"></div>
                 </div>
               </div>
-              <div
-                data-setting class="flex items-center justify-between px-3 py-2.5 border-b border-[var(--border)] gap-4 hover:bg-white/[0.01]">
+              <div data-setting class="settings-row flex items-center justify-between px-3 py-2.5 gap-4 hover:bg-white/[0.01]">
                 <div class="flex flex-col gap-1">
-                  <span class="text-[12.5px] font-medium text-[var(--fg)]">Notify when a command or agent finishes</span>
-                  <span class="text-[11px] text-[var(--muted-text)] leading-tight max-w-[280px]">When a command ends or
-                    Claude Code / Codex finishes a response in a tab you're not looking at</span>
+                  <span class="settings-row-title text-[12.5px] font-medium text-[var(--fg)]">Search engine</span>
+                  <span class="settings-row-desc text-[11px] text-[var(--muted-text)] leading-tight">Used when typing search queries in browser tabs</span>
                 </div>
-                <div class="flex-1 flex items-center justify-end gap-3">
-                  <label class="inline-flex items-center cursor-pointer">
-                    <input type="checkbox" class="sr-only peer" id="set-notify-finish">
-                    <div
-                      class="relative w-9 h-5 bg-white/10 rounded-full peer-focus:outline-none peer-focus:ring-4 peer-focus:ring-[color-mix(in_srgb,var(--accent)_40%,transparent)] peer peer-checked:after:translate-x-full rtl:peer-checked:after:-translate-x-full after:content-[''] after:absolute after:top-[2px] after:start-[2px] after:bg-white after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-[var(--accent)]">
-                    </div>
-                  </label>
-                </div>
-              </div>
-              <div
-                data-setting class="flex items-center justify-between px-3 py-2.5 border-b border-[var(--border)] gap-4 hover:bg-white/[0.01]">
-                <div class="flex flex-col gap-1">
-                  <span class="text-[12.5px] font-medium text-[var(--fg)]">Notification sound</span>
-                  <span class="text-[11px] text-[var(--muted-text)] leading-tight max-w-[280px]">Play a chime for
-                    agent questions and finish notifications</span>
-                </div>
-                <div class="flex-1 flex items-center justify-end gap-3">
-                  <label class="inline-flex items-center cursor-pointer">
-                    <input type="checkbox" class="sr-only peer" id="set-notify-sound">
-                    <div
-                      class="relative w-9 h-5 bg-white/10 rounded-full peer-focus:outline-none peer-focus:ring-4 peer-focus:ring-[color-mix(in_srgb,var(--accent)_40%,transparent)] peer peer-checked:after:translate-x-full rtl:peer-checked:after:-translate-x-full after:content-[''] after:absolute after:top-[2px] after:start-[2px] after:bg-white after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-[var(--accent)]">
-                    </div>
-                  </label>
-                </div>
-              </div>
-              <div data-setting class="flex items-center justify-between px-3 py-2.5 gap-4 hover:bg-white/[0.01]">
-                <div class="flex flex-col gap-1">
-                  <span class="text-[12.5px] font-medium text-[var(--fg)]">Search engine</span>
-                  <span class="text-[11px] text-[var(--muted-text)] leading-tight max-w-[280px]">Used when typing search
-                    queries in the browser</span>
-                </div>
-                <div class="flex-1 flex items-center justify-end gap-3">
+                <div class="flex items-center justify-end gap-3 shrink-0">
                   <select id="set-search-engine" class="native-select-hidden">
                     <option value="google">Google</option>
                     <option value="duckduckgo">DuckDuckGo</option>
@@ -463,181 +527,15 @@
                 </div>
               </div>
               <div id="set-custom-search-row"
-                data-setting="custom search engine" class="hidden items-center justify-between px-3 py-2.5 border-t border-[var(--border)] gap-4 hover:bg-white/[0.01]">
+                data-setting="custom search engine" class="settings-row hidden items-center justify-between px-3 py-2.5 gap-4 hover:bg-white/[0.01]">
                 <div class="flex flex-col gap-1">
-                  <span class="text-[12.5px] font-medium text-[var(--fg)]">Custom Search URL</span>
-                  <span class="text-[11px] text-[var(--muted-text)] leading-tight max-w-[280px]">Use %s as the search
-                    query placeholder</span>
+                  <span class="settings-row-title text-[12.5px] font-medium text-[var(--fg)]">Custom search URL</span>
+                  <span class="settings-row-desc text-[11px] text-[var(--muted-text)] leading-tight">Use %s as the search query placeholder</span>
                 </div>
-                <div class="flex-1 flex items-center justify-end gap-3">
+                <div class="flex items-center justify-end gap-3 shrink-0">
                   <input type="text" id="set-custom-search-url" aria-label="Custom search URL" spellcheck="false" autocomplete="off"
                     placeholder="https://example.com/search?q=%s"
                     class="bg-black/20 border border-[var(--border)] rounded text-[var(--fg)] px-2.5 py-1.5 text-[12px] w-[260px] text-left transition-all duration-200 font-inherit placeholder:text-[var(--dim-text)] focus:border-[var(--accent)] focus:bg-black/30 focus:shadow-[0_0_0_2px_color-mix(in_srgb,var(--accent)_20%,transparent)] focus:outline-none">
-                </div>
-              </div>
-            </div>
-          </div>
-          <!-- Threads -->
-          <div class="settings-section select-none" data-cat="threads">
-            <div class="settings-section-label mt-0 mb-1.5 ml-1">Sidebar</div>
-            <div
-              class="bg-[color-mix(in_srgb,var(--bg)_70%,rgba(255,255,255,0.02))] border border-[var(--border)]  mb-3 flex flex-col">
-              <div data-setting class="flex items-center justify-between px-3 py-2.5 border-b border-[var(--border)] gap-4 hover:bg-white/[0.01]">
-                <div class="flex flex-col gap-1">
-                  <label for="set-thread-layout" class="text-[12.5px] font-medium text-[var(--fg)]">Thread arrangement</label>
-                  <span class="text-[11px] text-[var(--muted-text)] leading-tight max-w-[280px]">Choose how threads are grouped in the sidebar</span>
-                </div>
-                <div class="flex-1 flex items-center justify-end gap-3">
-                  <select id="set-thread-layout" class="native-select-hidden">
-                    <option value="status">By Status</option>
-                    <option value="project">By Project</option>
-                  </select>
-                  <div class="custom-dropdown" data-for="set-thread-layout"></div>
-                </div>
-              </div>
-              <div data-setting class="flex items-center justify-between px-3 py-2.5 border-b border-[var(--border)] gap-4 hover:bg-white/[0.01]">
-                <div class="flex flex-col gap-1">
-                  <label for="set-threads-place" class="text-[12.5px] font-medium text-[var(--fg)]">Threads position</label>
-                  <span class="text-[11px] text-[var(--muted-text)] leading-tight max-w-[280px]">Show threads in their own sidebar (right or left) or under the workspaces</span>
-                </div>
-                <div class="flex-1 flex items-center justify-end gap-3">
-                  <select id="set-threads-place" class="native-select-hidden">
-                    <option value="right">Right sidebar</option>
-                    <option value="swap">Left sidebar (workspaces on the right)</option>
-                    <option value="left">Under the workspaces</option>
-                  </select>
-                  <div class="custom-dropdown" data-for="set-threads-place"></div>
-                </div>
-              </div>
-            </div>
-            <div class="settings-section-label mt-4 mb-1.5 ml-1">New threads</div>
-            <div
-              class="bg-[color-mix(in_srgb,var(--bg)_70%,rgba(255,255,255,0.02))] border border-[var(--border)]  mb-3 flex flex-col">
-              <div
-                data-setting class="flex items-center justify-between px-3 py-2.5 border-b border-[var(--border)] gap-4 hover:bg-white/[0.01]">
-                <div class="flex flex-col gap-1">
-                  <span class="text-[12.5px] font-medium text-[var(--fg)]">Default agent</span>
-                  <span class="text-[11px] text-[var(--muted-text)] leading-tight max-w-[280px]">The agent a new thread
-                    starts with. It can still be changed in the thread's model picker</span>
-                </div>
-                <div class="flex-1 flex items-center justify-end gap-3">
-                  <select id="set-thread-harness" class="native-select-hidden">
-                    <option value="">Last used</option>
-                  </select>
-                  <div class="custom-dropdown" data-for="set-thread-harness"></div>
-                </div>
-              </div>
-              <div
-                data-setting class="flex items-center justify-between px-3 py-2.5 border-b border-[var(--border)] gap-4 hover:bg-white/[0.01]">
-                <div class="flex flex-col gap-1">
-                  <span class="text-[12.5px] font-medium text-[var(--fg)]">Default folder</span>
-                  <span class="text-[11px] text-[var(--muted-text)] leading-tight max-w-[280px]">Where a new thread's
-                    agent works. No project gives each thread its own scratch folder</span>
-                </div>
-                <div class="flex-1 flex items-center justify-end gap-3">
-                  <select id="set-thread-folder" class="native-select-hidden">
-                    <option value="scratch">No project</option>
-                    <option value="workspace">Workspace folder</option>
-                  </select>
-                  <div class="custom-dropdown" data-for="set-thread-folder"></div>
-                </div>
-              </div>
-              <div data-setting class="flex items-center justify-between px-3 py-2.5 gap-4 hover:bg-white/[0.01]">
-                <div class="flex flex-col gap-1">
-                  <span class="text-[12.5px] font-medium text-[var(--fg)]">Title generator</span>
-                  <span class="text-[11px] text-[var(--muted-text)] leading-tight max-w-[280px]">Writes a short title
-                    from a thread's first message. Off keeps the first line</span>
-                </div>
-                <div class="flex-1 flex items-center justify-end gap-3">
-                  <select id="set-thread-titles" class="native-select-hidden" data-search>
-                    <option value="agent">The thread's agent</option>
-                    <option value="off">Off</option>
-                  </select>
-                  <div class="custom-dropdown" data-for="set-thread-titles"></div>
-                </div>
-              </div>
-            </div>
-            <div class="settings-section-label mt-4 mb-1.5 ml-1">Side chats</div>
-            <div
-              class="bg-[color-mix(in_srgb,var(--bg)_70%,rgba(255,255,255,0.02))] border border-[var(--border)]  mb-3 flex flex-col">
-              <div
-                data-setting class="flex items-center justify-between px-3 py-2.5 border-b border-[var(--border)] gap-4 hover:bg-white/[0.01]">
-                <div class="flex flex-col gap-1">
-                  <span class="text-[12.5px] font-medium text-[var(--fg)]">Side chat model</span>
-                  <span class="text-[11px] text-[var(--muted-text)] leading-tight max-w-[280px]">The model a new side
-                    chat (/btw) starts with. Another agent than the thread's gets its history to read</span>
-                </div>
-                <div class="flex-1 flex items-center justify-end gap-3">
-                  <select id="set-thread-side-model" class="native-select-hidden">
-                    <option value="">Same as thread</option>
-                  </select>
-                  <div class="custom-dropdown" data-for="set-thread-side-model"></div>
-                </div>
-              </div>
-              <div
-                data-setting class="flex items-center justify-between px-3 py-2.5 border-b border-[var(--border)] gap-4 hover:bg-white/[0.01]">
-                <div class="flex flex-col gap-1">
-                  <span class="text-[12.5px] font-medium text-[var(--fg)]">Side chat effort</span>
-                  <span class="text-[11px] text-[var(--muted-text)] leading-tight max-w-[280px]">Reasoning effort for a
-                    new side chat. A model without that level uses its default</span>
-                </div>
-                <div class="flex-1 flex items-center justify-end gap-3">
-                  <select id="set-thread-side-effort" class="native-select-hidden">
-                    <option value="">Same as thread</option>
-                    <option value="low">Low</option>
-                    <option value="medium">Medium</option>
-                    <option value="high">High</option>
-                    <option value="xhigh">Extra High</option>
-                    <option value="max">Max</option>
-                  </select>
-                  <div class="custom-dropdown" data-for="set-thread-side-effort"></div>
-                </div>
-              </div>
-            </div>
-            <div class="settings-section-label mt-4 mb-1.5 ml-1">Display</div>
-            <div
-              class="bg-[color-mix(in_srgb,var(--bg)_70%,rgba(255,255,255,0.02))] border border-[var(--border)]  mb-3 flex flex-col">
-              <div data-setting class="flex items-center justify-between px-3 py-2.5 border-b border-[var(--border)] gap-4 hover:bg-white/[0.01]">
-                <div class="flex flex-col gap-1">
-                  <label for="set-thread-usage" class="text-[12.5px] font-medium text-[var(--fg)]">Usage display</label>
-                  <span class="text-[11px] text-[var(--muted-text)] leading-tight max-w-[280px]">Show remaining or consumed quota in usage limits</span>
-                </div>
-                <div class="flex-1 flex items-center justify-end gap-3">
-                  <select id="set-thread-usage" class="native-select-hidden">
-                    <option value="consumed">Consumed</option>
-                    <option value="remaining">Remaining</option>
-                  </select>
-                  <div class="custom-dropdown" data-for="set-thread-usage"></div>
-                </div>
-              </div>
-              <div data-setting class="flex items-center justify-between px-3 py-2.5 border-b border-[var(--border)] gap-4 hover:bg-white/[0.01]">
-                <div class="flex flex-col gap-1">
-                  <label for="set-thread-usernames" class="text-[12.5px] font-medium text-[var(--fg)]">Blur usernames in work details</label>
-                  <span class="text-[11px] text-[var(--muted-text)] leading-tight max-w-[280px]">Show or blur usernames in file paths inside collapsible work details</span>
-                </div>
-                <div class="flex-1 flex items-center justify-end gap-3">
-                  <label class="inline-flex items-center cursor-pointer">
-                    <input type="checkbox" class="sr-only peer" id="set-thread-usernames" role="switch" aria-label="Blur usernames in work details">
-                    <div
-                      class="relative w-9 h-5 bg-white/10 rounded-full peer-focus:outline-none peer-focus:ring-4 peer-focus:ring-[color-mix(in_srgb,var(--accent)_40%,transparent)] peer peer-checked:after:translate-x-full rtl:peer-checked:after:-translate-x-full after:content-[''] after:absolute after:top-[2px] after:start-[2px] after:bg-white after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-[var(--accent)]">
-                    </div>
-                  </label>
-                </div>
-              </div>
-              <div
-                data-setting class="flex items-center justify-between px-3 py-2.5 border-b border-[var(--border)] gap-4 hover:bg-white/[0.01]">
-                <div class="flex flex-col gap-1">
-                  <span class="text-[12.5px] font-medium text-[var(--fg)]">Composer markdown</span>
-                  <span class="text-[11px] text-[var(--muted-text)] leading-tight max-w-[280px]">Renders markdown in the
-                    message box as you type. The text sent is unchanged</span>
-                </div>
-                <div class="flex-1 flex items-center justify-end gap-3">
-                  <select id="set-thread-markdown" class="native-select-hidden">
-                    <option value="on">Rendered</option>
-                    <option value="markers">Show markers</option>
-                    <option value="off">Plain text</option>
-                  </select>
-                  <div class="custom-dropdown" data-for="set-thread-markdown"></div>
                 </div>
               </div>
             </div>
@@ -665,26 +563,27 @@
               <select id="set-theme" hidden aria-label="Theme"></select>
               <div id="theme-card-grid" class="theme-card-grid" role="group" aria-label="Available themes"></div>
             </section>
-            <div data-setting class="flex items-center justify-between px-3 py-2.5 gap-3 mb-3 border border-[var(--border)]">
-              <div class="flex flex-col gap-1">
-                <label for="set-animations" class="text-[12.5px] font-medium text-[var(--fg)]">Animations</label>
-                <span id="animations-description" class="text-[11px] text-[var(--muted-text)]">Fade and scale modals, fade menus, and slide drawers. Respects reduced motion.</span>
-              </div>
-              <label class="inline-flex items-center cursor-pointer">
-                <input type="checkbox" class="sr-only peer" id="set-animations" aria-describedby="animations-description" aria-label="Animations" checked>
-                <div class="relative w-9 h-5 bg-white/10 rounded-full peer-focus:outline-none peer-focus:ring-4 peer-focus:ring-[color-mix(in_srgb,var(--accent)_40%,transparent)] peer peer-checked:after:translate-x-full after:content-[''] after:absolute after:top-[2px] after:start-[2px] after:bg-white after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-[var(--accent)]"></div>
-              </label>
-            </div>
-            <div class="settings-section-label mt-0 mb-1.5 ml-1">Workspace</div>
-            <div class="bg-[color-mix(in_srgb,var(--bg)_70%,rgba(255,255,255,0.02))] border border-[var(--border)] mb-3 flex flex-col">
-              <div
-                data-setting class="flex items-center justify-between px-3 py-2.5 gap-3 hover:bg-white/[0.01]">
+            <div class="settings-section-label mt-4 mb-1.5 ml-1">Interface</div>
+            <div class="settings-card bg-[color-mix(in_srgb,var(--bg)_70%,rgba(255,255,255,0.02))] border border-[var(--border)] mb-3 flex flex-col">
+              <div data-setting class="settings-row flex items-center justify-between px-3 py-2.5 gap-4 hover:bg-white/[0.01]">
                 <div class="flex flex-col gap-1">
-                  <span class="text-[12.5px] font-medium text-[var(--fg)]">Sidebar style</span>
-                  <span class="text-[11px] text-[var(--muted-text)] leading-tight max-w-[280px]">How the sidebar is
-                    shown</span>
+                  <label for="set-animations" class="settings-row-title text-[12.5px] font-medium text-[var(--fg)]">Animations</label>
+                  <span id="animations-description" class="settings-row-desc text-[11px] text-[var(--muted-text)] leading-tight">Fade and scale modals, fade menus, and slide drawers. Respects reduced motion</span>
                 </div>
-                <div class="flex-1 flex items-center justify-end gap-3">
+                <div class="flex items-center justify-end gap-3 shrink-0">
+                  <label class="inline-flex items-center cursor-pointer">
+                    <input type="checkbox" class="sr-only peer" id="set-animations" role="switch" aria-describedby="animations-description" aria-label="Animations" checked>
+                    <div class="relative w-9 h-5 bg-white/10 rounded-full peer-focus:outline-none peer-focus:ring-4 peer-focus:ring-[color-mix(in_srgb,var(--accent)_40%,transparent)] peer peer-checked:after:translate-x-full after:content-[''] after:absolute after:top-[2px] after:start-[2px] after:bg-white after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-[var(--accent)]"></div>
+                  </label>
+                </div>
+              </div>
+              <div
+                data-setting class="settings-row flex items-center justify-between px-3 py-2.5 gap-4 hover:bg-white/[0.01]">
+                <div class="flex flex-col gap-1">
+                  <span class="settings-row-title text-[12.5px] font-medium text-[var(--fg)]">Sidebar style</span>
+                  <span class="settings-row-desc text-[11px] text-[var(--muted-text)] leading-tight">How the workspaces sidebar is shown</span>
+                </div>
+                <div class="flex items-center justify-end gap-3 shrink-0">
                   <select id="set-sidebar-mode" class="native-select-hidden">
                     <option value="normal">Default</option>
                     <option value="hover">Expand on hover</option>
@@ -693,15 +592,14 @@
                   <div class="custom-dropdown" data-for="set-sidebar-mode"></div>
                 </div>
               </div>
-              <div data-setting class="flex items-center justify-between px-3 py-2.5 gap-3 hover:bg-white/[0.01]">
+              <div data-setting class="settings-row flex items-center justify-between px-3 py-2.5 gap-4 hover:bg-white/[0.01]">
                 <div class="flex flex-col gap-1">
-                  <span class="text-[12.5px] font-medium text-[var(--fg)]">Workspace process details</span>
-                  <span class="text-[11px] text-[var(--muted-text)] leading-tight max-w-[280px]">Show running processes
-                    under each workspace button</span>
+                  <label for="set-wsprocs" class="settings-row-title text-[12.5px] font-medium text-[var(--fg)]">Workspace process details</label>
+                  <span class="settings-row-desc text-[11px] text-[var(--muted-text)] leading-tight">Show running processes under each workspace button</span>
                 </div>
-                <div class="flex-1 flex items-center justify-end gap-3">
+                <div class="flex items-center justify-end gap-3 shrink-0">
                   <label class="inline-flex items-center cursor-pointer">
-                    <input type="checkbox" class="sr-only peer" id="set-wsprocs">
+                    <input type="checkbox" class="sr-only peer" id="set-wsprocs" role="switch">
                     <div
                       class="relative w-9 h-5 bg-white/10 rounded-full peer-focus:outline-none peer-focus:ring-4 peer-focus:ring-[color-mix(in_srgb,var(--accent)_40%,transparent)] peer peer-checked:after:translate-x-full rtl:peer-checked:after:-translate-x-full after:content-[''] after:absolute after:top-[2px] after:start-[2px] after:bg-white after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-[var(--accent)]">
                     </div>
@@ -709,10 +607,9 @@
                 </div>
               </div>
             </div>
-            <div class="settings-section-label mt-4 mb-1.5 ml-1">
-              Typography</div>
+            <div class="settings-section-label mt-4 mb-1.5 ml-1">Typography</div>
             <div
-              class="bg-[color-mix(in_srgb,var(--bg)_70%,rgba(255,255,255,0.02))] border border-[var(--border)]  mb-3 flex flex-col">
+              class="settings-card bg-[color-mix(in_srgb,var(--bg)_70%,rgba(255,255,255,0.02))] border border-[var(--border)] mb-3 flex flex-col">
               <div data-setting="font preview" class="font-preview-row">
                 <pre id="font-preview" aria-label="Font preview"><span class="fp-dim">~/projects/terminalvibe</span> <span class="fp-accent">main</span> $ npm run dev
 <span class="fp-ok">✓</span> ready in 412ms  →  http://localhost:6969
@@ -720,36 +617,34 @@ The quick brown fox jumps over the lazy dog
 0O 1lI {} [] () =&gt; != === -&gt; &lt;= &gt;=</pre>
               </div>
               <div
-                data-setting class="flex items-center justify-between px-3 py-2.5 border-b border-[var(--border)] gap-4 hover:bg-white/[0.01]">
+                data-setting class="settings-row flex items-center justify-between px-3 py-2.5 gap-4 hover:bg-white/[0.01]">
                 <div class="flex flex-col gap-1">
-                  <span class="text-[12.5px] font-medium text-[var(--fg)]">Font family</span>
-                  <span class="text-[11px] text-[var(--muted-text)] leading-tight max-w-[280px]">Preset, imported, or
-                    custom CSS stack</span>
+                  <span class="settings-row-title text-[12.5px] font-medium text-[var(--fg)]">Font family</span>
+                  <span class="settings-row-desc text-[11px] text-[var(--muted-text)] leading-tight">Preset, imported, or custom CSS stack</span>
                 </div>
-                <div class="flex-1 flex items-center justify-end gap-3">
+                <div class="flex items-center justify-end gap-3 shrink-0">
                   <select id="set-fontpreset" class="native-select-hidden"></select>
                   <div class="custom-dropdown" data-for="set-fontpreset"></div>
                 </div>
               </div>
               <div id="fontfamily-custom-row"
-                data-setting="custom typeface" class="hidden items-center justify-between px-3 py-2.5 border-b border-[var(--border)] gap-4 hover:bg-white/[0.01]">
+                data-setting="custom typeface" class="settings-row hidden items-center justify-between px-3 py-2.5 gap-4 hover:bg-white/[0.01]">
                 <div class="flex flex-col gap-1">
-                  <span class="text-[12.5px] font-medium text-[var(--fg)]">Custom CSS font-family</span>
+                  <span class="settings-row-title text-[12.5px] font-medium text-[var(--fg)]">Custom CSS font-family</span>
                 </div>
-                <div class="flex-1 flex items-center justify-end gap-3">
+                <div class="flex items-center justify-end gap-3 shrink-0">
                   <input type="text" id="set-fontfamily" aria-label="Terminal font family" spellcheck="false" autocomplete="off"
                     placeholder="'JetBrains Mono', monospace"
                     class="bg-black/20 border border-[var(--border)] rounded text-[var(--fg)] px-2.5 py-1.5 text-[12px] w-[200px] text-left transition-all duration-200 font-inherit placeholder:text-[var(--dim-text)] focus:border-[var(--accent)] focus:bg-black/30 focus:shadow-[0_0_0_2px_color-mix(in_srgb,var(--accent)_20%,transparent)] focus:outline-none">
                 </div>
               </div>
               <div
-                data-setting class="flex items-center justify-between px-3 py-2.5 border-b border-[var(--border)] gap-4 hover:bg-white/[0.01]">
+                data-setting class="settings-row flex items-center justify-between px-3 py-2.5 gap-4 hover:bg-white/[0.01]">
                 <div class="flex flex-col gap-1">
-                  <span class="text-[12.5px] font-medium text-[var(--fg)]">Import font</span>
-                  <span class="text-[11px] text-[var(--muted-text)] leading-tight max-w-[280px]">TTF, OTF, WOFF or WOFF2
-                    files</span>
+                  <span class="settings-row-title text-[12.5px] font-medium text-[var(--fg)]">Import font</span>
+                  <span class="settings-row-desc text-[11px] text-[var(--muted-text)] leading-tight">TTF, OTF, WOFF or WOFF2 files</span>
                 </div>
-                <div class="flex-1 flex items-center justify-end gap-3">
+                <div class="flex items-center justify-end gap-3 shrink-0">
                   <button type="button" id="font-import-btn" class="theme-action-btn">Import</button>
                   <input type="file" id="font-import-input"
                     accept=".ttf,.otf,.woff,.woff2,font/ttf,font/otf,font/woff,font/woff2,application/font-woff2"
@@ -758,22 +653,22 @@ The quick brown fox jumps over the lazy dog
               </div>
               <div id="custom-fonts-list" class="px-3 py-2 flex flex-col gap-1.5"></div>
               <div
-                data-setting class="flex items-center justify-between px-3 py-2.5 border-b border-[var(--border)] gap-4 hover:bg-white/[0.01]">
+                data-setting class="settings-row flex items-center justify-between px-3 py-2.5 gap-4 hover:bg-white/[0.01]">
                 <div class="flex flex-col gap-1">
-                  <span class="text-[12.5px] font-medium text-[var(--fg)]">Font size</span>
+                  <span class="settings-row-title text-[12.5px] font-medium text-[var(--fg)]">Font size</span>
                 </div>
-                <div class="flex-1 flex items-center justify-end gap-3">
+                <div class="flex items-center justify-end gap-3 shrink-0">
                   <input type="range" id="set-fontsize" min="8" max="32" step="1" class="slider">
                   <span
                     class="settings-value bg-black/20 px-2 py-1 rounded text-[11px] min-w-[38px] text-center tabular-nums text-[var(--muted-text)]"
                     id="set-fontsize-val"></span>
                 </div>
               </div>
-              <div data-setting class="flex items-center justify-between px-3 py-2.5 gap-3 hover:bg-white/[0.01]">
+              <div data-setting class="settings-row flex items-center justify-between px-3 py-2.5 gap-4 hover:bg-white/[0.01]">
                 <div class="flex flex-col gap-1">
-                  <span class="text-[12.5px] font-medium text-[var(--fg)]">Line height</span>
+                  <span class="settings-row-title text-[12.5px] font-medium text-[var(--fg)]">Line height</span>
                 </div>
-                <div class="flex-1 flex items-center justify-end gap-3">
+                <div class="flex items-center justify-end gap-3 shrink-0">
                   <input type="range" id="set-lineheight" min="1.0" max="2.0" step="0.05" class="slider">
                   <span
                     class="settings-value bg-black/20 px-2 py-1 rounded text-[11px] min-w-[38px] text-center tabular-nums text-[var(--muted-text)]"
@@ -781,17 +676,15 @@ The quick brown fox jumps over the lazy dog
                 </div>
               </div>
             </div>
-            <div class="settings-section-label mt-4 mb-1.5 ml-1">
-              Background image</div>
+            <div class="settings-section-label mt-4 mb-1.5 ml-1">Background image</div>
             <div
-              class="bg-[color-mix(in_srgb,var(--bg)_70%,rgba(255,255,255,0.02))] border border-[var(--border)]  mb-3 flex flex-col">
-              <div data-setting="wallpaper opacity transparency" class="flex items-start justify-between px-3 py-2.5 gap-4 hover:bg-white/[0.01]">
+              class="settings-card bg-[color-mix(in_srgb,var(--bg)_70%,rgba(255,255,255,0.02))] border border-[var(--border)] mb-3 flex flex-col">
+              <div data-setting="wallpaper opacity transparency" class="settings-row flex items-start justify-between px-3 py-2.5 gap-4 hover:bg-white/[0.01]">
                 <div class="flex flex-col gap-1">
-                  <span class="text-[12.5px] font-medium text-[var(--fg)]">Background image mode</span>
-                  <span class="text-[11px] text-[var(--muted-text)] leading-tight max-w-[280px]">Show image per tab, per
-                    workspace, or globally</span>
+                  <span class="settings-row-title text-[12.5px] font-medium text-[var(--fg)]">Background image mode</span>
+                  <span class="settings-row-desc text-[11px] text-[var(--muted-text)] leading-tight">Show an image per tab, per workspace, or globally</span>
                 </div>
-                <div class="flex-1 flex flex-col items-end gap-2.5">
+                <div class="flex flex-col items-end gap-2.5 shrink-0">
                   <div class="flex items-center gap-3">
                     <span id="bg-per-tab-note" style="display:none"
                       class="bg-black/20 px-2 py-1 rounded text-[10.5px] leading-tight text-[var(--muted-text)] whitespace-nowrap">Right-click
@@ -830,60 +723,27 @@ The quick brown fox jumps over the lazy dog
           </div>
           <!-- Terminal -->
           <div class="settings-section select-none" data-cat="terminal">
-            <div class="settings-section-label mt-0 mb-1.5 ml-1">Cursor
-            </div>
+            <div class="settings-section-label mt-0 mb-1.5 ml-1">Shell &amp; startup</div>
             <div
-              class="bg-[color-mix(in_srgb,var(--bg)_70%,rgba(255,255,255,0.02))] border border-[var(--border)]  mb-3 flex flex-col">
-              <div
-                data-setting class="flex items-center justify-between px-3 py-2.5 border-b border-[var(--border)] gap-4 hover:bg-white/[0.01]">
-                <div class="flex flex-col gap-1">
-                  <span class="text-[12.5px] font-medium text-[var(--fg)]">Cursor style</span>
-                </div>
-                <div class="flex-1 flex items-center justify-end gap-3">
-                  <select id="set-cursor" class="native-select-hidden">
-                    <option value="block">Block</option>
-                    <option value="underline">Underline</option>
-                    <option value="bar">Bar</option>
-                  </select>
-                  <div class="custom-dropdown" data-for="set-cursor"></div>
-                </div>
-              </div>
-              <div data-setting class="flex items-center justify-between px-3 py-2.5 gap-3 hover:bg-white/[0.01]">
-                <div class="flex flex-col gap-1">
-                  <span class="text-[12.5px] font-medium text-[var(--fg)]">Cursor blink</span>
-                </div>
-                <div class="flex-1 flex items-center justify-end gap-3">
-                  <label class="inline-flex items-center cursor-pointer">
-                    <input type="checkbox" class="sr-only peer" id="set-cursorblink">
-                    <div
-                      class="relative w-9 h-5 bg-white/10 rounded-full peer-focus:outline-none peer-focus:ring-4 peer-focus:ring-[color-mix(in_srgb,var(--accent)_40%,transparent)] peer peer-checked:after:translate-x-full rtl:peer-checked:after:-translate-x-full after:content-[''] after:absolute after:top-[2px] after:start-[2px] after:bg-white after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-[var(--accent)]">
-                    </div>
-                  </label>
-                </div>
-              </div>
-            </div>
-            <div class="settings-section-label mt-4 mb-1.5 ml-1">
-              Behavior</div>
-            <div
-              class="bg-[color-mix(in_srgb,var(--bg)_70%,rgba(255,255,255,0.02))] border border-[var(--border)]  mb-3 flex flex-col">
+              class="settings-card bg-[color-mix(in_srgb,var(--bg)_70%,rgba(255,255,255,0.02))] border border-[var(--border)] mb-3 flex flex-col">
               <div id="set-default-shell-row"
-                data-setting="bash zsh fish" class="flex items-center justify-between px-3 py-2.5 border-b border-[var(--border)] gap-4 hover:bg-white/[0.01]">
+                data-setting="bash zsh fish" class="settings-row flex items-center justify-between px-3 py-2.5 gap-4 hover:bg-white/[0.01]">
                 <div class="flex flex-col gap-1">
-                  <span class="text-[12.5px] font-medium text-[var(--fg)]">Default shell</span>
-                  <span class="text-[11px] text-[var(--muted-text)] leading-tight max-w-[280px]">Shell used by new terminal tabs</span>
+                  <span class="settings-row-title text-[12.5px] font-medium text-[var(--fg)]">Default shell</span>
+                  <span class="settings-row-desc text-[11px] text-[var(--muted-text)] leading-tight">Shell used by new terminal tabs</span>
                 </div>
-                <div class="flex-1 flex items-center justify-end gap-3">
+                <div class="flex items-center justify-end gap-3 shrink-0">
                   <select id="set-default-shell" class="native-select-hidden"></select>
                   <div class="custom-dropdown" data-for="set-default-shell"></div>
                 </div>
               </div>
               <div
-                data-setting class="flex items-center justify-between px-3 py-2.5 border-b border-[var(--border)] gap-4 hover:bg-white/[0.01]">
+                data-setting class="settings-row flex items-center justify-between px-3 py-2.5 gap-4 hover:bg-white/[0.01]">
                 <div class="flex flex-col gap-1">
-                  <span class="text-[12.5px] font-medium text-[var(--fg)]">Default path</span>
-                  <span class="text-[11px] text-[var(--muted-text)] leading-tight max-w-[280px]">Working directory for new terminals (leave empty to follow current directory)</span>
+                  <span class="settings-row-title text-[12.5px] font-medium text-[var(--fg)]">Default folder</span>
+                  <span class="settings-row-desc text-[11px] text-[var(--muted-text)] leading-tight">Working directory for new terminals (leave empty to follow current directory)</span>
                 </div>
-                <div class="flex-1 flex items-center justify-end gap-2">
+                <div class="flex items-center justify-end gap-2 shrink-0">
                   <input type="text" id="set-default-path" aria-label="Default path" spellcheck="false" autocomplete="off" placeholder="e.g. ~ or /home/projects"
                     class="bg-black/20 border border-[var(--border)] rounded text-[var(--fg)] px-2.5 py-1.5 text-[12px] w-[210px] text-left transition-all duration-200 font-inherit placeholder:text-[var(--dim-text)] focus:border-[var(--accent)] focus:bg-black/30 focus:shadow-[0_0_0_2px_color-mix(in_srgb,var(--accent)_20%,transparent)] focus:outline-none">
                   <button type="button" id="set-default-path-browse" class="theme-action-btn !py-1.5 !px-2.5 !text-[12px] flex items-center gap-1.5" title="Browse folder">
@@ -892,28 +752,43 @@ The quick brown fox jumps over the lazy dog
                   </button>
                 </div>
               </div>
-              <div data-setting class="flex items-center justify-between px-3 py-2.5 border-b border-[var(--border)] gap-3 hover:bg-white/[0.01]">
+              <div data-setting class="settings-row flex items-center justify-between px-3 py-2.5 gap-4 hover:bg-white/[0.01]">
                 <div class="flex flex-col gap-1">
-                  <span class="text-[12.5px] font-medium text-[var(--fg)]">Scrollback lines</span>
-                  <span class="text-[11px] text-[var(--muted-text)] leading-tight max-w-[280px]">Number of lines kept in
-                    memory</span>
+                  <span class="settings-row-title text-[12.5px] font-medium text-[var(--fg)]">Scrollback lines</span>
+                  <span class="settings-row-desc text-[11px] text-[var(--muted-text)] leading-tight">Number of output lines kept in memory</span>
                 </div>
-                <div class="flex-1 flex items-center justify-end gap-3">
+                <div class="flex items-center justify-end gap-3 shrink-0">
                   <input type="range" id="set-scrollback" min="1000" max="100000" step="1000" class="slider">
                   <span
                     class="settings-value bg-black/20 px-2 py-1 rounded text-[11px] min-w-[38px] text-center tabular-nums text-[var(--muted-text)]"
                     id="set-scrollback-val"></span>
                 </div>
               </div>
-              <div data-setting class="flex items-center justify-between px-3 py-2.5 gap-3 hover:bg-white/[0.01]">
+            </div>
+            <div class="settings-section-label mt-4 mb-1.5 ml-1">Cursor</div>
+            <div
+              class="settings-card bg-[color-mix(in_srgb,var(--bg)_70%,rgba(255,255,255,0.02))] border border-[var(--border)] mb-3 flex flex-col">
+              <div
+                data-setting class="settings-row flex items-center justify-between px-3 py-2.5 gap-4 hover:bg-white/[0.01]">
                 <div class="flex flex-col gap-1">
-                  <span class="text-[12.5px] font-medium text-[var(--fg)]">Hide email addresses</span>
-                  <span class="text-[11px] text-[var(--muted-text)] leading-tight max-w-[280px]">Blur emails in terminal
-                    output. Click one to show it</span>
+                  <span class="settings-row-title text-[12.5px] font-medium text-[var(--fg)]">Cursor style</span>
                 </div>
-                <div class="flex-1 flex items-center justify-end gap-3">
+                <div class="flex items-center justify-end gap-3 shrink-0">
+                  <select id="set-cursor" class="native-select-hidden">
+                    <option value="block">Block</option>
+                    <option value="underline">Underline</option>
+                    <option value="bar">Bar</option>
+                  </select>
+                  <div class="custom-dropdown" data-for="set-cursor"></div>
+                </div>
+              </div>
+              <div data-setting class="settings-row flex items-center justify-between px-3 py-2.5 gap-4 hover:bg-white/[0.01]">
+                <div class="flex flex-col gap-1">
+                  <label for="set-cursorblink" class="settings-row-title text-[12.5px] font-medium text-[var(--fg)]">Cursor blink</label>
+                </div>
+                <div class="flex items-center justify-end gap-3 shrink-0">
                   <label class="inline-flex items-center cursor-pointer">
-                    <input type="checkbox" class="sr-only peer" id="set-hide-emails" aria-label="Hide email addresses">
+                    <input type="checkbox" class="sr-only peer" id="set-cursorblink" role="switch">
                     <div
                       class="relative w-9 h-5 bg-white/10 rounded-full peer-focus:outline-none peer-focus:ring-4 peer-focus:ring-[color-mix(in_srgb,var(--accent)_40%,transparent)] peer peer-checked:after:translate-x-full rtl:peer-checked:after:-translate-x-full after:content-[''] after:absolute after:top-[2px] after:start-[2px] after:bg-white after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-[var(--accent)]">
                     </div>
@@ -941,10 +816,9 @@ The quick brown fox jumps over the lazy dog
           </div>
           <!-- Shortcuts -->
           <div class="settings-section select-none" data-cat="shortcuts">
-            <div class="settings-section-label mt-0 mb-1.5 ml-1">
-              Keyboard shortcuts</div>
+            <div class="settings-section-label mt-0 mb-1.5 ml-1">Keyboard shortcuts</div>
             <div
-              class="bg-[color-mix(in_srgb,var(--bg)_70%,rgba(255,255,255,0.02))] border border-[var(--border)]  mb-3 flex flex-col px-4 py-2.5">
+              class="settings-card bg-[color-mix(in_srgb,var(--bg)_70%,rgba(255,255,255,0.02))] border border-[var(--border)] mb-3 flex flex-col px-4 py-2.5">
               <div class="shortcuts-search-box relative mb-2">
                 <input type="text" id="shortcuts-search" aria-label="Search keyboard shortcuts" placeholder="Search shortcuts…" spellcheck="false"
                   autocomplete="off">
@@ -955,6 +829,151 @@ The quick brown fox jumps over the lazy dog
                 <span
                   class="shortcuts-reset text-[11px] cursor-pointer text-[#e55] transition-colors duration-150 hover:text-[#f77] hover:underline"
                   data-setting="restore keyboard shortcuts" id="shortcuts-reset">Reset to defaults</span>
+              </div>
+            </div>
+          </div>
+          <!-- Threads -->
+          <div class="settings-section select-none" data-cat="threads">
+            <div class="settings-section-label mt-0 mb-1.5 ml-1">Sidebar</div>
+            <div
+              class="settings-card bg-[color-mix(in_srgb,var(--bg)_70%,rgba(255,255,255,0.02))] border border-[var(--border)] mb-3 flex flex-col">
+              <div data-setting class="settings-row flex items-center justify-between px-3 py-2.5 gap-4 hover:bg-white/[0.01]">
+                <div class="flex flex-col gap-1">
+                  <label for="set-threads-place" class="settings-row-title text-[12.5px] font-medium text-[var(--fg)]">Threads position</label>
+                  <span class="settings-row-desc text-[11px] text-[var(--muted-text)] leading-tight">Show threads in their own sidebar (right or left) or under the workspaces</span>
+                </div>
+                <div class="flex items-center justify-end gap-3 shrink-0">
+                  <select id="set-threads-place" class="native-select-hidden">
+                    <option value="right">Right sidebar</option>
+                    <option value="swap">Left sidebar (workspaces on the right)</option>
+                    <option value="left">Under the workspaces</option>
+                  </select>
+                  <div class="custom-dropdown" data-for="set-threads-place"></div>
+                </div>
+              </div>
+              <div data-setting class="settings-row flex items-center justify-between px-3 py-2.5 gap-4 hover:bg-white/[0.01]">
+                <div class="flex flex-col gap-1">
+                  <label for="set-thread-layout" class="settings-row-title text-[12.5px] font-medium text-[var(--fg)]">Thread arrangement</label>
+                  <span class="settings-row-desc text-[11px] text-[var(--muted-text)] leading-tight">Choose how threads are grouped in the sidebar</span>
+                </div>
+                <div class="flex items-center justify-end gap-3 shrink-0">
+                  <select id="set-thread-layout" class="native-select-hidden">
+                    <option value="status">By Status</option>
+                    <option value="project">By Project</option>
+                  </select>
+                  <div class="custom-dropdown" data-for="set-thread-layout"></div>
+                </div>
+              </div>
+            </div>
+            <div class="settings-section-label mt-4 mb-1.5 ml-1">New threads</div>
+            <div
+              class="settings-card bg-[color-mix(in_srgb,var(--bg)_70%,rgba(255,255,255,0.02))] border border-[var(--border)] mb-3 flex flex-col">
+              <div
+                data-setting class="settings-row flex items-center justify-between px-3 py-2.5 gap-4 hover:bg-white/[0.01]">
+                <div class="flex flex-col gap-1">
+                  <span class="settings-row-title text-[12.5px] font-medium text-[var(--fg)]">Default agent</span>
+                  <span class="settings-row-desc text-[11px] text-[var(--muted-text)] leading-tight">The agent a new thread starts with. It can still be changed in the thread's model picker</span>
+                </div>
+                <div class="flex items-center justify-end gap-3 shrink-0">
+                  <select id="set-thread-harness" class="native-select-hidden">
+                    <option value="">Last used</option>
+                  </select>
+                  <div class="custom-dropdown" data-for="set-thread-harness"></div>
+                </div>
+              </div>
+              <div
+                data-setting class="settings-row flex items-center justify-between px-3 py-2.5 gap-4 hover:bg-white/[0.01]">
+                <div class="flex flex-col gap-1">
+                  <span class="settings-row-title text-[12.5px] font-medium text-[var(--fg)]">Default folder</span>
+                  <span class="settings-row-desc text-[11px] text-[var(--muted-text)] leading-tight">Where a new thread's agent works. No project gives each thread its own scratch folder</span>
+                </div>
+                <div class="flex items-center justify-end gap-3 shrink-0">
+                  <select id="set-thread-folder" class="native-select-hidden">
+                    <option value="scratch">No project</option>
+                    <option value="workspace">Workspace folder</option>
+                  </select>
+                  <div class="custom-dropdown" data-for="set-thread-folder"></div>
+                </div>
+              </div>
+              <div data-setting class="settings-row flex items-center justify-between px-3 py-2.5 gap-4 hover:bg-white/[0.01]">
+                <div class="flex flex-col gap-1">
+                  <span class="settings-row-title text-[12.5px] font-medium text-[var(--fg)]">Title generator</span>
+                  <span class="settings-row-desc text-[11px] text-[var(--muted-text)] leading-tight">Writes a short title from a thread's first message. Off keeps the first line</span>
+                </div>
+                <div class="flex items-center justify-end gap-3 shrink-0">
+                  <select id="set-thread-titles" class="native-select-hidden" data-search>
+                    <option value="agent">The thread's agent</option>
+                    <option value="off">Off</option>
+                  </select>
+                  <div class="custom-dropdown" data-for="set-thread-titles"></div>
+                </div>
+              </div>
+            </div>
+            <div class="settings-section-label mt-4 mb-1.5 ml-1">Side chats</div>
+            <div
+              class="settings-card bg-[color-mix(in_srgb,var(--bg)_70%,rgba(255,255,255,0.02))] border border-[var(--border)] mb-3 flex flex-col">
+              <div
+                data-setting class="settings-row flex items-center justify-between px-3 py-2.5 gap-4 hover:bg-white/[0.01]">
+                <div class="flex flex-col gap-1">
+                  <span class="settings-row-title text-[12.5px] font-medium text-[var(--fg)]">Side chat model</span>
+                  <span class="settings-row-desc text-[11px] text-[var(--muted-text)] leading-tight">The model a new side chat (/btw) starts with. Another agent than the thread's gets its history to read</span>
+                </div>
+                <div class="flex items-center justify-end gap-3 shrink-0">
+                  <select id="set-thread-side-model" class="native-select-hidden">
+                    <option value="">Same as thread</option>
+                  </select>
+                  <div class="custom-dropdown" data-for="set-thread-side-model"></div>
+                </div>
+              </div>
+              <div
+                data-setting class="settings-row flex items-center justify-between px-3 py-2.5 gap-4 hover:bg-white/[0.01]">
+                <div class="flex flex-col gap-1">
+                  <span class="settings-row-title text-[12.5px] font-medium text-[var(--fg)]">Side chat effort</span>
+                  <span class="settings-row-desc text-[11px] text-[var(--muted-text)] leading-tight">Reasoning effort for a new side chat. A model without that level uses its default</span>
+                </div>
+                <div class="flex items-center justify-end gap-3 shrink-0">
+                  <select id="set-thread-side-effort" class="native-select-hidden">
+                    <option value="">Same as thread</option>
+                    <option value="low">Low</option>
+                    <option value="medium">Medium</option>
+                    <option value="high">High</option>
+                    <option value="xhigh">Extra High</option>
+                    <option value="max">Max</option>
+                  </select>
+                  <div class="custom-dropdown" data-for="set-thread-side-effort"></div>
+                </div>
+              </div>
+            </div>
+            <div class="settings-section-label mt-4 mb-1.5 ml-1">Composer &amp; usage</div>
+            <div
+              class="settings-card bg-[color-mix(in_srgb,var(--bg)_70%,rgba(255,255,255,0.02))] border border-[var(--border)] mb-3 flex flex-col">
+              <div
+                data-setting class="settings-row flex items-center justify-between px-3 py-2.5 gap-4 hover:bg-white/[0.01]">
+                <div class="flex flex-col gap-1">
+                  <span class="settings-row-title text-[12.5px] font-medium text-[var(--fg)]">Composer markdown</span>
+                  <span class="settings-row-desc text-[11px] text-[var(--muted-text)] leading-tight">Renders markdown in the message box as you type. The text sent is unchanged</span>
+                </div>
+                <div class="flex items-center justify-end gap-3 shrink-0">
+                  <select id="set-thread-markdown" class="native-select-hidden">
+                    <option value="on">Rendered</option>
+                    <option value="markers">Show markers</option>
+                    <option value="off">Plain text</option>
+                  </select>
+                  <div class="custom-dropdown" data-for="set-thread-markdown"></div>
+                </div>
+              </div>
+              <div data-setting class="settings-row flex items-center justify-between px-3 py-2.5 gap-4 hover:bg-white/[0.01]">
+                <div class="flex flex-col gap-1">
+                  <label for="set-thread-usage" class="settings-row-title text-[12.5px] font-medium text-[var(--fg)]">Usage display</label>
+                  <span class="settings-row-desc text-[11px] text-[var(--muted-text)] leading-tight">Show remaining or consumed quota in usage limits</span>
+                </div>
+                <div class="flex items-center justify-end gap-3 shrink-0">
+                  <select id="set-thread-usage" class="native-select-hidden">
+                    <option value="consumed">Consumed</option>
+                    <option value="remaining">Remaining</option>
+                  </select>
+                  <div class="custom-dropdown" data-for="set-thread-usage"></div>
+                </div>
               </div>
             </div>
           </div>
@@ -976,34 +995,16 @@ The quick brown fox jumps over the lazy dog
           </div>
           <!-- Advanced -->
           <div class="settings-section select-none" data-cat="advanced">
-            <div class="settings-section-label mt-0 mb-1.5 ml-1">System
-            </div>
-            <div
-              class="bg-[color-mix(in_srgb,var(--bg)_70%,rgba(255,255,255,0.02))] border border-[var(--border)]  mb-3 flex flex-col">
-              <div
-                data-setting class="flex items-center justify-between px-3 py-2.5 gap-4 hover:bg-white/[0.01]">
-                <div class="flex flex-col gap-1">
-                  <span class="text-[12.5px] font-medium text-[var(--fg)]">Shell override</span>
-                  <span class="text-[11px] text-[var(--muted-text)] leading-tight max-w-[280px]">Override system default
-                    (requires restart)</span>
-                </div>
-                <div class="flex-1 flex items-center justify-end gap-3">
-                  <input type="text" id="set-shell" aria-label="Shell" spellcheck="false" autocomplete="off" placeholder="e.g. /bin/zsh"
-                    class="bg-black/20 border border-[var(--border)] rounded text-[var(--fg)] px-2.5 py-1.5 text-[12px] w-[200px] text-left transition-all duration-200 font-inherit placeholder:text-[var(--dim-text)] focus:border-[var(--accent)] focus:bg-black/30 focus:shadow-[0_0_0_2px_color-mix(in_srgb,var(--accent)_20%,transparent)] focus:outline-none">
-                </div>
-              </div>
-            </div>
             <div id="mobile-pairing-section" hidden>
-              <div data-setting="phone app mobile companion pairing key token address" class="settings-section-label mt-3 mb-1.5 ml-1">Phone app</div>
+              <div data-setting="phone app mobile companion pairing key token address qr scan" class="settings-section-label mt-0 mb-1.5 ml-1">Phone app</div>
               <div class="ssh-hosts-card">
                 <div id="mobile-pairing-list"></div>
-                <div class="ssh-hosts-hint">Enter the address and key in TerminalVibe mobile. Saved in <code>~/.terminalvibe/mobile.json</code>.</div>
+                <div class="ssh-hosts-hint">Scan the QR code or enter the address and key in TerminalVibe mobile. Saved in <code>~/.terminalvibe/mobile.json</code>.</div>
               </div>
             </div>
-            <div data-setting="cli commands" class="settings-section-label mt-3 mb-1.5 ml-1">
-              Command line</div>
+            <div data-setting="cli commands" class="settings-section-label mt-3 mb-1.5 ml-1">Command line</div>
             <div
-              class="bg-[color-mix(in_srgb,var(--bg)_70%,rgba(255,255,255,0.02))] border border-[var(--border)]  mb-3 flex flex-col">
+              class="settings-card bg-[color-mix(in_srgb,var(--bg)_70%,rgba(255,255,255,0.02))] border border-[var(--border)] mb-3 flex flex-col">
               <div class="px-3 pt-2.5">
                 <input type="text" id="cli-doc-search" aria-label="Search commands" placeholder="Search commands…" spellcheck="false"
                   autocomplete="off"
@@ -1062,6 +1063,7 @@ Examples:
   <script defer src="vendor/coloris.min.js"></script>
   <script defer src="vendor/split.min.js"></script>
   <script defer src="vendor/highlight.min.js"></script>
+  <script defer src="vendor/qrcode.js"></script>
   <script defer src="vendor/git-diff-view-core.min.js"></script>
   <script defer src="browser-snapshot.js"></script>
   <script defer src="proc-icons.js"></script>

@@ -32,7 +32,7 @@ const PH_TO_LUCIDE = {
   'clipboard-text': 'clipboard-list', 'clock': 'clock', 'clock-counter-clockwise': 'history', 'cloud': 'cloud',
   'code': 'code', 'columns': 'columns-2', 'copy': 'copy', 'corners-in': 'minimize', 'corners-out': 'maximize',
   'dot': 'dot', 'dots-three': 'ellipsis', 'dots-three-vertical': 'ellipsis-vertical', 'eraser': 'eraser',
-  'eye': 'eye', 'faders-horizontal': 'sliders-horizontal', 'flip-horizontal': 'flip-vertical-2',
+  'eye': 'eye', 'eye-slash': 'eye-off', 'faders-horizontal': 'sliders-horizontal', 'flip-horizontal': 'flip-vertical-2',
   'file': 'file', 'file-archive': 'file-archive', 'file-c': 'file-code', 'file-code': 'file-code',
   'file-diff': 'file-diff',
   'file-cpp': 'file-code', 'file-css': 'file-code', 'file-csv': 'file-spreadsheet', 'file-html': 'file-code',
