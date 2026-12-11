@@ -261,15 +261,58 @@ function syncedSkills(config) {
   try { buckets = fs.readdirSync(root, { withFileTypes: true }); } catch { return []; }
   return buckets.filter(b => b.isDirectory() && !b.name.startsWith('.')).flatMap(b => skills(path.join(root, b.name)));
 }
-// The cwd's .claude folders and its parents' (Claude Code loads nested project commands too).
-function projectDirs(cwd, home) {
+// Deduplicate skills by name (case-insensitive) and canonical path, enriching missing fields from later copies.
+function dedupeSkills(items) {
+  const out = [], byName = new Map(), seenPath = new Set();
+  for (const item of items || []) {
+    if (!item || !/^[\w:.-]+$/.test(item.name || '')) continue;
+    const key = item.name.toLowerCase();
+    let real = '';
+    if (item.path) { try { real = fs.realpathSync(item.path); } catch { real = path.resolve(item.path); } }
+    const existing = byName.get(key);
+    if (existing) {
+      if (!existing.description && item.description) existing.description = item.description;
+      if (!existing.path && item.path) existing.path = item.path;
+      if (!existing.source && item.source) existing.source = item.source;
+      if (real) seenPath.add(real);
+      continue;
+    }
+    if (real && seenPath.has(real)) continue;
+    const entry = { ...item };
+    byName.set(key, entry);
+    if (real) seenPath.add(real);
+    out.push(entry);
+  }
+  return out;
+}
+// The cwd's hidden folder (e.g. .claude, .opencode, .agents, .agent) and its parents' up to home.
+function projectDirs(cwd, home, sub = '.claude') {
   const dirs = [];
   if (typeof cwd !== 'string' || !path.isAbsolute(cwd)) return dirs;
   for (let d = path.resolve(cwd); d !== home; d = path.dirname(d)) {
-    dirs.push(path.join(d, '.claude'));
+    dirs.push(path.join(d, sub));
     if (path.dirname(d) === d) break;
   }
   return dirs;
+}
+function listAgentSkills(cwd, home = os.homedir()) {
+  const from = (dir, source) => skills(path.join(dir, 'skills')).map(item => ({ ...item, source }));
+  return dedupeSkills([
+    ...projectDirs(cwd, home, '.agents').flatMap(dir => from(dir, 'project')),
+    ...projectDirs(cwd, home, '.agent').flatMap(dir => from(dir, 'project')),
+    ...from(path.join(home, '.agents'), 'personal'),
+    ...from(path.join(home, '.agent'), 'personal'),
+  ]);
+}
+function listOpenCodeSkills(cwd, home = os.homedir(), env = process.env) {
+  const from = (dir, source) => skills(path.join(dir, 'skills')).map(item => ({ ...item, source }));
+  const xdg = env.XDG_CONFIG_HOME || path.join(home, '.config');
+  return dedupeSkills([
+    ...projectDirs(cwd, home, '.opencode').flatMap(dir => from(dir, 'project')),
+    ...from(path.join(xdg, 'opencode'), 'personal'),
+    ...from(path.join(home, '.opencode'), 'personal'),
+    ...listAgentSkills(cwd, home),
+  ]);
 }
 function claudeCustomCommands(cwd, home, config) {
   const from = (dir, source) => [...mdCommands(path.join(dir, 'commands')), ...skills(path.join(dir, 'skills'))]
@@ -284,15 +327,17 @@ function listClaudeSkills(cwd, home = os.homedir(), env = process.env) {
   const overrides = Object.assign({}, ...settings.map(s => s?.skillOverrides));
   const bundled = settings.some(s => s?.disableBundledSkills === true) ? []
     : BUILTIN.claude.filter(c => ['batch', 'claude-api', 'code-review', 'debug', 'loop', 'run', 'simplify', 'verify'].includes(c.name));
-  const seen = new Set();
-  return [...claudeCustomCommands(cwd, home, config), ...bundled.map(item => ({ ...item, source: 'system' }))]
-    .filter(c => /^[\w:.-]+$/.test(c.name) && overrides[c.name] !== 'off' && !seen.has(c.name) && seen.add(c.name));
+  return dedupeSkills([
+    ...claudeCustomCommands(cwd, home, config),
+    ...listAgentSkills(cwd, home),
+    ...bundled.map(item => ({ ...item, source: 'system' })),
+  ]).filter(c => overrides[c.name] !== 'off');
 }
 function listCommands(harness, cwd, home = os.homedir(), env = process.env) {
   let own = [];
   if (harness === 'claude') {
     const config = env.CLAUDE_CONFIG_DIR || path.join(home, '.claude');
-    own = claudeCustomCommands(cwd, home, config);
+    own = [...claudeCustomCommands(cwd, home, config), ...listAgentSkills(cwd, home)];
   } else if (harness === 'codex') {
     own = mdCommands(path.join(env.CODEX_HOME || path.join(home, '.codex'), 'prompts')).map(c => ({ ...c, name: 'prompts:' + c.name, source: 'personal' }));
   }
@@ -303,7 +348,7 @@ function listCommands(harness, cwd, home = os.homedir(), env = process.env) {
   return [...own.map(c => ({ ...c, custom: true })), ...chat, ...(BUILTIN[harness] || [])].filter(c => !seen.has(c.name) && seen.add(c.name));
 }
 
-module.exports = { listFiles, listCommands, listClaudeSkills };
+module.exports = { listFiles, listCommands, listClaudeSkills, listOpenCodeSkills, listAgentSkills, dedupeSkills };
 
 if (require.main === module) {
   const assert = require('assert');
@@ -361,6 +406,24 @@ if (require.main === module) {
     assert(!listClaudeSkills(project, home, {}).some(c => c.name === 'lint' || c.name === 'debug'));
     assert(!listCommands('codex', project, home, {}).some(c => c.name === 'model'));
     assert.equal(listCommands('codex', project, home, {})[0].name, 'prompts:fix');
+    // .agent and .agents skills load for all harnesses without duplicates (including OpenCode and symlinks).
+    fs.mkdirSync(path.join(home, '.agent', 'skills', 'shared-one'), { recursive: true });
+    fs.writeFileSync(path.join(home, '.agent', 'skills', 'shared-one', 'SKILL.md'), '---\ndescription: From dot-agent\n---\n');
+    fs.mkdirSync(path.join(home, '.agents', 'skills', 'shared-two'), { recursive: true });
+    fs.writeFileSync(path.join(home, '.agents', 'skills', 'shared-two', 'SKILL.md'), '---\ndescription: From dot-agents\n---\n');
+    fs.mkdirSync(path.join(home, '.agents', 'skills', 'fold'), { recursive: true });
+    fs.writeFileSync(path.join(home, '.agents', 'skills', 'fold', 'SKILL.md'), '---\ndescription: Duplicate fold\n---\n');
+    fs.mkdirSync(path.join(home, '.config', 'opencode', 'skills', 'oc-only'), { recursive: true });
+    fs.writeFileSync(path.join(home, '.config', 'opencode', 'skills', 'oc-only', 'SKILL.md'), '---\ndescription: OpenCode skill\n---\n');
+    const ocSkills = listOpenCodeSkills(project, home, {});
+    assert.deepEqual(ocSkills.map(s => s.name).sort(), ['fold', 'oc-only', 'shared-one', 'shared-two']);
+    const claudeWithAgent = listClaudeSkills(project, home, {});
+    assert.equal(claudeWithAgent.filter(s => s.name === 'fold').length, 1, 'no duplicate skills across .claude and .agents');
+    assert.equal(claudeWithAgent.find(s => s.name === 'shared-one')?.description, 'From dot-agent');
+    assert.equal(claudeWithAgent.find(s => s.name === 'shared-two')?.description, 'From dot-agents');
+    const merged = dedupeSkills([{ name: 'shared-one', description: '' }, ...listAgentSkills(project, home)]);
+    assert.equal(merged.filter(s => s.name === 'shared-one').length, 1, 'dedupe merges existing entry without redundancy');
+    assert.equal(merged.find(s => s.name === 'shared-one')?.description, 'From dot-agent', 'dedupe enriches missing metadata');
     fs.rmSync(home, { recursive: true, force: true });
     console.log('PASS: chat @ file lists and slash commands');
   })().catch(e => { console.error(e); process.exitCode = 1; });

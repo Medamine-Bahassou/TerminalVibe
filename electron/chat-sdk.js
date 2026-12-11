@@ -10,7 +10,7 @@ const { spawn } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { A2UI_BRIEF } = require('./delegate-mcp'); // Codex gets the A2UI brief as developer instructions
+const { OPENUI_BRIEF } = require('./delegate-mcp'); // Codex gets the OpenUI brief as developer instructions
 
 const ASK_INPUT = 'Type something';
 const skillReferences = text => text.matchAll(/(?:^|[\s([{])\$([\w:.-]+?)(?=$|[\s,!?;)\]}]|\.(?=$|\s))/g);
@@ -319,7 +319,7 @@ class CodexSession extends Session {
     this.options = options;
     const a = codexAccess(options.access);
     const params = { cwd, ...(options.model && options.model !== 'default' ? { model: options.model } : {}), ...(a.approvalPolicy ? { approvalPolicy: a.approvalPolicy, sandbox: a.sandbox } : {}),
-      ...(options.serviceTier ? { serviceTier: options.serviceTier } : {}), developerInstructions: A2UI_BRIEF };
+      ...(options.serviceTier ? { serviceTier: options.serviceTier } : {}), developerInstructions: OPENUI_BRIEF };
     await this.initialize({ bin, cwd, env, clientVersion, extraArgs });
     const r = resume ? await this.rpc('thread/resume', { ...params, threadId: resume, excludeTurns: true })
       : fork ? await this.rpc('thread/fork', { ...params, threadId: fork, excludeTurns: true })
@@ -405,7 +405,9 @@ class CodexSession extends Session {
     try {
       const names = new Set([...skillReferences(text)].map(match => match[1]));
       if (names.size) {
-        const skills = new Map((await this.listSkills().catch(() => [])).map(skill => [skill.name, skill.path]));
+        const { listAgentSkills, dedupeSkills } = require('./chat-complete');
+        const combined = dedupeSkills([...(await this.listSkills().catch(() => [])), ...listAgentSkills(this.cwd)]);
+        const skills = new Map(combined.map(skill => [skill.name, skill.path]));
         for (const name of names) {
           const path = skills.get(name);
           if (path) input.push({ type: 'skill', name, path });
@@ -556,6 +558,15 @@ class AcpSession extends Session {
       this.resolveCommands?.();
       return;
     }
+    if (u.sessionUpdate === 'usage_update') {
+      const used = Number(u.used), max = Number(u.size);
+      if (Number.isFinite(max) && max > 0) this.ctxSize = max;
+      if (!this.replaying && Number.isFinite(max) && max > 0 && Number.isFinite(used) && used > 0) {
+        const cost = Number.isFinite(u.cost?.amount) ? u.cost.amount : null;
+        this.record({ role: 'usage', used, max, ...(this.applied?.model ? { model: this.applied.model } : {}), ...(cost != null ? { cost } : {}) });
+      }
+      return;
+    }
     if (this.replaying) return;
     const kind = u.sessionUpdate;
     if (kind === 'agent_message_chunk' || kind === 'agent_thought_chunk') {
@@ -585,20 +596,49 @@ class AcpSession extends Session {
     }
     return this.skills || [];
   }
-  send(text, { options } = {}) {
+  send(text, { steer, options } = {}) {
     if (options) this.options = options;
+    const rev = this.interruptRevision || 0;
+    const wasBusy = this.busy;
     this.waiting++;
     this.setBusy(true);
-    // One turn at a time: a message sent mid-turn runs right after it (ACP has no steering).
+    // ACP has no mid-turn steer RPC: when steering an active turn, cancel it right away so the
+    // steered prompt starts immediately (keeping everything done so far in the session history).
+    if (steer && wasBusy) {
+      if (this.activeRun) this.activeRun.steered = true;
+      for (const [id, a] of this.asks) { a.cancel?.(); this.asks.delete(id); this.emit('ask-done', { id }); }
+      if (this.sessionId) this.write({ method: 'session/cancel', params: { sessionId: this.sessionId } });
+    }
     const run = async () => {
+      if (!this.alive || rev !== (this.interruptRevision || 0)) {
+        if (--this.waiting <= 0) { this.waiting = 0; this.setBusy(false); }
+        return;
+      }
+      const token = { steered: false };
+      this.activeRun = token;
       this.record({ role: 'user', text });
       try {
         await this.apply(this.options);
         const references = /^\s*\//.test(text) ? [] : [...skillReferences(text)];
-        const prompt = references.length ? expandSlashSkill(text, references, await this.listSkills()) : text;
+        const { listAgentSkills, dedupeSkills } = require('./chat-complete');
+        const prompt = references.length ? expandSlashSkill(text, references, dedupeSkills([...(await this.listSkills()), ...listAgentSkills(this.cwd)])) : text;
+        if (!this.alive || rev !== (this.interruptRevision || 0) || token.steered) { this.endTurn(null); return; }
         const r = await this.rpc('session/prompt', { sessionId: this.sessionId, prompt: [{ type: 'text', text: prompt }] });
+        if (r?.usage && typeof r.usage === 'object') {
+          const u = r.usage;
+          const input = Number(u.inputTokens) || 0, cacheRead = Number(u.cachedReadTokens) || 0;
+          const cacheWrite = Number(u.cachedWriteTokens) || 0, output = Number(u.outputTokens) || 0;
+          if (input + cacheRead + cacheWrite + output > 0) {
+            this.record({ role: 'usage', turn: { input, cacheRead, cacheWrite, output },
+              ...(this.ctxSize ? { max: this.ctxSize } : {}), ...(this.applied?.model ? { model: this.applied.model } : {}) });
+          }
+        }
         this.endTurn(r?.stopReason && !['end_turn', 'cancelled'].includes(r.stopReason) ? `stopped (${r.stopReason})` : null);
-      } catch (err) { this.endTurn(err.message || 'The turn failed'); }
+      } catch (err) {
+        this.endTurn(token.steered || rev !== (this.interruptRevision || 0) ? null : err.message || 'The turn failed');
+      } finally {
+        if (this.activeRun === token) this.activeRun = null;
+      }
     };
     this.queue = this.queue.then(run);
     return Promise.resolve(true);
@@ -611,6 +651,7 @@ class AcpSession extends Session {
     else if (error) this.emit('idle', { error }); // a queued message still runs: report the error, stay busy
   }
   interrupt() {
+    this.interruptRevision = (this.interruptRevision || 0) + 1;
     // A cancelled turn's open permission requests are answered "cancelled", as the protocol asks.
     for (const [id, a] of this.asks) { a.cancel?.(); this.asks.delete(id); this.emit('ask-done', { id }); }
     if (this.sessionId) this.write({ method: 'session/cancel', params: { sessionId: this.sessionId } });
@@ -796,6 +837,7 @@ class OpenCodeSession extends Session {
     } else if (event.type === 'session.error') {
       this.lastError = openCodeError(p.error) || this.lastError;
     } else if (event.type === 'session.status') {
+      this.hasStatus = true; // 1.x also sends session.idle with it: one idle per turn, or it ends the next queued one
       const st = p.status || {};
       if (st.type === 'idle') {
         // The async prompt returns before the turn does: an idle is what ends it. One racing the POST is held
@@ -808,7 +850,7 @@ class OpenCodeSession extends Session {
         if (st.action && this.waiting) this.endTurn(msg);
         else this.lastError ||= msg;
       }
-    } else if (event.type === 'session.idle') {
+    } else if (event.type === 'session.idle' && !this.hasStatus) {
       if (this.inPrompt) this.pendingIdle = true;
       else if (this.waiting) this.endTurn(this.aborted ? null : this.lastError || null);
     }
@@ -917,25 +959,62 @@ class OpenCodeSession extends Session {
     next(0);
   }
   async listSkills() {
-    const { data } = await this.client.app.skills({ directory: this.cwd });
-    return (data || []).filter(skill => /^[\w:.-]+$/.test(skill.id || skill.name))
-      .map(skill => ({ name: skill.id || skill.name, description: skill.description }));
+    let remote = [];
+    try {
+      const { data } = await this.client.app.skills({ directory: this.cwd });
+      remote = (data || []).filter(skill => /^[\w:.-]+$/.test(skill.id || skill.name))
+        .map(skill => ({ name: skill.id || skill.name, description: skill.description }));
+    } catch {}
+    const { listOpenCodeSkills, dedupeSkills } = require('./chat-complete');
+    return dedupeSkills([...remote, ...listOpenCodeSkills(this.cwd, undefined, this.env)]);
   }
-  send(text, { options, images = [] } = {}) {
+  send(text, { steer, options, images = [] } = {}) {
     if (options) this.options = options;
     const model = openCodeModel(this.options.model);
     const variant = this.options.effort === 'default' ? undefined : this.options.effort;
+    const rev = this.interruptRevision || 0;
+    const parts = [{ type: 'text', text }, ...images.map(image => ({ type: 'file', mime: image.mediaType, url: `data:${image.mediaType};base64,${image.data}` }))];
+    // OpenCode 2.x natively steers a prompt posted mid-turn into the running execution (one idle ends both).
+    if (steer && this.busy && this.waiting > 0 && this.sessionId) {
+      this.record({ role: 'user', text });
+      return (async () => {
+        if (!this.alive || rev !== (this.interruptRevision || 0)) return false;
+        this.inPrompt = true;
+        try {
+          const r = await this.client.session.promptAsync({ sessionID: this.sessionId, directory: this.cwd,
+            ...(model ? { model } : {}), ...(model && variant ? { variant } : {}), ...(this.options.access === 'plan' ? { agent: 'plan' } : {}), parts });
+          const error = openCodeError(r?.data?.info?.error) || this.lastError;
+          if (error) {
+            if (!this.aborted && this.waiting) this.endTurn(error);
+          } else if (!this.waiting) {
+            this.waiting = 1;
+            this.setBusy(true);
+          } else if (this.pendingIdle) {
+            this.pendingIdle = false;
+          }
+          return true;
+        } catch (err) {
+          if (!this.aborted && this.waiting) this.endTurn(openCodeTransportError(err) ? 'connection lost' : openCodeError(err) || 'OpenCode could not take the message');
+          return false;
+        } finally {
+          this.inPrompt = false;
+        }
+      })();
+    }
     this.waiting++;
     this.setBusy(true);
-    // One turn at a time: a message sent mid-turn runs right after it.
+    // Queued non-steer turns run one at a time, waiting for the previous turn's idle event.
     const run = async () => {
+      if (!this.alive || rev !== (this.interruptRevision || 0)) {
+        if (--this.waiting <= 0) { this.waiting = 0; this.setBusy(false); }
+        return;
+      }
+      const ended = new Promise(resolve => { this.turnEnded = resolve; });
       this.aborted = false;
       this.lastError = null; // an error between turns (a dropped event stream) must not fail this one
       this.pendingIdle = false;
       this.record({ role: 'user', text });
       try {
-        const parts = [{ type: 'text', text }];
-        for (const image of images) parts.push({ type: 'file', mime: image.mediaType, url: `data:${image.mediaType};base64,${image.data}` });
         this.inPrompt = true;
         // A synchronous `session.prompt` holds its HTTP response open for the whole turn. Node's fetch gives up
         // after 5 minutes of waiting for response headers, so a long turn dies with a bare "fetch failed" while
@@ -951,12 +1030,14 @@ class OpenCodeSession extends Session {
       } finally {
         this.inPrompt = false; this.aborted = false;
       }
+      await ended;
     };
     this.queue = this.queue.then(run);
     return Promise.resolve(true);
   }
   endTurn(error) {
     if (!this.waiting) return; // a fatal status already ended this turn; the prompt settles later
+    this.turnEnded?.(); this.turnEnded = null;
     this.flushParts();
     clearTimeout(this.lateFlush);
     this.lateFlush = setTimeout(() => this.flushParts(), 800); // a final delta can follow the prompt's resolution
@@ -966,6 +1047,7 @@ class OpenCodeSession extends Session {
     else if (error) this.emit('idle', { error });
   }
   interrupt() {
+    this.interruptRevision = (this.interruptRevision || 0) + 1;
     this.aborted = true;
     for (const [id, a] of this.asks) { a.cancel?.(); this.asks.delete(id); this.emit('ask-done', { id }); }
     if (this.sessionId) this.client?.session.abort({ sessionID: this.sessionId }).catch(() => {});
@@ -1092,13 +1174,23 @@ class ZCodeSession extends AcpSession {
     } else if (m.type === 'turn.failed') this.turnError = p.error?.message || 'The turn failed';
     else if (m.type === 'turn.completed') this.turnError = null;
   }
-  send(text, { options } = {}) {
+  send(text, { steer, options } = {}) {
     if (options) this.options = options;
+    const rev = this.interruptRevision || 0;
+    const wasBusy = this.busy;
     this.waiting++;
     this.setBusy(true);
-    // One turn at a time: a message sent mid-turn runs right after it (headless runs can't be steered).
+    // Headless zcode runs one prompt per process: steering cancels the running turn immediately so the
+    // steered prompt resumes the session right away instead of waiting for the old turn to finish.
+    if (steer && wasBusy && this.proc) {
+      this.stopping = true;
+      try { this.proc.kill('SIGINT'); } catch {}
+    }
     this.queue = this.queue.then(() => new Promise(resolve => {
-      if (!this.alive) return resolve();
+      if (!this.alive || rev !== (this.interruptRevision || 0)) {
+        if (--this.waiting <= 0) { this.waiting = 0; this.setBusy(false); }
+        return resolve();
+      }
       this.record({ role: 'user', text });
       const o = this.options || {}, mode = ZCODE_MODES.has(o.access) ? o.access : 'yolo';
       let env = this.env;
@@ -1137,6 +1229,7 @@ class ZCodeSession extends AcpSession {
     return Promise.resolve(true);
   }
   interrupt() {
+    this.interruptRevision = (this.interruptRevision || 0) + 1;
     if (!this.proc) return;
     this.stopping = true;
     try { this.proc.kill('SIGINT'); } catch {}
@@ -1239,27 +1332,35 @@ function register(ipcMain, { send, env: makeEnv, args: launchArgs = () => [], ve
   const get = key => { const s = sessions.get(key); return s?.alive ? s : null; };
   ipcMain.handle('chat-sdk:skills', async (_e, harness, key, bin, cwd) => {
     const live = get(key);
+    const directory = typeof cwd === 'string' && path.isAbsolute(cwd) ? cwd : live?.cwd || require('os').homedir();
+    const { listClaudeSkills, listOpenCodeSkills, listAgentSkills, dedupeSkills } = require('./chat-complete');
+    const withAgentSkills = list => dedupeSkills([...(list || []), ...listAgentSkills(directory)]);
     if (harness === 'claude') {
-      return require('./chat-complete').listClaudeSkills(cwd || live?.cwd, undefined, makeEnv(key, harness));
+      return listClaudeSkills(directory, undefined, makeEnv(key, harness));
+    }
+    if (harness === 'opencode') {
+      if (live?.harness === 'opencode' && live.sessionId && (!cwd || cwd === live.cwd) && live instanceof OpenCodeSession) {
+        return live.listSkills();
+      }
+      return listOpenCodeSkills(directory, undefined, makeEnv(key, harness));
     }
     if (live?.harness === harness && live.sessionId && (!cwd || cwd === live.cwd)
-      && (live instanceof CodexSession || live instanceof AcpSession)) return live.listSkills();
-    if (typeof bin !== 'string') throw Error('Agent executable was not found on PATH');
-    const directory = typeof cwd === 'string' && path.isAbsolute(cwd) ? cwd : require('os').homedir();
-    if (harness === 'opencode') {
-      return withOpenCodeServer(bin, makeEnv(key, harness), directory, async (client, signal) => {
-        const { data } = await client.app.skills({ directory }, { signal });
-        return data.filter(skill => /^[\w:.-]+$/.test(skill.id || skill.name))
-          .map(skill => ({ name: skill.id || skill.name, description: skill.description }));
-      });
+      && (live instanceof CodexSession || live instanceof AcpSession)) {
+      return withAgentSkills(await live.listSkills().catch(() => []));
     }
-    if (harness === 'antigravity') return acpProbe(bin, makeEnv(key, harness), directory, session => session.listSkills());
-    if (harness !== 'codex') return [];
+    if (harness === 'zcode' || typeof bin !== 'string') return listAgentSkills(directory);
+    if (harness === 'antigravity') {
+      const probed = await acpProbe(bin, makeEnv(key, harness), directory, session => session.listSkills()).catch(() => []);
+      return withAgentSkills(probed);
+    }
+    if (harness !== 'codex') return listAgentSkills(directory);
     const probe = new CodexSession(key, 'codex', () => {});
     const timer = setTimeout(() => probe.stop(), 10000);
     try {
       await probe.initialize({ bin, cwd: directory, env: makeEnv(key, harness), clientVersion: version });
-      return await probe.listSkills();
+      return withAgentSkills(await probe.listSkills());
+    } catch {
+      return listAgentSkills(directory);
     } finally {
       clearTimeout(timer);
       probe.stop();
@@ -1483,6 +1584,21 @@ if (require.main === module) {
     assert.strictEqual(asyncCalls.length, 1, 'the turn uses the async prompt endpoint');
     assert.strictEqual(asyncCalls[0].variant, 'high');
     assert.ok(asyncEvents.some(e => e.type === 'idle'), 'an idle racing the POST still settles the turn');
+    // A message sent mid-turn is posted only after the turn ends: 2.x steers a mid-turn prompt into the running
+    // execution, which then ends once for both and left the chat on "Thinking".
+    const steerPosts = [], steerEvents = [], steer = new OpenCodeSession('test', 'opencode', (_k, e) => steerEvents.push(e.type));
+    Object.assign(steer, { parts: new Map(), recordedParts: new Set(), tools: new Map(), recordedTools: new Set(),
+      waiting: 0, sessionId: 'ses_steer', options: {}, alive: true, queue: Promise.resolve() });
+    steer.record = () => {};
+    steer.client = { session: { promptAsync: async ({ parts }) => { steerPosts.push(parts[0].text); return {}; } } };
+    steer.send('one'); steer.send('two');
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.deepStrictEqual(steerPosts, ['one'], 'the second prompt waits for the first turn');
+    const idle = () => steer.onEvent({ type: 'session.idle', properties: { sessionID: 'ses_steer' } });
+    idle(); await new Promise(resolve => setTimeout(resolve, 10));
+    assert.deepStrictEqual(steerPosts, ['one', 'two']);
+    idle(); await steer.queue;
+    assert.strictEqual(steer.busy, false, 'each turn ends on its own idle');
     const dropEvents = [], dropSession = new OpenCodeSession('test', 'opencode', (_k, e) => dropEvents.push(e));
     Object.assign(dropSession, { parts: new Map(), recordedParts: new Set(), tools: new Map(), recordedTools: new Set(),
       waiting: 0, sessionId: 'ses_drop', options: {}, alive: true, queue: Promise.resolve() });
@@ -1537,6 +1653,7 @@ if (require.main === module) {
     assert.equal(await sending, false);
     assert.deepEqual(interrupted, ['first'], 'Stop must interrupt a first turn whose ID arrives late');
     const agy = new AcpSession('test', 'antigravity', () => {});
+    agy.alive = true;
     agy.queue = Promise.resolve();
     agy.waiting = 0;
     agy.tools = new Map();
@@ -1546,14 +1663,77 @@ if (require.main === module) {
       { name: 'project-skill', description: 'A project skill' },
     ] });
     assert.deepStrictEqual(await agy.listSkills(), [{ name: 'project-skill', description: 'A project skill' }]);
+    const agyRecords = [];
+    agy.record = item => agyRecords.push(item);
+    agy.applied = { model: 'gemini-4-neon' };
+    agy.onUpdate({ sessionUpdate: 'usage_update', used: 0, size: 1048576 });
+    assert.equal(agy.ctxSize, 1048576);
+    assert.equal(agyRecords.length, 0, 'empty initial usage_update is not recorded');
+    agy.onUpdate({ sessionUpdate: 'usage_update', used: 13254, size: 1048576 });
     let agyCall;
     agy.rpc = async (method, { prompt }) => {
       agyCall = { method, prompt };
-      return { stopReason: 'end_turn' };
+      return { stopReason: 'end_turn', usage: { inputTokens: 13235, outputTokens: 19, cachedReadTokens: 0, cachedWriteTokens: 0 } };
     };
     await agy.send('$project-skill src');
     await agy.queue;
     assert.deepStrictEqual(agyCall, { method: 'session/prompt', prompt: [{ type: 'text', text: '/project-skill $project-skill src' }] });
+    assert.deepStrictEqual(agyRecords.filter(r => r.role === 'usage'), [
+      { role: 'usage', used: 13254, max: 1048576, model: 'gemini-4-neon' },
+      { role: 'usage', turn: { input: 13235, cacheRead: 0, cacheWrite: 0, output: 19 }, max: 1048576, model: 'gemini-4-neon' },
+    ]);
+    // Interrupting mid-turn must drop any waiting steered prompt instead of starting it after cancel.
+    const agyPrompts = [];
+    let finishFirst, firstStarted;
+    const startedFirst = new Promise(r => { firstStarted = r; });
+    agy.write = () => {};
+    agy.rpc = async (_m, { prompt }) => { agyPrompts.push(prompt[0].text); if (agyPrompts.length === 1) { firstStarted(); return new Promise(r => { finishFirst = r; }); } return { stopReason: 'end_turn' }; };
+    agy.send('first turn');
+    agy.send('steered turn');
+    await startedFirst;
+    agy.interrupt();
+    finishFirst({ stopReason: 'cancelled' });
+    await agy.queue;
+    assert.deepStrictEqual(agyPrompts, ['first turn'], 'interrupt must cancel waiting steered turns');
+    assert.strictEqual(agy.busy, false);
+
+    // Steering an active Antigravity turn immediately cancels it via session/cancel and runs the steer next.
+    const agySteerEvents = [], steerWrites = [], steerRpc = [];
+    const agySteer = new AcpSession('test', 'antigravity', (_k, e) => agySteerEvents.push(e));
+    Object.assign(agySteer, { alive: true, sessionId: 'ses_steer', waiting: 0, queue: Promise.resolve(), tools: new Map(), asks: new Map(),
+      options: {}, applied: {}, apply: async () => {}, record: () => {}, flush: () => {} });
+    let resolveTurn1, turn1Active;
+    const turn1Started = new Promise(r => { turn1Active = r; });
+    agySteer.write = m => { steerWrites.push(m); if (m.method === 'session/cancel' && resolveTurn1) { const fn = resolveTurn1; resolveTurn1 = null; fn({ stopReason: 'cancelled' }); } };
+    agySteer.rpc = async (_m, { prompt }) => {
+      steerRpc.push(prompt[0].text);
+      if (steerRpc.length === 1) { turn1Active(); return new Promise(r => { resolveTurn1 = r; }); }
+      return { stopReason: 'end_turn' };
+    };
+    agySteer.send('make text bigger');
+    await turn1Started;
+    agySteer.send('in chat ui', { steer: true });
+    await agySteer.queue;
+    assert.ok(steerWrites.some(m => m.method === 'session/cancel'), 'ACP steer must immediately send session/cancel');
+    assert.deepStrictEqual(steerRpc, ['make text bigger', 'in chat ui'], 'steered prompt runs right after cancel');
+    assert.strictEqual(agySteerEvents.filter(e => e.type === 'idle').length, 1, 'session stays busy across cancel-and-steer without a false idle');
+    assert.strictEqual(agySteerEvents.at(-1)?.error, undefined, 'cancel-and-steer must not surface a turn error');
+
+    // OpenCode 2.x mid-turn steer posts immediately into the running turn and ends once on its single idle.
+    const ocSteerPosts = [], ocSteerEvents = [];
+    const ocSteer = new OpenCodeSession('test', 'opencode', (_k, e) => ocSteerEvents.push(e));
+    Object.assign(ocSteer, { parts: new Map(), recordedParts: new Set(), tools: new Map(), recordedTools: new Set(),
+      waiting: 0, sessionId: 'ses_oc_steer', options: {}, alive: true, queue: Promise.resolve() });
+    ocSteer.record = () => {};
+    ocSteer.client = { session: { promptAsync: async ({ parts }) => { ocSteerPosts.push(parts[0].text); return {}; } } };
+    ocSteer.send('first');
+    await new Promise(resolve => setTimeout(resolve, 10));
+    await ocSteer.send('steer now', { steer: true });
+    assert.deepStrictEqual(ocSteerPosts, ['first', 'steer now'], 'OpenCode steer posts immediately mid-turn');
+    assert.strictEqual(ocSteer.busy, true);
+    ocSteer.onEvent({ type: 'session.idle', properties: { sessionID: 'ses_oc_steer' } });
+    await ocSteer.queue;
+    assert.strictEqual(ocSteer.busy, false, 'OpenCode steered turn settles on its single idle');
 
     // delegate_task MCP wiring: settings ride in the agent's env (never the command line), ELECTRON_RUN_AS_NODE only
     // in the server's own config, a user's OpenCode config is kept, a Windows .cmd that isn't a shim is left out.

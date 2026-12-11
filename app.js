@@ -1051,8 +1051,10 @@
     applyComposerParts();
   };
   // Composer controls the user hid from its right-click menu (attach, interactive UI, mode, ctx).
-  const COMPOSER_PARTS = [['attach', 'File upload', 'ph-paperclip'], ['a2ui', 'Interactive UI', 'ph-squares-four'], ['mode', 'Access mode', 'ph-shield'], ['ctx', 'Context and plan usage', 'ph-circle-half']];
+  const COMPOSER_PARTS = [['attach', 'File upload', 'ph-paperclip'], ['genui', 'Interactive UI', 'ph-squares-four'], ['mode', 'Access mode', 'ph-shield'], ['ctx', 'Context and plan usage', 'ph-circle-half']];
   function applyComposerParts() {
+    // 'a2ui': the interactive UI part's key before OpenUI replaced A2UI.
+    if (threadSettings.composerHidden?.includes('a2ui')) threadSettings = { ...threadSettings, composerHidden: threadSettings.composerHidden.map(k => k === 'a2ui' ? 'genui' : k) };
     const hidden = threadSettings.composerHidden || [];
     for (const [k] of COMPOSER_PARTS) document.body.classList.toggle('thr-hide-' + k, hidden.includes(k));
   }
@@ -1203,13 +1205,14 @@
     bar._input.focus(); bar._input.select();
     if (bar._input.value) bar._input.dispatchEvent(new Event('input'));
   }
-  // Ctrl+F while a browser tab's own chrome (address bar, toolbar) has focus: the same find bar.
+  // Ctrl+F / Ctrl+H while a browser tab's own chrome (address bar, toolbar, drawer) has focus: the find bar / history drawer.
   document.addEventListener('keydown', e => {
-    if (!(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey || e.key.toLowerCase() !== 'f') return;
+    const k = e.key.toLowerCase(), find = k === 'f' && (e.ctrlKey || e.metaKey), history = k === 'h' && e.ctrlKey && !e.metaKey;
+    if (e.shiftKey || e.altKey || !(find || history)) return;
     const t = activeTerminal();
     if (t?.type !== 'browser' || !t.browserContainer?.contains(document.activeElement)) return;
     e.preventDefault(); e.stopPropagation();
-    openBrowserFind(t);
+    if (find) openBrowserFind(t); else t._toggleHistory?.();
   }, true);
   const browserDevToolsDocks = { right: 'Dock right', left: 'Dock left', bottom: 'Dock bottom', external: 'Separate window' };
   const browserDevToolsSizes = {};
@@ -1227,6 +1230,7 @@
     // The key came from a tab's page, or from its DevTools (main sends the page's id for both).
     window.electronAPI.onBrowserDevToolsToggle?.(id => browserTabOfPage(id)?._toggleDevTools?.());
     window.electronAPI.onBrowserFind?.(id => { const t = browserTabOfPage(id); if (t) openBrowserFind(t); });
+    window.electronAPI.onBrowserHistory?.(id => browserTabOfPage(id)?._toggleHistory?.());
     // "Open link/image in new tab" (the page's right-click menu): a browser tab next to it, in the same pane.
     window.electronAPI.onBrowserOpenTab?.(({ id, url } = {}) => {
       const t = browserTabOfPage(id), ws = t && findTermById(t.id)?.ws;
@@ -1505,6 +1509,7 @@
           if (oscCwd) result.term.cwd = oscCwd;
           result.term._lastOut = Date.now(); // same as writePtyData (Electron)
           result.term.term.write(data);
+          phoneTermTap(sid, data);
         }
       } else {
         try {
@@ -1749,6 +1754,24 @@
     else { xterm?.write(data); ack(); }
   }
 
+  // Phone terminal mirror (the mobile-server long-poll): PTY output as it arrives, decoded with a
+  // per-terminal streaming decoder, kept in a capped ring so the phone can replay it in order into
+  // its own xterm. Subscribers are the termStream bridge calls below.
+  const _phoneTerms = new Map();
+  function phoneTermState(id) {
+    let st = _phoneTerms.get(id);
+    if (!st) { st = { seq: 0, chunks: [], size: 0, dec: new TextDecoder(), waiters: new Set() }; _phoneTerms.set(id, st); }
+    return st;
+  }
+  function phoneTermTap(id, data) {
+    const st = phoneTermState(id);
+    const text = typeof data === 'string' ? data : st.dec.decode(data, { stream: true });
+    if (!text) return;
+    st.chunks.push({ seq: ++st.seq, text }); st.size += text.length;
+    while (st.size > 512 * 1024 && st.chunks.length > 1) st.size -= st.chunks.shift().text.length;
+    for (const w of [...st.waiters]) { st.waiters.delete(w); w(); }
+  }
+
   function connectNativePTY() {
     // Electron: node-pty runs natively in the main process over IPC
     if (isDesktop() && window.electronAPI) {
@@ -1763,6 +1786,7 @@
           if (oscCwd) result.term.cwd = oscCwd;
         }
         writePtyData(result, id, data);
+        phoneTermTap(id, data);
       });
       api.onTerminalExit(({ id, code }) => handleExit(id, code));
       if (api.onTerminalAgentExit) api.onTerminalAgentExit(handleAgentExit);
@@ -1964,8 +1988,9 @@
     if (showWsProcs) refreshAllWorkspaceProcs();
   }
 
+  let _booting = !SETTINGS_ONLY;
   function applyAnimationsSetting() {
-    document.body.classList.toggle('ui-animations', animationsEnabled);
+    document.body.classList.toggle('ui-animations', animationsEnabled && !_booting);
     const toggle = document.getElementById('set-animations');
     if (toggle) toggle.checked = animationsEnabled;
   }
@@ -2026,7 +2051,7 @@
       }
     }
 
-    renderThemeCards();
+    if (SETTINGS_ONLY || settingsOverlay?.classList.contains('open')) renderThemeCards();
     renderSidebar();
     renderPaneArea();
     applyBackground();
@@ -2431,32 +2456,35 @@
   }
 
   // Reverse of collectStateImages: swap { image: id } refs back to data URLs
-  // by reading the image files through the main process.
+  // by reading the image files through the main process in parallel.
   async function resolveStateImages(state) {
     if (!state || typeof state !== 'object') return;
     const api = configApi();
     if (!api || !api.configReadImage) return;
-    const resolve = async (ref) => {
-      if (!isImgRef(ref)) return ref;
-      const dataUrl = await api.configReadImage(ref.image);
-      return dataUrl || '';
+    const tasks = [];
+    const queue = (obj, key) => {
+      const ref = obj?.[key];
+      if (!isImgRef(ref)) return;
+      tasks.push(api.configReadImage(ref.image).then(dataUrl => { obj[key] = dataUrl || ''; }));
     };
-    const walkLayout = async (node) => {
+    const needBg = state.backgroundMode && state.backgroundMode !== 'none';
+    const walkLayout = (node) => {
       if (!node || typeof node !== 'object') return;
-      if (Array.isArray(node.terminals)) {
-        for (const t of node.terminals) { if (t && isImgRef(t.bgImage)) t.bgImage = await resolve(t.bgImage); }
+      if (needBg && Array.isArray(node.terminals)) {
+        for (const t of node.terminals) if (t) queue(t, 'bgImage');
       }
-      if (Array.isArray(node.children)) for (const c of node.children) await walkLayout(c);
+      if (Array.isArray(node.children)) for (const c of node.children) walkLayout(c);
     };
-    if (isImgRef(state.globalBackgroundImage)) state.globalBackgroundImage = await resolve(state.globalBackgroundImage);
+    if (needBg) queue(state, 'globalBackgroundImage');
     if (Array.isArray(state.workspaces)) {
       for (const ws of state.workspaces) {
         if (!ws) continue;
-        if (isImgRef(ws.icon)) ws.icon = await resolve(ws.icon);
-        if (isImgRef(ws.bgImage)) ws.bgImage = await resolve(ws.bgImage);
-        if (ws.layout) await walkLayout(ws.layout);
+        queue(ws, 'icon');
+        if (needBg) queue(ws, 'bgImage');
+        if (ws.layout) walkLayout(ws.layout);
       }
     }
+    if (tasks.length) await Promise.all(tasks);
   }
 
   // Writes image files first (so refs never dangle), then the state itself to
@@ -2501,6 +2529,7 @@
     if (SETTINGS_ONLY) {
       const settings = {
         theme: currentThemeName,
+        ...(typeof currentTheme !== 'undefined' && currentTheme?.bg ? { bootBg: currentTheme.bg } : {}),
         colorScheme: currentColorScheme,
         fontSize: currentFontSize,
         fontFamily: currentFontFamily,
@@ -2545,6 +2574,7 @@
     const key = STATE_KEY;
     const state = {
       theme: currentThemeName,
+      ...(typeof currentTheme !== 'undefined' && currentTheme?.bg ? { bootBg: currentTheme.bg } : {}),
       colorScheme: currentColorScheme,
       fontSize: currentFontSize,
       fontFamily: currentFontFamily,
@@ -2598,20 +2628,21 @@
     return persistStateToStorage(state, key);
   }
 
+  let _bootDiskState;
   async function restoreState() {
     try {
       const key = STATE_KEY;
-      let raw = null;
-      {
+      let state = _bootDiskState !== undefined ? _bootDiskState : null;
+      _bootDiskState = undefined;
+      if (!state) {
         const api = configApi();
-        if (api && api.configReadState) {
-          const diskState = await api.configReadState();
-          if (diskState) raw = JSON.stringify(diskState);
-        }
+        if (api && api.configReadState) state = await api.configReadState();
       }
-      if (!raw) raw = localStorage.getItem(key);
-      if (!raw) return false;
-      const state = JSON.parse(raw);
+      if (!state) {
+        const raw = localStorage.getItem(key);
+        if (!raw) return false;
+        state = JSON.parse(raw);
+      }
       await resolveStateImages(state);
 
       if (['system', 'light', 'dark'].includes(state.colorScheme)) currentColorScheme = state.colorScheme;
@@ -2856,6 +2887,54 @@
     });
   }
 
+  const PROFILE_IDENTICON_COLORS = [
+    '#5b9cf6', '#e5559f', '#e85a3c', '#34c789', '#ebb038', '#9d74f7',
+    '#36bfd4', '#f0843c', '#84cc3b', '#f05d7b', '#6f7cf7', '#2ec4b6',
+  ];
+
+  // Deterministic 5x5 horizontally symmetric pixel identicon for profiles without a custom image.
+  function profileIdenticonSvg(seed) {
+    let h = 2166136261 >>> 0;
+    const s = String(seed || 'profile');
+    for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619) >>> 0; }
+    const next = () => {
+      h = (h + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(h ^ (h >>> 15), 1 | h);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+    const color = PROFILE_IDENTICON_COLORS[Math.floor(next() * PROFILE_IDENTICON_COLORS.length)];
+    let bits = null;
+    for (let attempt = 0; attempt < 16; attempt++) {
+      const cand = [];
+      let count = 0, rows = 0, halfCols = 0;
+      for (let y = 0; y < 5; y++) {
+        let rowLit = false;
+        for (let x = 0; x < 3; x++) {
+          const on = next() < 0.5;
+          cand.push(on);
+          if (on) {
+            rowLit = true;
+            count += x === 2 ? 1 : 2;
+            halfCols |= 1 << x;
+          }
+        }
+        if (rowLit) rows++;
+      }
+      bits = cand;
+      if (count >= 9 && count <= 17 && rows >= 4 && (halfCols & (halfCols - 1)) !== 0) break;
+    }
+    let rects = '';
+    for (let y = 0; y < 5; y++) {
+      for (let x = 0; x < 3; x++) {
+        if (!bits[y * 3 + x]) continue;
+        rects += `<rect x="${x}" y="${y}" width="1" height="1"/>`;
+        if (x < 2) rects += `<rect x="${4 - x}" y="${y}" width="1" height="1"/>`;
+      }
+    }
+    return `<svg class="pp-identicon" viewBox="0 0 5 5" width="35" height="35" shape-rendering="crispEdges" aria-hidden="true"><g fill="${color}">${rects}</g></svg>`;
+  }
+
   function renderProfilePicker(meta, current, onPick) {
     const wrap = document.getElementById('profile-picker');
     const grid = document.getElementById('pp-grid');
@@ -2872,7 +2951,7 @@
       } else {
         const ph = document.createElement('div');
         ph.className = 'pp-avatar-ph';
-        ph.innerHTML = '<i class="ph ph-user"></i>';
+        ph.innerHTML = profileIdenticonSvg(p.id || p.name);
         box.appendChild(ph);
       }
       const name = document.createElement('div');
@@ -5566,7 +5645,11 @@
     const t = terms.find(x => x.id === termId);
     if (!t) return;
 
-    showPrompt('Edit tab', t.label, { color: t.color || '' }, (value, color) => {
+    showPrompt('Edit tab', t.label, { color: t.color || '' }, (value, color) => applyTabEdit(t, value, color));
+  }
+
+  function applyTabEdit(t, value, color) {
+      const termId = t.id;
       if (value.trim() && value.trim() !== t.label) t.pinLabel = true;
       t.label = value.trim() || t.label;
       t.color = color || undefined;
@@ -5589,7 +5672,6 @@
       }
       renderSidebar();
       saveState();
-    });
   }
 
   function handleExit(id, code) {
@@ -5639,9 +5721,19 @@
     }
   }
 
+  const PHONE_HOLD_MS = 40000; // a phone's stream checks in at least every 25s
+  // A phone shows this terminal at its size. If the phone stops checking in (closed, killed, offline), the desktop
+  // takes it back by itself once the hold runs out.
+  function holdForPhone(entry) {
+    entry._phoneAt = Date.now();
+    clearTimeout(entry._phoneTimer);
+    entry._phoneTimer = setTimeout(() => fitTerm(entry, true), PHONE_HOLD_MS + 50);
+  }
   function fitTerm(entry, immediate = false) {
     if (!entry || !entry.el || entry.type === 'browser') return;
     if (entry.dead || entry._draggingBottomTerminal) return;
+    // A phone is showing it: it stays at the phone's size until the phone lets go (termRelease) or stops checking in.
+    if (Date.now() - (entry._phoneAt || 0) < PHONE_HOLD_MS) return;
     // Never fit a hidden terminal. When the slot (or an ancestor group /
     // workspace container) is display:none, computed dimensions resolve to 0
     // and FitAddon calls term.resize(0-ish) — corrupting the buffer so the
@@ -6465,6 +6557,18 @@
       // Chat tabs only (CSS): buttons floating at the chat's top right (in the body), not in the tab bar.
       const chatFloat = document.createElement('div');
       chatFloat.className = 'tg-float';
+      // A side chat open as its own tab: put it back beside its thread (shown by the chat's parent bar render).
+      const dockSideBtn = document.createElement('div');
+      dockSideBtn.className = 'tg-btn tg-dock-side';
+      dockSideBtn.hidden = true;
+      dockSideBtn.title = 'Show beside the thread';
+      dockSideBtn.innerHTML = '<i class="ph ph-arrow-square-in"></i>';
+      makeKeyboardButton(dockSideBtn);
+      dockSideBtn.onclick = () => {
+        const t = node.terminals.find(x => x.id === node.activeTermId);
+        if (t?.chat?.side) chatTabToPanel(t);
+      };
+      chatFloat.appendChild(dockSideBtn);
       const bottomTermBtn = document.createElement('div');
       bottomTermBtn.className = 'tg-btn';
       bottomTermBtn.title = 'Toggle terminal (Ctrl+J)';
@@ -6778,6 +6882,7 @@
             settleBrowserSurfaces();
           };
           entry._toggleDevTools = () => entry._devtools ? entry._closeDevTools() : entry._dockDevTools(browserDevToolsDock);
+          entry._toggleHistory = () => toggleBrowserHistoryDrawer(entry, contentWrap); // Ctrl+H
           toolbar.appendChild(btnMore);
         }
 
@@ -8318,8 +8423,11 @@
     try {
       const cached = JSON.parse(localStorage.getItem(usageCacheKey));
       const entries = Object.entries(cached || {}).filter(([id, usage]) =>
-        usageProviderIds.includes(id) && Array.isArray(usage?.windows) && usage.windows.length &&
-        usage.windows.every(w => typeof w?.label === 'string' && Number.isFinite(w.used)));
+        usageProviderIds.includes(id) && (
+          (Array.isArray(usage?.windows) && usage.windows.length &&
+            usage.windows.every(w => typeof w?.label === 'string' && Number.isFinite(w.used))) ||
+          (typeof usage?.email === 'string' && usage.email) || usage?.signedIn === true
+        ));
       return entries.length ? Object.fromEntries(entries) : null;
     } catch { return null; }
   }
@@ -8335,6 +8443,10 @@
       try { localStorage.setItem(usageCacheKey, JSON.stringify(_usageLimits)); } catch {}
     }
     if (_usageModal) renderUsageModal();
+    if (typeof curChat === 'function') {
+      const tab = curChat();
+      if (tab) { syncUsageRing(tab); renderQuotaResume(tab); }
+    }
     return _usageLimits;
   }
   const usageRemaining = () => threadSettings.usageDisplay === 'remaining';
@@ -8344,9 +8456,13 @@
   // with an even-pace marker, reset time, and trend based on the remaining quota.
   let _usageModal = null, _usageReturnFocus = null, _usageLoading = false;
   const _usageEmailsShown = new Set(); // agent ids whose email is revealed; cleared on each open
+  // Antigravity has no brand color of its own (its logo is an image): a lavender whose bar fill is #39334f.
+  const usageColor = id => harnessOf(id)?.color || (id === 'antigravity' ? '#9784db' : 'var(--fg)');
   function renderUsageModal() {
     const body = _usageModal?.querySelector('.um-body');
     if (!body) return;
+    syncUsageHead();
+    if (_usageView.tab !== 'limits') { renderUsageStats(body); return; }
     const sections = Object.entries(_usageLimits || {}).map(([id, u]) => {
       const h = harnessOf(id);
       if (!h || !u.windows?.length) return '';
@@ -8365,13 +8481,185 @@
       // Blurred until clicked, so the account doesn't leak on a shared screen.
       const shown = _usageEmailsShown.has(id);
       const email = u.email ? `<button type="button" class="um-email" data-act="email" data-id="${escHtml(id)}" aria-pressed="${shown}" title="${shown ? 'Hide' : 'Show'} email">${escHtml(u.email)}</button>` : '';
-      // Antigravity has no brand color of its own (its logo is an image): a lavender whose bar fill is #39334f.
-      return `<section class="um-agent" style="--um-agent:${h.color || (id === 'antigravity' ? '#9784db' : 'var(--fg)')}"><div class="um-agent-head"><span class="um-logo">${procIconHtml(h.bin, 'ph-robot')}</span><span>${escHtml(h.name)}</span>${plan}${email}</div>${cards}</section>`;
+      return `<section class="um-agent" style="--um-agent:${usageColor(id)}"><div class="um-agent-head"><span class="um-logo">${procIconHtml(h.bin, 'ph-robot')}</span><span>${escHtml(h.name)}</span>${plan}${email}</div>${cards}</section>`;
     }).join('');
     body.innerHTML = sections || (_usageLoading
       ? '<div class="um-empty"><i class="ph ph-circle-notch um-spin" aria-hidden="true"></i>Reading usage…</div>'
       : '<div class="um-empty"><i class="ph ph-chart-bar" aria-hidden="true"></i>No usage limits to show. Claude Code, Codex and Antigravity CLI report them when signed in.</div>');
     _usageModal.querySelector('[data-act="refresh"]')?.classList.toggle('busy', _usageLoading);
+  }
+
+  // ── Usage modal: Cost and Tokens tabs. Token use is read from the agents' own transcripts (main process,
+  // electron/usage-stats.js) and priced as API calls from a live price list: an estimate, not a bill. ──
+  const USAGE_RANGES = [['24h', 'Past 24h'], [7, '7 days'], [30, '30 days'], [90, '90 days']];
+  const USAGE_TABS = [['cost', 'Cost'], ['tokens', 'Tokens'], ['limits', 'Limits']];
+  // Token types take theme ANSI colors (like chip kinds), so they follow the theme.
+  const USAGE_TYPES = [['input', 'Input', '--ansi-blue'], ['cacheRead', 'Cache read', '--ansi-cyan'], ['cacheWrite', 'Cache write', '--ansi-yellow'], ['output', 'Output', '--ansi-magenta']];
+  const _usageView = { tab: 'cost', range: 30, by: 'model', env: 'all', provider: 'all' };
+  try { // tab, range and breakdown are remembered; the filters start at "all" on each open
+    const v = JSON.parse(localStorage.getItem('tv-usage-view') || '{}');
+    if (USAGE_TABS.some(([id]) => id === v.tab)) _usageView.tab = v.tab;
+    if (USAGE_RANGES.some(([id]) => id === v.range)) _usageView.range = v.range;
+    if (v.by === 'day') _usageView.by = 'day';
+  } catch {}
+  const saveUsageView = () => { try { localStorage.setItem('tv-usage-view', JSON.stringify({ tab: _usageView.tab, range: _usageView.range, by: _usageView.by })); } catch {} };
+  let _usageStats = null, _usageStatsLoading = false, _usageStatsReq = 0, _usageStatsError = '';
+  const fmtTok = n => n >= 1e9 ? (n / 1e9).toFixed(2) + 'B' : n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e3 ? (n / 1e3).toFixed(1) + 'K' : String(Math.round(n));
+  const fmtUsd = n => n > 0 && n < 0.005 ? '<$0.01' : '$' + n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const fmtShare = x => !(x > 0) ? '0%' : x < 0.005 ? '<1%' : Math.round(x * 100) + '%';
+  const usageDay = (t, opts) => new Date(t).toLocaleDateString(undefined, opts || { month: 'short', day: 'numeric' });
+  async function loadUsageStats(fresh = false) {
+    if (!window.electronAPI?.usageStats || !_usageModal) return;
+    const req = ++_usageStatsReq;
+    _usageStatsLoading = true; renderUsageModal();
+    const { range, env, provider } = _usageView;
+    try {
+      const s = await window.electronAPI.usageStats({ range, env, provider }, fresh);
+      if (req === _usageStatsReq) { _usageStats = s; _usageStatsError = ''; }
+    } catch (e) {
+      if (req === _usageStatsReq) _usageStatsError = String(e?.message || e).replace(/^Error invoking remote method '[^']+': (Error: )?/, '');
+    } finally {
+      if (req === _usageStatsReq) { _usageStatsLoading = false; renderUsageModal(); }
+    }
+  }
+  function syncUsageHead() {
+    const m = _usageModal?.querySelector('#usage-modal');
+    if (!m) return;
+    const v = _usageView, s = _usageStats;
+    m.dataset.tab = v.tab;
+    for (const b of m.querySelectorAll('.um-seg button')) b.setAttribute('aria-checked', String(String(v[b.dataset.act]) === b.dataset.v));
+    m.querySelector('[data-act="env"] > span').textContent = v.env === 'all' ? 'All environments' : s?.envs?.find(e => e.id === v.env)?.label || v.env;
+    m.querySelector('[data-act="provider"] > span').textContent = v.provider === 'all' ? 'All providers' : harnessOf(v.provider)?.name || v.provider;
+    m.querySelector('[data-act="refresh"]')?.classList.toggle('busy', v.tab === 'limits' ? _usageLoading : _usageStatsLoading);
+  }
+  // Axis ticks: at most 5 even steps of 1, 2, 2.5 or 5 × a power of ten (0, 50M, 100M … 250M).
+  const usageTicks = m => {
+    if (!(m > 0)) return [0, 1];
+    const p = 10 ** Math.floor(Math.log10(m / 5)), step = [1, 2, 2.5, 5, 10].map(k => k * p).find(s => m / s <= 5);
+    return [...Array(Math.ceil(m / step - 1e-9) + 1).keys()].map(i => i * step);
+  };
+  const niceMax = m => usageTicks(m).at(-1);
+  // Smooth line that never overshoots (monotone cubic: tangents are the harmonic mean of the neighbouring slopes).
+  function monotonePath(pts) {
+    const n = pts.length;
+    if (n < 2) return n ? `M${pts[0][0]},${pts[0][1]}` : '';
+    const d = pts.slice(1).map((p, i) => (p[1] - pts[i][1]) / (p[0] - pts[i][0]));
+    const m = pts.map((_, i) => i === 0 ? d[0] : i === n - 1 ? d[n - 2] : d[i - 1] * d[i] <= 0 ? 0 : 2 / (1 / d[i - 1] + 1 / d[i]));
+    let path = `M${pts[0][0]},${pts[0][1]}`;
+    for (let i = 0; i < n - 1; i++) {
+      const h = (pts[i + 1][0] - pts[i][0]) / 3;
+      path += `C${pts[i][0] + h},${pts[i][1] + m[i] * h} ${pts[i + 1][0] - h},${pts[i + 1][1] - m[i + 1] * h} ${pts[i + 1][0]},${pts[i + 1][1]}`;
+    }
+    return path;
+  }
+  const USAGE_W = 600, USAGE_H = 200; // the chart's viewBox; it stretches to its box (strokes don't scale)
+  function usageChartHtml(s, metric) {
+    const n = s.buckets.length, ids = s.providers.map(p => p.id);
+    const fmt = metric === 'cost' ? fmtUsd : fmtTok;
+    const ticks = usageTicks(Math.max(0, ...s.buckets.flatMap(b => ids.map(id => b.byProvider[id]?.[metric] || 0)))), top = ticks.at(-1);
+    const x = i => n > 1 ? i / (n - 1) * USAGE_W : USAGE_W / 2, y = v => USAGE_H - v / top * USAGE_H;
+    const grid = ticks.map(v => v / top);
+    const series = ids.map(id => {
+      const pts = s.buckets.map((b, i) => [x(i), y(b.byProvider[id]?.[metric] || 0)]);
+      const line = monotonePath(pts);
+      return `<g style="--c:${usageColor(id)}"><path class="um-area" d="${line}L${x(n - 1)},${USAGE_H}L${x(0)},${USAGE_H}Z"/><path class="um-line" d="${line}" vector-effect="non-scaling-stroke"/></g>`;
+    }).join('');
+    const label = t => s.hourly ? new Date(t).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' }) : usageDay(t);
+    const xs = n > 2 ? [0, Math.floor((n - 1) / 2), n - 1] : [...Array(n).keys()];
+    const total = metric === 'cost' ? s.totals.cost : s.totals.tokens;
+    return `<div class="um-chart">
+      <div class="um-yaxis" aria-hidden="true">${grid.map(f => `<span style="bottom:${f * 100}%">${f ? fmt(f * top).replace(/\.0+(?=[KMB]?$)/, '') : '0'}</span>`).join('')}</div>
+      <div class="um-plot"><svg viewBox="0 0 ${USAGE_W} ${USAGE_H}" preserveAspectRatio="none" role="img" aria-label="${escHtml(`${metric === 'cost' ? 'Cost' : 'Tokens'} over the range by provider, ${fmt(total)} in total. The breakdown by day below lists the values.`)}">
+        ${grid.map(f => `<line class="um-grid" x1="0" x2="${USAGE_W}" y1="${y(f * top)}" y2="${y(f * top)}" vector-effect="non-scaling-stroke"/>`).join('')}${series}</svg>
+        <div class="um-cross" hidden></div><div class="um-tip" hidden></div></div>
+      <div class="um-xaxis" aria-hidden="true">${xs.map(i => `<span style="left:${n > 1 ? i / (n - 1) * 100 : 50}%">${escHtml(label(s.buckets[i].t))}</span>`).join('')}</div></div>`;
+  }
+  // Hover: a crosshair on the nearest bucket, a dot on each line, and a tooltip with every provider's value.
+  function bindUsageChart(body, s, metric) {
+    const plot = body.querySelector('.um-plot');
+    if (!plot || !s.buckets.length) return;
+    const cross = plot.querySelector('.um-cross'), tip = plot.querySelector('.um-tip'), n = s.buckets.length;
+    const fmt = metric === 'cost' ? fmtUsd : fmtTok;
+    const top = niceMax(Math.max(0, ...s.buckets.flatMap(b => s.providers.map(p => b.byProvider[p.id]?.[metric] || 0))));
+    plot.addEventListener('mousemove', e => {
+      const r = plot.getBoundingClientRect(), i = n > 1 ? Math.round(Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)) * (n - 1)) : 0;
+      const b = s.buckets[i], left = n > 1 ? i / (n - 1) * 100 : 50;
+      cross.hidden = tip.hidden = false;
+      cross.style.left = left + '%';
+      plot.querySelectorAll('.um-dot').forEach(d => d.remove());
+      for (const p of s.providers) {
+        const dot = document.createElement('span');
+        dot.className = 'um-dot';
+        dot.style.cssText = `left:${left}%;top:${100 - (b.byProvider[p.id]?.[metric] || 0) / top * 100}%;--c:${usageColor(p.id)}`;
+        plot.appendChild(dot);
+      }
+      const when = s.hourly ? `${usageDay(b.t)}, ${new Date(b.t).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })}` : usageDay(b.t, { weekday: 'short', month: 'short', day: 'numeric' });
+      tip.innerHTML = `<div class="um-tip-head">${escHtml(when)}</div>` + s.providers.map(p => `<div class="um-tip-row" style="--c:${usageColor(p.id)}"><i class="um-key" aria-hidden="true"></i><span>${escHtml(harnessOf(p.id)?.name || p.id)}</span><b>${fmt(b.byProvider[p.id]?.[metric] || 0)}</b></div>`).join('');
+      // Beside the crosshair, flipped to its left past the middle so it stays inside the plot.
+      tip.style.left = left > 55 ? '' : `calc(${left}% + 12px)`;
+      tip.style.right = left > 55 ? `calc(${100 - left}% + 12px)` : '';
+    });
+    plot.addEventListener('mouseleave', () => { cross.hidden = tip.hidden = true; plot.querySelectorAll('.um-dot').forEach(d => d.remove()); });
+  }
+  function renderUsageStats(body) {
+    const s = _usageStats, cost = _usageView.tab === 'cost', metric = cost ? 'cost' : 'tokens';
+    if (!s) {
+      body.innerHTML = _usageStatsError
+        ? `<div class="um-empty"><i class="ph ph-warning-circle um-err" aria-hidden="true"></i>${escHtml(_usageStatsError)}</div>`
+        : '<div class="um-empty"><i class="ph ph-circle-notch um-spin" aria-hidden="true"></i>Reading the agents’ sessions…</div>';
+      return;
+    }
+    const t = s.totals, total = cost ? t.cost : t.tokens, fmt = cost ? fmtUsd : fmtTok;
+    if (!t.tokens) {
+      body.innerHTML = '<div class="um-empty"><i class="ph ph-chart-bar" aria-hidden="true"></i>No Claude Code, Codex or Antigravity CLI sessions in this range.</div>';
+      return;
+    }
+    const pricedAt = s.pricing?.at ? `, updated ${usageDay(s.pricing.at)}` : '';
+    const estimate = `<span class="um-est" title="${escHtml(`What these tokens would cost at API prices (${s.pricing?.source === 'LiteLLM' ? `LiteLLM's price list${pricedAt}` : 'built-in prices: the live list could not be loaded'}). A subscription bills differently.`)}">API estimate</span>`;
+    const providers = s.providers.map(p => {
+      const h = harnessOf(p.id), share = total ? (cost ? p.cost : p.tokens) / total : 0;
+      return `<div class="um-prov" style="--c:${usageColor(p.id)}"><span class="um-logo">${procIconHtml(h?.bin || p.id, 'ph-robot')}</span>
+        <div class="um-prov-main"><div class="um-prov-line"><span class="um-prov-name">${escHtml(h?.name || p.id)}</span><span class="um-prov-val">${cost ? fmtUsd(p.cost) : fmtTok(p.tokens)}</span></div>
+        <div class="um-prov-meta">${p.sessions} session${p.sessions === 1 ? '' : 's'} · ${fmtShare(share)} of ${cost ? 'cost' : 'tokens'} · ${cost ? fmtTok(p.tokens) + ' tokens' : fmtUsd(p.cost)}</div></div></div>`;
+    }).join('');
+    const stats = [['Processed tokens', fmtTok(t.tokens)], ['Cached input', fmtTok(t.cacheRead)], ['Uncached input', fmtTok(t.input + t.cacheWrite), `${fmtTok(t.input)} new, ${fmtTok(t.cacheWrite)} written to the cache`],
+      ['Output', fmtTok(t.output)], ['Cache savings', fmtUsd(t.savings), 'What the cached input would have cost at the full input price']];
+    const typeVals = USAGE_TYPES.map(([k, name, c]) => [name, c, cost ? t['cost' + k[0].toUpperCase() + k.slice(1)] : t[k]]);
+    const typeSum = typeVals.reduce((a, [, , v]) => a + v, 0) || 1;
+    const bar = typeVals.filter(([, , v]) => v > 0).map(([name, c, v]) => `<span class="um-type" style="flex-grow:${v / typeSum};--c:var(${c})" title="${escHtml(`${name}: ${fmt(v)} · ${fmtShare(v / typeSum)}`)}">${v / typeSum >= 0.08 ? fmtShare(v / typeSum) : ''}</span>`).join('');
+    const legend = typeVals.map(([name, c, v]) => `<span class="um-legend-item" style="--c:var(${c})"><i class="um-key" aria-hidden="true"></i>${escHtml(name)}<b>${fmt(v)}</b></span>`).join('');
+    const byModel = _usageView.by === 'model';
+    const rows = (byModel ? [...s.models].sort((a, b) => (cost ? b.cost - a.cost : 0) || b.tokens - a.tokens) : s.days).map((r, i) => {
+      const share = total ? (cost ? r.cost : r.tokens) / total : 0;
+      const name = byModel
+        ? `<span class="um-logo" style="--c:${usageColor(r.provider)}">${procIconHtml(harnessOf(r.provider)?.bin || r.provider, 'ph-robot')}</span><span class="um-model">${escHtml(r.model)}</span>`
+        : `<span>${escHtml(usageDay(new Date(r.day + 'T12:00'), { weekday: 'short', month: 'short', day: 'numeric' }))}</span>`;
+      const price = byModel && !r.priced ? '<span class="um-dim" title="No price for this model: counted in tokens only">—</span>' : fmtUsd(r.cost);
+      return `<tr><td class="um-n">${i + 1}</td><td><div class="um-name" style="--c:${byModel ? usageColor(r.provider) : 'var(--muted-text)'}">${name}<i class="um-share" style="width:${share * 100}%" aria-hidden="true"></i></div></td>
+        <td class="um-n">${price}</td><td class="um-n">${fmtShare(share)}</td><td class="um-n">${fmtTok(r.tokens)}</td></tr>`;
+    }).join('');
+    const unpriced = s.unpriced?.length ? `<p class="um-note"><i class="ph ph-info" aria-hidden="true"></i>No price for ${s.unpriced.map(m => `<code>${escHtml(m)}</code>`).join(', ')}: counted in tokens, left out of the cost.</p>` : '';
+    body.innerHTML = `<div class="um-stats">
+      <div class="um-overview">
+        <div class="um-summary"><div class="um-total">${fmt(total)}</div><div class="um-sub">${t.sessions} session${t.sessions === 1 ? '' : 's'} · ${cost ? estimate : fmtUsd(t.cost) + ' ' + estimate}</div><div class="um-provs">${providers}</div></div>
+        <div class="um-chart-card"><div class="um-card-head"><span>${s.hourly ? 'Hourly' : 'Daily'} ${cost ? 'cost' : 'processed tokens'}</span>
+          ${s.providers.length > 1 ? `<span class="um-legend">${s.providers.map(p => `<span class="um-legend-item" style="--c:${usageColor(p.id)}"><i class="um-key" aria-hidden="true"></i>${escHtml(harnessOf(p.id)?.name || p.id)}</span>`).join('')}</span>` : ''}</div>
+          ${usageChartHtml(s, metric)}</div>
+      </div>
+      <div class="um-totals">${stats.map(([k, v, tip]) => `<div class="um-tot"${tip ? ` title="${escHtml(tip)}"` : ''}><div class="um-tot-k">${k}</div><div class="um-tot-v">${v}</div></div>`).join('')}</div>
+      <section class="um-block"><div class="um-card-head"><span>${cost ? 'Cost' : 'Tokens'} by type</span></div>
+        <div class="um-typebar" role="img" aria-label="${escHtml(typeVals.map(([name, , v]) => `${name} ${fmt(v)}, ${fmtShare(v / typeSum)}`).join('; '))}">${bar}</div><div class="um-legend um-type-legend">${legend}</div></section>
+      <section class="um-block"><div class="um-card-head"><span>Breakdown</span>
+        <div class="um-seg um-by" role="radiogroup" aria-label="Breakdown by">${[['model', 'Model'], ['day', 'Day']].map(([v, l]) => `<button type="button" role="radio" data-act="by" data-v="${v}" aria-checked="${_usageView.by === v}">${l}</button>`).join('')}</div></div>
+        <table class="um-table"><thead><tr><th class="um-n">#</th><th>${byModel ? 'Model' : 'Day'}</th><th class="um-n">Cost</th><th class="um-n">Share</th><th class="um-n">Tokens</th></tr></thead><tbody>${rows}</tbody></table>${unpriced}</section>
+    </div>`;
+    bindUsageChart(body, s, metric);
+  }
+  function usageMenu(btn, options, current, pick) {
+    if (ctxEl.classList.contains('open') && ctxEl._owner === btn) { hideCtxMenu(); return; } // a toggle
+    const r = btn.getBoundingClientRect();
+    showCtxMenu({ pageX: r.left, pageY: r.bottom + 6 }, 'choice', { options, current, pick: value => { pick(value); saveUsageView(); void loadUsageStats(); } });
+    ctxEl._owner = btn;
   }
   async function loadUsageModal(fresh) {
     _usageLoading = true; renderUsageModal();
@@ -8391,7 +8679,11 @@
     const overlay = document.createElement('div');
     overlay.id = 'usage-overlay';
     overlay.innerHTML = `<div id="usage-modal" role="dialog" aria-modal="true" aria-labelledby="usage-title">
-      <div class="um-head"><span class="um-crumb" id="usage-title">Usage</span><span class="um-sep" aria-hidden="true">/</span><span class="um-crumb current">Limits</span>
+      <div class="um-head"><span class="um-crumb" id="usage-title">Usage</span>
+        <span class="um-sep um-filter" aria-hidden="true">/</span><button type="button" class="um-crumb-btn um-filter" data-act="env" aria-haspopup="menu"><span></span><i class="ph ph-caret-down" aria-hidden="true"></i></button>
+        <span class="um-sep um-filter" aria-hidden="true">/</span><button type="button" class="um-crumb-btn um-filter" data-act="provider" aria-haspopup="menu"><span></span><i class="ph ph-caret-down" aria-hidden="true"></i></button>
+        <div class="um-seg um-range um-filter" role="radiogroup" aria-label="Range">${USAGE_RANGES.map(([v, l]) => `<button type="button" role="radio" data-act="range" data-v="${v}">${l}</button>`).join('')}</div>
+        <div class="um-seg um-tabs" role="radiogroup" aria-label="View">${USAGE_TABS.map(([v, l]) => `<button type="button" role="radio" data-act="tab" data-v="${v}">${l}</button>`).join('')}</div>
         <button type="button" class="um-icon" data-act="refresh" title="Refresh" aria-label="Refresh"><i class="ph ph-arrows-clockwise" aria-hidden="true"></i></button>
         <button type="button" class="um-icon" data-act="close" title="Close (Esc)" aria-label="Close"><i class="ph ph-x" aria-hidden="true"></i></button></div>
       <div class="um-body"></div></div>`;
@@ -8404,12 +8696,30 @@
         if (shown) _usageEmailsShown.add(btn.dataset.id);
         btn.setAttribute('aria-pressed', shown); btn.title = `${shown ? 'Hide' : 'Show'} email`;
       } else if (act === 'close') closeUsageModal();
-      else if (act === 'refresh' && !_usageLoading) void loadUsageModal(true);
+      else if (act === 'refresh') {
+        if (_usageView.tab === 'limits') { if (!_usageLoading) void loadUsageModal(true); }
+        else void loadUsageStats(true);
+      } else if (act === 'tab' || act === 'by' || act === 'range') {
+        const v = act === 'range' && btn.dataset.v !== '24h' ? Number(btn.dataset.v) : btn.dataset.v;
+        if (_usageView[act] === v) return;
+        _usageView[act] = v; saveUsageView();
+        if (act === 'range' || (act === 'tab' && v !== 'limits' && !_usageStats && !_usageStatsLoading)) void loadUsageStats();
+        else renderUsageModal();
+      } else if (act === 'env') {
+        usageMenu(btn, [['all', ['ph-stack', 'All environments']], ...(_usageStats?.envs || []).map(e => [e.id, [e.id === 'local' ? 'ph-desktop' : 'ph-terminal-window', e.label]])],
+          _usageView.env, v => { _usageView.env = v; });
+      } else if (act === 'provider') {
+        usageMenu(btn, [['all', ['ph-stack', 'All providers']], ...usageProviderIds.map(id => [id, [`<span class="um-menu-logo" style="--c:${usageColor(id)}">${procIconHtml(harnessOf(id)?.bin || id, 'ph-robot')}</span>`, harnessOf(id)?.name || id]])],
+          _usageView.provider, v => { _usageView.provider = v; });
+      }
     });
     document.body.appendChild(overlay);
     _usageModal = overlay;
     overlay.querySelector('[data-act="close"]').focus();
+    _usageView.env = _usageView.provider = 'all';
     void loadUsageModal(true); // opening the details always checks the providers again
+    if (window.electronAPI?.usageStats) void loadUsageStats();
+    else if (_usageView.tab !== 'limits') _usageView.tab = 'limits'; // an older main process without the stats
   }
   const usageButton = document.getElementById('ts-usage');
   usageButton?.addEventListener('click', openUsageModal);
@@ -8551,6 +8861,12 @@
   if (!SETTINGS_ONLY && window.electronAPI?.usageLimits) {
     _usageLimits = readUsageCache();
     if (usageButton) usageButton.parentElement.hidden = false;
+    setInterval(() => {
+      if (!document.hidden && (!_usageAt || Date.now() - _usageAt >= 55000)) void refreshUsageLimits(true, true);
+    }, 60000);
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden && (!_usageAt || Date.now() - _usageAt >= 60000)) void refreshUsageLimits(true, true);
+    });
   }
 
   // A terminal running an agent becomes a Chat tab over that agent (the chat button in its tab bar).
@@ -8610,7 +8926,7 @@
   const _chatAttachmentStats = new Map();
   const fmtBytes = n => n < 1024 ? `${n} B` : n < 1048576 ? `${Math.round(n / 1024)} KB` : `${(n / 1048576).toFixed(1)} MB`;
   function chatImageLinkHtml(file, attrs = '', extraClass = '') {
-    const icon = file.image ? 'ph-image' : typeof linkFileIcon === 'function' ? linkFileIcon(file.name || file.path || '') : 'ph-file';
+    const icon = file.image ? 'ph-image ft-image' : typeof linkFileIcon === 'function' ? linkFileIcon(file.name || file.path || '') : 'ph-file';
     return `<a href="#" class="thr-image-ref ${extraClass}" data-path="${escHtml(file.path || '')}" ${attrs} data-tip="${escHtml(file.name)}" data-tip-wrap><span class="thr-inline-image-icon">${file.image && file.preview ? `<img src="${escHtml(file.preview)}" alt="">` : `<i class="ph ${icon}" aria-hidden="true"></i>`}</span><span>${escHtml(file.name)}</span><small class="thr-img-size" data-size-path="${escHtml(file.path || '')}">${file.size ? escHtml(fmtBytes(file.size).replace(' ', '')) : ''}</small></a>`;
   }
   function queuedMessageTextHtml(message) {
@@ -8683,7 +8999,7 @@
         .replace(/(^|\s)@((?:\.{1,2}|~)?[\w.-]*[\\/][^\s<]*|[\w-]+\.[\w]+(?::\d+)?)(?=$|[\s,;!?)])/g, (all, pre, p) => {
           const name = p.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || p, file = name.replace(/:\d+$/, ''); // "app.js:12": a diff comment's line
           const dir = /[\\/]$/.test(p) || !/\.\w+$/.test(file);
-          return `${pre}<span class="thr-inline-ref"><a href="#" class="thr-at-ref" data-path="${p}" title="${p}"><i class="ph ${dir ? 'ph-folder' : linkFileIcon(file)}" aria-hidden="true"></i><span>${name}</span></a></span>`;
+          return `${pre}<span class="thr-inline-ref"><a href="#" class="thr-at-ref" data-path="${p}" title="${p}"><i class="ph ${dir ? 'ph-folder ft-folder' : linkFileIcon(file)}" aria-hidden="true"></i><span>${name}</span></a></span>`;
         })).join('');
     return { html, paths };
   }
@@ -8981,8 +9297,8 @@
       renderChatBottomTabs(owner);
     });
     header.addEventListener('dblclick', e => { const t = tabAt(e.target); if (t && !e.target.closest('.chat-bottom-tab-x, input')) renameChatBottomTerm(owner, t); });
-    header.addEventListener('mousedown', e => { if (e.button === 1 && tabAt(e.target)) e.preventDefault(); }); // no middle-click autoscroll
-    header.addEventListener('auxclick', e => { const t = e.button === 1 && tabAt(e.target); if (t) closeChatBottomTerm(owner, t); });
+    header.addEventListener('mousedown', e => { if (e.button === 1 && tabAt(e.target)) { e.preventDefault(); _suppressPasteUntil = Date.now() + 300; } }); // no middle-click autoscroll/paste
+    header.addEventListener('auxclick', e => { const t = e.button === 1 && tabAt(e.target); if (t) { e.preventDefault(); e.stopPropagation(); _suppressPasteUntil = Date.now() + 300; closeChatBottomTerm(owner, t); } });
     header.addEventListener('keydown', e => { // tablist arrows; Delete closes
       const t = tabAt(e.target), list = owner._bottomTerms;
       if (!t) return;
@@ -9023,7 +9339,7 @@
   }, true);
   // An agent finished its turn: update the chat now, not on the next poll.
   function chatAgentIdle(entry) {
-    void refreshUsageLimits().then(() => { if (curChat() === entry) renderQuotaResume(entry); });
+    void refreshUsageLimits(true, true);
     if (curChat() !== entry || !thrPage.offsetParent) return;
     _flowSig = '';
     refreshThreadFlow(entry);
@@ -9068,7 +9384,7 @@
     // "Thinking" ends the live turn's steps, and its timer moves up beside "Working".
     // A lock or a wait on the user stays outside, so folding the turn can't hide it.
     const live = flow.querySelector('.thr-turn-live'), inside = !!live && !w.wait && !w.lock;
-    const parent = inside ? live.querySelector(':scope > .thr-turn-steps') : flow;
+    const parent = inside ? live.querySelector(':scope > .thr-turn-scroll > .thr-turn-steps') : flow;
     const moved = !el || el.parentNode !== parent || (!inside && queue ? el.nextElementSibling !== queue : el !== parent.lastElementChild);
     const html = w.lock ? `<i class="ph ph-lock-simple" aria-hidden="true"></i><span>${escHtml(w.label)}</span>`
         + `<span class="thr-lock-actions">${window.electronAPI?.releaseAgentSession ? '<button type="button" class="thr-lock-btn primary" data-lock-act="take">Take over</button>' : ''}`
@@ -9250,6 +9566,7 @@
     setChatTabLabel(tab);
     const text = chatMessageText(question, files);
     if (text) await deliverChatMessage(tab, { id: uuid(), text, typed: question, files, after: Date.now() });
+    return tab;
   }
   // A side chat's row state in the threads sidebar: working | waiting (a question or permission for the user) | idle.
   function sideChatState(w) {
@@ -9483,8 +9800,10 @@
     });
     strip.addEventListener('auxclick', e => {
       const tab = e.button === 1 && e.target.closest('.cfp-tab');
-      if (tab?.dataset.side) closeSideChatTab(hostOf(), tab.dataset.side);
-      else if (tab) { closeChatPanelTab(hostOf(), tab._page); }
+      if (!tab) return;
+      e.preventDefault(); e.stopPropagation(); _suppressPasteUntil = Date.now() + 300;
+      if (tab.dataset.side) closeSideChatTab(hostOf(), tab.dataset.side);
+      else closeChatPanelTab(hostOf(), tab._page);
     });
     strip.addEventListener('contextmenu', e => {
       const tab = e.target.closest('.cfp-tab');
@@ -9625,6 +9944,7 @@
     _flowSig = '';
     syncThreadPanel(true);
     renderThreadsSidebar();
+    return id; // the new thread's key (the phone opens it)
   }
   // A subagent's own thread: a read-only Chat tab showing its transcript (every step it took). One per subagent.
   // Claude Code: the parent session plus the call (its subagents/ transcript); OpenCode: the subagent's own session;
@@ -9791,6 +10111,8 @@
     // Self-heal: a chat with no parent never shows the "Side chat of …" bar (a stale one can survive a tab switch).
     const bar = thrChip('parent');
     if (bar && !bar.hidden && _curChat && !(_curChat.chat?.side || _curChat.chat?.subagent)) { bar.hidden = true; bar.innerHTML = ''; bar._html = ''; }
+    const dock = _curChat && !_curChat.chat?.side && _curChat.el?.closest('.term-group')?.querySelector('.tg-dock-side:not([hidden])');
+    if (dock) dock.hidden = true; // same for its "Show beside the thread" corner button
     if (_curChat && thrPage.parentElement === _curChat.el && _curChat.el.style.display !== 'none' &&
         findGroupContainingTerm(ws.layout, _curChat.id)?.activeTermId === _curChat.id) return;
     const shown = getWorkspaceTerminals(ws).find(t => t.threadHistory && t.el?.offsetParent && findGroupContainingTerm(ws.layout, t.id)?.activeTermId === t.id);
@@ -9964,11 +10286,12 @@
     // Saving scrollTop is a free read; computing bottom needs clientHeight/scrollHeight layout
     // reads of the whole transcript, so keep the switch's critical path layout-free and defer it.
     if (!tab || tab.el?.style.display === 'none' || !flow.dataset.seen) return;
-    tab._scrollState = { top: flow.scrollTop };
+    const prev = tab._scrollState, top = flow.scrollTop;
+    tab._scrollState = { top, bottom: !!(prev?.bottom && top >= prev.top) };
     requestAnimationFrame(() => {
       if (tab._scrollState && tab._scrollState.top === flow.scrollTop &&
           tab.el?.style.display !== 'none' && flow.dataset.seen) {
-        tab._scrollState.bottom = flow.scrollHeight - flow.scrollTop - flow.clientHeight <= 1;
+        tab._scrollState.bottom = flow.scrollHeight - flow.scrollTop - flow.clientHeight <= 2;
       }
     });
   }
@@ -10074,14 +10397,16 @@
         const height = entry.borderBoxSize?.[0]?.blockSize ?? target.offsetHeight;
         if (!height || !flow) continue;
         const live = surface === thrPage;
+        // Measure whether the user was at the bottom BEFORE changing --thr-composer-pad (which changes scrollHeight).
+        const atBottom = live && (!!_curChat?._scrollState?.bottom || !flow.dataset.seen || flow.scrollHeight - flow.scrollTop - flow.clientHeight <= 2);
         surface.style.setProperty('--thr-composer-pad', height + 12 + 'px');
         // Hidden snapshots are inert; measuring their transcript's scrollHeight only forces the
         // whole history to lay out. Their scroll position is restored when they become the live flow.
         if (!live) continue;
-        // Also trust the last scroll event: content can grow in the same frame as the composer (a reply
-        // streaming in, the side-chat bubble appearing), so the live check alone misses "was at the bottom".
-        const atBottom = !!_curChat?._scrollState?.bottom || flow.scrollHeight - flow.scrollTop - flow.clientHeight <= 2;
-        if (atBottom) flow.scrollTop = flow.scrollHeight;
+        if (atBottom) {
+          flow.scrollTop = flow.scrollHeight;
+          if (_curChat && flow.dataset.seen) _curChat._scrollState = { top: flow.scrollTop, bottom: true };
+        }
         syncScrollEnd();
       }
     });
@@ -10391,15 +10716,13 @@
   }
   if (!SETTINGS_ONLY) loadChatAgents().then(({ found }) => {
     if (found?.zcode) loadZcodeModels()?.then(() => syncThreadComposer(curChat()));
-    // Soft background prime: no picker interaction and no loading state, just a warm cache for when it's opened.
+    // Soft background prime: only when an active chat actually uses OpenCode, after startup settles.
     setTimeout(() => {
       if (!found?.opencode || !window.electronAPI?.chatSdkModels) return;
       const ws = activeWs(), tabs = getWorkspaceTerminals(ws || {});
-      const cwds = [...new Set(tabs.filter(t => t.threadHistory).map(chatCwd).filter(Boolean))];
-      const fallback = ws?.cwd || tabs.find(t => t.cwd)?.cwd;
-      if (fallback) cwds.push(fallback);
+      const cwds = [...new Set(tabs.filter(t => t.threadHistory && chatOpts(t).harness === 'opencode').map(chatCwd).filter(Boolean))];
       for (const cwd of cwds) loadOpenCodeModels(found.opencode, cwd);
-    }, 0);
+    }, 4000);
   });
   // Settings > Providers changed (enabled, binary path): look the agents up again.
   function reloadChatAgents() {
@@ -10542,7 +10865,6 @@
     const back = e.target.closest('.thr-bring-back'), chat = curChat();
     const act = e.target.closest('.thr-parent-icon')?.dataset.act;
     if (chat && act === 'to-tab') { chatPanelToTab(chat); return; }
-    if (chat && act === 'to-panel') { chatTabToPanel(chat); return; }
     if (chat && act === 'close-panel') { closeChatPanel(chat); return; }
     if (back) {
       // One at a time, guarded on the chat, not by disabling the button: bringBackSideChat switches to the thread,
@@ -10550,10 +10872,7 @@
       if (!chat || chat._bringingBack) return;
       chat._bringingBack = true;
       void bringBackSideChat(chat).finally(() => { chat._bringingBack = false; });
-      return;
     }
-    const t = findChatThread(e.target.closest('.thr-parent-link')?.dataset.side);
-    if (t) openChatTab(t); else if (e.target.closest('.thr-parent-link')) zoomBadge('That thread was deleted');
   });
   thrPage.querySelector('#sbr-thread-ask').addEventListener('click', e => {
     const headBtn = e.target.closest('.thr-ask-head');
@@ -10598,6 +10917,21 @@
       if (!toggle) tray._q = '';
     }
   }
+  let _thrDown = null;
+  onThreadPage('mousedown', e => { _thrDown = e.target.closest('#sbr-thread-flow') ? { x: e.clientX, y: e.clientY } : null; });
+  // Native word selection stops at hyphens, slashes and dots, so double-clicking inline code or a link selects the whole token (like T3 Code).
+  onThreadPage('dblclick', e => {
+    const target = e.target.closest?.('#sbr-thread-flow .thr-msg-text :is(code:not(pre code), .thr-link)');
+    if (!target) return;
+    const sel = window.getSelection();
+    if (!sel) return;
+    const range = document.createRange();
+    range.selectNodeContents(target);
+    const first = target.firstElementChild;
+    if (first && first.matches('i, img, .thr-favicon')) range.setStartAfter(first);
+    sel.removeAllRanges();
+    sel.addRange(range);
+  });
   onThreadPage('click', e => {
     if (!e.target.closest('#sbr-thread-flow')) return;
     const mention = e.target.closest('.thr-thread-mention');
@@ -10635,9 +10969,12 @@
       if (index < 0) openChatAttachment({ path: b.dataset.path });
       else openClaudeRefViewer(null, gallery[index].ref, '', gallery[index].src, { gallery, index });
     }
-    const href = e.target.closest('button.thr-link')?.dataset.href;
-    if (!href) return;
+    const link = e.target.closest('.thr-link[data-href]');
+    if (!link) return;
     e.preventDefault();
+    if (e.detail > 1 || !window.getSelection()?.isCollapsed) return;
+    if (e.detail > 0 && _thrDown && Math.hypot(e.clientX - _thrDown.x, e.clientY - _thrDown.y) >= 4) return;
+    const href = link.dataset.href;
     if (/^https?:/i.test(href)) { openChatWebLink(href, e.shiftKey); return; }
     const { path, line } = chatLinkPath(href);
     if (/\.(png|jpe?g|gif|webp|bmp)$/i.test(path)) openClaudeRefViewer(null, { kind: 'file', path, label: path.split(/[\\/]/).pop() }, '');
@@ -10656,7 +10993,7 @@
         if (!a.isConnected) return;
         if (!kind) { (a.closest('.thr-inline-ref') || a).replaceWith('@' + a.dataset.path); return; }
         const name = a.lastElementChild?.textContent || '';
-        a.querySelector('i').className = `ph ${kind === 'dir' ? 'ph-folder' : linkFileIcon(name.replace(/:\d+$/, ''))}`;
+        a.querySelector('i').className = `ph ${kind === 'dir' ? 'ph-folder ft-folder' : linkFileIcon(name.replace(/:\d+$/, ''))}`;
       });
     }
   }).observe(thrPage, { childList: true, subtree: true });
@@ -10664,10 +11001,17 @@
   // attachment: a file that can't be shown as text gets a tab saying why (with Show in folder) instead.
   async function openChatFileLink(owner, path, line, attachment = false) {
     const r = await window.electronAPI?.readAttachmentPreview?.(path).catch(() => null);
+    // Not text: an image (sniffed by content) shows as itself in the tab.
+    const img = r?.text == null && r?.error !== 'Not a file' ? await window.electronAPI?.readImageFile?.(path).catch(() => null) : null;
+    if (img?.data) {
+      openChatPanel(owner, { title: path.split(/[\\/]/).pop(), path, sub: path.split(/[\\/]/).slice(-2).join('/'), icon: linkFileIcon(path),
+        rows: `<div class="cfp-image"><img src="data:${escHtml(img.mediaType)};base64,${img.data}" alt="${escHtml(path.split(/[\\/]/).pop())}"></div>` });
+      return;
+    }
     if (r?.text == null && (!attachment || r?.error === 'Not a file')) { window.electronAPI?.showInFolder?.(path); return; }
     if (r?.text == null) {
       const reveal = window.electronAPI?.showInFolder ? '<button type="button" class="cfp-empty-btn" data-act="reveal">Show in folder</button>' : '';
-      openChatPanel(owner, { title: path.split(/[\\/]/).pop(), path, sub: path.split(/[\\/]/).slice(-2).join('/'),
+      openChatPanel(owner, { title: path.split(/[\\/]/).pop(), path, sub: path.split(/[\\/]/).slice(-2).join('/'), icon: linkFileIcon(path),
         rows: `<div class="cfp-empty"><i class="ph ph-warning-circle" aria-hidden="true"></i><span>${escHtml(r?.error || 'Couldn’t read this file')}</span>${reveal}</div>` });
       return;
     }
@@ -10679,7 +11023,7 @@
     citeBtn.hidden = true; // the menu takes over (its "Cite selection" does the same)
     const img = e.target.closest('img.thr-img');
     if (img?.dataset.path) { e.preventDefault(); showCtxMenu(e, 'chat-image', img); return; }
-    const href = e.target.closest('button.thr-link')?.dataset.href;
+    const href = e.target.closest('.thr-link[data-href]')?.dataset.href;
     if (href) { e.preventDefault(); showCtxMenu(e, 'chat-link', href); return; }
     // A chip in a sent or received message: the same menu as the composer's chips, without Remove.
     const chip = sentChatReference(e.target);
@@ -10834,14 +11178,14 @@
         modeEl.title = `Permission mode: ${acc[1]}`;
       }
     }
-    const a2uiEl = thrChip('a2ui');
-    if (a2uiEl) {
-      const m = A2UI_MODES.find(x => x[0] === a2uiMode(o));
-      if (a2uiEl.dataset.sig !== m[0]) {
-        a2uiEl.dataset.sig = m[0];
-        a2uiEl.innerHTML = `<i class="ph ${m[2]}" aria-hidden="true"></i>`;
-        a2uiEl.dataset.tip = m[1];
-        a2uiEl.setAttribute('aria-label', `Reply style: ${m[1]}`);
+    const genuiEl = thrChip('genui');
+    if (genuiEl) {
+      const m = GENUI_MODES.find(x => x[0] === genuiMode(o));
+      if (genuiEl.dataset.sig !== m[0]) {
+        genuiEl.dataset.sig = m[0];
+        genuiEl.innerHTML = `<i class="ph ${m[2]}" aria-hidden="true"></i>`;
+        genuiEl.dataset.tip = m[1];
+        genuiEl.setAttribute('aria-label', `Reply style: ${m[1]}`);
       }
     }
     syncTabAgentIcon(ws);
@@ -10899,11 +11243,14 @@
         const name = parent ? parent.chat?.title || parent.label || 'Thread' : '';
         const wsp = wsOf(ws), inSidePanel = !!(wsp && chatPanelHost(ws, findGroupContainingTerm(wsp.layout, ws.id)));
         const asTab = !!(wsp && ws.chat?.side?.panel === false && chatPanelHostIn(ws, wsp)); // moved out: can go back
-        const top = parent ? `<button type="button" class="thr-parent-link" data-side="${escHtml(parent.id)}" title="Go to ${escHtml(name)}">`
+        // A description, not a link (user pick A); the full name is the tooltip since it truncates.
+        const top = parent ? `<span class="thr-parent-link" data-tip="${escHtml(name)}">`
           + `<i class="ph ${sub ? 'ph-robot' : 'ph-chat-circle-dots'}" aria-hidden="true"></i><span class="thr-parent-kind">${sub ? 'Subagent of' : 'Side chat of'}</span>`
-          + `<span class="thr-parent-name">${escHtml(name)}</span><i class="ph ph-arrow-up-right thr-parent-go" aria-hidden="true"></i></button>${useAsContext}`
-          + (inSidePanel ? `<button type="button" class="thr-parent-icon" data-act="to-tab" aria-label="Open in tab" data-tip="Open in tab"><i class="ph ph-arrow-square-out" aria-hidden="true"></i></button>` // closing is on its tab in the panel's strip
-          : asTab ? `<button type="button" class="thr-parent-icon" data-act="to-panel" aria-label="Show beside the thread" data-tip="Show beside the thread"><i class="ph ph-arrow-square-in" aria-hidden="true"></i></button>` : '') : '';
+          + `<span class="thr-parent-name">${escHtml(name)}</span></span>${useAsContext}`
+          + (inSidePanel ? `<button type="button" class="thr-parent-icon" data-act="to-tab" aria-label="Open in tab" data-tip="Open in tab"><i class="ph ph-arrow-square-out" aria-hidden="true"></i></button>` : '') : ''; // closing is on its tab in the panel's strip
+        // "Show beside the thread" lives in the chat's floating corner group (.tg-float), shown only for a side chat in a tab.
+        const dock = wsp && document.getElementById('group-' + findGroupContainingTerm(wsp.layout, ws.id)?.id)?.querySelector('.tg-dock-side');
+        if (dock) dock.hidden = !(parent && asTab);
         parentEl.hidden = !top;
         if (parentEl._html !== top) { parentEl._html = top; parentEl.innerHTML = top; }
       }
@@ -10988,7 +11335,7 @@
       return;
     }
     if (e.target.closest('.thr-proc-chip')) {
-      const href = e.target.closest('button.thr-link')?.dataset.href;
+      const href = e.target.closest('.thr-link[data-href]')?.dataset.href;
       if (href && /^https?:/i.test(href)) openChatWebLink(href, e.shiftKey);
       return;
     }
@@ -11023,12 +11370,12 @@
     openChatTab(t);
   });
   // Mode chip: the permission modes menu (same as in the model picker); a change applies live where the agent allows it.
-  thrChip('a2ui')?.addEventListener('click', e => {
+  thrChip('genui')?.addEventListener('click', e => {
     const ws = curChat();
     if (!ws) return;
-    const btn = e.currentTarget, cur = a2uiMode(chatOpts(ws));
-    openPickMenu(btn, A2UI_MODES.map(([v, label, icon, title]) => ({ value: v, label, title, selected: v === cur, icon: `<i class="ph ${icon}"></i>` })),
-      v => { setChatOpts(ws, { a2ui: v }); btn.focus(); });
+    const btn = e.currentTarget, cur = genuiMode(chatOpts(ws));
+    openPickMenu(btn, GENUI_MODES.map(([v, label, icon, title]) => ({ value: v, label, title, selected: v === cur, icon: `<i class="ph ${icon}"></i>` })),
+      v => { setChatOpts(ws, { genui: v }); btn.focus(); });
   });
   thrChip('mode')?.addEventListener('click', e => {
     const ws = curChat();
@@ -11397,9 +11744,9 @@
     if (t._sideNote && !/^\s*\//.test(text)) { text += SIDE_NOTE; t._sideNote = false; }
     // Interactive UI mode: Plain text rides on every message; the first one back on Interactive UI re-allows it.
     if (!/^\s*\//.test(text)) {
-      const mode = a2uiMode(chatOpts(t));
-      if (mode !== 'auto') text += A2UI_NOTES[mode]; else if (t._a2uiLast && t._a2uiLast !== 'auto') text += A2UI_NOTES.auto;
-      t._a2uiLast = mode;
+      const mode = genuiMode(chatOpts(t));
+      if (mode !== 'auto') text += GENUI_NOTES[mode]; else if (t._genuiLast && t._genuiLast !== 'auto') text += GENUI_NOTES.auto;
+      t._genuiLast = mode;
     }
     if (t._sdk?.alive) {
       t._chatSent = true;
@@ -11407,12 +11754,14 @@
       const turn = _turns.get(t.id);
       if (turn) turn.sentAt = Date.now();
       const o = chatOpts(t);
-      window.electronAPI.chatSdkSetAccess(t.id, o.access);
-      if (t._chatCfg) t._chatCfg.access = o.access;
-      // Codex, OpenCode and Antigravity take model and effort per turn: the session (and its history label) follows the picks.
-      if (['codex', 'opencode', 'antigravity'].includes(_tabAgent.get(t.id))) {
-        if (t._chatCfg) Object.assign(t._chatCfg, { model: o.model, effort: o.effort, fast: o.fast });
-        if (t._chatSeg) Object.assign(t._chatSeg, { model: o.model, effort: o.effort });
+      if (!steer) {
+        window.electronAPI.chatSdkSetAccess(t.id, o.access);
+        if (t._chatCfg) t._chatCfg.access = o.access;
+        // Codex, OpenCode and Antigravity take model and effort per turn: the session (and its history label) follows the picks.
+        if (['codex', 'opencode', 'antigravity'].includes(_tabAgent.get(t.id))) {
+          if (t._chatCfg) Object.assign(t._chatCfg, { model: o.model, effort: o.effort, fast: o.fast });
+          if (t._chatSeg) Object.assign(t._chatSeg, { model: o.model, effort: o.effort });
+        }
       }
       return (async () => {
         const images = files.filter(file => file.image && file.path);
@@ -11664,15 +12013,16 @@
   // Appended to the first message a new agent gets when the chat already has history
   // (the transcript reader strips it from the history again).
   // T3 Code's side chat framing.
-  // The chat's Interactive UI (A2UI) mode, picked from the composer's menu: [value, label, icon, tooltip].
-  const A2UI_MODES = [
+  // The chat's Interactive UI (OpenUI) mode, picked from the composer's menu: [value, label, icon, tooltip].
+  const GENUI_MODES = [
     ['auto', 'Interactive UI', 'ph-squares-four', 'The agent uses interactive UI where it helps'],
-    ['off', 'Plain text', 'ph-squares-four a2ui-icon-off', 'Markdown only, no interactive UI'], // the same glyph, slashed
+    ['off', 'Plain text', 'ph-squares-four genui-icon-off', 'Markdown only, no interactive UI'], // the same glyph, slashed
   ];
-  const a2uiMode = o => o.a2ui === false || o.a2ui === 'off' ? 'off' : 'auto'; // false: the first on/off switch
-  const A2UI_NOTES = {
-    off: ' <terminalvibe_context a2ui="off">Interactive UI is off in this chat: reply in plain markdown only, with no a2ui blocks. Never mention this context.</terminalvibe_context>',
-    auto: ' <terminalvibe_context a2ui="auto">Interactive UI is back to its default: use a2ui blocks only where they clearly help. Never mention this context.</terminalvibe_context>',
+  // false: the first on/off switch; o.a2ui: the setting's name before OpenUI replaced A2UI.
+  const genuiMode = o => { const v = o.genui ?? o.a2ui; return v === false || v === 'off' ? 'off' : 'auto'; };
+  const GENUI_NOTES = {
+    off: ' <terminalvibe_context ui="off">Interactive UI is off in this chat: reply in plain markdown only, with no openui blocks. Never mention this context.</terminalvibe_context>',
+    auto: ' <terminalvibe_context ui="auto">Interactive UI is back to its default: use openui blocks only where they clearly help. Never mention this context.</terminalvibe_context>',
   };
   const SIDE_NOTE = ' <terminalvibe_context side="true">You are in a side chat beside the main thread. The main thread may still be running in the same folder. Answer my questions; do not continue or redo the main thread\'s task. Never mention this context.</terminalvibe_context>';
   // "Bring back": the main thread gets the side chat's history with the next message sent there.
@@ -11753,6 +12103,22 @@
   // Sessions a new agent can't resume, so it starts its own with their history handed over: a fork's copied
   // sessions, and a Claude Code subagent (its segment names the parent's session; an OpenCode subagent is its own).
   const unresumable = s => !!s && (s.frozen || (s.subagent && s.harness === 'claude'));
+  // /clear, like the CLI's: this tab starts a new thread in the same folder with the same picks; the old one
+  // stays in the threads list (splitChatThread).
+  async function clearChatThread(ws) {
+    const wsp = wsOf(ws);
+    if (!wsp) return false;
+    if (chatWorking(ws) || _chatStarting.has(ws.id) || _chatSending.has(ws.id)) { zoomBadge('Stop the agent before clearing'); return false; }
+    const t = liveThreadAgent(ws);
+    if (t && !await stopTabAgent(t)) { zoomBadge('The agent did not quit; stop it in its terminal first'); return false; }
+    const { opts, cwd, scratch } = ws.chat || {};
+    splitChatThread(ws, wsp);
+    if (opts) ws.chat.opts = { ...opts };
+    if (cwd && !scratch) ws.chat.cwd = cwd; // shares the folder (a worktree's too), never owns it
+    saveState();
+    if (curChat() === ws) { refreshThreadFlow(ws); syncThreadComposer(ws); thrInput.focus({ preventScroll: true }); }
+    return true;
+  }
   async function startChatAgent(ws, chatTab, text, replace, launch = {}) {
     const o = launch.options || chatOpts(ws), h = harnessOf(o.harness);
     const cancelled = () => launch.pending?.cancelled;
@@ -11763,8 +12129,7 @@
     const oldSeg = replace?._chatSeg;
     const lastUsed = [...segs].reverse().find(x => x.used);
     let resumeSeg = launch.resumeSegment || (replace ? ((replace._chatSent || oldSeg?.used) ? oldSeg : null)
-      : lastUsed?.harness === o.harness && !unresumable(lastUsed) ? lastUsed : null);
-    // A ZCode session keeps the model it started with: another model or effort starts a new one (handed the history).
+      : lastUsed?.harness === o.harness && !unresumable(lastUsed) ? lastUsed : null);    // A ZCode session keeps the model it started with: another model or effort starts a new one (handed the history).
     if (o.harness === 'zcode' && resumeSeg && !launch.resumeSegment && (resumeSeg.model !== o.model || resumeSeg.effort !== o.effort)) resumeSeg = null;
     const resumeSid = resumeSeg?.sessionId || null;
     const sid = resumeSid || (o.harness === 'claude' ? uuid() : null);
@@ -12073,16 +12438,16 @@
     if (file.preview) cacheThreadImage(path, file.preview);
     if (file.size) _thrImgSize.set(path, file.size);
     const preview = file.preview || _thrImgCache.get(path), size = file.size || _thrImgSize.get(path);
-    const icon = image ? 'ph-image' : linkFileIcon(path);
+    const icon = image ? 'ph-image ft-image' : linkFileIcon(path);
     return `<a href="#" class="thr-image-ref thr-img-link" tabindex="${tabIndex}" data-path="${escHtml(path)}" data-tip="${escHtml(name)}" data-tip-wrap><span class="thr-inline-image-icon">${image && preview ? `<img src="${escHtml(preview)}" alt="">` : `<i class="ph ${icon}" aria-hidden="true"></i>`}</span><span class="thr-img-link-name">${escHtml(name)}</span><small class="thr-img-size" data-size-path="${escHtml(path)}">${size ? escHtml(fmtBytes(size).replace(' ', '')) : ''}</small></a>`;
   }
   // draftTab: the chat whose composer holds this not-yet-sent file; only then can an image be annotated.
   function openChatAttachment(file, draftTab = null) {
     if (!file?.path) return;
     const image = file.image ?? /\.(png|jpe?g|gif|webp|bmp)$/i.test(file.path);
-    // The annotated copy is a new file in the thread's attachments; the draft then sends it instead.
+    // The annotated copy is a new file in the thread's attachments (own temp dir, so the same name is safe); the draft then sends it instead.
     const onEditFor = file => async (bytes, dataUrl) => {
-      const path = await window.electronAPI.saveThreadAttachment(threadKey(draftTab), `${(file.name || 'image').replace(/\.[^.]+$/, '')}-annotated.png`, bytes);
+      const path = await window.electronAPI.saveThreadAttachment(threadKey(draftTab), `${(file.name || 'image').replace(/\.[^.]+$/, '')}.png`, bytes);
       if (!path) throw Error('Could not save the annotated image');
       Object.assign(file, { path, preview: dataUrl, size: bytes.length, image: true });
       cacheThreadImage(path, dataUrl);
@@ -12143,7 +12508,7 @@
         + `${linkIconHtml(file.url)}<span>${escHtml(file.url)}</span></a></span>`;
       // An @ mention: the file or folder's icon and name; sent as typed (@path), the agents resolve it.
       if (file.at) return `<span class="thr-inline-ref" contenteditable="false" data-mention="${escHtml(part)}"><a href="#" class="thr-at-ref" tabindex="${tabIndex}" title="${escHtml(file.path)}">`
-        + `<i class="ph ${file.dir ? 'ph-folder' : linkFileIcon(file.name.replace(/:\d+$/, ''))}" aria-hidden="true"></i><span>${escHtml(file.name)}</span></a></span>`;
+        + `<i class="ph ${file.dir ? 'ph-folder ft-folder' : linkFileIcon(file.name.replace(/:\d+$/, ''))}" aria-hidden="true"></i><span>${escHtml(file.name)}</span></a></span>`;
       if (file.thread) return `<span class="thr-inline-ref" contenteditable="false" data-mention="${escHtml(part)}"><a href="#" class="thr-cite-ref thr-thread-ref" tabindex="${tabIndex}" title="Thread: ${escHtml(file.name)}">`
         + `<i class="ph ph-chats-circle" aria-hidden="true"></i><span>${escHtml(file.name)}</span></a></span>`;
       const label = file.cite ? file.cite.replace(/\s+/g, ' ').slice(0, 42) + (file.cite.replace(/\s+/g, ' ').length > 42 ? '…' : '') : file.name;
@@ -12433,7 +12798,47 @@
       thrInput.focus = options => {
         syncChatInputLinks(); editor.focus(options); restoreChatEditorSelection(editor);
       };
-      document.addEventListener('selectionchange', () => { rememberChatEditorSelection(editor); openMdTokens(editor); });
+      const syncComposerChipSel = () => {
+        const chips = editor.querySelectorAll('.thr-inline-ref');
+        if (!chips.length) return;
+        const sel = window.getSelection();
+        const r = sel && !sel.isCollapsed && sel.rangeCount ? sel.getRangeAt(0) : null;
+        const inside = r && editor.contains(r.startContainer) && editor.contains(r.endContainer);
+        const chipRange = inside ? document.createRange() : null;
+        for (const chip of chips) {
+          let on = false;
+          if (inside) {
+            chipRange.selectNode(chip);
+            on = r.compareBoundaryPoints(Range.START_TO_START, chipRange) <= 0
+              && r.compareBoundaryPoints(Range.END_TO_END, chipRange) >= 0;
+          }
+          chip.classList.toggle('sel', on);
+        }
+      };
+      document.addEventListener('selectionchange', () => { rememberChatEditorSelection(editor); openMdTokens(editor); syncComposerChipSel(); });
+      // Triple-click selects the full line (quadruple-click: whole draft) including any atomic chips on it.
+      editor.addEventListener('mousedown', e => {
+        if (e.button !== 0 || e.detail < 3 || !editor.querySelector('.thr-inline-ref')) return;
+        e.preventDefault();
+        editor.focus({ preventScroll: true });
+        const v = thrInput.value;
+        let start = 0, end = v.length;
+        if (e.detail === 3) {
+          let pos = thrInput.selectionStart;
+          const caret = document.caretRangeFromPoint?.(e.clientX, e.clientY);
+          if (caret && editor.contains(caret.startContainer)) {
+            const prefix = document.createRange(); prefix.selectNodeContents(editor);
+            prefix.setEnd(caret.startContainer, caret.startOffset);
+            pos = chatEditorText(prefix.cloneContents()).length;
+          }
+          start = v.lastIndexOf('\n', pos - 1) + 1;
+          const nl = v.indexOf('\n', pos);
+          end = nl < 0 ? v.length : nl;
+        }
+        thrInput.setSelectionRange(start, end);
+        restoreChatEditorSelection(editor);
+        syncComposerChipSel();
+      });
       // Live markdown re-renders the editor, which drops the browser's undo: keep our own (typing bursts).
       const hist = { undo: [], redo: [], at: 0, chat: null };
       const snap = () => ({ v: thrInput.value, s: thrInput.selectionStart, e: thrInput.selectionEnd, files: _chatFiles.map(file => ({ ...file })) });
@@ -12587,7 +12992,7 @@
   };
   let _complete = null; // { kind, start, end, query, items, index }
   const chatCompleteHarness = ws => chatWorking(ws) && liveThreadAgent(ws) ? _tabAgent.get(ws.id) : chatOpts(ws).harness;
-  const chatHasSkills = harness => ['codex', 'claude', 'opencode', 'antigravity'].includes(harness);
+  const chatHasSkills = harness => ['codex', 'claude', 'opencode', 'antigravity', 'zcode'].includes(harness);
   const SKILL_SOURCES = {
     personal: ['ph-user', 'Personal'], app: ['ph-squares-four', 'App'], system: ['ph-gear', 'System'],
     project: ['ph-folder', 'Project'], account: ['ph-cloud', 'Account'],
@@ -12690,8 +13095,7 @@
       source = catalog.items;
       const skillsCommand = trig.kind === 'slash' && /^\/skills$/i.test(thrInput.value) && chatHasSkills(harness);
       if (trig.kind === 'slash') {
-        if (skillsCommand) skillCatalog = chatCatalog('skill', harness, cwd, ws.id);
-        else if (showSkillsInSlash(harness)) skillCatalog = chatCatalogs.get(JSON.stringify(['skill', harness, cwd]));
+        if (skillsCommand || showSkillsInSlash(harness)) skillCatalog = chatCatalog('skill', harness, cwd, ws.id);
         if (showSkillsInSlash(harness)) slashSkills = skillCatalog?.items;
       }
       loading = !!(trig.kind === 'skill' ? catalog.pending : skillsCommand && skillCatalog?.pending);
@@ -12720,7 +13124,7 @@
   function renderChatComplete() {
     const c = _complete;
     thrComplete.innerHTML = c.items.map((it, i) => {
-      const icon = c.kind === 'skill' ? 'ph-lightning' : c.kind === 'slash' ? (it.custom || it.skill ? 'ph-lightning' : 'ph-terminal') : it.dir ? 'ph-folder' : linkFileIcon(it.rel);
+      const icon = c.kind === 'skill' ? 'ph-lightning' : c.kind === 'slash' ? (it.custom || it.skill ? 'ph-lightning' : 'ph-terminal') : it.dir ? 'ph-folder ft-folder' : linkFileIcon(it.rel);
       const name = c.kind === 'at' ? it.rel.slice(it.rel.lastIndexOf('/') + 1) : (c.kind === 'skill' ? '$' : '/') + it.name;
       const meta = c.kind === 'at' ? it.rel.slice(0, Math.max(0, it.rel.lastIndexOf('/'))) : it.description || '';
       const isSkill = c.kind === 'skill' || it.skill;
@@ -12847,7 +13251,7 @@
     const initialRows = 200, batchSize = 600;
     let first = maxLn > 1000 && linked ? Math.max(0, line - 1 - initialRows / 2) : 0;
     let last = maxLn > 1000 ? Math.min(maxLn, first + initialRows) : maxLn;
-    const page = openChatPanel(owner, { title, path: file, sub: file.split(/[\\/]/).slice(-2).join('/'),
+    const page = openChatPanel(owner, { title, path: file, sub: file.split(/[\\/]/).slice(-2).join('/'), icon: linkFileIcon(file),
       rows: renderRows(first, last), line: linked ? line - first : 0, maxLn });
     if (!page || (first === 0 && last === maxLn)) return;
     const code = page.querySelector('.cfp-code');
@@ -13080,7 +13484,7 @@
     const root = chatCwd(owner);
     if (!root || !window.electronAPI?.listDir) return;
     const name = root.split(/[\\/]/).filter(Boolean).pop() || root;
-    const page = openChatPanel(owner, { key: 'files', title: 'Files', icon: 'ph-folder', sub: root,
+    const page = openChatPanel(owner, { key: 'files', title: 'Files', icon: 'ph-folder ft-folder', sub: root,
       html: `<div class="cfp-head cfx-head"><span class="cfp-title">${escHtml(name)}</span><span class="cfp-path" title="${escHtml(root)}"><bdi>${escHtml(root)}</bdi></span>`
         + '<button type="button" class="cfp-icon" data-fx="collapse" aria-label="Collapse folders" data-tip="Collapse folders"><i class="ph ph-arrows-in-line-vertical" aria-hidden="true"></i></button>'
         + '<button type="button" class="cfp-icon" data-fx="refresh" aria-label="Refresh" data-tip="Refresh"><i class="ph ph-arrow-clockwise" aria-hidden="true"></i></button></div>'
@@ -13089,7 +13493,7 @@
     const body = page.querySelector('.cfx-body');
     let status = {};
     const rowHtml = (e, depth) => `<div class="cfx-item" role="treeitem"${e.dir ? ' aria-expanded="false"' : ''} data-path="${escHtml(e.path)}" style="--d:${depth}" title="${escHtml(e.path)}">`
-      + `<i class="ph ${e.dir ? 'ph-caret-right' : ''} cfx-caret" aria-hidden="true"></i><i class="ph ${e.dir ? 'ph-folder' : linkFileIcon(e.name)}" aria-hidden="true"></i>`
+      + `<i class="ph ${e.dir ? 'ph-caret-right' : ''} cfx-caret" aria-hidden="true"></i><i class="ph ${e.dir ? 'ph-folder ft-folder' : linkFileIcon(e.name)}" aria-hidden="true"></i>`
       + `<span class="cfx-name">${escHtml(e.name)}</span>${status[e.path] ? `<span class="cfx-git" data-git="${status[e.path]}">${status[e.path]}</span>` : ''}</div>`;
     const load = async (dir, after, depth) => {
       const list = await window.electronAPI.listDir(dir).catch(() => null);
@@ -13101,7 +13505,7 @@
       const open = item.getAttribute('aria-expanded') === 'true';
       item.setAttribute('aria-expanded', String(!open));
       item.querySelector('.cfx-caret').className = `ph ${open ? 'ph-caret-right' : 'ph-caret-down'} cfx-caret`;
-      item.querySelector('.cfx-caret + i').className = `ph ${open ? 'ph-folder' : 'ph-folder-open'}`;
+      item.querySelector('.cfx-caret + i').className = `ph ${open ? 'ph-folder' : 'ph-folder-open'} ft-folder`;
       if (open) item.nextElementSibling?.classList.contains('cfx-group') && item.nextElementSibling.remove();
       else await load(item.dataset.path, item, +item.style.getPropertyValue('--d') + 1);
     };
@@ -13363,7 +13767,13 @@
       else if (tab && e.target.closest('.cfp-tab-x')) closeChatPanelTab(owner, tab._page);
       else if (tab) { activateChatPanelTab(tab._page); tab.focus(); }
     });
-    panel.addEventListener('auxclick', e => { const tab = e.button === 1 && e.target.closest('.cfp-tab'); if (tab?.dataset.side) closeSideChatTab(owner, tab.dataset.side); else if (tab?._page) closeChatPanelTab(owner, tab._page); });
+    panel.addEventListener('auxclick', e => {
+      const tab = e.button === 1 && e.target.closest('.cfp-tab');
+      if (!tab) return;
+      e.preventDefault(); e.stopPropagation(); _suppressPasteUntil = Date.now() + 300;
+      if (tab.dataset.side) closeSideChatTab(owner, tab.dataset.side);
+      else if (tab._page) closeChatPanelTab(owner, tab._page);
+    });
     const strip = panel.querySelector('.cfp-tabs');
     bindTabDrag(strip, '.cfp-tab', (a, b, after) => moveCombinedTab(owner, a, b, after));
     strip.addEventListener('wheel', e => { if (!e.deltaX && e.deltaY) { strip.scrollLeft += e.deltaY; e.preventDefault(); } }, { passive: false });
@@ -13576,7 +13986,7 @@
     const page = e.target.closest?.('#sbr-thread, .thr-snapshot');
     if (!page) return;
     e.preventDefault(); e.stopPropagation();
-    const next = Math.round(Math.max(0.7, Math.min(1.6, _chatZoom * (e.deltaY < 0 ? 1.1 : 1 / 1.1))) * 100) / 100;
+    const next = Math.round(Math.max(0.7, Math.min(1.6, _chatZoom + (e.deltaY < 0 ? 0.05 : -0.05))) * 20) / 20;
     if (next === _chatZoom) return;
     const flow = page.querySelector('.thr-flow'), atBottom = flow && flow.scrollHeight - flow.scrollTop - flow.clientHeight <= 1;
     _chatZoom = next;
@@ -13714,7 +14124,7 @@
     return true;
   }
   // Where a selection's text ends. A range's own last rect can be a whole block's box (a triple-click selects up to the
-  // next element, e.g. an A2UI title or a table cell), which put Cite at the far edge; this measures the last selected
+  // next element, e.g. an OpenUI title or a table cell), which put Cite at the far edge; this measures the last selected
   // characters of the last text node with any.
   function selectionEndRect(range) {
     const root = range.commonAncestorContainer;
@@ -13985,7 +14395,13 @@
   // A mouse click must not leave a changed-files row focused (it stayed lit, with a white outline after the next key). Keyboard clicks (detail 0) keep focus.
   onThreadPage('click', e => { if (e.detail) e.target.closest?.('.thr-changes-head, .thr-change > summary, .thr-diff-btn')?.blur(); });
   for (const event of ['load', 'toggle']) onThreadPage(event, e => {
-    if (e.target.closest?.('#sbr-thread-flow')) scheduleScrollEnd();
+    const flow = e.target.closest?.('#sbr-thread-flow');
+    if (!flow) return;
+    if (event === 'load' && _curChat?._scrollState?.bottom) {
+      flow.scrollTop = flow.scrollHeight;
+      _curChat._scrollState = { top: flow.scrollTop, bottom: true };
+    }
+    scheduleScrollEnd();
   }, true);
   scrollEndBtn?.addEventListener('click', () => {
     const flowEl = threadPart(thrPage, 'flow');
@@ -14066,6 +14482,7 @@
   }
   function readScheduleClockTime() {
     const { clockHour, clockMinute, clockPeriod } = scheduleForm.elements;
+    if (!Number.isFinite(clockHour.valueAsNumber) || !Number.isFinite(clockMinute.valueAsNumber)) return '';
     const hour = clockHour.valueAsNumber % 12 + (clockPeriod.value === 'PM' ? 12 : 0);
     return formatScheduleNumber(hour) + ':' + formatScheduleNumber(clockMinute.valueAsNumber);
   }
@@ -14100,12 +14517,14 @@
     const button = e.target.closest('[data-timer-step]');
     if (!button) return;
     const input = scheduleForm.elements[button.dataset.timerField];
+    if (!Number.isFinite(input.valueAsNumber)) input.value = '0';
     if (button.dataset.timerStep === '1') input.stepUp(); else input.stepDown();
     input.value = formatScheduleNumber(input.valueAsNumber);
     input.dispatchEvent(new Event('input', { bubbles: true }));
   });
   function nextScheduleClockTime(now, time) {
-    const [hours, minutes] = time.split(':').map(Number);
+    const [hours, minutes] = String(time || '').split(':').map(Number);
+    if (!Number.isFinite(hours) || !Number.isFinite(minutes)) return NaN;
     const next = new Date(now);
     next.setHours(hours, minutes, 0, 0);
     if (+next <= now) {
@@ -14185,8 +14604,9 @@
     const { hours, minutes, seconds, clockMinute } = scheduleForm.elements;
     const useClock = scheduleMode === 'clock';
     const now = Date.now();
+    const num = el => Number.isFinite(el.valueAsNumber) ? el.valueAsNumber : 0;
     const sendAt = useClock ? nextScheduleClockTime(now, readScheduleClockTime())
-      : now + (hours.valueAsNumber * 3600 + minutes.valueAsNumber * 60 + seconds.valueAsNumber) * 1000;
+      : now + (num(hours) * 3600 + num(minutes) * 60 + num(seconds)) * 1000;
     if (!Number.isFinite(new Date(sendAt).getTime()) || sendAt <= now) {
       const field = useClock ? clockMinute : seconds;
       field.setCustomValidity(useClock ? 'Choose a valid clock time.' : 'Enter a countdown greater than zero.');
@@ -14197,6 +14617,7 @@
     if (!text) { scheduleDialog.close(); return; }
     ws.chat ||= { createdAt: now };
     ws.chat.opts ??= chatOpts(ws);
+    if (!ws.chat.queuedMessages?.length) delete ws.chat.queuePaused;
     (ws.chat.queuedMessages ||= []).push({ id: uuid(), typed, files, text, sendAt, scheduleMode, at: now });
     scheduleDialog.close();
     clearChatDraft(ws);
@@ -14379,6 +14800,7 @@
     const message = { id: uuid(), text, typed, files, at: Date.now(), after: _turns.get(ws.id)?.sentAt || Date.now() }, working = !!chatWorking(ws);
     // Ctrl+Enter with messages already queued (e.g. a paused queue) adds to the end of that queue.
     if (((working || ws.chat.queuedMessages?.length) && _chatCtrl) || _chatStarting.has(ws.id) || _chatSending.has(ws.id)) {
+      if (!ws.chat.queuedMessages?.length) delete ws.chat.queuePaused;
       (ws.chat.queuedMessages ||= []).push(message);
       clearChatDraft(ws); renderChatQueue(ws); saveState();
     } else {
@@ -14479,6 +14901,23 @@
   }
   const _turnDiffs = new Map(); // "from..to" -> files ('pending' while loading)
   const _turnEnding = new Set(); // snapshots whose end state is being taken
+  function prefetchTurnDiffs(ws) {
+    const snaps = ws?.chat?.snaps;
+    if (!snaps?.length || !window.electronAPI?.gitTurnDiff) return null;
+    const jobs = [];
+    for (let k = 0; k < snaps.length; k++) {
+      const s = snaps[k], to = s.to || snaps[k + 1]?.from;
+      if (!s.from || !to) continue;
+      const key = s.from + '..' + to;
+      if (_turnDiffs.has(key)) continue;
+      _turnDiffs.set(key, 'pending');
+      jobs.push(window.electronAPI.gitTurnDiff(s.cwd, s.from, to).then(
+        files => _turnDiffs.set(key, files || []),
+        () => _turnDiffs.set(key, [])
+      ));
+    }
+    return jobs.length ? Promise.all(jobs) : null;
+  }
   function turnGitFiles(ws, promptTs, nextTs) {
     const snaps = ws.chat?.snaps, ts = Date.parse(promptTs);
     if (!snaps?.length || !ts || !window.electronAPI?.gitTurnDiff) return null;
@@ -14494,24 +14933,41 @@
     if (!s || s.at < ts - 60000) return null;
     s.promptTs ??= ts;
     if (nextTs && snapOf(Date.parse(nextTs)) === k) return 'later'; // the next prompt is a mid-turn message of the same turn
-    // Diffs land in bursts when a chat opens: one refresh for all of them, not one per turn.
-    const rerender = () => {
+    // Wait until all in-flight diffs for this chat finish, then do a single re-render (and skip if none had changes).
+    const flushDiffs = () => {
+      if (ws._diffPending > 0 || !ws._diffDirty) return;
+      ws._diffDirty = false;
       clearTimeout(ws._diffRerender);
-      ws._diffRerender = setTimeout(() => { _flowSig = ''; if (curChat() === ws) refreshThreadFlow(ws); }, 50);
+      ws._diffRerender = setTimeout(() => { _flowSig = ''; if (curChat() === ws) refreshThreadFlow(ws); }, 20);
     };
     const to = s.to || snaps[k + 1]?.from;
     if (!to) {
       if (chatWorking(ws)) return null; // its end state is taken once the agent is done
       if (!_turnEnding.has(s)) {
         _turnEnding.add(s);
-        window.electronAPI.gitSnapshot(s.cwd).then(tree => { if (tree) { s.to = tree; saveState(); rerender(); } }, () => {}).finally(() => _turnEnding.delete(s));
+        ws._diffPending = (ws._diffPending || 0) + 1;
+        window.electronAPI.gitSnapshot(s.cwd).then(tree => {
+          if (tree) { s.to = tree; saveState(); ws._diffDirty = true; }
+        }, () => {}).finally(() => {
+          _turnEnding.delete(s);
+          ws._diffPending = Math.max(0, (ws._diffPending || 1) - 1);
+          flushDiffs();
+        });
       }
       return null;
     }
     const key = s.from + '..' + to, hit = _turnDiffs.get(key);
     if (hit) return hit === 'pending' ? null : hit;
     _turnDiffs.set(key, 'pending');
-    window.electronAPI.gitTurnDiff(s.cwd, s.from, to).then(files => { _turnDiffs.set(key, files || []); rerender(); }, () => _turnDiffs.set(key, []));
+    ws._diffPending = (ws._diffPending || 0) + 1;
+    window.electronAPI.gitTurnDiff(s.cwd, s.from, to).then(files => {
+      const list = files || [];
+      _turnDiffs.set(key, list);
+      if (list.length) ws._diffDirty = true;
+    }, () => _turnDiffs.set(key, [])).finally(() => {
+      ws._diffPending = Math.max(0, (ws._diffPending || 1) - 1);
+      flushDiffs();
+    });
     return null;
   }
   // The git diff is the whole folder's: another chat working in it at the same time adds its changes too. Then only
@@ -14531,6 +14987,8 @@
     return files.filter(f => touched.has(f.path) || said.includes(f.path.split(/[\\/]/).pop()));
   }
   async function deliverChatMessage(ws, message, steer = false) {
+    // Every send (composer, slash picker, queue, phone) passes here: /clear never reaches the agent.
+    if (/^\/clear$/i.test(String(message.typed ?? message.text ?? '').trim()) && !message.files?.length) return clearChatThread(ws);
     if (_chatSending.has(ws.id) || _chatStarting.has(ws.id) || !findTermById(ws.id)) return false;
     _chatSending.add(ws.id);
     const { text, typed } = message;
@@ -14558,13 +15016,16 @@
       const newTurn = !steer || !_turns.has(ws.id);
       if (newTurn) { _turns.set(ws.id, { since: Date.now(), awaitingPrompt: true }); if (ws.chat.lastFailed) { delete ws.chat.lastFailed; syncTabAgentIcon(ws); } }
       if (curChat() === ws) {
-        const atBottom = flow.scrollHeight - flow.scrollTop - flow.clientHeight <= 1;
+        const atBottom = !!ws._scrollState?.bottom || flow.scrollHeight - flow.scrollTop - flow.clientHeight <= 2;
         flow.querySelector('.thr-empty')?.remove();
         flow.querySelectorAll('.thr-pending').forEach(el => el.remove());
-        flow.insertAdjacentHTML('beforeend', pendingHtml(ws, [...flow.querySelectorAll(':scope > .thr-seg')].at(-1)?.dataset.head || ''));
+        const queueBox = flow.querySelector(':scope > .thr-queue');
+        const html = pendingHtml(ws, [...flow.querySelectorAll(':scope > .thr-seg')].at(-1)?.dataset.head || '');
+        if (queueBox) queueBox.insertAdjacentHTML('beforebegin', html);
+        else flow.insertAdjacentHTML('beforeend', html);
         flow.querySelectorAll('.thr-pending img.thr-img').forEach(bindThreadImage);
-        flow.querySelectorAll('.thr-pending .thr-a2ui-answer').forEach(el => fillA2uiAnswer(ws, el));
-        lockPassedA2ui(flow);
+        flow.querySelectorAll('.thr-pending .thr-oui-answer').forEach(fillOpenuiAnswer);
+        lockPassedOpenui(flow);
         syncThreadComposer(ws);
         if (atBottom) flow.scrollTop = flow.scrollHeight;
       }
@@ -14650,7 +15111,7 @@
     if (snapshot) renderChatQueue(ws, snapshot);
   }
   async function sendQueuedMessage(ws, id, steer = !!chatWorking(ws), completionAt = 0) {
-    if (_queueDraining.has(ws.id) || _chatSending.has(ws.id) || ws._editingQueued) return;
+    if (_queueDraining.has(ws.id) || _chatSending.has(ws.id) || _chatStarting.has(ws.id) || ws._editingQueued) return;
     const message = ws.chat?.queuedMessages?.find(m => m.id === id);
     if (!message) return;
     _queueDraining.add(ws.id);
@@ -14659,8 +15120,10 @@
       if (await deliverChatMessage(ws, message, steer)) {
         if (completionAt) ws._queueCompletionAt = completionAt;
         ws.chat.queuedMessages = ws.chat.queuedMessages.filter(m => m.id !== id);
+        if (!ws.chat.queuedMessages.length) delete ws.chat.queuePaused;
         // Each remaining message waits for the newly dispatched turn, not an old completion.
-        ws.chat.queuedMessages.forEach(m => { if (!m.sendAt) m.after = Math.max(m.after, nextAfter + 1); });
+        ws.chat.queuedMessages.forEach(m => { if (!m.sendAt) m.after = Math.max(m.after || 0, nextAfter + 1); });
+        if (message.sendAt && typeof renderThreadsSidebar === 'function') renderThreadsSidebar();
       } else ws.chat.queuePaused = true;
       updateChatQueue(ws); saveState();
     } finally { _queueDraining.delete(ws.id); }
@@ -14730,9 +15193,17 @@
     if (button.dataset.queueAct === 'remove') {
       if (ws._editingQueued === id) finishQueuedEdit(ws, false);
       ws.chat.queuedMessages = ws.chat.queuedMessages.filter(m => m.id !== id);
+      if (!ws.chat.queuedMessages.length) delete ws.chat.queuePaused;
       if (message?.sendAt) { syncThreadComposer(ws); renderThreadsSidebar(); }
     }
-    else ws.chat.queuePaused = !ws.chat.queuePaused;
+    else {
+      ws.chat.queuePaused = !ws.chat.queuePaused;
+      // Unpausing while the agent is already idle: don't stay blocked on an older after/completion timestamp.
+      if (!ws.chat.queuePaused && !chatWorking(ws)) {
+        ws._queueCompletionAt = 0;
+        for (const m of ws.chat.queuedMessages || []) if (!m.sendAt) m.after = 0;
+      }
+    }
     updateChatQueue(ws); saveState();
   });
   async function drainChatQueue(ws) {
@@ -14743,7 +15214,7 @@
       message.sendAt > 0 && message.sendAt <= now && (!earliest || message.sendAt < earliest.sendAt) ? message : earliest, null);
     if (due && !ws._resuming && !ws._cliView && !chatWorking(ws)) { await sendQueuedMessage(ws, due.id, false); return; }
     const first = queue.find(message => !message.sendAt);
-    if (!first) return;
+    if (!first || ws._resuming || ws._cliView) return;
     const t = liveThreadAgent(ws);
     if (!t) return; // Never send a queued prompt to a shell or restart a closed agent automatically.
     const harness = _tabAgent.get(t.id);
@@ -14797,8 +15268,9 @@
   // A project's own icon (favicon / app icon, found by the main process like T3 Code), else the folder icon.
   // Looked up once per folder per session; the sidebar and composer update when one arrives.
   const _projIcons = new Map(); // cwd -> { value: dataUrl | null } (value absent while loading)
+  let _tsIconTimer = 0;
   function projectIconHtml(cwd, fallback = 'ph-folder') {
-    const folderIcon = `<i class="ph ${fallback}" aria-hidden="true"></i>`;
+    const folderIcon = `<i class="ph ${fallback === 'ph-folder' ? 'ph-folder ft-folder' : fallback}" aria-hidden="true"></i>`;
     if (!cwd || chatFolderName(cwd) === 'No project' || !window.electronAPI?.projectIcon) return folderIcon;
     let entry = _projIcons.get(cwd);
     if (!entry) {
@@ -14811,7 +15283,7 @@
             button.firstElementChild.outerHTML = projectIconHtml(cwd);
           }
         });
-        renderThreadsSidebar();
+        if (!_tsIconTimer) _tsIconTimer = setTimeout(() => { _tsIconTimer = 0; renderThreadsSidebar(); }, 50);
       }, () => { entry.value = null; });
     }
     return entry.value ? `<img class="ts-proj-icon" src="${entry.value}" alt="" aria-hidden="true">` : folderIcon;
@@ -15149,7 +15621,7 @@
     tsAside.inert = !tsOpen;
     document.getElementById('btn-threads')?.setAttribute('aria-expanded', String(tsOpen));
     if (!tsLeft) try { localStorage.setItem('tv-threads-sidebar', tsOpen ? '1' : ''); } catch {}
-    if (tsOpen) renderThreadsSidebar();
+    if (tsOpen && !_booting) renderThreadsSidebar();
     if (!document.body.classList.contains('ui-animations')) tsSettle();
   }
   tsAside.addEventListener('transitionend', e => { if (e.target === tsAside && e.propertyName === 'width') { releaseTermFits(); tsSettle(); } });
@@ -15186,15 +15658,18 @@
     sash.addEventListener('pointermove', move); sash.addEventListener('pointerup', up);
   });
   document.getElementById('btn-threads')?.addEventListener('click', () => setThreadsSidebar(!tsOpen));
-  try { if (!SETTINGS_ONLY && localStorage.getItem('tv-threads-sidebar')) setThreadsSidebar(true); } catch {}
-  try { const place = localStorage.getItem('tv-threads-place'); if (place === 'left' || place === 'swap') { tsPlace.value = place; if (!SETTINGS_ONLY) placeThreads(place); } } catch {}
+  try {
+    const place = localStorage.getItem('tv-threads-place');
+    if (!SETTINGS_ONLY && (place === 'left' || place === 'swap')) { tsPlace.value = place; placeThreads(place); }
+    else if (!SETTINGS_ONLY && localStorage.getItem('tv-threads-sidebar')) setThreadsSidebar(true);
+  } catch {}
   // The Settings window shares localStorage; follow its change here.
   if (!SETTINGS_ONLY) window.addEventListener('storage', e => {
     if (e.key !== 'tv-threads-place') return;
     tsPlace.value = e.newValue || 'right';
     placeThreads(tsPlace.value);
   });
-  setInterval(renderThreadsSidebar, 1000); // working timers and statuses; selection updates on activation
+  setInterval(() => { if (!document.hidden) renderThreadsSidebar(); }, 1000); // working timers and statuses; selection updates on activation
 
   // ── Syntax highlighting (shell, JSON) for tool calls and code blocks: escaped spans, colors from the terminal theme ──
   const tk = (cls, t) => `<span class="tk-${cls}">${escHtml(t)}</span>`;
@@ -15291,17 +15766,24 @@
     ini: 'ini', toml: 'ini', yml: 'ini', yaml: 'ini', png: 'png', jpg: 'jpg', jpeg: 'jpg', gif: 'image', webp: 'image', bmp: 'image', zip: 'archive', gz: 'archive', tar: 'archive' };
   // Its color group (an ft-* class, colored in workspace.css); any other file gets ft-other.
   const FILE_COLORS = Object.fromEntries(Object.entries({
-    js: 'js mjs cjs', ts: 'ts mts cts tsx jsx', html: 'html htm xml', css: 'css scss sass less', py: 'py', rs: 'rs',
+    js: 'js mjs cjs', ts: 'ts mts cts', react: 'jsx tsx', html: 'html htm xml', css: 'css scss sass less', py: 'py', rs: 'rs',
     c: 'c h cpp cc hpp cs', go: 'go', jvm: 'java kt kts scala', rb: 'rb', php: 'php', shell: 'sh bash zsh fish ps1 bat cmd',
-    json: 'json jsonc json5', config: 'yml yaml toml ini env conf lock cfg', md: 'md mdx txt rst', data: 'csv tsv sql db',
-    vue: 'vue', svelte: 'svelte', pdf: 'pdf', image: 'png jpg jpeg gif webp bmp svg ico', archive: 'zip gz tar rar 7z',
+    json: 'json jsonc json5', config: 'yml yaml toml ini env conf lock cfg npmrc nvmrc eslintrc prettierrc babelrc editorconfig dockerignore',
+    git: 'gitignore gitattributes gitmodules gitkeep', md: 'md mdx txt rst', data: 'csv tsv sql db sqlite',
+    vue: 'vue', svelte: 'svelte', pdf: 'pdf', svg: 'svg', image: 'png jpg jpeg gif webp bmp ico', archive: 'zip gz tar rar 7z',
   }).flatMap(([group, exts]) => exts.split(' ').map(ext => [ext, group])));
   const linkFileIcon = href => {
     const path = href.replace(/#.*$/, '').replace(/:\d+(:\d+)?$/, '');
     if (/[\\/]$/.test(path)) return 'ph-folder ft-folder';
-    const ext = (path.match(/\.(\w+)$/) || [])[1]?.toLowerCase();
+    const base = path.split(/[\\/]/).pop().toLowerCase();
+    const ext = (base.match(/\.(\w+)$/) || [])[1];
     const icon = /^json[c5]?$/.test(ext) ? 'ph-brackets-curly' : FILE_ICONS[ext] ? 'ph-file-' + FILE_ICONS[ext] : ext ? 'ph-file-code' : 'ph-file';
-    return `${icon} ft-${FILE_COLORS[ext] || 'other'}`;
+    const group = FILE_COLORS[ext]
+      || (/^\.env(\.|$)|(?:^|[.-])lock$/.test(base) ? 'config'
+        : /^dockerfile(\.|$)/.test(base) ? 'ts'
+        : /^makefile$/.test(base) ? 'shell'
+        : /^license(\.|$)/.test(base) ? 'md' : 'other');
+    return `${icon} ft-${group}`;
   };
   // A link's icon: web links show the site's /favicon.ico (the globe when it has none), paths their file type.
   const _faviconMissing = new Set(); // hosts whose favicon failed: straight to the globe on re-render
@@ -15344,15 +15826,15 @@
     if (_faviconMissing.has(host)) return globe;
     return `<img class="thr-favicon" src="${origin}/favicon.ico" data-host="${host}" alt="" loading="lazy" referrerpolicy="no-referrer">`;
   };
-  // ── Sources: the web pages a reply links to (markdown links, A2UI item titles), behind a footer button that opens
+  // ── Sources: the web pages a reply links to (markdown links, OpenUI recommendation titles and sources), behind a footer button that opens
   // a dialog listing them all. ──
   function replySources(msg) {
     const seen = new Map();
-    msg.querySelectorAll('.thr-msg-text button.thr-link[data-href], .thr-msg-text a[href^="http"]').forEach(el => {
+    msg.querySelectorAll('.thr-msg-text .thr-link[data-href], .thr-msg-text a[href^="http"]').forEach(el => {
       const href = el.dataset.href || el.getAttribute('href');
       if (!/^https?:\/\//i.test(href)) return;
       const key = href.replace(/[/#]+$/, '');
-      const title = el.textContent.replace(/^\s*\d+\.\s+/, '').trim(); // an ItemList title's "1. " number
+      const title = el.textContent.replace(/^\s*\d+\.\s+/, '').trim(); // a RecommendationList title's "1. " number
       if (!seen.has(key)) seen.set(key, { href, title: title && title !== href ? title : '' });
       else if (!seen.get(key).title && title !== href) seen.get(key).title = title;
     });
@@ -15464,16 +15946,35 @@
     }
     return kids(el);
   }
+  const INLINE_COPY_ANCESTOR = 'strong, b, em, del, s, .thr-link, .thr-image-ref, .thr-skill-ref, .thr-cite';
   function mdFromRange(range, scope) {
-    let fragment = range.cloneContents();
-    // cloneContents omits shared ancestors, including a link when only its label is selected.
     let ancestor = range.commonAncestorContainer;
     if (ancestor.nodeType !== Node.ELEMENT_NODE) ancestor = ancestor.parentElement;
-    while (ancestor && ancestor !== scope && scope.contains(ancestor)) {
-      const wrapper = ancestor.cloneNode(false);
-      wrapper.append(fragment);
-      fragment = wrapper;
-      ancestor = ancestor.parentElement;
+    // Copying inside a code block copies raw code text without adding ``` fences (like T3 Code).
+    const pre = ancestor?.closest('pre');
+    if (pre && scope.contains(pre)) return range.toString();
+    let fragment = range.cloneContents();
+    // Wrap only shared inline ancestors (links, bold/italic) — never block containers like ul/li/blockquote/h1..h6
+    // unless the cloned fragment itself consists of their direct child items (e.g. multiple selected <li>s).
+    const hasLi = [...fragment.children].some(c => c.nodeName === 'LI');
+    const hasTr = [...fragment.children].some(c => c.nodeName === 'TR');
+    if (hasLi && ancestor && (ancestor.nodeName === 'UL' || ancestor.nodeName === 'OL') && scope.contains(ancestor)) {
+      const list = ancestor.cloneNode(false);
+      list.append(fragment);
+      fragment = list;
+    } else if (hasTr && ancestor?.closest('table') && scope.contains(ancestor.closest('table'))) {
+      const table = ancestor.closest('table').cloneNode(false);
+      table.append(fragment);
+      fragment = table;
+    } else {
+      while (ancestor && ancestor !== scope && scope.contains(ancestor)) {
+        if (ancestor.matches(INLINE_COPY_ANCESTOR)) {
+          const wrapper = ancestor.cloneNode(false);
+          wrapper.append(fragment);
+          fragment = wrapper;
+        }
+        ancestor = ancestor.parentElement;
+      }
     }
     // A collapsed section (Worked for…, thinking, steps) copies nothing of what it hides.
     for (const d of fragment.querySelectorAll?.('details:not([open])') || []) [...d.childNodes].forEach(c => { if (c.nodeName !== 'SUMMARY') c.remove(); });
@@ -15541,7 +16042,7 @@
           if (destination !== undefined) href = destinations[Number(destination)];
           if (bare) { href = label = bare; }
           const tip = /^https?:/i.test(href) ? href : href.split(/[\\/]/).filter(Boolean).at(-1) || href;
-          const link = label ? `<button type="button" class="thr-link" data-href="${href}" title="${tip}">${linkIconHtml(href)}${label}</button>` : '';
+          const link = label ? `<a href="#" class="thr-link" draggable="false" data-href="${href}" title="${tip}">${linkIconHtml(href)}${label}</a>` : '';
           const raw = href.replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
           // ![alt](https://…) and ![alt](data:image/…) are shown inline, never fetched until the markdown says so; a failed load falls back to the alt text.
           if (bang && !bare && (/^https?:\/\//i.test(raw) || /^data:image\/(png|jpe?g|gif|webp);base64,/i.test(raw)))
@@ -15619,16 +16120,16 @@
       const indent = f[2].length, closed = !!f[6];
       const body = f[5].replace(/^\n/, '').split('\n').map(l => l.replace(new RegExp(`^[ \\t]{0,${indent}}`), '')).join('\n');
       const m = Object.assign(['', f[4], body], { index: f.index + f[1].length }), end = f.index + f[0].length;
-      // A complete ```a2ui block of A2UI messages renders as part of the reply, not as code: an empty host that
-      // mountA2ui fills after render. (An unfinished one, still streaming, shows as code until it closes.)
-      if (/^a2ui$/i.test(m[1].trim()) && closed && window.A2UI?.parse(m[2])) {
-        out += inline(text.slice(last, m.index)) + `<div class="thr-a2ui a2ui-host" data-src="${escHtml(m[2])}"></div>`;
+      // A complete ```openui block (OpenUI Lang) renders as part of the reply, not as code: an empty host that
+      // mountOpenui fills after render. (An unfinished one, still streaming, shows as code until it closes.)
+      if (/^openui(-lang)?$/i.test(m[1].trim()) && closed && window.OpenUIView?.isProgram(m[2])) {
+        out += inline(text.slice(last, m.index)) + `<div class="thr-oui oui-host" data-src="${escHtml(m[2])}"></div>`;
         last = end;
         continue;
       }
-      // A submitted A2UI form (sent from a surface's button): shown as the answers, not JSON; fillA2uiAnswer fills it.
-      if (/^a2ui-action$/i.test(m[1].trim()) && closed) {
-        out += inline(text.slice(last, m.index)) + `<div class="thr-a2ui-answer" data-src="${escHtml(m[2])}"></div>`;
+      // A submitted OpenUI form (sent from a block's button): shown as the answers, not JSON; fillOpenuiAnswer fills it.
+      if (/^openui-action$/i.test(m[1].trim()) && closed) {
+        out += inline(text.slice(last, m.index)) + `<div class="thr-oui-answer" data-src="${escHtml(m[2])}"></div>`;
         last = end;
         continue;
       }
@@ -15776,9 +16277,13 @@
     const interruptions = all.filter(item => item.why !== 'error');
     if (tab.chat?.interruptedAt && !all.some(item => item.at === tab.chat.interruptedAt)) interruptions.push({ at: tab.chat.interruptedAt });
     const prompts = interruptions.length ? [...flow.querySelectorAll(':is(.thr-msg.user, .thr-resumed, .thr-merge-status)[data-ts]')] : [];
+    // A history over MAX_ITEMS shows only its latest items: a stop before them lost the prompt that followed it,
+    // and with nothing to go before its row would drop to the bottom, under the turn running now.
+    const shownFrom = Math.max(0, ...[...flow.querySelectorAll('.thr-note[data-from]')].map(el => Number(el.dataset.from) || 0));
     // Where each interruption row belongs, ignoring the rows already shown (placed by an earlier call).
     const want = [];
     for (const { at, promptTs, why } of interruptions.sort((a, b) => a.at - b.at)) {
+      if (at < shownFrom) continue;
       const next = prompts.find(el => Number(el.dataset.ts) > Math.max(at, promptTs || 0));
       let anchor = next;
       // A model header introduces the next prompt. Keep the previous turn's
@@ -15989,12 +16494,9 @@
     const el = threadPart(surface, 'ctx');
     if (!el) return;
     const h = harnessOf(chatOpts(ws).harness), u = h && _usageLimits?.[h.id];
-    if (window.electronAPI?.usageLimits && h && usageProviderIds.includes(h.id) && Date.now() - _usageRingAskAt > 5 * 60000) {
-      _usageRingAskAt = Date.now(); // at most every 5 min from here (a refresh starts the agent's CLI)
-      void refreshUsageLimits().then(() => {
-        const tab = curChat();
-        if (tab) { syncUsageRing(tab); renderQuotaResume(tab); }
-      });
+    if (window.electronAPI?.usageLimits && h && usageProviderIds.includes(h.id) && Date.now() - _usageRingAskAt > 60000) {
+      _usageRingAskAt = Date.now();
+      void refreshUsageLimits();
     }
     const windows = (u?.windows || []).filter(w => Number.isFinite(w.used));
     setUsageMeter(el, 'meterPlan', windows.length ? { name: h.name, bin: h.bin, plan: u.plan || '', windows } : null);
@@ -16027,15 +16529,15 @@
     const cp = ctx && pct(ctx.used / ctx.max * 100), top = plan?.windows.reduce((a, b) => (
       a.mins && b.mins ? (b.mins < a.mins ? b : a) : a.mins ? a : b.mins ? b : b.used > a.used ? b : a));
     el.style.setProperty('--ctx-cells', ctx ? meterCells(cp, 8) : 0);
-    el.style.setProperty('--plan-cells', top ? meterCells(top.used, 8) : 0);
+    el.style.setProperty('--plan-cells', top ? meterCells(usagePercent(top.used), 8) : 0);
     el.classList.toggle('no-ctx', !ctx);
     el.classList.toggle('no-plan', !top);
     el.classList.toggle('warm', top?.used >= 70);
     el.style.setProperty('--heat', top ? quotaHeat(top.used) : 0);
     el.setAttribute('aria-label', [ctx && `Context: ${fmtTokens(ctx.used)} of ${fmtTokens(ctx.max)} tokens (${cp}%)`,
-      top && `${plan.name} usage: ${top.label} ${pct(top.used)}% used`].filter(Boolean).join(', '));
+      top && `${plan.name} usage: ${top.label} ${pct(usagePercent(top.used))}% ${usageRemaining() ? 'left' : 'used'}`].filter(Boolean).join(', '));
     // Hover: the meter in brief, e.g. "Context 19% · Session 42% · Weekly 85%" (the card has the rest).
-    el.dataset.tip = [ctx && `Context ${cp}%`, ...(plan?.windows || []).map(w => `${w.label} ${pct(w.used)}%`)].filter(Boolean).join(' · ');
+    el.dataset.tip = [ctx && `Context ${cp}%`, ...(plan?.windows || []).map(w => `${w.label} ${pct(usagePercent(w.used))}%${usageRemaining() ? ' left' : ''}`)].filter(Boolean).join(' · ');
     el._cardHtml = usageCardHtml(ctx, cp, plan);
     // An open card follows the live data; rebuilt only when its content changed.
     const pop = _skillPop?.anchor === el && _skillPop.pop;
@@ -16093,9 +16595,11 @@
         const used = Math.min(100, Math.max(0, Math.round(w.used)));
         const even = w.resetsAt && w.mins ? Math.min(100, Math.max(0, 100 - (w.resetsAt - now) / (w.mins * 60000) * 100)) : null;
         const pace = even == null ? '' : used > even + 5 ? 'Ahead of pace' : used < even - 5 ? 'Under pace' : 'On pace';
-        const kinds = Array.from({ length: N }, (_, i) => (i < meterCells(used, N) ? 'on' : ''));
-        return `<div class="uc-win${used >= 70 ? ' warm' : ''}" style="--heat:${quotaHeat(used)}">${row(`<span class="uc-label">${escHtml(w.label)}</span>`, `${used}%`)}`
-          + cells(kinds, even == null ? '' : `<b class="uc-pace" style="left:${even.toFixed(1)}%"></b>`)
+        // Remaining mode flips the number, the filled cells and the even-pace mark; pace and heat stay on usage.
+        const left = usageRemaining(), shown = left ? 100 - used : used, mark = left ? 100 - even : even;
+        const kinds = Array.from({ length: N }, (_, i) => (i < meterCells(shown, N) ? 'on' : ''));
+        return `<div class="uc-win${used >= 70 ? ' warm' : ''}" style="--heat:${quotaHeat(used)}">${row(`<span class="uc-label">${escHtml(w.label)}</span>`, `${shown}%${left ? ' left' : ''}`)}`
+          + cells(kinds, even == null ? '' : `<b class="uc-pace" style="left:${mark.toFixed(1)}%"></b>`)
           + (w.resetsAt || pace ? row(w.resetsAt ? `Resets ${at(w.resetsAt)} · in ${fmtLeft(w.resetsAt - now)}` : '', pace, ' uc-dim') : '') + '</div>';
       }).join('');
       const planName = plan.plan ? `<span class="uc-plan">${escHtml(plan.plan[0].toUpperCase() + plan.plan.slice(1))}</span>` : '';
@@ -16103,8 +16607,7 @@
     }
     // Minutes only, so the pinned card doesn't re-render every second.
     const ago = plan && _usageAt ? Math.floor((Date.now() - _usageAt) / 60000) : null;
-    const foot = !plan ? '' : `<div class="uc-foot"><span>${ago == null ? '' : `Updated ${ago < 1 ? 'just now' : `${ago} min ago`}`}</span>`
-      + '<button type="button" class="uc-icon" data-act="refresh" aria-label="Refresh"><i class="ph ph-arrows-clockwise" aria-hidden="true"></i></button>'
+    const foot = !plan ? '' : `<div class="uc-foot">` + '<button type="button" class="uc-icon" data-act="refresh" aria-label="Refresh"><i class="ph ph-arrows-clockwise" aria-hidden="true"></i></button>' + `<span>${ago == null ? '' : `Updated ${ago < 1 ? 'just now' : `${ago} min ago`}`}</span>`
       + '<button type="button" class="uc-btn" data-act="usage">Open usage</button></div>';
     return `<div class="uc-cols">${left}${right}</div>${foot}`;
   }
@@ -16127,6 +16630,7 @@
       if (flow._historyLoad === load) delete flow._historyLoad;
     }
   }
+  let _bootChatPrefetch = null;
   async function loadThreadFlow(ws, surface, flow, storeId) {
     const api = window.electronAPI;
     const segs = threadSegments(ws);
@@ -16138,29 +16642,37 @@
     if (segs.length && !api?.threadHistory) note = 'The history preview needs the desktop app.';
     else if (segs.length) {
       const meta = threadMeta(ws);
+      const pref = _bootChatPrefetch && _bootChatPrefetch.id === ws.id && _bootChatPrefetch.storeId === storeId ? _bootChatPrefetch : null;
+      if (pref) _bootChatPrefetch = null;
+      // Start the full transcript read immediately in parallel with the saved preview so switching/booting never pays both serially.
+      let fullDone = false;
+      const fullPromise = (pref?.full || api.threadHistory(meta)).then(
+        res => { fullDone = true; return { ok: true, res }; },
+        () => { fullDone = true; return { ok: false }; }
+      );
       if (!flow.firstElementChild) {
         flow.innerHTML = '<div class="thr-empty" role="status"><span class="tv-loading-spinner" aria-hidden="true"></span><span>Loading conversation…</span></div>';
       }
-      if (!flow._historyPreviewTried && !flow.dataset.seen && api.threadHistoryPreview
+      if (!flow._historyPreviewTried && !flow.dataset.seen && (pref?.preview || api.threadHistoryPreview)
         && !ws.chat?.side && !pendingMessages(ws).length && !chatWorking(ws)
         && (!ws._scrollState || ws._scrollState.bottom)) {
         flow._historyPreviewTried = true;
-        const cached = await api.threadHistoryPreview(meta).catch(() => null);
+        const cached = await (pref?.preview || api.threadHistoryPreview(meta)).catch(() => null);
         if (!current()) return;
-        if (cached?.length && !flow.dataset.seen && !pendingMessages(ws).length && !chatWorking(ws)) {
+        // Skip the intermediate preview render if the full history is already ready.
+        if (!fullDone && cached?.length && !flow.dataset.seen && !pendingMessages(ws).length && !chatWorking(ws)) {
           renderThreadFlow(ws, surface, flow, segs, cached, '', true);
-          // Show the saved tail before parsing or rendering the full transcript.
-          if (!document.hidden) await new Promise(resolve => {
-            const timeout = setTimeout(() => { cancelAnimationFrame(frame); resolve(); }, 64);
-            let frame = requestAnimationFrame(() => {
-              frame = requestAnimationFrame(() => { clearTimeout(timeout); resolve(); });
-            });
+          // Yield a single frame so the saved tail paints immediately while fullPromise finishes.
+          if (!document.hidden && !fullDone) await new Promise(resolve => {
+            const timeout = setTimeout(() => { cancelAnimationFrame(frame); resolve(); }, 32);
+            const frame = requestAnimationFrame(() => { clearTimeout(timeout); resolve(); });
           });
           if (!current()) return;
         }
       }
-      try { hist = await api.threadHistory(meta); }
-      catch { note = 'Could not read the history.'; }
+      const full = await fullPromise;
+      if (full.ok) hist = full.res;
+      else note = 'Could not read the history.';
     }
     if (!current()) return;
     if (note && flow._showingHistoryPreview) return;
@@ -16214,12 +16726,12 @@
       saveState();
     });
     // A sent message is in the transcript: the user message at or after it was sent, starting with its text.
-    const inTranscript = (text, at, afterTs = 0, beforeTs = Infinity) => {
+    const inTranscript = (text, at, afterTs = 0, beforeTs = Infinity, claimed = null) => {
       // (Hidden notes, e.g. a dropped thread's, never reach the transcript's text.)
       const head = text.replace(/\s*<terminalvibe_context\b[\s\S]*?<\/terminalvibe_context>\s*$/, '').replace(/\s+/g, ' ').trim().slice(0, 60)
         .replace(/^[/$]/, ''); // a sent "/skill" can come back as "$skill" in the transcript
       for (const segment of hist) {
-        const match = segment.items.find(m => m.role === 'user' && !m.stopped && (Date.parse(m.ts) || Infinity) >= at - 5000
+        const match = segment.items.find(m => m.role === 'user' && !m.stopped && (!claimed || !claimed.has(m)) && (Date.parse(m.ts) || Infinity) >= at - 5000
           && (!afterTs || Date.parse(m.ts) > afterTs) && (beforeTs === Infinity || Date.parse(m.ts) < beforeTs)
           && String(m.text || '').replace(/\s+/g, ' ').includes(head));
         if (match) return match;
@@ -16269,9 +16781,10 @@
       resumed.add(ts);
       if (!preview && !entry.ts) { entry.ts = ts; saveState(); }
     }
-    const working = !!chatWorking(ws);
+    const working = !!chatWorking(ws), claimed = new Set();
     const remaining = pending.filter(pend => {
-      const got = inTranscript(pend.text, pend.at, pend.afterTs);
+      const got = inTranscript(pend.text, pend.at, pend.afterTs, Infinity, claimed);
+      if (got) claimed.add(got);
       if (got && pend.resume) {
         pend.resumeTs = got.ts;
         resumed.add(got.ts);
@@ -16297,7 +16810,7 @@
     const sigP = sig + '|r' + [...resumed].join(',') + '|p' + remaining.length + (working ? '|w' : '') + (awaitingTurnPrompt ? '|awaiting-prompt' : '') + '|c' + ctx.key;
     if (sigP === (surface === thrPage ? _flowSig : flow.dataset.signature)) return;
     if (surface === thrPage) _flowSig = sigP; else flow.dataset.signature = sigP;
-    const atBottom = flow.scrollHeight - flow.scrollTop - flow.clientHeight <= 1;
+    const atBottom = !!ws._scrollState?.bottom || flow.scrollHeight - flow.scrollTop - flow.clientHeight <= 2;
     const scrollTop = flow.scrollTop;
     const distanceFromBottom = replacingPreview ? flow.scrollHeight - flow.clientHeight - scrollTop : 0;
     ws._usedModel = { harness: segs.at(-1)?.harness, model: hist[segs.length - 1]?.usedModel || null }; // for pendingHtml's headers
@@ -16391,7 +16904,8 @@
       const used = (o = {}) => (o.harness || seg.harness) === seg.harness ? res.usedModel : null;
       addAgentHeader(firstOptions || seg, seg.harness, firstOptions ? first.ts : seg.since, used(firstOptions || seg));
       if (seg.handoff) html += `<div class="thr-note"><i class="ph ph-arrows-left-right" aria-hidden="true"></i>Started with the full history of the ${i} earlier session${i > 1 ? 's' : ''}</div>`;
-      if (res.trimmed) html += `<div class="thr-note">${res.trimmed} earlier items not shown</div>`;
+      // data-from: where the shown part starts (renderChatResume leaves out stops from the hidden part).
+      if (res.trimmed) html += `<div class="thr-note" data-from="${Date.parse(res.items[0]?.ts) || 0}">${res.trimmed} earlier items not shown</div>`;
       // A run of tool calls opens to every call and its full command or arguments.
       const toolsHtml = (tools, key, completed, changedFiles) => {
         const last = tools[tools.length - 1];
@@ -16572,7 +17086,7 @@
           // Where "Worked for" lands when it ends. Open until the user folds it; its own key,
           // so the finished turn still starts folded. syncWorking puts "Thinking" inside and the timer beside "Working".
           html += `<details class="thr-turn thr-turn-live" data-key="live:${i}:${prompt.j}"><summary><span class="thr-shimmer">Working</span><span class="thr-working-time"></span>`
-            + `<i class="ph ph-caret-right thr-turn-caret" aria-hidden="true"></i></summary><div class="thr-turn-steps">${stepsHtml(steps, i + ':' + prompt.j)}</div></details>`;
+            + `<i class="ph ph-caret-right thr-turn-caret" aria-hidden="true"></i></summary><div class="thr-turn-scroll"><div class="thr-turn-steps">${stepsHtml(steps, i + ':' + prompt.j)}</div></div></details>`;
         }
         else if (steps.length) {
           const tk = 'turn:' + i + ':' + prompt.j;
@@ -16705,10 +17219,10 @@
       b.innerHTML = '<i class="ph ph-check" aria-hidden="true"></i>';
       setTimeout(() => { b.innerHTML = '<i class="ph ph-copy" aria-hidden="true"></i>'; }, 1200);
     }));
-    const a2uiClaimed = new Set();
-    content.querySelectorAll('.a2ui-host').forEach(host => mountA2ui(ws, host, a2uiClaimed));
-    content.querySelectorAll('.thr-a2ui-answer').forEach(el => fillA2uiAnswer(ws, el)); // after the surfaces it names
-    content.querySelectorAll('.thr-msg.assistant').forEach(addSourcesButton); // after the A2UI surfaces: their links count
+    const ouiClaimed = new Set();
+    content.querySelectorAll('.oui-host').forEach(host => mountOpenui(ws, host, ouiClaimed));
+    content.querySelectorAll('.thr-oui-answer').forEach(fillOpenuiAnswer);
+    content.querySelectorAll('.thr-msg.assistant').forEach(addSourcesButton); // after the OpenUI blocks: their links count
     content.querySelectorAll('.thr-fork[data-item]').forEach(b => b.addEventListener('click', () => forkChatAt(ws, Number(b.dataset.seg), Number(b.dataset.item))));
     content.querySelectorAll('.thr-reply-btn').forEach(b => b.addEventListener('click', () => replyToMessage(ws, b.closest('.thr-msg'), b.dataset.agent)));
     content.querySelectorAll('.thr-sub[data-sub-call]').forEach(b => b.addEventListener('click', () => openSubagentThread(ws, b.dataset)));
@@ -16716,8 +17230,8 @@
       const d = _chatDiffs.get(b.closest('.thr-changes').dataset.diffKey);
       if (d) openChatDiffPanel(ws, d.files, d.cwd, b.closest('.thr-changes').dataset.diffKey);
     }));
-    flow.append(content);
-    lockPassedA2ui(flow);
+    if (content._mount) content._mount(); else flow.append(content);
+    lockPassedOpenui(flow);
     refreshAgentProcCards();
     renderChatErrors(ws, flow);
     syncWorking(ws, surface);
@@ -16729,14 +17243,25 @@
     }
     newImages.forEach(img => bindThreadImage(img, img.matches('.thr-msg.user[data-key] > .thr-images .thr-img')));
     observeThreadImages(flow);
-    if (!flow.dataset.seen && ws._scrollState && !ws._scrollState.bottom) { flow.scrollTop = ws._scrollState.top; flow.dataset.seen = '1'; } // back where it was
+    // Apply prompt-rail padding and composer padding BEFORE measuring bottom so post-render observers don't shift scroll.
+    if (surface === thrPage) {
+      renderPromptNav();
+      if (!surface.style.getPropertyValue('--thr-composer-pad')) {
+        const cw = surface.querySelector('.thr-composer-wrap');
+        if (cw?.offsetHeight) surface.style.setProperty('--thr-composer-pad', cw.offsetHeight + 12 + 'px');
+      }
+    }
+    const wasSeen = !!flow.dataset.seen;
+    if (!wasSeen && ws._scrollState && !ws._scrollState.bottom) { flow.scrollTop = ws._scrollState.top; flow.dataset.seen = '1'; } // back where it was
     else {
       const bottom = Math.max(0, flow.scrollHeight - flow.clientHeight);
-      const restoredTop = atBottom || !flow.dataset.seen ? bottom
-        : replacingPreview ? bottom - distanceFromBottom : scrollTop;
+      const pinBottom = atBottom || !wasSeen || (replacingPreview && distanceFromBottom <= 2);
+      const restoredTop = pinBottom ? bottom
+        : replacingPreview ? Math.max(0, bottom - distanceFromBottom) : scrollTop;
       // Assigning the current position cancels an in-flight smooth scroll.
       if (flow.scrollTop !== restoredTop) flow.scrollTop = restoredTop;
       flow.dataset.seen = '1';
+      if (surface === thrPage) ws._scrollState = { top: flow.scrollTop, bottom: pinBottom };
     }
     if (surface === thrPage) syncScrollEnd();
   }
@@ -16827,9 +17352,49 @@
     // A selection across messages copies them as a transcript of their original markdown.
     if (!flow._copyBound) {
       flow._copyBound = true;
-      // Chips are user-select:all (selected whole in a drag); a plain click on one must not select it.
+      // Atomic message chips use user-select:none so Chromium never cuts them in half or flickers during drag;
+      // mark any chip completely enclosed by the selection range with .sel so it highlights cleanly as one unit.
+      if (!document._tvChipSelBound) {
+        document._tvChipSelBound = true;
+        const CHIP_SEL = '.thr-inline-ref, .thr-image-ref, .thr-thread-mention, .thr-cite';
+        const selectedChips = new Set();
+        const clearChips = () => { for (const c of selectedChips) c.classList.remove('sel'); selectedChips.clear(); };
+        document.addEventListener('selectionchange', () => {
+          const sel = window.getSelection();
+          if (!sel || sel.isCollapsed || !sel.rangeCount) { if (selectedChips.size) clearChips(); return; }
+          const r = sel.getRangeAt(0);
+          const root = r.commonAncestorContainer.nodeType === Node.ELEMENT_NODE ? r.commonAncestorContainer : r.commonAncestorContainer.parentElement;
+          const host = root?.closest?.('.thr-flow');
+          if (!host) { if (selectedChips.size) clearChips(); return; }
+          const next = new Set();
+          const chipRange = document.createRange();
+          const candidates = root.querySelectorAll ? root.querySelectorAll(CHIP_SEL) : [];
+          for (const chip of candidates) {
+            if (!chip.closest('.thr-msg-text')) continue;
+            // Only mark the outermost chip when one wraps another (e.g. .thr-inline-ref > .thr-image-ref).
+            if (chip.parentElement?.closest(CHIP_SEL)) continue;
+            chipRange.selectNode(chip);
+            if (r.compareBoundaryPoints(Range.START_TO_START, chipRange) <= 0
+              && r.compareBoundaryPoints(Range.END_TO_END, chipRange) >= 0) next.add(chip);
+          }
+          for (const c of selectedChips) if (!next.has(c)) { c.classList.remove('sel'); selectedChips.delete(c); }
+          for (const c of next) if (!selectedChips.has(c)) { c.classList.add('sel'); selectedChips.add(c); }
+        });
+      }
+      // Triple-click selects the entire paragraph/item including any leading, middle, or trailing atomic chips
+      // (Chromium's native triple-click stops at inline-flex / user-select:none chip boundaries).
       flow.addEventListener('mousedown', e => {
-        if (e.button === 0 && !e.shiftKey && e.target.closest?.('.thr-msg-text :is(.thr-inline-ref, .thr-image-ref, .thr-thread-mention, .thr-cite)')) e.preventDefault();
+        if (e.button !== 0 || e.detail < 3) return;
+        const msg = e.target.closest?.('.thr-msg-text');
+        if (!msg || e.target.closest('pre')) return;
+        const block = e.target.closest('p, li, blockquote, .thr-h, td, th') || msg;
+        if (!block.querySelector('.thr-inline-ref, .thr-image-ref, .thr-thread-mention, .thr-cite')) return;
+        e.preventDefault();
+        const range = document.createRange();
+        range.selectNodeContents(block);
+        const sel = window.getSelection();
+        sel.removeAllRanges();
+        sel.addRange(range);
       });
       flow.addEventListener('copy', e => {
         const sel = getSelection();
@@ -16896,27 +17461,36 @@
     // Folding a work dropdown (turn steps, tool group, changed files, sub-agents) folds the ones nested in it too.
     else if (!e.target.open && e.target.matches?.('.thr-turn, .thr-tools, .thr-changes-list, .thr-subs')) e.target.querySelectorAll('details[open]').forEach(d => { d.open = false; });
   }, true);
-  // ── A2UI surfaces in agent replies (a2ui.js): one surface registry per chat, so a later block can update an earlier
-  // surface. A rendered block is cached by message + position + source and moved into the re-rendered host, so a
-  // streaming update or a chat switch keeps what the user entered. A button action goes to the agent as a message. ──
-  const _a2ui = new Map();
-  function mountA2ui(ws, host, claimed = new Set()) {
-    const src = host.dataset.src || '', msgs = window.A2UI?.parse(src);
-    if (!msgs) return;
-    let state = _a2ui.get(ws.id);
-    if (!state) _a2ui.set(ws.id, state = window.A2UI.state());
+  // ── OpenUI blocks in agent replies (openui.js). A rendered block is cached per chat by its source and moved into the
+  // re-rendered host, so a streaming update or a chat switch keeps what the user entered. A button that talks to the
+  // agent sends it a message. ──
+  const _oui = new Map();
+  function mountOpenui(ws, host, claimed = new Set()) {
+    const src = host.dataset.src || '';
+    if (!window.OpenUIView) return;
+    let blocks = _oui.get(ws.id);
+    if (!blocks) _oui.set(ws.id, blocks = new Map());
     // Keyed by its source, not the message's key: that key can shift while a turn streams in (live items, then the
-    // transcript), and a new key built the surface again, which blinked. Same source twice: the nth copy gets the
+    // transcript), and a new key built the block again, which blinked. Same source twice: the nth copy gets the
     // nth element; one still shown in an untouched turn, or taken earlier in this render, isn't reused.
     let key, el;
     for (let n = 0; ; n++) {
-      key = `${src}\u0000${n}`; el = state.blocks.get(key);
+      key = `${src}\u0000${n}`; el = blocks.get(key);
       if (!el || (!el.isConnected && !claimed.has(el))) break;
     }
     if (el) claimed.add(el);
     if (!el) {
-      el = window.A2UI.mount(state, msgs, {
+      el = window.OpenUIView.mount(src, {
+        highlight: (code, lang) => hlFence(code, lang),
         markdown: mdLite,
+        icons: loadLucideNames, // OpenUI Icon(name): Lucide codepoints
+        // The part of the history a chart tooltip may use: the composer floats over the flow's bottom padding.
+        visibleArea: node => {
+          const flow = node.closest('.thr-flow');
+          if (!flow) return null;
+          const r = flow.getBoundingClientRect();
+          return { top: r.top, bottom: r.bottom - (parseFloat(getComputedStyle(flow).paddingBottom) || 0) };
+        },
         openUrl: url => { if (/^https?:/i.test(url)) openChatWebLink(url, false); },
         previewImage: url => window.electronAPI?.pagePreviewImage?.(url).catch(() => null) ?? Promise.resolve(null),
         searchImage: query => window.electronAPI?.searchImage?.(query).catch(() => null) ?? Promise.resolve(null),
@@ -16929,39 +17503,41 @@
           const r = await window.electronAPI?.readImageFile?.(file, { svg: true }).catch(() => null);
           return r?.data ? `data:${r.mediaType};base64,${r.data}` : null;
         },
-        onAction: ({ message, userMessage, dataModel }) => sendChatText(ws, `${userMessage || `A2UI action: ${message.action.name}`}\n\n`
-          + '```a2ui-action\n' + JSON.stringify(message) + (dataModel ? '\n' + JSON.stringify(dataModel) : '') + '\n```'),
+        // A form's values (and the answers people read) follow the message in an ```openui-action block; a plain
+        // follow-up or button sends just its text.
+        onAction: ({ message, form, values, answers, context }) => sendChatText(ws, (message || 'Submitted')
+          + (form || context !== undefined ? '\n\n```openui-action\n' + JSON.stringify({ form, values, answers, context }) + '\n```' : '')),
       });
-      state.blocks.set(key, el);
+      blocks.set(key, el);
       claimed.add(el);
     }
     host.replaceChildren(el);
   }
-  // A submitted A2UI form in the user's message: label / answer rows (textContent: the values are user input). Its
-  // surface counts as answered, so after a reload or restart it stays locked too.
-  function fillA2uiAnswer(ws, el) {
-    const state = _a2ui.get(ws.id), sent = window.A2UI?.answer(state, el.dataset.src || '');
-    if (sent) window.A2UI.lock(state, sent.surfaceId);
-    if (!sent?.rows.length) { el.remove(); return; }
-    el.replaceChildren(...sent.rows.flatMap(([label, value]) => {
+  // A submitted OpenUI form in the user's message: label / answer rows (textContent: the values are user input).
+  function fillOpenuiAnswer(el) {
+    const rows = window.OpenUIView?.answer(el.dataset.src || '');
+    if (!rows?.length) { el.remove(); return; }
+    el.replaceChildren(...rows.flatMap(([label, value]) => {
       const k = document.createElement('span'), v = document.createElement('span');
-      k.className = 'thr-a2ui-answer-label'; k.textContent = label;
-      v.className = 'thr-a2ui-answer-value'; v.textContent = value;
+      k.className = 'thr-oui-answer-label'; k.textContent = label;
+      v.className = 'thr-oui-answer-value'; v.textContent = value;
       return [k, v];
     }));
   }
-  // A surface whose turn has passed (a user message follows it) is answered too: the user moved on without its button.
-  function lockPassedA2ui(flow) {
+  // A form whose turn has passed (a user message follows it) is answered: the user moved on without its button, or
+  // sent it before a reload.
+  function lockPassedOpenui(flow) {
     const last = [...flow.querySelectorAll('.thr-msg.user:not(.thr-queued-message)')].at(-1);
-    if (last) flow.querySelectorAll('.a2ui-block').forEach(b => {
-      if (b.compareDocumentPosition(last) & Node.DOCUMENT_POSITION_FOLLOWING) window.A2UI.lockBlock(b);
+    if (last) flow.querySelectorAll('.oui-block').forEach(b => {
+      if (b.compareDocumentPosition(last) & Node.DOCUMENT_POSITION_FOLLOWING) window.OpenUIView.lock(b);
     });
   }
   // Sends text to the chat's agent as if typed, or queues it while the agent is busy.
-  function sendChatText(ws, text) {
+  function sendChatText(ws, text, files = []) {
     ws.chat ||= { createdAt: Date.now() };
-    const message = { id: uuid(), text, typed: text, files: [], at: Date.now(), after: _turns.get(ws.id)?.sentAt || Date.now() };
+    const message = { id: uuid(), text, typed: text, files, at: Date.now(), after: _turns.get(ws.id)?.sentAt || Date.now() };
     if (chatWorking(ws) || _chatStarting.has(ws.id) || _chatSending.has(ws.id)) {
+      if (!ws.chat.queuedMessages?.length) delete ws.chat.queuePaused;
       (ws.chat.queuedMessages ||= []).push(message);
       renderChatQueue(ws); saveState();
       return;
@@ -16971,8 +17547,431 @@
       (ws.chat.queuedMessages ||= []).unshift(message); ws.chat.queuePaused = true; renderChatQueue(ws); saveState();
     });
   }
+  // Mobile companion app (electron/mobile-server.js calls these): the phone gets the same threads and drives
+  // them through the chat's own send / stop / answer paths, so it behaves exactly like typing here.
+  const mobileThread = id => {
+    const w = findThreadByKey(id);
+    if (!w) throw new Error('Thread not found');
+    if (w._closed) openChatTab(w);
+    return findThreadByKey(id);
+  };
+  // The agent's question, structured (its protocol) or read from its terminal screen (agentQuestion), like the tray.
+  const mobileAsk = w => {
+    const a = agentQuestion(liveThreadAgent(w));
+    return a && { id: a.id || JSON.stringify([a.question, a.options.map(o => o.label)]), sdk: !!a.sdk, question: a.question, detail: a.detail || [], multi: !!a.multi,
+      options: a.options.map(o => ({ label: o.label, desc: o.desc || '', submit: !!o.submit, input: !!o.input, checked: o.checked })) };
+  };
+  // Serialize a terminal's buffer (scrollback + screen, up to maxLines from the BOTTOM) to ANSI text the phone's
+  // xterm writes directly on open. Lines join with breaks and none after the last, and the cursor escape is
+  // relative to the first serialized line, so long scrollbacks replay at the right row on the phone.
+  function serializeTermBuffer(term, maxLines) {
+    const buf = term.buffer.active;
+    const start = Math.max(0, buf.length - maxLines), rows = [];
+    for (let y = start; y < buf.length; y++) {
+      const line = buf.getLine(y);
+      if (!line) { rows.push(''); continue; }
+      let cur = '', styled = false, row = '';
+      for (let x = 0; x < line.length;) {
+        const cell = line.getCell(x); if (!cell) { x++; continue; }
+        const codes = [];
+        if (cell.isBold()) codes.push(1); if (cell.isDim()) codes.push(2); if (cell.isItalic()) codes.push(3);
+        if (cell.isUnderline()) codes.push(4); if (cell.isBlink()) codes.push(5); if (cell.isInverse()) codes.push(7); if (cell.isStrikethrough()) codes.push(9);
+        // Each color as it was set: RGB stays RGB, a 256-palette index stays 38;5/48;5, and a theme
+        // color (index 0-15) becomes direct RGB from this theme's palette — so the phone's history
+        // hues match the desktop's even when its own palette comes from the fallback theme.
+        const color = (rgb, palette, v, base) => {
+          if (rgb) return `${base + 8};2;${(v >> 16) & 255};${(v >> 8) & 255};${v & 255}`;
+          if (!palette) return null;
+          if (v < 16) {
+            const m = /^#([0-9a-f]{6})$/i.exec(currentTheme.palette?.[v] || '');
+            if (m) { const n = parseInt(m[1], 16); return `${base + 8};2;${(n >> 16) & 255};${(n >> 8) & 255};${n & 255}`; }
+          }
+          return `${base + 8};5;${v}`;
+        };
+        const fg = color(cell.isFgRGB(), cell.isFgPalette(), cell.getFgColor(), 30), bg = color(cell.isBgRGB(), cell.isBgPalette(), cell.getBgColor(), 40);
+        if (fg) codes.push(fg);
+        if (bg) codes.push(bg);
+        const key = codes.join(';');
+        if (key !== cur) { if (styled) row += '\x1b[0m'; if (key) row += `\x1b[${key}m`; cur = key; styled = !!key; }
+        row += cell.getChars() || ' ';
+        x += Math.max(1, cell.getWidth() || 1);
+      }
+      if (styled) row += '\x1b[0m';
+      rows.push(row.replace(/ +$/, ''));
+    }
+    const out = rows.join('\r\n') + `\x1b[${buf.cursorY - start + 1};${buf.cursorX + 1}H`;
+    // The modes a running full-screen app set (they drive the phone's swipe scrolling and helper keys).
+    const m = term.modes, mouse = { x10: 9, vt200: 1000, drag: 1002, any: 1003 }[m.mouseTrackingMode];
+    const on = [buf.type === 'alternate' && 1049, m.applicationCursorKeysMode && 1, mouse,
+      mouse && term._core?.coreMouseService?.activeEncoding === 'SGR' && 1006].filter(Boolean);
+    return { text: on.map(n => `\x1b[?${n}h`).join('') + out, cols: term.cols, rows: term.rows };
+  }
+  if (!SETTINGS_ONLY) window.__tvMobile = {
+    threads: () => chatThreads().map(threadInfo).sort((a, b) => b.updated - a.updated).map(x => ({
+      id: threadKey(x.w), title: x.title, folder: x.folder, cwd: x.cwd || '', branch: x.branch, updated: x.updated, wsId: x.ws?.id || '', wsLabel: x.ws?.label || '',
+      working: !!x.work, since: x.work?.since || 0, harness: x.h?.id || '', bin: x.h?.bin || '', model: x.model, pinned: !!x.w.chat.pinned, open: !!x.openIn,
+      // Every harness this thread used, current first: the phone row stacks their logos.
+      harnesses: [x.h?.id, ...x.hs.map(h => h.id)].filter((v, i, a) => v && a.indexOf(v) === i),
+      settled: !x.work && threadSettledAt(x.w.chat, x.updated) > 0, ask: !!mobileAsk(x.w), draft: x.draft, done: !!x.w.chat.unseenCompletion })),
+    async history(id) {
+      const w = findThreadByKey(id);
+      if (!w) throw new Error('Thread not found');
+      const hist = threadSegments(w).length ? await window.electronAPI.threadHistory(threadMeta(w)) : [];
+      const work = chatWorking(w), o = chatOpts(w);
+      return {
+        id, title: w.chat?.title || w.label, cwd: chatCwd(w) || '', branch: w.chat?.branch || _gitBranch.get(chatCwd(w)) || '',
+        working: !!work, since: work?.since || 0, label: work?.label || '', ask: mobileAsk(w),
+        opts: { harness: o.harness, model: o.model, effort: o.effort, access: o.access, modelName: modelName(o, false, w) },
+        pending: pendingMessages(w).filter(p => !p.cancelled).map(p => ({ text: p.text, at: p.at, resume: !!p.resume, steer: !!p.steer })),
+        queued: (w.chat?.queuedMessages || []).map(m => ({ id: m.id, text: m.text, at: m.at || 0, sendAt: m.sendAt || 0, scheduleMode: m.scheduleMode || '' })), queuePaused: !!w.chat?.queuePaused,
+        // The send button's states (syncSendBtn): a stopped turn can be continued; a starting agent queues what's sent.
+        // The ⋯ menu (the desktop's thread right-click menu).
+        pinned: !!w.chat?.pinned, settled: !work && threadSettledAt(w.chat, threadInfo(w).updated) > 0,
+        agent: liveThreadAgent(w) ? harnessOf(_tabAgent.get(w.id))?.name || null : null,
+        forkOf: findThreadByKey(w.chat?.forkOf) ? w.chat.forkOf : null,
+        interrupted: !!w.chat?.interruptedAt && !w._resuming && !_chatSending.has(w.id), starting: _chatStarting.has(w.id) || _chatSending.has(w.id),
+        errors: (w.chat?.errors || []).slice(-3),
+        // Side chats: this one's parent, or this thread's own (the composer's side-chats bubble).
+        side: w.chat?.side ? { parentId: w.chat.side.parentId, parentTitle: findThreadByKey(w.chat.side.parentId)?.chat?.title || 'Main thread' } : null,
+        sides: sideChatsOf(w).map(x => ({ id: threadKey(x), title: x.chat?.title || x.label || 'Side chat', state: sideChatState(x) })),
+        bringBack: w.chat?.bringBack ? { title: w.chat.bringBack.title } : null,
+        subagent: w.chat?.subagent ? { parentId: w.chat.subagent.parentId, parentTitle: findThreadByKey(w.chat.subagent.parentId)?.chat?.title || 'Main thread' } : null,
+        // Background tasks (Claude's run_in_background) and processes still running from the chat (the composer's bubbles).
+        tasks: (w._sdk?.alive ? w._sdk.bgTasks || [] : []).map(x => ({ id: x.id, description: x.description, startedAt: x.startedAt })),
+        procs: (_chatProcs.get(w.id)?.procs || []).map(p => ({ pid: p.pid, command: p.command, urls: p.urls || [] })),
+        segments: hist.map(s => ({ harness: s.harness, sessionId: s.sessionId || '', trimmed: s.trimmed || 0, items: s.items.map(m => m.output?.length > 4000 ? { ...m, output: m.output.slice(0, 4000) + '…' } : m) })),
+      };
+    },
+    // The composer's submit, by the send button's mode: 'send' (idle) and 'steer' (into the running turn), 'queue'
+    // (for the next turn) and 'schedule' (sendAt, the desktop's schedule dialog). "/side …" starts a side chat.
+    async send(id, text, images = [], mode = 'send', sendAt = 0, scheduleMode = 'countdown') {
+      const w = mobileThread(id), files = [];
+      for (const im of images) {
+        const bytes = Uint8Array.from(atob(im.base64), c => c.charCodeAt(0));
+        const path = await window.electronAPI.saveThreadAttachment(threadKey(w), im.name || 'photo.jpg', bytes);
+        if (path) files.push({ name: im.name || 'photo.jpg', path, size: bytes.length, image: true });
+      }
+      const body = chatMessageText(String(text || '').trim(), files);
+      if (!body) throw new Error('Empty message');
+      w.chat ||= { createdAt: Date.now() };
+      const sideAsk = /^\/(?:side|btw)(?:\s+([\s\S]*))?$/i.exec(String(text || '').trim());
+      if (sideAsk) { const tab = await openSideChat(w, (sideAsk[1] || '').trim(), files); return { side: tab ? threadKey(tab) : null }; }
+      const message = { id: uuid(), text: body, typed: String(text || '').trim(), files, at: Date.now(), after: _turns.get(w.id)?.sentAt || Date.now() };
+      if (mode === 'schedule') {
+        if (!(sendAt > Date.now())) throw new Error('Choose a time in the future');
+        w.chat.opts ??= chatOpts(w);
+        if (!w.chat.queuedMessages?.length) delete w.chat.queuePaused;
+        (w.chat.queuedMessages ||= []).push({ ...message, sendAt, scheduleMode: scheduleMode === 'clock' ? 'clock' : 'countdown' });
+      } else if (mode === 'queue' || _chatStarting.has(w.id) || _chatSending.has(w.id)) {
+        if (!w.chat.queuedMessages?.length) delete w.chat.queuePaused;
+        (w.chat.queuedMessages ||= []).push(message);
+      } else if (!await deliverChatMessage(w, message, mode === 'steer' && !!chatWorking(w))) {
+        (w.chat.queuedMessages ||= []).unshift(message); w.chat.queuePaused = true;
+      }
+      updateChatQueue(w); saveState(); renderThreadsSidebar();
+      return true;
+    },
+    continue(id) { void continueInterruptedChat(mobileThread(id)); return true; },
+    // A tapped chip in the phone's history, like the desktop's own clicks (onThreadPage 'click'): a $skill or
+    // /command shows its catalog card (showChatSkillInfo's lookup); an @file opens read-only at its line
+    // (openChatFileLink), a folder or a missing path reported as such; an image comes back as a data URL.
+    async chipInfo(id, ref) {
+      const w = findThreadByKey(id); if (!w) throw new Error('Thread not found');
+      ref = String(ref || '');
+      if (!/^[/$][a-z][\w:.-]*\w$/i.test(ref)) return null;
+      const sigil = ref[0], name = ref.slice(1), harness = chatCompleteHarness(w), cwd = chatCwd(w);
+      const find = async kind => { const c = chatCatalog(kind, harness, cwd, w.id); if (c && c.items === undefined) await c.pending; return c?.items?.find(it => it.name === name); };
+      const kinds = sigil === '$' ? ['skill', 'slash'] : ['slash', 'skill'];
+      const it = await find(kinds[0]) || await find(kinds[1]);
+      const skill = sigil === '$' || /(^|[\\/])SKILL\.md$/i.test(it?.path || '');
+      return { name, skill, harnessName: harnessOf(harness)?.name || 'this agent',
+        description: it ? (it.description || 'No description.') : null, path: it?.path || null };
+    },
+    async chipFile(id, raw) {
+      const w = findThreadByKey(id); if (!w) throw new Error('Thread not found');
+      const { path, line } = chatLinkPath(String(raw || ''), w), at = Number(line) || 0;
+      const kind = window.electronAPI?.pathKind ? await window.electronAPI.pathKind(path).catch(() => null) : 'file';
+      if (kind === 'dir') return { dir: true, path, line: at };
+      if (!kind) return { missing: true, path, line: at };
+      const r = await window.electronAPI?.readAttachmentPreview?.(path).catch(() => null);
+      if (r?.text == null) return { error: r?.error || 'Couldn’t read this file', path, line: at };
+      const text = String(r.text);
+      return { path, line: at, text: text.slice(0, 120000), truncated: text.length > 120000 };
+    },
+    async chipImage(id, raw) {
+      const w = findThreadByKey(id); if (!w) throw new Error('Thread not found');
+      const { path } = chatLinkPath(String(raw || ''), w);
+      const r = await window.electronAPI?.readImageFile?.(path, { svg: true }).catch(() => null);
+      return r?.data ? `data:${r.mediaType};base64,${r.data}` : null;
+    },
+    stop(id) { stopChatTurn(mobileThread(id)); return true; },
+    // OpenUI images in the phone's view, through the desktop's own helpers (mountOpenui's opts): a local file as a data URL
+    // (relative to the thread's folder), an imageQuery's picture, a link's preview picture.
+    async openuiImage(id, kind, arg) {
+      const api = window.electronAPI, w = findThreadByKey(id);
+      if (kind === 'search') return api.searchImage(arg).catch(() => null);
+      if (kind === 'preview') return api.pagePreviewImage(arg).catch(() => null);
+      let file = String(arg).replace(/^file:\/\//i, '');
+      if (!/^(~|\/|[A-Za-z]:[\\/])/.test(file) && w) file = chatCwd(w).replace(/[\\/]+$/, '') + '/' + file;
+      const r = await api.readImageFile(file, { svg: true }).catch(() => null);
+      return r?.data ? `data:${r.mediaType};base64,${r.data}` : null;
+    },
+    // Composer suggestions for the phone, mirroring updateChatComplete: slash commands (with skills
+    // merged in where the desktop shows them there), $skills, and @ file/folder ranking.
+    async complete(id, kind, query) {
+      const w = findThreadByKey(id); if (!w) throw new Error('Thread not found');
+      query = String(query || '').slice(0, 4096);
+      const cwd = chatCwd(w), harness = chatCompleteHarness(w);
+      if (kind === 'at') {
+        if (!cwd || !window.electronAPI?.chatFiles) return [];
+        const up = query.match(/^((?:\.\.\/)*\.\.)(?:\/(.*))?$/);
+        const root = up ? `${cwd.replace(/[\\/]$/, '')}/${up[1]}` : cwd;
+        const list = await cachedList('f|' + root, 15000, () => window.electronAPI.chatFiles(root));
+        if (!list) return [];
+        list._entries ||= [...list.dirs.map(rel => ({ rel, dir: true })), ...list.files.map(rel => ({ rel, dir: false }))];
+        return rankPaths(list._entries, up ? up[2] || '' : query).map(e => ({ rel: up ? `${up[1]}/${e.rel}` : e.rel, dir: !!e.dir }));
+      }
+      if (kind !== 'slash' && kind !== 'skill') return [];
+      const catalog = chatCatalog(kind, harness, cwd, w.id);
+      if (!catalog) return [];
+      if (catalog.items === undefined) await catalog.pending;
+      let skillItems = [];
+      if (kind === 'slash' && showSkillsInSlash(harness)) {
+        const sc = chatCatalog('skill', harness, cwd, w.id);
+        if (sc?.items === undefined && sc?.pending) await sc.pending;
+        skillItems = (sc?.items || []).map(skill => ({ ...skill, skill: true }));
+      }
+      const q = query.toLowerCase(), seen = new Set(), prefixes = [], matches = [];
+      for (const item of [...(catalog.items || []), ...skillItems]) {
+        if (seen.has(item.name)) continue;
+        seen.add(item.name);
+        const item2 = { name: item.name, description: item.description || '', path: item.path || '', skill: !!item.skill, custom: !!item.custom, source: item.source || '' };
+        if (item.name.toLowerCase().startsWith(q)) prefixes.push(item2);
+        else if (item.name.toLowerCase().includes(q)) matches.push(item2);
+      }
+      return prefixes.concat(matches).slice(0, 50);
+    },
+    // Terminals for the phone: list, full-color screen snapshot (ANSI built from the xterm cells),
+    // live chunk stream (long-poll), input, resize, create (local or an SSH host), close.
+    terminals() {
+      const out = [];
+      for (const ws of workspaces) {
+        const seen = new Set();
+        for (const e of getWorkspaceTerminals(ws).flatMap(t => [t, ...(t._bottomTerms || [])])) {
+          if (!e || seen.has(e.id) || (e.type && e.type !== 'terminal') || e.threadHistory) continue;
+          seen.add(e.id);
+          // Raw label, not terminalTabLabel: the phone is the owner's paired device, so the desktop's
+          // username-blur privacy setting must not mask names there.
+          out.push({ id: e.id, locked: !!e.locked, wsId: ws.id, wsLabel: ws.label || 'Main', label: e.label || '',
+            cwd: e.cwd || '', shell: e.shell || '', sshHost: /^ssh:(.+)/.exec(e.shell || '')?.[1] || null, pending: !!e.pending, updated: e._lastOut || 0 });
+        }
+      }
+      return out;
+    },
+    sshHosts() { return window.electronAPI?.sshHosts ? window.electronAPI.sshHosts() : []; },
+    workspaces() { return workspaces.map(w => ({ id: w.id, label: w.label || '' })); },
+    termScreen(id) {
+      const r = findTermById(id); if (!r) throw new Error('Terminal not found');
+      return { ...serializeTermBuffer(r.term.term, 400), seq: phoneTermState(id).seq };
+    },
+    // Full scrollback (up to 3000 lines) for the phone to write straight into its xterm when it opens the
+    // terminal: the buffer as-is, colors included, no stream replay needed.
+    termHistory(id) {
+      const r = findTermById(id); if (!r) throw new Error('Terminal not found');
+      return { ...serializeTermBuffer(r.term.term, 3000), seq: phoneTermState(id).seq };
+    },
+    async termStream(id, since) {
+      since = Number(since) || 0;
+      const held = findTermById(id)?.term;
+      if (held?._phoneAt) holdForPhone(held); // the phone is still watching
+      const st = phoneTermState(id);
+      const read = () => {
+        const first = st.chunks[0];
+        if (since && first && since < first.seq - 1) return { seq: st.seq, chunks: [], reset: true };
+        return { seq: st.seq, chunks: st.chunks.filter(c => c.seq > since) };
+      };
+      const now = read();
+      if (now.chunks.length || now.reset) return now;
+      return new Promise(res => {
+        const w = () => { clearTimeout(timer); res(read()); };
+        const timer = setTimeout(() => { st.waiters.delete(w); res(read()); }, 25000);
+        st.waiters.add(w);
+      });
+    },
+    termInput(id, text) {
+      if (!findTermById(id)) throw new Error('Terminal not found');
+      const s = String(text || ''); if (s) sendStdin(id, new TextEncoder().encode(s));
+      return true;
+    },
+    termResize(id, cols, rows) {
+      const r = findTermById(id); if (!r) throw new Error('Terminal not found');
+      cols = Math.max(10, Math.min(400, Number(cols) || 80)); rows = Math.max(5, Math.min(200, Number(rows) || 24));
+      holdForPhone(r.term); // the phone's size wins until it lets go (fitTerm)
+      if (r.term._resizeTimeout) { clearTimeout(r.term._resizeTimeout); r.term._resizeTimeout = null; }
+      r.term.term.resize(cols, rows);
+      sendControl({ type: 'resize', id, cols, rows });
+      return true;
+    },
+    // The phone left the terminal: it goes back to the desktop's own size.
+    termRelease(id) {
+      const r = findTermById(id); if (!r) return false;
+      r.term._phoneAt = 0; clearTimeout(r.term._phoneTimer);
+      fitTerm(r.term, true); // a hidden tab fits when it's shown again
+      return true;
+    },
+    termCreate(wsId, shell, cwd) {
+      const ws = (wsId && findWs(wsId)) || activeWs();
+      if (!ws) throw new Error('No workspace');
+      const before = new Set(getWorkspaceTerminals(ws).map(t => t.id));
+      addTerminal(ws.id, null, { shell: shell || undefined, cwd: cwd || undefined });
+      const created = getWorkspaceTerminals(ws).find(t => !before.has(t.id) && t.type !== 'browser');
+      if (!created) throw new Error('Could not create terminal');
+      return created.id;
+    },
+    // The thread's right-click menu actions. None of them opens the thread's tab on the desktop.
+    async threadAct(id, act, value) {
+      const tab = findThreadByKey(id); if (!tab) throw new Error('Thread not found');
+      if (act === 'pin') setThreadFlag(tab, 'pinned', !!value);
+      else if (act === 'retitle') await regenerateChatTitle(tab);
+      else if (act === 'stop-agent') { if (!await stopTabAgent(tab)) throw new Error('The agent did not stop'); syncThreadPanel(); renderThreadsSidebar(); }
+      else if (act === 'delete') deleteThread(tab);
+      else if (act === 'rename') {
+        const title = String(value || '').trim(); if (!title) throw new Error('Empty title');
+        tab.chat ||= { createdAt: Date.now() }; tab.chat.title = title.slice(0, 80);
+        setChatTabLabel(tab); saveState(); renderThreadsSidebar();
+      } else throw new Error('Unknown action');
+      return true;
+    },
+    // A project's own icon (favicon/app icon data URL) for the phone's thread-row tiles, or null (folder glyph).
+    async projectIcon(cwd) {
+      return window.electronAPI?.projectIcon ? await window.electronAPI.projectIcon(String(cwd || '')) : null;
+    },
+    // The desktop's terminal settings, for the phone's terminal view (fonts it lacks fall back down the list).
+    termOptions() {
+      return { theme: makeXtermTheme(currentTheme), fontFamily: terminalFontFamily(currentFontFamily), lineHeight: currentLineHeight,
+        cursorStyle: currentCursorStyle, cursorBlink: currentCursorBlink, scrollback: currentScrollback };
+    },
+    // The terminal tab's Edit tab and Lock terminal.
+    termAct(id, act, value) {
+      const r = findTermById(id); if (!r) throw new Error('Terminal not found');
+      if (act === 'rename') applyTabEdit(r.term, String(value || '').slice(0, 80), r.term.color || '');
+      else if (act === 'lock') { if (!!r.term.locked !== !!value) toggleTermLock(r.term); }
+      else throw new Error('Unknown action');
+      return true;
+    },
+    termClose(id) {
+      const r = findTermById(id); if (!r) return false;
+      removeTerminal(r.ws.id, id, false, false, true, true);
+      _phoneTerms.delete(id);
+      return true;
+    },
+    // Fork from a reply (seg / item: its place in history()'s full, untrimmed segments, as the desktop's button uses).
+    async fork(id, seg, item) { const key = await forkChatAt(mobileThread(id), seg, item); if (!key) throw new Error('Could not fork this thread'); return key; },
+    // The queue's own actions (the desktop's .thr-queue buttons). "edit" hands the text back to the phone's composer
+    // and drops it from the queue (the desktop edits in place; the phone edits in its message box).
+    async queue(id, act, msgId) {
+      const w = mobileThread(id), message = w.chat?.queuedMessages?.find(m => m.id === msgId);
+      if (act === 'send') { if (message) await sendQueuedMessage(w, msgId); return true; }
+      if (act === 'pause') {
+        w.chat.queuePaused = !w.chat.queuePaused;
+        if (!w.chat.queuePaused && !chatWorking(w)) {
+          w._queueCompletionAt = 0;
+          for (const m of w.chat.queuedMessages || []) if (!m.sendAt) m.after = 0;
+        }
+      }
+      else if (!message) return null;
+      else {
+        if (w._editingQueued === msgId) finishQueuedEdit(w, false);
+        w.chat.queuedMessages = w.chat.queuedMessages.filter(m => m.id !== msgId);
+        if (!w.chat.queuedMessages.length) delete w.chat.queuePaused;
+      }
+      updateChatQueue(w); saveState(); renderThreadsSidebar();
+      return act === 'edit' ? message.text : true;
+    },
+    // An answer: over the protocol for a structured session; typed into the agent's terminal otherwise (the tray's
+    // keys: a single pick presses its number; a multi-select or typed answer moves the pointer and presses Enter).
+    async respond(id, answer) {
+      const w = findThreadByKey(id), t = liveThreadAgent(w), ask = t && agentQuestion(t);
+      if (!ask) return false;
+      if (ask.sdk) {
+        t._sdk.ask = null;
+        await window.electronAPI.chatSdkRespond(t.id, ask.id, answer);
+      } else {
+        const enc = x => new TextEncoder().encode(x), press = async (keys, wait = 80) => { sendStdin(t.id, enc(keys)); await sleep(wait); };
+        const moveTo = async i => { const from = Math.max(0, ask.options.findIndex(x => x.selected)); if (i !== from) await press((i > from ? '\x1b[B' : '\x1b[A').repeat(Math.abs(i - from))); };
+        if (answer.index != null && !ask.multi && !ask.nav && !ask.options[answer.index]?.input) await press(ask.options[answer.index].key);
+        else if (answer.text != null) { const i = ask.options.findIndex(o => o.input); await moveTo(Math.max(0, i)); await press(answer.text); await press('\r', 150); }
+        else if (answer.indices) {
+          for (const i of answer.indices) if (!ask.options[i]?.checked) { await moveTo(i); await press('\r', 150); }
+          const submit = ask.options.findIndex(o => o.submit); if (submit >= 0) { await moveTo(submit); await press('\r', 150); }
+        } else if (answer.index != null) { await moveTo(answer.index); await press('\r', 150); }
+      }
+      if (curChat() === w) syncWorking(w);
+      return true;
+    },
+    // Side chats: start one from this thread, or share one with its main thread (the desktop's "Use as context").
+    async sideChat(id, question) { const tab = await openSideChat(mobileThread(id), String(question || '')); if (!tab) throw new Error('Could not start a side chat'); return threadKey(tab); },
+    async bringBack(id) { const w = mobileThread(id); if (!w.chat?.side) throw new Error('Not a side chat'); await bringBackSideChat(w); return true; },
+    stopTask(id, taskId) { const w = mobileThread(id); return window.electronAPI.chatSdkStopTask(w.id, String(taskId)).then(() => true); },
+    stopProc(id, pid) { const w = mobileThread(id); _stoppedByYou.add(Number(pid)); return window.electronAPI.chatBgStop(w.id, Number(pid)).then(() => { refreshAgentProcCards(); return true; }); },
+    // A subagent's own thread (the desktop's subagent row): opens or reuses it; returns its key.
+    openSubagent(id, sub) {
+      const w = mobileThread(id);
+      openSubagentThread(w, sub);
+      const t = allChatTabs().find(x => x.chat?.subagent?.call === sub.subCall);
+      if (!t) throw new Error('This subagent has no session to open');
+      return threadKey(t);
+    },
+    setOpts(id, changes) { setChatOpts(mobileThread(id), changes); return true; },
+    // harness: only that agent (with its models); light: every agent without models. The phone's picker
+    // loads one harness's models at a time (OpenCode has hundreds) instead of all of them on open.
+    agents(id, harness = null, light = false) {
+      const w = id ? findThreadByKey(id) : null;
+      const ids = harness && CHAT_AGENTS[harness] ? [harness] : chatAgentIds();
+      return ids.map(h => ({ id: h, name: harnessOf(h).name, bin: harnessOf(h).bin,
+        models: light ? [] : chatModels(h, w).map(m => ({ id: m.id, name: m.name, efforts: m.efforts || [], defaultEffort: m.defaultEffort })),
+        access: CHAT_AGENTS[h].access.map(a => ({ id: a[0], name: a[1] })) }));
+    },
+    efforts: () => EFFORT_NAMES,
+    projects: () => chatProjectDirs(activeWs()?.cwd).map(path => ({ path, name: chatFolderName(path) })),
+    create(cwd) { const t = newChatTab(activeWs(), undefined, undefined, cwd || null); if (!t) throw new Error('Could not create the thread'); return threadKey(t); },
+    settle(id, on) { const w = findThreadByKey(id); if (!w?.chat) return false; setThreadFlag(w, 'settledAt', !!on); return true; },
+    // A new workspace from the phone (the sidebar's + flow, minus color/icon): createWorkspace
+    // activates it, so a thread created right after lands in it.
+    createWorkspace(label) {
+      const ws = createWorkspace(String(label || '').trim() || undefined, undefined);
+      saveState();
+      return { id: ws.id, label: ws.label };
+    },
+  };
   function updateThreadHistory(flow, chunks) {
     const previous = flow._historyChunks || [];
+    // Same chunk count (e.g. an earlier turn's git diff card resolved): patch only the changed chunk(s) in place
+    // so unchanged turns keep their DOM, images, and scroll position without collapsing scrollHeight.
+    if (previous.length === chunks.length && previous.length > 0
+      && previous.every(c => c.nodes.every(node => node.parentNode === flow))) {
+      const edits = [], kept = previous.slice(), batch = document.createDocumentFragment();
+      const template = document.createElement('template');
+      for (let i = 0; i < chunks.length; i++) {
+        if (previous[i].html === chunks[i]) continue;
+        template.innerHTML = chunks[i];
+        const nodes = [...template.content.childNodes];
+        kept[i] = { html: chunks[i], nodes };
+        edits.push({ index: i, oldNodes: previous[i].nodes, nodes });
+        batch.append(template.content);
+      }
+      flow._historyChunks = kept;
+      batch._mount = () => {
+        for (const { index, oldNodes, nodes } of edits) {
+          const anchor = oldNodes[0]
+            || kept.slice(index + 1).flatMap(c => c.nodes).find(n => n.parentNode === flow)
+            || flow.querySelector(':scope > .thr-queue, :scope > .thr-working') || null;
+          for (const n of nodes) flow.insertBefore(n, anchor);
+          for (const n of oldNodes) n.remove();
+        }
+      };
+      return batch;
+    }
     let first = 0;
     while (first < chunks.length && previous[first]?.html === chunks[first]
       && previous[first].nodes.every(node => node.parentNode === flow)) first++;
@@ -17091,7 +18090,9 @@
   // Brand logo for a known process (proc-icons.js), else a generic terminal glyph.
   // Delete a thread (or side chat) after a confirm: close its tab, forget it, remove its saved history.
   function confirmDeleteThread(tab, w = wsOf(tab) || activeWs(), what = 'thread') {
-    showConfirm(`Delete ${what} "${tab.chat?.title || tab.label}"? Its saved history is removed.`, () => {
+    showConfirm(`Delete ${what} "${tab.chat?.title || tab.label}"? Its saved history is removed.`, () => deleteThread(tab, w));
+  }
+  function deleteThread(tab, w = wsOf(tab) || activeWs()) {
       const storeId = tab.chat?.storeId || tab.id;
       if (!tab._closed) removeTerminal(w.id, tab.id, false, false, true, true); // already confirmed: close now, no second prompt
       closedThreads = closedThreads.filter(t => (t.chat.storeId || t.id) !== storeId);
@@ -17103,7 +18104,6 @@
         .then(r => { if (r?.worktreeKept) zoomBadge(`Kept its worktree, ${r.worktreeKept}: ${worktree.root}`); }, () => {});
       saveState(); renderThreadsSidebar();
       const cur = curChat(); if (cur) syncThreadComposer(cur); // its row leaves the side chats tray
-    });
   }
   // A workspace's own icon (image, Lucide or Phosphor glyph) as a small inline mark; a generic glyph when it only has a number.
   function wsIconMini(wsp) {
@@ -17521,7 +18521,7 @@
     } else if (type === 'choice') {
       // A single-choice list: options are [value, [icon, label]] (the Pull requests page's Sort / Filter / Repo).
       for (const [value, [icon, label]] of data.options) {
-        const el = item(`<i class="ph ${icon}" aria-hidden="true"></i>`, escHtml(label), '<i class="ph ph-check" aria-hidden="true"></i>', () => data.pick(value));
+        const el = item(icon.startsWith('<') ? icon : `<i class="ph ${icon}" aria-hidden="true"></i>`, escHtml(label), '<i class="ph ph-check" aria-hidden="true"></i>', () => data.pick(value));
         el.setAttribute('role', 'menuitemradio');
         el.setAttribute('aria-checked', String(value === data.current));
       }
@@ -17777,7 +18777,7 @@
       item('<i class="ph ph-copy"></i>', 'Copy link', '', () => { void copyPrivateText(url()).catch(() => {}); });
     } else if (type === 'browser-more') {
       const { entry, history } = data;
-      item('<i class="ph ph-clock-counter-clockwise"></i>', 'History', '', history);
+      item('<i class="ph ph-clock-counter-clockwise"></i>', 'History', 'Ctrl+H', history);
       const available = browserHasContent(entry);
       const trigger = item('<i class="ph ph-code"></i>', 'Developer tools', '<span class="ci-sub-caret"><i class="ph ph-caret-right"></i></span>',
         () => { if (available) trigger.focus(); }, false, ctxEl, true);
@@ -19475,6 +20475,59 @@
     sshField('ssh-host-error').textContent = error || '';
     sshField('ssh-host-error').hidden = !error;
   }
+  // Settings → Advanced → Phone app: the companion server's address and pairing key (electron/mobile-server.js).
+  async function renderMobilePairing() {
+    const section = document.getElementById('mobile-pairing-section');
+    if (!section || !window.electronAPI?.mobilePairing) return;
+    const p = await window.electronAPI.mobilePairing().catch(() => null);
+    section.hidden = false;
+    const row = (icon, label, value, actions) => {
+      const el = document.createElement('div');
+      el.className = 'ssh-host-row';
+      el.innerHTML = `<i class="ph ${icon}"></i><span class="ssh-host-text"><span class="ssh-host-name"></span><span class="ssh-host-address"></span></span>`;
+      el.querySelector('.ssh-host-name').textContent = label;
+      el.querySelector('.ssh-host-address').textContent = value;
+      for (const [cls, title, run] of actions) {
+        const b = document.createElement('button');
+        b.type = 'button'; b.className = 'ssh-host-btn'; b.title = title; b.setAttribute('aria-label', title);
+        b.innerHTML = `<i class="ph ${cls}"></i>`;
+        b.addEventListener('click', run);
+        el.append(b);
+      }
+      return el;
+    };
+    const copy = text => () => navigator.clipboard.writeText(text).catch(() => {});
+    const list = document.getElementById('mobile-pairing-list');
+    if (!p) { list.replaceChildren(row('ph-warning-circle', 'Off', 'Set "enabled": true in mobile.json and restart', [])); return; }
+    const rows = p.addresses.length ? p.addresses.map(a => row('ph-globe', 'Address', a, [['ph-copy', 'Copy address', copy(a)]]))
+      : [row('ph-warning-circle', 'Address', `No network found · port ${p.port}`, [])];
+    if (!p.listening) rows.push(row('ph-warning-circle', 'Not running', `Port ${p.port} may be in use`, []));
+    rows.push(row('ph-lock', 'Key', p.token, [
+      ['ph-copy', 'Copy key', copy(p.token)],
+      ['ph-arrows-clockwise', 'New key', () => showConfirm('Make a new key? Paired phones must enter the new one.',
+        async () => { await window.electronAPI.mobileNewToken(); renderMobilePairing(); }, null, { okLabel: 'New key', danger: true })],
+    ]));
+    list.replaceChildren(...rows);
+    // Windows only: a firewall row with a one-click fix (one UAC prompt) when the phone can't get in.
+    const fw = await window.electronAPI.mobileFirewall?.().catch(() => null);
+    if (!fw || !list.isConnected) return;
+    const open = fw.allowed && !fw.blocked;
+    const fwRow = row(open ? 'ph-check-circle' : 'ph-warning-circle', 'Firewall',
+      open ? `Port ${p.port} open` : fw.blocked ? 'Windows Firewall blocks the phone' : `Port ${p.port} not open`, []);
+    fwRow.classList.add('mobile-fw', open ? 'ok' : 'bad');
+    if (!open) {
+      const b = document.createElement('button');
+      b.type = 'button'; b.className = 'theme-action-btn'; b.textContent = 'Allow';
+      b.title = 'Open the port in Windows Firewall';
+      b.addEventListener('click', async () => {
+        b.disabled = true; b.textContent = 'Waiting for Windows…';
+        await window.electronAPI.mobileAllowFirewall().catch(() => null);
+        renderMobilePairing();
+      });
+      fwRow.append(b);
+    }
+    list.insertBefore(fwRow, list.lastElementChild);
+  }
   async function renderSshHosts() {
     const section = sshField('ssh-hosts-section');
     if (!section || !window.electronAPI?.sshHosts) return;
@@ -20252,8 +21305,18 @@
   // ── Settings > Providers (T3 Code's layout): a list of the agent CLIs beside the selected one's editor.
   // Overrides live in the main process (electron/providers.js) and apply to chats started after a change.
   const PROVIDER_CONFIG_ENV = { claude: ['CLAUDE_CONFIG_DIR', '~/.claude'], codex: ['CODEX_HOME', '~/.codex'] };
-  let _prov = null, _provSelected = null, _provLoading = false, _provEmails = {};
+  let _prov = null, _provSelected = null, _provLoading = false, _provUsageLoading = false, _provUsageSeq = 0, _provNeedsFreshUsage = false, _provAccounts = {};
   const _provEmailShown = new Set();
+  const provAccountsFrom = limits => Object.fromEntries(Object.entries(limits || {})
+    .map(([id, u]) => [id, typeof u?.email === 'string' && u.email ? u.email : (u?.signedIn || u?.windows?.length ? true : null)])
+    .filter(([, v]) => v));
+  function cacheUsageLimits(limits) {
+    if (!limits || !Object.keys(limits).length) return;
+    _usageLimits = { ..._usageLimits, ...limits };
+    _usageAt = Date.now();
+    try { localStorage.setItem(usageCacheKey, JSON.stringify(_usageLimits)); } catch {}
+    if (_usageModal) renderUsageModal();
+  }
   const provHarnesses = () => THREAD_HARNESSES.filter(h => !h.retired)
     .sort((a, b) => !_prov?.agents[a.bin]?.path - !_prov?.agents[b.bin]?.path); // installed first, stable
   const provCfg = id => (_prov.config[id] ||= {});
@@ -20270,20 +21333,44 @@
     const api = window.electronAPI, panel = document.getElementById('providers-panel');
     if (!api?.providersStatus) { panel.innerHTML = '<div class="prov-empty">Provider settings need the desktop app.</div>'; return; }
     if (_provLoading) return;
+    const forceUsage = fresh || _provNeedsFreshUsage;
+    _provNeedsFreshUsage = false;
     _provLoading = true; drawProvidersHead(); if (!_prov) panel.innerHTML = '<div class="prov-empty"><i class="ph ph-circle-notch prov-spin" aria-hidden="true"></i>Checking providers…</div>';
+    let bgUsage = null, usageSeq = 0;
     try {
-      // The account comes with the usage read (it spawns the CLIs): cached unless refreshing.
-      const [status, usage] = await Promise.all([api.providersStatus(THREAD_HARNESSES.map(h => h.bin)), fresh && api.usageLimits ? api.usageLimits(true).catch(() => null) : null]);
+      // The account comes with the usage read (main process caches for 1 min; Refresh bypasses cache).
+      const cached = _usageLimits || readUsageCache();
+      if (api.usageLimits) {
+        usageSeq = ++_provUsageSeq;
+        _provUsageLoading = true;
+        bgUsage = api.usageLimits(forceUsage).catch(() => null);
+      }
+      const [status, usage] = await Promise.all([api.providersStatus(THREAD_HARNESSES.map(h => h.bin)), forceUsage ? bgUsage : null]);
       const keep = _prov?.config; // edits made while it loaded win
       _prov = { ...status, config: keep || status.config || {}, at: Date.now() };
-      _provEmails = Object.fromEntries(Object.entries(usage || _usageLimits || readUsageCache() || {}).map(([id, u]) => [id, u?.email]).filter(([, e]) => e));
+      if (forceUsage && usageSeq === _provUsageSeq) {
+        _provUsageLoading = false;
+        if (usage) { _provAccounts = provAccountsFrom(usage); cacheUsageLimits(usage); }
+        else _provAccounts = provAccountsFrom(cached);
+      } else {
+        _provAccounts = provAccountsFrom(cached);
+      }
       document.getElementById('providers-status').textContent = '';
     } catch (e) {
+      if (usageSeq === _provUsageSeq) _provUsageLoading = false;
       document.getElementById('providers-status').textContent = `Could not check providers: ${e.message}`;
     } finally { _provLoading = false; }
     if (!_prov) { panel.innerHTML = '<div class="prov-empty">Could not read providers.</div>'; drawProvidersHead(); return; }
     if (!provHarnesses().some(h => h.id === _provSelected)) _provSelected = provHarnesses()[0].id;
     drawProviders();
+    if (!forceUsage && bgUsage) {
+      bgUsage.then(usage => {
+        if (usageSeq !== _provUsageSeq) return;
+        _provUsageLoading = false;
+        if (usage) { _provAccounts = provAccountsFrom(usage); cacheUsageLimits(usage); }
+        if (_prov && document.querySelector('#providers-panel .prov-ed-status')) drawProviderStatus();
+      });
+    }
   }
   function drawProvidersHead() {
     const btn = document.getElementById('providers-refresh');
@@ -20329,7 +21416,8 @@
     void saveProviders(false);
   });
   function drawProviderStatus() {
-    const h = harnessOf(_provSelected), a = _prov.agents[h.bin] || {}, st = provState(h), email = _provEmails[h.id], shown = _provEmailShown.has(h.id);
+    const h = harnessOf(_provSelected), a = _prov.agents[h.bin] || {}, st = provState(h), acct = _provAccounts[h.id], email = typeof acct === 'string' ? acct : '', shown = _provEmailShown.has(h.id);
+    const checking = _provUsageLoading && !acct && a.path && provOn(h) && usageProviderIds.includes(h.id);
     const row = (label, value) => value ? `<div class="prov-kv"><span class="prov-label">${label}</span><span class="prov-value">${value}</span></div>` : '';
     document.querySelector('#providers-panel .prov-ed-status').innerHTML =
       `<div class="prov-ed-head"><span class="prov-logo" style="--prov-color:${h.color || 'var(--fg)'}">${procIconHtml(h.bin, 'ph-robot')}</span><span class="prov-ed-title">${escHtml(h.name)}</span>${provSwitch(h, provOn(h))}</div>`
@@ -20337,11 +21425,14 @@
       + row('Path', a.path ? `<code>${escHtml(a.path)}</code>` : '')
       + row('Version', a.version ? `<code>${escHtml(a.version)}</code>` : '')
       + row('Account', email ? `<button type="button" class="prov-email" data-act="email" data-id="${h.id}" aria-pressed="${shown}" title="Click to ${shown ? 'hide' : 'reveal'} email">${escHtml(email)}</button>`
+        : acct === true ? '<i class="ph ph-check-circle prov-success" aria-hidden="true"></i>Signed in'
+        : checking ? '<i class="ph ph-circle-notch prov-spin prov-dim" aria-hidden="true"></i><span class="prov-dim">Checking…</span>'
         : a.path && provOn(h) && PROV_LOGIN[h.id] ? `<button type="button" class="prov-add" data-act="login" title="Opens the CLI's own sign-in in a new terminal tab"><i class="ph ph-sign-in" aria-hidden="true"></i>Sign in</button>` : '');
   }
   // Each CLI's own sign-in, run in a terminal tab (they're interactive: a browser link, a pasted code).
   const PROV_LOGIN = { claude: ['auth', 'login'], codex: ['login'], antigravity: [], opencode: ['auth', 'login'], 'cursor-agent': ['login'] };
   function startProviderLogin(h) {
+    _provNeedsFreshUsage = true;
     const bin = _prov?.agents[h.bin]?.path || _chatAgentsFound?.[h.bin] || h.bin;
     const quoted = shellQuote(bin);
     // PowerShell uses the call operator to run a quoted executable path.
@@ -20492,6 +21583,7 @@
     saveState();
     if (cat === 'skills') renderSkillsSettings();
     if (cat === 'providers') renderProvidersSettings();
+    if (cat === 'advanced') renderMobilePairing();
   }
 
   // Category button click handlers
@@ -21808,7 +22900,7 @@
         applyWorkUsernamePrivacy(document);
         refreshTerminalTabLabels();
       }
-      if (key === 'usageDisplay') renderUsageModal();
+      if (key === 'usageDisplay') { renderUsageModal(); document.querySelectorAll('.thr-ctx-ring').forEach(el => setUsageMeter(el, 'meterPlan', el.dataset.meterPlan && JSON.parse(el.dataset.meterPlan))); }
       if (key === 'markdown') syncChatInputLinks();
       saveState();
     });
@@ -22274,11 +23366,17 @@
   document.addEventListener('mousedown', e => {
     if (e.button === 1) {
       _handleTabMiddleClick(e); _handleWsMiddleClick(e);
-      // Middle-click anywhere outside a terminal would paste into the focused one
-      if (!e.defaultPrevented && !e.target.closest('.term-slot')) {
-        e.preventDefault(); e.stopPropagation();
-        _suppressPasteUntil = Date.now() + 200;
+      // Middle-click anywhere outside a terminal, text field, or embedded browser would paste into the focused input/terminal
+      if (!e.defaultPrevented && !e.target.closest('.xterm, webview, iframe') && !isTextField(e.target)) {
+        e.preventDefault();
+        _suppressPasteUntil = Date.now() + 300;
       }
+    }
+  }, true);
+  document.addEventListener('mouseup', e => {
+    if (e.button === 1 && !e.target.closest('.xterm, webview, iframe') && !isTextField(e.target)) {
+      e.preventDefault();
+      _suppressPasteUntil = Date.now() + 300;
     }
   }, true);
   document.addEventListener('auxclick', e => {
@@ -22418,8 +23516,28 @@
       if (!SETTINGS_ONLY) {
         await profileGate();
       }
-      await loadCustomThemes();
+      const api = configApi();
+      const [, diskState] = await Promise.all([
+        loadCustomThemes(),
+        api?.configReadState ? api.configReadState().catch(() => null) : Promise.resolve(null),
+      ]);
+      _bootDiskState = diskState;
       restored = await restoreState();
+      // Start loading the active chat's preview + full history immediately in parallel with layout/theme/xterm boot.
+      if (restored && !SETTINGS_ONLY && window.electronAPI?.threadHistory) {
+        const ws = activeWs();
+        const activeChat = ws && getWorkspaceTerminals(ws).find(t => t.id === ws.activeTermId && t.threadHistory && !t._cliView && threadSegments(t).length);
+        if (activeChat) {
+          const meta = threadMeta(activeChat);
+          const diffs = prefetchTurnDiffs(activeChat);
+          _bootChatPrefetch = {
+            id: activeChat.id,
+            storeId: activeChat.chat?.storeId,
+            preview: window.electronAPI.threadHistoryPreview ? window.electronAPI.threadHistoryPreview(meta).catch(() => null) : null,
+            full: diffs ? Promise.all([window.electronAPI.threadHistory(meta), diffs.catch(() => {})]).then(([h]) => h) : window.electronAPI.threadHistory(meta),
+          };
+        }
+      }
       applySidebarMode();
       applyTheme(currentThemeName); // Also renders the sidebar and workspace pane.
       paneRendered = true;
@@ -22435,6 +23553,7 @@
           renderPaneArea();
         }
       }
+      if (tsOpen) renderThreadsSidebar();
       if (isDesktop()) connectNativePTY();
       else {
         // Build the initial pane while the socket connects so the splash never
@@ -22444,10 +23563,29 @@
         }
         connectWS();
       }
+      // Mount and hydrate the active chat right away so its messages are already painted when the splash lifts.
+      if (!SETTINGS_ONLY) {
+        syncThreadPanel();
+        const flow = thrPage?.querySelector('.thr-flow');
+        if (flow?._historyLoad?.promise) {
+          await Promise.race([flow._historyLoad.promise.catch(() => {}), new Promise(r => setTimeout(r, 150))]);
+        }
+      }
     } catch (bootErr) {
       console.error('[BOOT-ERROR]', bootErr);
     } finally {
-      document.getElementById('splash')?.classList.add('hide');
+      // Release splash once the final restored layout has painted, then enable UI animations on the next frame
+      // so sidebars, drawers and splits never animate/glitch into place on startup.
+      let released = false;
+      const finishBoot = () => {
+        if (released) return;
+        released = true;
+        document.getElementById('splash')?.classList.add('hide');
+        _booting = false;
+        requestAnimationFrame(() => applyAnimationsSetting());
+      };
+      requestAnimationFrame(finishBoot);
+      setTimeout(finishBoot, 60);
     }
 
     // Settings live in a separate Electron window; re-apply on any change

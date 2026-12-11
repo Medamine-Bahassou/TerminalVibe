@@ -10,6 +10,17 @@
     // them in applyTheme) so launch never flashes the default theme.
     try { var c = JSON.parse(localStorage.getItem('tv-boot-colors')); if (c) for (var k in c) document.documentElement.style.setProperty('--' + k, c[k]); } catch (e) { }
   </script>
+  <style>
+    /* Critical splash styles inline so the splash paints on frame 0 before external CSS/JS finishes loading. */
+    html, body { margin: 0; height: 100%; overflow: hidden; background: var(--bg, #1e1e2e); color: var(--fg, #cdd6f4); }
+    #splash { position: fixed; inset: 0; z-index: 9999; display: flex; flex-direction: column; align-items: center; justify-content: center; background: var(--bg, #1e1e2e); }
+    #splash.hide { opacity: 0; visibility: hidden; pointer-events: none; }
+    .splash-logo { width: 120px; height: 120px; color: var(--fg, #cdd6f4); }
+    .splash-logo svg { width: 100%; height: 100%; }
+    .splash-bar { margin-top: 32px; width: 200px; height: 3px; border-radius: 2px; background: rgba(255,255,255,0.08); overflow: hidden; }
+    .splash-bar-fill { width: 40%; height: 100%; border-radius: 2px; background: var(--accent, #89b4fa); animation: splashBar 1.2s ease-in-out infinite; }
+    @keyframes splashBar { 0% { transform: translateX(-100%); } 100% { transform: translateX(350%); } }
+  </style>
   <link rel="icon" type="image/png" href="logo.png">
   <link rel="stylesheet" href="vendor/xterm/xterm.css">
   <link rel="stylesheet" href="vendor/coloris.min.css">
@@ -18,15 +29,6 @@
   <link rel="preload" href="fonts/GeistMono.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="workspace.css">
   <link rel="stylesheet" href="vendor/lucide/icons.css">
-  <script src="vendor/xterm/xterm.js"></script>
-  <script src="vendor/xterm/xterm-addon-fit.js"></script>
-  <script src="vendor/xterm/xterm-addon-web-links.js"></script>
-  <script src="vendor/xterm/xterm-addon-search.js"></script>
-  <script src="vendor/xterm/xterm-addon-unicode11.js"></script>
-  <script src="vendor/xterm/xterm-addon-webgl.js"></script>
-  <script src="vendor/xterm/xterm-addon-canvas.js"></script>
-  <script src="vendor/xterm/xterm-addon-image.js"></script>
-  <script src="vendor/coloris.min.js"></script>
   <!-- Last on purpose: the Tailwind CDN script this replaces appended its
        styles to the end of <head>, so utilities keep winning ties. -->
   <link rel="stylesheet" href="vendor/tailwind.css">
@@ -190,7 +192,7 @@
           <button type="button" class="thr-attach" id="sbr-thread-attach" title="Attach files (or drop / paste them)" aria-label="Attach files"><i class="ph ph-paperclip"></i></button>
           <input type="file" id="sbr-thread-file" multiple hidden>
           <button type="button" class="thr-ctx-ring" id="sbr-thread-ctx" aria-haspopup="dialog" hidden></button>
-          <button type="button" class="thr-a2ui-toggle" id="sbr-thread-a2ui" aria-haspopup="menu" data-tip="Interactive UI" aria-label="Interactive UI"><i class="ph ph-squares-four" aria-hidden="true"></i></button>
+          <button type="button" class="thr-genui-toggle" id="sbr-thread-genui" aria-haspopup="menu" data-tip="Interactive UI" aria-label="Interactive UI"><i class="ph ph-squares-four" aria-hidden="true"></i></button>
           <button type="button" class="thr-mode-chip" id="sbr-thread-mode" aria-haspopup="menu" title="Permission mode"></button>
           <button type="button" class="thr-model-chip" id="sbr-thread-model" aria-haspopup="dialog" aria-expanded="false" title="Agent, model and reasoning"></button>
           <button type="submit" class="thr-send" id="sbr-thread-send" title="Send (Enter)" aria-label="Send" disabled><span class="thr-send-icon" aria-hidden="true"><i class="ph ph-arrow-up"></i></span></button>
@@ -991,6 +993,13 @@ The quick brown fox jumps over the lazy dog
                 </div>
               </div>
             </div>
+            <div id="mobile-pairing-section" hidden>
+              <div data-setting="phone app mobile companion pairing key token address" class="settings-section-label mt-3 mb-1.5 ml-1">Phone app</div>
+              <div class="ssh-hosts-card">
+                <div id="mobile-pairing-list"></div>
+                <div class="ssh-hosts-hint">Enter the address and key in TerminalVibe mobile. Saved in <code>~/.terminalvibe/mobile.json</code>.</div>
+              </div>
+            </div>
             <div data-setting="cli commands" class="settings-section-label mt-3 mb-1.5 ml-1">
               Command line</div>
             <div
@@ -1041,13 +1050,24 @@ Examples:
     </div>
   </div>
 
-  <script src="vendor/split.min.js"></script>
-  <script src="vendor/highlight.min.js"></script>
-  <script src="vendor/git-diff-view-core.min.js"></script>
-  <script src="browser-snapshot.js"></script>
-  <script src="proc-icons.js"></script>
-  <script src="a2ui.js"></script>
-  <script src="app.js"></script>
+  <!-- All scripts deferred in exact dependency order so #splash parses and paints immediately on frame 0. -->
+  <script defer src="vendor/xterm/xterm.js"></script>
+  <script defer src="vendor/xterm/xterm-addon-fit.js"></script>
+  <script defer src="vendor/xterm/xterm-addon-web-links.js"></script>
+  <script defer src="vendor/xterm/xterm-addon-search.js"></script>
+  <script defer src="vendor/xterm/xterm-addon-unicode11.js"></script>
+  <script defer src="vendor/xterm/xterm-addon-webgl.js"></script>
+  <script defer src="vendor/xterm/xterm-addon-canvas.js"></script>
+  <script defer src="vendor/xterm/xterm-addon-image.js"></script>
+  <script defer src="vendor/coloris.min.js"></script>
+  <script defer src="vendor/split.min.js"></script>
+  <script defer src="vendor/highlight.min.js"></script>
+  <script defer src="vendor/git-diff-view-core.min.js"></script>
+  <script defer src="browser-snapshot.js"></script>
+  <script defer src="proc-icons.js"></script>
+  <script defer src="vendor/openui.min.js"></script>
+  <script defer src="openui.js"></script>
+  <script defer src="app.js"></script>
   <script>
     // Boot watchdog: if app.js never executed (parse error, missing vendor
     // asset in a packaged build), the splash screen would spin forever.

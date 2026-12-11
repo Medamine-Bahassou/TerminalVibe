@@ -50,12 +50,14 @@ if (!fs.existsSync(path.join(vendorDir, 'git-diff-view-core.min.js'))) {
   });
   console.log('[build] vendor rebuilt from node_modules: git-diff-view-core.min.js');
 }
+// Always regenerated: OpenUI's runtime + our library (vendor/openui.min.js) and the agent prompt.
+require('./build-openui.js');
 // Always regenerated: the icon alias map lives in scripts/build-icons.js.
 require('./build-icons.js');
 // Always regenerated: the class list changes with every frontend edit.
 require('./build-tailwind.js');
 
-const assets = ['index.html', 'app.js', 'browser-snapshot.js', 'proc-icons.js', 'a2ui.js', 'style.css', 'workspace.css', 'logo.png', 'logo-app.svg'];
+const assets = ['index.html', 'app.js', 'browser-snapshot.js', 'proc-icons.js', 'openui.js', 'style.css', 'workspace.css', 'logo.png', 'logo-app.svg'];
 
 fs.rmSync(dist, { recursive: true, force: true });
 fs.mkdirSync(dist, { recursive: true });

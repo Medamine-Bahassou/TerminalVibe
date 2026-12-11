@@ -13,10 +13,11 @@ const { execFile } = require('child_process');
 const DAEMONS = /^(gpg-agent|ssh-agent|scdaemon|dirmngr|keyboxd|dbus-daemon|dbus-launch|git-credential-ca.*|at-spi-bus-laun.*|pulseaudio|pipewire|gitstatusd.*)$/;
 // A bare shell (no command) left over is a prompt's helper (powerlevel10k forks one for gitstatusd), not a task.
 // A chat's structured agent, as chat-sdk.js launches it (claude -p stream-json, codex app-server, agy acp, opencode
-// serve), is the agent itself, never something it left running: also while it exits after handing the session to the
-// terminal view (its pid leaves the chat's roots at once, the process a beat later, which logged a started/stopped pair).
+// serve), or OpenCode 2.x's own background daemon (`opencode serve --service`), is the agent itself, never something it
+// left running: also while it exits after handing the session to the terminal view (its pid leaves the chat's roots at
+// once, the process a beat later, which logged a started/stopped pair).
 const HARNESS_LAUNCH = { claude: a => a.includes('-p') && a.includes('stream-json'), codex: a => a[0] === 'app-server', agy: a => a[0] === 'acp',
-  opencode: a => a.join(' ') === 'serve --hostname=127.0.0.1 --port=0' };
+  opencode: a => a.join(' ') === 'serve --hostname=127.0.0.1 --port=0' || (a[0] === 'serve' && a.includes('--service')) };
 const isHarnessServer = p => {
   if (!p.match) return false;
   const args = p.args || [p.comm], at = args.findIndex((a, i) => i < 2 && HARNESS_LAUNCH[path.basename(a).replace(/(\.exe|\.js)$/, '')]);
@@ -188,7 +189,7 @@ if (require.main === module) {
   const h = args => isHarnessServer({ match: true, args });
   assert.ok(h(['/home/u/.local/bin/claude', '-p', '--input-format', 'stream-json', '--output-format', 'stream-json']), 'structured claude');
   assert.ok(h(['codex', 'app-server', '--listen', 'stdio://']) && h(['node', '/npm/codex.js', 'app-server']), 'codex app-server (also via node)');
-  assert.ok(h(['agy', 'acp']) && h(['opencode', 'serve', '--hostname=127.0.0.1', '--port=0']), 'agy acp, opencode serve');
+  assert.ok(h(['agy', 'acp']) && h(['opencode', 'serve', '--hostname=127.0.0.1', '--port=0']) && h(['/usr/bin/opencode', 'serve', '--service']), 'agy acp, opencode serve and service daemon');
   assert.ok(!h(['claude', '--resume', 'abc']) && !h(['claude']) && !h(['codex', 'exec', 'x']) && !h(['opencode', 'serve']) && !h(['node', 'server.js']), 'terminal agents and user processes still count');
   assert.ok(!isHarnessServer({ match: false, args: ['codex', 'app-server'] }), 'other panes');
   // agent 10 -> tool shell 11 -> server 12; agent 10 -> MCP server 13

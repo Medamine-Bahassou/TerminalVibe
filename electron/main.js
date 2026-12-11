@@ -81,6 +81,20 @@ const CONFIG_PROFILES_DIR = path.join(CONFIG_DIR, 'profiles');
 const CONFIG_PROFILES_META = path.join(CONFIG_DIR, 'profiles.json');
 let _activeProfileId = null; // null → legacy single state.json (pre-profiles)
 const CONFIG_CUSTOM_THEMES_FILE = path.join(CONFIG_DIR, 'custom-themes.json');
+const CONFIG_BOOT_BG_FILE = path.join(CONFIG_DIR, 'boot-bg');
+let _lastBootBg = null;
+function readBootBg() {
+  try {
+    const bg = fs.readFileSync(CONFIG_BOOT_BG_FILE, 'utf8').trim();
+    if (/^#[0-9a-f]{3,8}$/i.test(bg)) { _lastBootBg = bg; return bg; }
+  } catch {}
+  return '#1e1e2e';
+}
+function saveBootBg(bg) {
+  if (typeof bg !== 'string' || !/^#[0-9a-f]{3,8}$/i.test(bg) || bg === _lastBootBg) return;
+  _lastBootBg = bg;
+  fs.promises.writeFile(CONFIG_BOOT_BG_FILE, bg, 'utf8').catch(() => {});
+}
 
 function ensureConfigDir() {
   try {
@@ -118,6 +132,23 @@ function writeConfigFile(filePath, data) {
     console.error('[config] write failed:', filePath, err);
     return false;
   }
+}
+const _configWriteQueue = new Map();
+function writeConfigFileAsync(filePath, data, compact = false) {
+  const payload = compact ? JSON.stringify(data) : JSON.stringify(data, null, 2);
+  const prev = _configWriteQueue.get(filePath) || Promise.resolve();
+  const next = prev.then(() => fs.promises.writeFile(filePath, payload, 'utf-8').then(() => true, err => {
+    console.error('[config] write failed:', filePath, err);
+    return false;
+  }));
+  _configWriteQueue.set(filePath, next);
+  next.finally(() => { if (_configWriteQueue.get(filePath) === next) _configWriteQueue.delete(filePath); });
+  return next;
+}
+async function readConfigFileAsync(filePath) {
+  try {
+    return JSON.parse(await fs.promises.readFile(filePath, 'utf-8'));
+  } catch { return null; }
 }
 
 // ── CLI subcommand grammar ──
@@ -405,8 +436,8 @@ function createWindow() {
       symbolColor: '#cdd6f4', // light icon color on dark bar
       height: 32,
     },
-    backgroundColor: '#1e1e2e',
-    show: false, // shown on first paint, already in the saved theme (index.html <head>)
+    backgroundColor: readBootBg(),
+    show: true, // open immediately in the saved theme bg so #splash appears at once
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
@@ -419,7 +450,6 @@ function createWindow() {
   });
 
   registerChatInputMenu(mainWindow);
-  mainWindow.once('ready-to-show', () => mainWindow.show());
   if (isDev) {
     mainWindow.loadURL(`http://127.0.0.1:${devPort}`);
   } else {
@@ -500,7 +530,7 @@ function createSettingsWindow() {
     minHeight: 400,
     resizable: true,
     show: false,
-    backgroundColor: '#1e1e2e',
+    backgroundColor: readBootBg(),
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
@@ -720,7 +750,7 @@ ipcMain.handle('fs:attachment-info', async (_e, p) => {
 ipcMain.handle('fs:read-image', async (_e, p, opts) => {
   if (typeof p !== 'string' || p.length > 4096) return { error: 'invalid' };
   const fp = expandHome(p);
-  // SVG only for callers that ask (A2UI images): it's shown through <img>, which never runs its scripts or loads its resources.
+  // SVG only for callers that ask (OpenUI images): it's shown through <img>, which never runs its scripts or loads its resources.
   const svg = !!opts?.svg && /\.svg$/i.test(fp);
   if (!path.isAbsolute(fp) || !(svg || /\.(png|jpe?g|gif|webp|bmp)$/i.test(fp))) return { error: 'invalid' };
   try {
@@ -939,7 +969,7 @@ function currentStatePath() {
   return CONFIG_STATE_FILE;
 }
 
-ipcMain.handle('config:readState', () => readConfigFile(currentStatePath()));
+ipcMain.handle('config:readState', () => readConfigFileAsync(currentStatePath()));
 
 // ── Profiles ──
 // Each profile is a full state.json-shaped file. The active profile's file IS
@@ -1090,14 +1120,13 @@ ipcMain.handle('config:writeImages', (_e, images) => {
   return written;
 });
 
-ipcMain.handle('config:readImage', (_e, id) => {
+ipcMain.handle('config:readImage', async (_e, id) => {
   if (typeof id !== 'string') return null;
   const safe = id.replace(/[^a-zA-Z0-9_.-]/g, '');
   if (safe !== id) return null;
   const fp = path.join(CONFIG_IMAGES_DIR, id);
   try {
-    if (!fs.existsSync(fp)) return null;
-    const buf = fs.readFileSync(fp);
+    const buf = await fs.promises.readFile(fp);
     const ext = path.extname(id).slice(1).toLowerCase();
     const mime = ext === 'jpg' || ext === 'jpeg' ? 'image/jpeg'
       : ext === 'svg' ? 'image/svg+xml'
@@ -1108,9 +1137,12 @@ ipcMain.handle('config:readImage', (_e, id) => {
   } catch { return null; }
 });
 
-ipcMain.handle('config:writeState', (_e, state) => writeConfigFile(currentStatePath(), state));
+ipcMain.handle('config:writeState', (_e, state) => {
+  if (state?.bootBg) saveBootBg(state.bootBg);
+  return writeConfigFileAsync(currentStatePath(), state, true);
+});
 
-ipcMain.handle('config:readCustomThemes', () => readConfigFile(CONFIG_CUSTOM_THEMES_FILE));
+ipcMain.handle('config:readCustomThemes', () => readConfigFileAsync(CONFIG_CUSTOM_THEMES_FILE));
 
 ipcMain.handle('config:writeCustomThemes', (_e, themes) => writeConfigFile(CONFIG_CUSTOM_THEMES_FILE, themes));
 
@@ -1173,6 +1205,11 @@ ipcMain.handle('threads:agents', (_e, names) => {
 ipcMain.handle('usage:limits', (_e, fresh) => {
   const env = terminalEnv();
   return require('./usage-limits').usageLimits(providers.detect(['claude', 'codex', 'agy'], env), id => providers.envFor(id, env), fresh === true);
+});
+// Usage modal Cost/Tokens tabs: token use from the agents' transcripts here and in each WSL distro, priced live.
+ipcMain.handle('usage:stats', async (_e, view, fresh) => {
+  const distros = (await listShellsFresh()).filter(s => s.id.startsWith('wsl:')).map(s => s.id.slice(4));
+  return require('./usage-stats').usageStats(view || {}, { distros, fresh: fresh === true, pricesFile: path.join(CONFIG_DIR, 'model-prices.json') });
 });
 ipcMain.handle('threads:save-attachment', (_e, id, name, bytes) => require('./threads').saveThreadAttachment(id, name, bytes));
 ipcMain.handle('threads:history', (_e, query) => require('./threads').threadHistory(query));
@@ -1283,7 +1320,7 @@ ipcMain.handle('project:icon', async (_e, cwd) => {
   return null;
 });
 // A web page's preview picture (og:image / twitter:image, what link previews show) as an absolute https URL; null if
-// none. A2UI ItemList rows use it as their thumbnail when the agent gave a link but no image.
+// none. OpenUI RecommendationList rows use it as their thumbnail when the agent gave a link but no image.
 const previewImageCache = new Map();
 ipcMain.handle('page:preview-image', (_e, href) => {
   if (!previewImageCache.has(href)) previewImageCache.set(href, pagePreviewImage(href));
@@ -1308,7 +1345,7 @@ async function pagePreviewImage(href) {
   } catch {}
   return null;
 }
-// An image for a search query, the way ChatGPT's AsyncImage works: the agent writes a query (A2UI imageQuery), the
+// An image for a search query, the way ChatGPT's AsyncImage works: the agent writes a query (OpenUI imageQuery), the
 // app finds the picture. Official keyless APIs only, tried in order: Wikimedia Commons (places, landmarks, nature,
 // logos), then Openverse (WordPress.org's open image index over Flickr and others: products too). A small https
 // thumbnail URL, or null.
@@ -2102,8 +2139,20 @@ app.whenReady().then(async () => {
   }
   // new / create / no-subcommand → open the GUI (new/create pre-build state)
   if (cliArgs.cmd === 'new' || cliArgs.cmd === 'create') setupCliLaunch(cliArgs);
-  agentControl = await startAgentControl({ directory: path.join(CONFIG_DIR, 'control'), dispatch: dispatchAgentRequest });
   createWindow();
+  // Preload thread reader module while the renderer parses HTML so the first chat history IPC has no require() lag.
+  setImmediate(() => { try { require('./threads'); } catch {} });
+  startAgentControl({ directory: path.join(CONFIG_DIR, 'control'), dispatch: dispatchAgentRequest })
+    .then(ctl => { agentControl = ctl; })
+    .catch(err => console.error('[agent-control]', err));
+  // Phone companion app (TerminalVibe-mobile): LAN API over the renderer's threads. Off with "enabled": false in mobile.json.
+  const mobile = require('./mobile-server');
+  let mobileServer = null;
+  try { mobileServer = mobile.start({ getWindow: () => mainWindow, configDir: CONFIG_DIR }); } catch (err) { console.error('[mobile]', err.message); }
+  ipcMain.handle('mobile:pairing', () => mobileServer?.pairing() || null);
+  ipcMain.handle('mobile:new-token', () => mobileServer?.newToken() || null);
+  ipcMain.handle('mobile:firewall', () => mobileServer ? mobile.firewallStatus(mobileServer.pairing().port) : null);
+  ipcMain.handle('mobile:allow-firewall', () => mobileServer ? mobile.allowFirewall(mobileServer.pairing().port) : null);
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
   });
@@ -2137,6 +2186,13 @@ app.whenReady().then(async () => {
           event.preventDefault();
           const host = wc.hostWebContents;
           if (host && !host.isDestroyed()) host.send('browser:find', wc.id);
+          return;
+        }
+        // Ctrl+H in a page: the tab's history drawer, as in Chrome.
+        if (input.type === 'keyDown' && input.key.toLowerCase() === 'h' && input.control && !input.shift && !input.alt && !input.meta) {
+          event.preventDefault();
+          const host = wc.hostWebContents;
+          if (host && !host.isDestroyed()) host.send('browser:history', wc.id);
           return;
         }
         const host = wc.hostWebContents;

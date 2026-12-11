@@ -4,10 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
-const { readEdges } = require('./claude-sessions');
 
-// shortcut: a transcript over 2 x 2 MB loses its middle, read it in chunks if long threads need it.
-const EDGE = 2 * 1024 * 1024;
 const MAX_ITEMS = 600;
 const PREVIEW_ITEMS = 100;
 
@@ -111,13 +108,31 @@ function addImages(items, start, ts, images) {
   it.images = images;
 }
 
+// The whole transcript, so a long thread keeps its middle (a cut-out middle ran a turn on into a much later one and
+// lost the prompts the chat places its lines by). Transcripts only grow: after the first read, only new bytes are parsed.
+const PARSED_BYTES = 96 * 1024 * 1024; // the cache holds at most this much transcript (its rows), newest files kept
 async function parseFile(file, parse) {
   const st = await fs.promises.stat(file);
   const hit = parsed.get(file);
   if (hit && hit.size === st.size && hit.mtimeMs === st.mtimeMs) return hit.result;
-  const result = parse(rows(await readEdges(file, EDGE)));
-  if (parsed.size > 50) parsed.delete(parsed.keys().next().value);
-  parsed.set(file, { size: st.size, mtimeMs: st.mtimeMs, result });
+  const grew = hit && hit.ino === st.ino && st.size > hit.size;
+  const from = grew ? hit.size : 0;
+  const chunk = Buffer.alloc(st.size - from);
+  const handle = await fs.promises.open(file, 'r');
+  try { await handle.read(chunk, 0, chunk.length, from); } finally { await handle.close(); }
+  // A line still being written waits (as bytes, so a split UTF-8 character stays whole) for the rest of it.
+  const buf = grew ? Buffer.concat([hit.rest, chunk]) : chunk, cut = buf.lastIndexOf(10) + 1;
+  const all = (grew ? hit.rows : []).concat(rows(buf.subarray(0, cut).toString()));
+  const rest = buf.subarray(cut);
+  const result = parse(rest.length ? all.concat(rows(rest.toString())) : all); // a last line without its newline still counts
+  parsed.delete(file);
+  parsed.set(file, { size: st.size, mtimeMs: st.mtimeMs, ino: st.ino, rows: all, rest, result });
+  let bytes = 0;
+  for (const e of parsed.values()) bytes += e.size;
+  for (const [k, e] of parsed) {
+    if (parsed.size <= 1 || (bytes <= PARSED_BYTES && parsed.size <= 50)) break;
+    parsed.delete(k); bytes -= e.size;
+  }
   return result;
 }
 
@@ -483,22 +498,66 @@ async function codexSegment({ sessionId, cwd, since, exclude = [] }, home) {
 // session's messages and tool calls from the protocol (electron/chat-sdk.js) in
 // ~/.terminalvibe/acp/<session id>.jsonl, one chat item per line.
 const acpFile = (sessionId, home) => path.join(home, '.terminalvibe', 'acp', sessionId + '.jsonl');
+const agyTranscriptFile = (sessionId, home) => path.join(home, '.gemini', 'antigravity-cli', 'brain', sessionId, '.system_generated', 'logs', 'transcript.jsonl');
+function agyWindow(model) {
+  const m = String(model || '').toLowerCase();
+  return /claude/.test(m) ? claudeWindow(m) : 1048576;
+}
+// Antigravity CLI writes per-step token counts to brain/<sessionId>/.system_generated/logs/transcript.jsonl.
+function parseAgyContext(list) {
+  let last = null, model = '';
+  const session = { input: 0, cacheRead: 0, cacheWrite: 0, output: 0, cost: null };
+  for (const row of list) {
+    if (row?.type !== 'PLANNER_RESPONSE') continue;
+    const input = Number(row.input_tokens) || 0, cacheRead = Number(row.cache_read_tokens) || 0;
+    const cacheWrite = Number(row.cache_creation_tokens) || 0, output = Number(row.output_tokens) || 0;
+    if (!(input + cacheRead + cacheWrite + output)) continue;
+    if (row.model) model = String(row.model);
+    last = { input, cacheRead, cacheWrite, output };
+    session.input += input; session.cacheRead += cacheRead; session.cacheWrite += cacheWrite; session.output += output;
+  }
+  if (!last) return null;
+  const used = last.input + last.cacheRead + last.cacheWrite + last.output;
+  return { used, max: Math.max(agyWindow(model), used > 200000 ? 1000000 : 0), ...(model ? { model } : {}), last, session };
+}
 function parseAcp(list) {
   // An "interrupt" record (the agent exited mid-turn) flags the step before it, like Claude Code's interrupt marker.
   const items = [], calls = new Map();
+  let used = 0, max = 0, model = '', last = null, cost = null, session = null;
   for (const r of list) {
+    if (r.role === 'usage') {
+      if (Number.isFinite(r.max) && r.max > 0) max = r.max;
+      if (Number.isFinite(r.used) && r.used > 0) { used = r.used; last = null; }
+      if (typeof r.model === 'string' && r.model) model = r.model;
+      if (Number.isFinite(r.cost)) cost = r.cost;
+      if (r.turn && typeof r.turn === 'object') {
+        const t = { input: Number(r.turn.input) || 0, cacheRead: Number(r.turn.cacheRead) || 0, cacheWrite: Number(r.turn.cacheWrite) || 0, output: Number(r.turn.output) || 0 };
+        const sum = t.input + t.cacheRead + t.cacheWrite + t.output;
+        if (sum > 0) {
+          session ||= { input: 0, cacheRead: 0, cacheWrite: 0, output: 0 };
+          session.input += t.input; session.cacheRead += t.cacheRead; session.cacheWrite += t.cacheWrite; session.output += t.output;
+          if (!used || sum === used) { used = sum; last = t; }
+        }
+      }
+      continue;
+    }
     if (r.role === 'interrupt') { if (items.length) Object.assign(items[items.length - 1], { interrupted: r.reason || 'reply', interruptedAt: r.ts || null }); continue; }
     // A subagent's call is recorded when it starts and again when it ends: the end replaces the start in place.
     if (r.callId && calls.has(r.callId)) { items[calls.get(r.callId)] = { ...r, ts: items[calls.get(r.callId)].ts }; continue; }
     if (r.callId) calls.set(r.callId, items.length);
     items.push(r);
   }
-  return items.filter(r => ['user', 'assistant', 'thinking', 'tool'].includes(r.role)).map(r => ({ ...(r.role === 'user'
+  const out = items.filter(r => ['user', 'assistant', 'thinking', 'tool'].includes(r.role)).map(r => ({ ...(r.role === 'user'
     ? { role: 'user', text: stripNote(String(r.text || '')), ...threadRefs(String(r.text || '')), ts: r.ts || null }
     : r.role === 'tool' ? { role: 'tool', name: String(r.name || 'tool'), summary: String(r.summary || ''), detail: String(r.detail || ''), ...(r.output !== undefined ? { output: toolOutput(r.output) } : {}), ts: r.ts || null, ...(r.error ? { error: true } : {}),
       ...(r.agent && typeof r.agent === 'object' ? { agent: { ...r.agent, last: null } } : {}), ...(r.input ? { input: r.input } : {}) }
     : { role: r.role, text: String(r.text || ''), ts: r.ts || null }), ...(r.interrupted ? { interrupted: r.interrupted, interruptedAt: r.interruptedAt } : {}) }))
     .filter(r => r.role === 'tool' || r.text || r.interrupted);
+  if (used > 0 && max > 0) {
+    out.ctx = { used, max, ...(model ? { model } : {}), ...(last ? { last } : {}), ...(session ? { session: { ...session, cost } } : {}) };
+  }
+  if (max > 0) out.ctxMax = max;
+  return out;
 }
 // OpenCode 2.x run in a terminal records nothing for TerminalVibe: read its own database. Without a known id,
 // take the session in this folder used since the segment launched (none until the first prompt).
@@ -541,9 +600,12 @@ async function acpSegment(seg, home) {
   // An Antigravity session run in the terminal (no id recorded) has no history TerminalVibe can read.
   const sessionId = known || own?.sessionId;
   if (!sessionId) return { items: [], ...(own ? {} : { unsupported: true }) };
+  const agyFile = seg.harness === 'antigravity' ? agyTranscriptFile(sessionId, home) : null;
+  const agyCtx = agyFile && fs.existsSync(agyFile) ? await parseFile(agyFile, parseAgyContext).catch(() => null) : null;
   const file = acpFile(sessionId, home);
-  if (!fs.existsSync(file)) return { sessionId, items: own?.items || [] };
+  if (!fs.existsSync(file)) return { sessionId, items: own?.items || [], ...(agyCtx ? { ctx: agyCtx, ...(agyCtx.model ? { model: agyCtx.model } : {}) } : {}) };
   let items = await parseFile(file, parseAcp);
+  const acpCtx = items.ctx || null, acpMax = items.ctxMax || 0;
   // A terminal session continued in the chat: what was said before the chat started recording comes first.
   const from = Date.parse(items[0]?.ts);
   if (own && from) items = [...own.items.filter(x => Date.parse(x.ts) < from), ...items];
@@ -554,7 +616,11 @@ async function acpSegment(seg, home) {
       agent.last = x && { role: x.role, name: x.name, summary: x.summary, text: x.text?.slice(0, 300), ts: x.ts, steps: all.length };
     } catch {}
   }));
-  return { sessionId, items };
+  const ctx = agyCtx
+    ? { ...agyCtx, max: acpCtx?.max || acpMax || agyCtx.max,
+        ...(acpCtx?.session?.cost != null ? { session: { ...agyCtx.session, cost: acpCtx.session.cost } } : {}) }
+    : acpCtx;
+  return { sessionId, items, ...(ctx ? { ctx } : {}), ...(ctx?.model ? { model: ctx.model } : {}) };
 }
 
 async function readSegment(seg = {}, home = os.homedir()) {
@@ -673,10 +739,11 @@ async function readSavedHistory(dir) {
     const stamp = `${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
     const cached = savedHistories.get(dir);
     if (cached?.stamp === stamp) return cached.segments;
-    const saved = JSON.parse(await fs.promises.readFile(file, 'utf8')).segments;
+    const raw = await fs.promises.readFile(file, 'utf8');
+    const saved = JSON.parse(raw).segments;
     const segments = Array.isArray(saved) ? saved : [];
     if (savedHistories.size >= 16) savedHistories.delete(savedHistories.keys().next().value);
-    savedHistories.set(dir, { stamp, segments });
+    savedHistories.set(dir, { stamp, segments, raw });
     return segments;
   } catch {
     savedHistories.delete(dir);
@@ -690,15 +757,24 @@ async function syncThread(meta = {}, home = os.homedir(), root = threadsRoot(hom
   const dir = threadDir(meta.id, root);
   const segs = (Array.isArray(meta.segments) ? meta.segments : []).slice(-20);
   const saved = await readSavedHistory(dir);
-  const fresh = [];
+  const fresh = new Array(segs.length);
   const claimed = segs.map(s => s.sessionId).filter(Boolean);
-  for (const s of segs) {
-    // A forked thread's copied sessions are frozen: their saved items end at the fork point,
-    // and the agent's transcript (which goes on past it) is never read again.
-    const f = s.frozen ? { items: [], ...(s.unsupported ? { unsupported: true } : {}) }
-      : await readSegment({ ...s, exclude: claimed }, home).catch(() => ({ items: [] }));
+  // Segments that already know their sessionId (or are frozen) are independent: read them in parallel.
+  const ready = [];
+  for (let i = 0; i < segs.length; i++) {
+    const s = segs[i];
+    if (s.frozen) { fresh[i] = { items: [], ...(s.unsupported ? { unsupported: true } : {}) }; continue; }
+    if (s.sessionId) {
+      ready.push(readSegment({ ...s, exclude: claimed }, home).catch(() => ({ items: [] }))
+        .then(async f => { fresh[i] = { ...f, items: await saveImages(dir, f.items) }; }));
+    }
+  }
+  if (ready.length) await Promise.all(ready);
+  for (let i = 0; i < segs.length; i++) {
+    if (fresh[i]) continue;
+    const f = await readSegment({ ...segs[i], exclude: claimed }, home).catch(() => ({ items: [] }));
     if (f.sessionId && !claimed.includes(f.sessionId)) claimed.push(f.sessionId);
-    fresh.push({ ...f, items: await saveImages(dir, f.items) });
+    fresh[i] = { ...f, items: await saveImages(dir, f.items) };
   }
   const merged = segs.map((s, i) => {
     const old = saved.find(x => x.since === s.since && x.harness === s.harness);
@@ -714,10 +790,13 @@ async function syncThread(meta = {}, home = os.homedir(), root = threadsRoot(hom
   const prior = written.get(dir);
   if (prior?.metadata !== metadata || !items.every((list, i) => list === prior.items[i] || (!list.length && !prior.items[i].length))) {
     const history = JSON.stringify({ segments: merged.map(({ unsupported, ...s }) => s) });
-    if (prior?.metadata !== metadata || prior.history !== history) {
+    const unchangedOnDisk = !prior && savedHistories.get(dir)?.raw === history && fs.existsSync(path.join(dir, 'thread.json'));
+    if (!unchangedOnDisk && (prior?.metadata !== metadata || prior.history !== history)) {
       await fs.promises.mkdir(dir, { recursive: true });
-      await fs.promises.writeFile(path.join(dir, 'thread.json'), JSON.stringify(thread, null, 2));
-      await fs.promises.writeFile(path.join(dir, 'history.json'), history);
+      await Promise.all([
+        fs.promises.writeFile(path.join(dir, 'thread.json'), JSON.stringify(thread, null, 2)),
+        fs.promises.writeFile(path.join(dir, 'history.json'), history),
+      ]);
     }
     if (written.size >= 16) written.delete(written.keys().next().value);
     written.set(dir, { metadata, items, history });
@@ -858,5 +937,26 @@ if (require.main === module) {
   ]);
   assert.deepStrictEqual(items.session, { input: 10, cacheRead: 1000, cacheWrite: 50, output: 30, cost: 1.5 });
   assert.strictEqual(claudeContext(items.last, items.session).used, 1082);
+  const agy = parseAgyContext([
+    { type: 'USER_INPUT', content: 'hi' },
+    { type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-high', input_tokens: 13000, cache_read_tokens: 0, output_tokens: 200 },
+    { type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-high', input_tokens: 2500, cache_read_tokens: 13200, output_tokens: 300 },
+  ]);
+  assert.deepStrictEqual(agy, {
+    used: 16000, max: 1048576, model: 'gemini-4-neon-high',
+    last: { input: 2500, cacheRead: 13200, cacheWrite: 0, output: 300 },
+    session: { input: 15500, cacheRead: 13200, cacheWrite: 0, output: 500, cost: null },
+  });
+  const acp = parseAcp([
+    { role: 'user', text: 'hi' },
+    { role: 'usage', used: 13254, max: 1048576, model: 'gemini-4-neon' },
+    { role: 'usage', turn: { input: 13235, cacheRead: 0, cacheWrite: 0, output: 19 }, max: 1048576, model: 'gemini-4-neon' },
+    { role: 'assistant', text: 'ok' },
+  ]);
+  assert.deepStrictEqual(acp.ctx, {
+    used: 13254, max: 1048576, model: 'gemini-4-neon',
+    last: { input: 13235, cacheRead: 0, cacheWrite: 0, output: 19 },
+    session: { input: 13235, cacheRead: 0, cacheWrite: 0, output: 19, cost: null },
+  });
   console.log('threads: ok');
 }

@@ -7,7 +7,8 @@ const slice = (from, to) => source.slice(source.indexOf(from), source.indexOf(to
 const esc = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 let onClick = null;
 const opened = [];
-const context = vm.createContext({ Date, Math, Object, JSON, Array, escHtml: esc, procIconHtml: bin => `<img data-bin="${bin}">`, _usageAt: 0,
+const threadSettings = { usageDisplay: 'consumed' };
+const context = vm.createContext({ Date, Math, Object, JSON, Array, threadSettings, escHtml: esc, procIconHtml: bin => `<img data-bin="${bin}">`, _usageAt: 0,
   _skillPop: null, document: { addEventListener: (type, fn) => { if (type === 'click') onClick = fn; } } });
 // openChipPop stub: records the call and acts as the open card (_skillPop) until closed.
 context.openChipPop = (anchor, label, html, opts) => {
@@ -18,6 +19,7 @@ context.openChipPop = (anchor, label, html, opts) => {
 };
 vm.runInContext(slice('  const fmtLeft =', '  const usageCacheKey'), context);
 vm.runInContext(slice('  function syncContextRing(', '  // Right-click the composer'), context);
+vm.runInContext(slice('  const usageRemaining =', '  const usageProviderIds'), context);
 
 const el = () => {
   const props = {}, classes = new Set(), attrs = {};
@@ -72,6 +74,17 @@ assert.equal(a.dataset.tip, 'Context 42% · 5-hour 61% · Weekly 23%');
 assert.ok(html.includes('>Max<'));
 assert.ok(html.includes('Updated 3 min ago'));
 assert.match(a.attrs['aria-label'], /^Context: 84k of 200k tokens \(42%\), Claude Code usage: 5-hour 61% used$/);
+
+// Remaining mode: number, cells and pace mark flip; pace wording and heat stay on usage.
+threadSettings.usageDisplay = 'remaining';
+context.setUsageMeter(a, 'meterPlan', plan);
+assert.equal(a.props['--plan-cells'], 3); // 39% of 8
+assert.ok(a._cardHtml.includes('>39% left<') && a._cardHtml.includes('>77% left<'));
+assert.ok(/left:44\.\d%/.test(a._cardHtml), 'pace mark mirrored: 45% of the 5-hour window should remain now');
+assert.ok(a._cardHtml.includes('Ahead of pace'));
+assert.equal(a.dataset.tip, 'Context 42% · 5-hour 39% left · Weekly 77% left');
+assert.match(a.attrs['aria-label'], /5-hour 39% left$/);
+threadSettings.usageDisplay = 'consumed';
 
 // Near the limit: red.
 context.setUsageMeter(a, 'meterPlan', { ...plan, windows: [{ label: '5-hour', used: 93 }] });

@@ -1,0 +1,96 @@
+<!doctype html>
+<!-- The phone app's terminal view (served by mobile-server.js at /term/): a plain xterm, set up like the desktop's
+     (its theme, font, scrollback, Unicode 11 widths, WebGL with a Canvas fallback, xterm's own touch scrolling), fed
+     by the desktop's live PTY stream. The server fills in window.TV_OPTS (the desktop's terminal settings). The app
+     sends {tvTermMsg:{snapshot|text|reset, cols, rows}}; the page posts back {tvTerm:1, type:'ready'|'input'|'resized'|'focusState', ...}. -->
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<link rel="stylesheet" href="vendor/xterm/xterm.css">
+<style>
+html, body { margin:0; padding:0; background:#0b0b0e; height:100%; overflow:hidden; color-scheme:dark; }
+* { scrollbar-width:thin; scrollbar-color:rgba(236,236,241,.18) transparent; }
+*::-webkit-scrollbar { width:8px; height:8px; }
+*::-webkit-scrollbar-track { background:transparent; }
+*::-webkit-scrollbar-thumb { background:rgba(236,236,241,.18); border-radius:4px; }
+#t { position:absolute; inset:0; padding:8px; }
+.xterm { height:100%; }
+</style>
+<script src="vendor/xterm/xterm.js"></script>
+<script src="vendor/xterm/xterm-addon-fit.js"></script>
+<script src="vendor/xterm/xterm-addon-unicode11.js"></script>
+<script src="vendor/xterm/xterm-addon-webgl.js"></script>
+<script src="vendor/xterm/xterm-addon-canvas.js"></script>
+<!--TV_OPTS-->
+</head><body>
+<div id="t"></div>
+<script>
+const post = m => window.ReactNativeWebView ? window.ReactNativeWebView.postMessage(JSON.stringify(m))
+  : parent.postMessage(JSON.stringify({ tvTerm: 1, ...m }), '*');
+const o = window.TV_OPTS || {};
+if (o.theme?.background) document.documentElement.style.background = document.body.style.background = o.theme.background;
+const term = new Terminal({
+  fontSize: 11, // phone-sized; the rest follows the desktop's terminal settings
+  fontFamily: o.fontFamily || 'ui-monospace, Menlo, Consolas, monospace',
+  lineHeight: o.lineHeight || 1.2, cursorStyle: o.cursorStyle || 'block', cursorBlink: o.cursorBlink ?? true,
+  scrollback: o.scrollback || 10000,
+  // Fallback palette (Catppuccin Mocha, matching the desktop theme) for a desktop too old to send TV_OPTS:
+  // without it the stream's standard colors render in xterm's default palette and look wrong.
+  theme: o.theme || { background: '#0b0b0e', foreground: '#cdd6f4', cursor: '#cdd6f4',
+    black: '#1e1e2e', red: '#f38ba8', green: '#a6e3a1', yellow: '#f9e2af', blue: '#89b4fa', magenta: '#f5c2e7', cyan: '#94e2d5', white: '#cdd6f4',
+    brightBlack: '#585b70', brightRed: '#eba0ac', brightGreen: '#a6e3a1', brightYellow: '#f9e2af', brightBlue: '#89b4fa', brightMagenta: '#f5c2e7', brightCyan: '#94e2d5', brightWhite: '#bac2de' },
+  allowProposedApi: true, drawBoldTextInBrightColors: true, minimumContrastRatio: 1, customGlyphs: true,
+});
+const fit = new FitAddon.FitAddon();
+term.loadAddon(fit);
+try { term.loadAddon(new Unicode11Addon.Unicode11Addon()); term.unicode.activeVersion = '11'; } catch {}
+const box = document.getElementById('t');
+term.open(box);
+// The desktop's renderers: WebGL, or Canvas where WebGL is missing or lost.
+const canvas = () => { try { term.loadAddon(new CanvasAddon.CanvasAddon()); } catch {} };
+try {
+  const gl = new WebglAddon.WebglAddon();
+  gl.onContextLoss(() => { gl.dispose(); canvas(); });
+  term.loadAddon(gl);
+} catch { canvas(); }
+
+let lastCols = 0, lastRows = 0;
+function doFit(report) {
+  try { fit.fit(); } catch {}
+  if (report && (term.cols !== lastCols || term.rows !== lastRows)) {
+    lastCols = term.cols; lastRows = term.rows;
+    post({ type: 'resized', cols: term.cols, rows: term.rows });
+  }
+}
+new ResizeObserver(() => doFit(true)).observe(box);
+term.onData(d => post({ type: 'input', text: d }));
+
+// Only a tap opens the keyboard. Android sends mouse events after a scroll too, and xterm focuses (opening the
+// keyboard) on mousedown: those are dropped when the touch moved. A tap still reaches xterm as a click.
+let startY = 0, moved = false, touchAt = 0, asked = false;
+const listen = { capture: true, passive: true };
+box.addEventListener('touchstart', e => { startY = e.touches[0].clientY; moved = false; touchAt = performance.now(); }, listen);
+box.addEventListener('touchmove', e => { if (Math.abs(e.touches[0].clientY - startY) > 6) moved = true; }, listen);
+box.addEventListener('touchend', () => { touchAt = performance.now(); }, listen);
+const fromScroll = () => moved && performance.now() - touchAt < 800;
+for (const type of ['mousedown', 'mouseup', 'click']) box.addEventListener(type, e => {
+  if (fromScroll()) { e.stopPropagation(); e.preventDefault(); }
+}, true);
+const ta = document.querySelector('.xterm-helper-textarea');
+ta?.addEventListener('focus', () => {
+  if (!asked && fromScroll()) { ta.blur(); return; } // focus that came from a scroll: no keyboard
+  post({ type: 'focusState', focused: true });
+});
+ta?.addEventListener('blur', () => post({ type: 'focusState', focused: false }));
+
+function apply(m) {
+  if (m.type === 'focus') { asked = true; term.focus(); asked = false; return; } // the app's refocus is always allowed
+  if (m.cols && m.rows) { try { term.resize(m.cols, m.rows); } catch {} }
+  if (m.reset) term.reset();
+  if (m.snapshot != null) term.write(m.snapshot);
+  if (m.text != null) term.write(m.text);
+  doFit(true);
+}
+window.__tvTermMsg = apply;
+window.addEventListener('message', e => { try { const m = JSON.parse(e.data); if (m.tvTermMsg) apply(m.tvTermMsg); } catch {} });
+post({ type: 'ready' });
+doFit(false);
+</script></body></html>

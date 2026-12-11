@@ -271,6 +271,18 @@ const meta = { id: 'thread-1', title: 'Fix the build', projectId: 'p1', cwd, cre
     void byId;
   }
 
+  { // A long transcript is read whole (a cut-out middle lost prompts); growth is read as it comes, a split line waits.
+    const longSid = '99999999-2222-4333-8444-555555555555', file = path.join(home, '.claude', 'projects', 'p', longSid + '.jsonl');
+    const pad = 'x'.repeat(40000), say = (i, extra = '') => ({ type: 'user', timestamp: new Date(Date.UTC(2026, 4, 3, 0, 0, i)).toISOString(), message: { role: 'user', content: `prompt ${i}${extra}` } });
+    fs.writeFileSync(file, jsonl(Array.from({ length: 150 }, (_, i) => say(i, ' ' + pad)))); // ~6 MB
+    const read = async () => (await threadHistory({ id: 'long', segments: [{ harness: 'claude', sessionId: longSid, since: 0 }] }, home))[0].items.map(x => x.text.split(' ').slice(0, 2).join(' '));
+    assert.strictEqual((await read()).length, 150, 'the middle of a long transcript is kept');
+    fs.appendFileSync(file, JSON.stringify(say(150)).slice(0, 30));
+    assert.strictEqual((await read()).length, 150, 'a half-written line is not read yet');
+    fs.appendFileSync(file, JSON.stringify(say(150)).slice(30) + '\n');
+    assert.deepStrictEqual((await read()).slice(-2), ['prompt 149', 'prompt 150'], 'the rest of the line joins it');
+  }
+
   fs.rmSync(home, { recursive: true, force: true });
   console.log('PASS: thread folders keep every agent session, survive deleted transcripts, hand off and delete');
 })().catch(err => { console.error(err); fs.rmSync(home, { recursive: true, force: true }); process.exit(1); });
