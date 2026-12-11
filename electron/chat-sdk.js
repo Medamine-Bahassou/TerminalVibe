@@ -23,14 +23,35 @@ function expandSlashSkill(text, references, skills) {
 
 // A Windows npm shim (.cmd) can't be spawned directly. It wraps `node <script>`: run that instead, so
 // arguments (JSON settings, paths) are passed as-is, never re-parsed by cmd.exe.
-function resolveLaunch(bin, args, platform = process.platform, readFile = f => fs.readFileSync(f, 'utf8')) {
+// For @openai/codex, skip `node codex.js` too and launch the native codex.exe directly: codex.js spawns
+// codex.exe without windowsHide, which flashes a console window when launched from a GUI app on Windows.
+function resolveCodexNativeExe(script, arch = process.arch, exists = fs.existsSync) {
+  if (!/[\\/]@openai[\\/]codex[\\/]bin[\\/]codex\.js$/i.test(script)) return null;
+  const target = arch === 'arm64' ? ['codex-win32-arm64', 'aarch64-pc-windows-msvc'] : ['codex-win32-x64', 'x86_64-pc-windows-msvc'];
+  const pkgRoot = path.win32.dirname(path.win32.dirname(script));
+  const scopeDir = path.win32.dirname(pkgRoot);
+  for (const base of [
+    path.win32.join(pkgRoot, 'node_modules', '@openai', target[0], 'vendor'),
+    path.win32.join(scopeDir, target[0], 'vendor'),
+    path.win32.join(pkgRoot, 'vendor'),
+  ]) {
+    const exe = path.win32.join(base, target[1], 'bin', 'codex.exe');
+    if (exists(exe)) return exe;
+  }
+  return null;
+}
+function resolveLaunch(bin, args, platform = process.platform, readFile = f => fs.readFileSync(f, 'utf8'), exists = fs.existsSync) {
   if (platform !== 'win32' || !/\.(cmd|bat)$/i.test(bin)) return { file: bin, args };
   try {
     // Skip the shim's own `IF EXIST "%dp0%\node.exe"` probe: that's the interpreter, not the target.
     const m = /"%dp0%\\(?!node\.exe")([^"]+\.(js|cjs|mjs|exe))"/i.exec(readFile(bin));
     const target = m && path.win32.join(path.win32.dirname(bin), m[1]);
     // Newer packages (opencode-ai) ship a native binary behind the shim: run it directly.
-    if (m) return m[2].toLowerCase() === 'exe' ? { file: target, args } : { file: 'node', args: [target, ...args] };
+    if (m) {
+      if (m[2].toLowerCase() === 'exe') return { file: target, args };
+      const native = resolveCodexNativeExe(target, process.arch, exists);
+      return native ? { file: native, args } : { file: 'node', args: [target, ...args] };
+    }
   } catch {}
   return null;
 }
@@ -53,6 +74,37 @@ function claudeQuestionAsk(q) {
     options: [...(q.options || []).map(o => ({ label: String(o.label), desc: o.description || '' })), { label: ASK_INPUT, desc: '', input: true },
       ...(q.multiSelect ? [{ label: 'Submit', submit: true }] : [])],
   };
+}
+// Structured tool-call questions (Antigravity `ask_question`, ZCode `AskUserQuestion`, etc.).
+const ASK_QUESTION_TOOL = /^(?:ask_question|ask_user_question|AskUserQuestion)$/i;
+function extractToolQuestions(input) {
+  if (typeof input === 'string') { try { input = JSON.parse(input); } catch { return null; } }
+  if (!input || typeof input !== 'object') return null;
+  const raw = Array.isArray(input.questions) ? input.questions : input.question ? [input] : null;
+  if (!raw?.length) return null;
+  const out = [];
+  for (const q of raw) {
+    if (!q || typeof q !== 'object') continue;
+    const question = String(q.question || q.prompt || '').trim();
+    const header = q.header ? String(q.header).trim() : '';
+    const multiSelect = Boolean(q.is_multi_select ?? q.multiSelect ?? q.multiple);
+    const options = (Array.isArray(q.options) ? q.options : []).map(o => {
+      if (typeof o === 'string') return { label: o.trim(), description: '' };
+      if (o && typeof o === 'object') return { label: String(o.label ?? o.name ?? o.value ?? '').trim(), description: String(o.description ?? o.desc ?? '') };
+      return null;
+    }).filter(o => o && o.label);
+    if (!question && !header && !options.length) continue;
+    out.push({ question, header, multiSelect, options });
+  }
+  return out.length ? out : null;
+}
+function toolQuestionAsk(q, index, total, fallback) {
+  const header = q.header || (total > 1 ? `Question ${index + 1} of ${total}` : '');
+  return claudeQuestionAsk({ question: q.question || q.header || fallback, header, multiSelect: q.multiSelect, options: q.options });
+}
+function formatQuestionAnswers(questions, answers) {
+  if (questions.length <= 1) return String(answers[0] ?? '').trim();
+  return questions.map((q, i) => `${i + 1}. ${q.question || q.header || `Question ${i + 1}`}: ${answers[i] ?? ''}`).join('\n').trim();
 }
 // A tool waiting for permission.
 function claudePermissionAsk(req) {
@@ -158,7 +210,7 @@ class Session {
   addAsk(ask, resolve) {
     const id = String(++this.askSeq);
     this.asks.set(id, { ...ask, resolve });
-    this.emit('ask', { ask: { id, question: ask.question, detail: ask.detail || [], multi: !!ask.multi, options: ask.options } });
+    this.emit('ask', { ask: { id, question: ask.question, ...(ask.header ? { header: ask.header } : {}), detail: ask.detail || [], multi: !!ask.multi, options: ask.options } });
     return id;
   }
   // answer: { index } (a choice), { indices } (multi-select Submit), { text } (typed answer).
@@ -460,9 +512,10 @@ const AGY_CONTROLS = new Set(['goal', 'compact', 'schedule', 'browser', 'plan', 
 class AcpSession extends Session {
   start({ bin, cwd, env, options = {}, resume, clientVersion, transcriptDir, extraArgs = [], mcpServers = [] }) {
     this.options = options; this.dir = transcriptDir; this.tools = new Map(); this.buf = null; this.waiting = 0;
+    this.seenQuestionCalls = new Set(); this.turnQuestion = null;
     // TerminalVibe's subagent tool (delegateMcp); an agent that refuses it still opens the session without it.
     const open = (method, params) => this.rpc(method, { ...params, mcpServers }).catch(err => mcpServers.length ? this.rpc(method, { ...params, mcpServers: [] }) : Promise.reject(err));
-    this.cwd = cwd;
+    this.cwd = cwd; this.env = env;
     this.commandsReady = new Promise(resolve => { this.resolveCommands = resolve; });
     // Full access is a start flag (it auto-approves every request); the other permissions are the session's modes.
     this.full = options.access === 'full';
@@ -576,7 +629,25 @@ class AcpSession extends Session {
       if (u.content?.type === 'text') this.buf.text += u.content.text || '';
     } else if (kind === 'tool_call' || kind === 'tool_call_update') {
       if (kind === 'tool_call') this.flush();
-      const t = this.tools.get(u.toolCallId) || { name: 'tool', id: u.toolCallId };
+      const existing = this.tools.get(u.toolCallId);
+      const name = String(u.name || existing?.name || u.kind || 'tool');
+      this.seenQuestionCalls ||= new Set();
+      const isQuestion = ASK_QUESTION_TOOL.test(name) || this.seenQuestionCalls.has(u.toolCallId) || this.turnQuestion?.id === u.toolCallId;
+      if (isQuestion) {
+        this.tools.delete(u.toolCallId);
+        // Completion updates for a previously surfaced ask_question arrive at the start of the next turn: ignore them.
+        if (this.seenQuestionCalls.has(u.toolCallId)) return;
+        if (u.status === 'failed') {
+          this.seenQuestionCalls.add(u.toolCallId);
+          if (this.turnQuestion?.id === u.toolCallId) this.turnQuestion = null;
+          return;
+        }
+        const questions = extractToolQuestions(u.rawInput ?? u.args);
+        if (questions) this.turnQuestion = { id: u.toolCallId, questions };
+        else if (!this.turnQuestion || this.turnQuestion.id !== u.toolCallId) this.turnQuestion = { id: u.toolCallId, questions: null };
+        return;
+      }
+      const t = existing || { name: 'tool', id: u.toolCallId };
       if (u.name || u.kind) t.name = String(u.name || u.kind);
       if (u.title) t.title = String(u.title);
       if (u.rawInput !== undefined || u.args !== undefined) t.input = u.rawInput ?? u.args;
@@ -596,8 +667,42 @@ class AcpSession extends Session {
     }
     return this.skills || [];
   }
+  clearToolAsks() {
+    for (const [id, a] of this.asks) {
+      if (!a.toolQuestion) continue;
+      this.asks.delete(id);
+      this.emit('ask-done', { id });
+    }
+  }
+  // Surface turn-ending tool questions (e.g. Antigravity's ask_question) in the chat's answer tray;
+  // once answered, send the formatted reply as the next turn.
+  promptToolQuestions(questions) {
+    this.clearToolAsks();
+    const answers = [];
+    const label = this.harness === 'antigravity' ? 'Antigravity' : this.harness === 'zcode' ? 'ZCode' : 'The agent';
+    const next = i => {
+      if (!this.alive) return;
+      if (i >= questions.length) {
+        const reply = formatQuestionAnswers(questions, answers);
+        if (reply) this.send(reply);
+        return;
+      }
+      const q = questions[i], ask = toolQuestionAsk(q, i, questions.length, `${label} has a question`);
+      const id = this.addAsk(ask, a => {
+        const labels = (a.indices || []).map(k => ask.options[k]?.label).filter(Boolean);
+        answers[i] = a.text != null ? String(a.text).trim()
+          : q.multiSelect ? labels.join(', ')
+          : ask.options[a.index]?.label ?? '';
+        next(i + 1);
+      });
+      const entry = this.asks.get(id);
+      if (entry) entry.toolQuestion = true;
+    };
+    next(0);
+  }
   send(text, { steer, options } = {}) {
     if (options) this.options = options;
+    this.clearToolAsks();
     const rev = this.interruptRevision || 0;
     const wasBusy = this.busy;
     this.waiting++;
@@ -620,8 +725,8 @@ class AcpSession extends Session {
       try {
         await this.apply(this.options);
         const references = /^\s*\//.test(text) ? [] : [...skillReferences(text)];
-        const { listAgentSkills, dedupeSkills } = require('./chat-complete');
-        const prompt = references.length ? expandSlashSkill(text, references, dedupeSkills([...(await this.listSkills()), ...listAgentSkills(this.cwd)])) : text;
+        const { listAntigravitySkills, dedupeSkills } = require('./chat-complete');
+        const prompt = references.length ? expandSlashSkill(text, references, dedupeSkills([...(await this.listSkills()), ...listAntigravitySkills(this.cwd, undefined, this.env)])) : text;
         if (!this.alive || rev !== (this.interruptRevision || 0) || token.steered) { this.endTurn(null); return; }
         const r = await this.rpc('session/prompt', { sessionId: this.sessionId, prompt: [{ type: 'text', text: prompt }] });
         if (r?.usage && typeof r.usage === 'object') {
@@ -645,16 +750,24 @@ class AcpSession extends Session {
   }
   endTurn(error) {
     this.flush();
-    for (const t of this.tools.values()) this.recordTool(t, false);
+    for (const t of this.tools.values()) if (!ASK_QUESTION_TOOL.test(t.name || '')) this.recordTool(t, false);
     this.tools.clear();
-    if (--this.waiting <= 0) { this.waiting = 0; this.setBusy(false, error ? { error } : {}); }
-    else if (error) this.emit('idle', { error }); // a queued message still runs: report the error, stay busy
+    const pendingQ = this.turnQuestion;
+    this.turnQuestion = null;
+    if (pendingQ?.id) { this.seenQuestionCalls ||= new Set(); this.seenQuestionCalls.add(pendingQ.id); }
+    const idle = --this.waiting <= 0;
+    if (idle) {
+      this.waiting = 0;
+      // Emit the question tray before idle so the UI stays in "Waiting for your answer" without flashing idle or draining queued messages.
+      if (!error && pendingQ?.questions?.length) this.promptToolQuestions(pendingQ.questions);
+      this.setBusy(false, error ? { error } : {});
+    } else if (error) this.emit('idle', { error }); // a queued message still runs: report the error, stay busy
   }
   interrupt() {
     this.interruptRevision = (this.interruptRevision || 0) + 1;
     // A cancelled turn's open permission requests are answered "cancelled", as the protocol asks.
     for (const [id, a] of this.asks) { a.cancel?.(); this.asks.delete(id); this.emit('ask-done', { id }); }
-    if (this.sessionId) this.write({ method: 'session/cancel', params: { sessionId: this.sessionId } });
+    if (this.sessionId && (this.busy || this.activeRun)) this.write({ method: 'session/cancel', params: { sessionId: this.sessionId } });
   }
   setAccess(access) {
     // Full access needs a restart (a start flag); the chat restarts on the next message when it changes.
@@ -1137,7 +1250,7 @@ function zcodeProviderFile(file, home, o = {}) {
 const ZCODE_MODES = new Set(['plan', 'build', 'edit', 'yolo', 'guarded']);
 class ZCodeSession extends AcpSession {
   start({ bin, cwd, env, options = {}, resume, transcriptDir, extraArgs = [] }) {
-    Object.assign(this, { bin, cwd, env, options, extraArgs, dir: transcriptDir, tools: new Map(), buf: null, waiting: 0, queue: Promise.resolve(), early: [] });
+    Object.assign(this, { bin, cwd, env, options, extraArgs, dir: transcriptDir, tools: new Map(), buf: null, waiting: 0, queue: Promise.resolve(), early: [], seenQuestionCalls: new Set(), turnQuestion: null });
     this.home = require('os').homedir();
     this.configFile = transcriptDir && path.join(path.dirname(transcriptDir), 'zcode', crypto.createHash('sha1').update(this.key).digest('hex').slice(0, 16) + '.json');
     this.alive = true; // no process between turns: each turn runs its own
@@ -1164,18 +1277,34 @@ class ZCodeSession extends AcpSession {
         this.buf.text += p.delta || '';
       } else if (p.kind === 'tool_call' && p.toolCallId) {
         this.flush();
-        this.tools.set(p.toolCallId, { id: p.toolCallId, name: String(p.toolName || 'tool'), input: p.input ?? {} });
+        const name = String(p.toolName || 'tool');
+        if (ASK_QUESTION_TOOL.test(name)) {
+          this.seenQuestionCalls ||= new Set();
+          if (!this.seenQuestionCalls.has(p.toolCallId)) {
+            const questions = extractToolQuestions(p.input);
+            if (questions) this.turnQuestion = { id: p.toolCallId, questions };
+          }
+          return;
+        }
+        this.tools.set(p.toolCallId, { id: p.toolCallId, name, input: p.input ?? {} });
       }
-    } else if (m.type === 'tool.updated' && p.kind === 'result' && this.tools.has(p.toolCallId)) {
-      const t = this.tools.get(p.toolCallId);
-      t.output = p.result?.content ?? '';
-      this.recordTool(t, p.result?.success === false);
-      this.tools.delete(p.toolCallId);
+    } else if (m.type === 'tool.updated' && p.kind === 'result') {
+      if (this.turnQuestion?.id === p.toolCallId) {
+        if (p.result?.success === false) { this.seenQuestionCalls?.add(p.toolCallId); this.turnQuestion = null; }
+        return;
+      }
+      if (this.tools.has(p.toolCallId)) {
+        const t = this.tools.get(p.toolCallId);
+        t.output = p.result?.content ?? '';
+        this.recordTool(t, p.result?.success === false);
+        this.tools.delete(p.toolCallId);
+      }
     } else if (m.type === 'turn.failed') this.turnError = p.error?.message || 'The turn failed';
     else if (m.type === 'turn.completed') this.turnError = null;
   }
   send(text, { steer, options } = {}) {
     if (options) this.options = options;
+    this.clearToolAsks();
     const rev = this.interruptRevision || 0;
     const wasBusy = this.busy;
     this.waiting++;
@@ -1230,6 +1359,7 @@ class ZCodeSession extends AcpSession {
   }
   interrupt() {
     this.interruptRevision = (this.interruptRevision || 0) + 1;
+    this.clearToolAsks();
     if (!this.proc) return;
     this.stopping = true;
     try { this.proc.kill('SIGINT'); } catch {}
@@ -1333,8 +1463,9 @@ function register(ipcMain, { send, env: makeEnv, args: launchArgs = () => [], ve
   ipcMain.handle('chat-sdk:skills', async (_e, harness, key, bin, cwd) => {
     const live = get(key);
     const directory = typeof cwd === 'string' && path.isAbsolute(cwd) ? cwd : live?.cwd || require('os').homedir();
-    const { listClaudeSkills, listOpenCodeSkills, listAgentSkills, dedupeSkills } = require('./chat-complete');
+    const { listClaudeSkills, listOpenCodeSkills, listAntigravitySkills, listAgentSkills, dedupeSkills } = require('./chat-complete');
     const withAgentSkills = list => dedupeSkills([...(list || []), ...listAgentSkills(directory)]);
+    const withAgySkills = list => dedupeSkills([...(list || []), ...listAntigravitySkills(directory, undefined, makeEnv(key, harness))]);
     if (harness === 'claude') {
       return listClaudeSkills(directory, undefined, makeEnv(key, harness));
     }
@@ -1346,14 +1477,15 @@ function register(ipcMain, { send, env: makeEnv, args: launchArgs = () => [], ve
     }
     if (live?.harness === harness && live.sessionId && (!cwd || cwd === live.cwd)
       && (live instanceof CodexSession || live instanceof AcpSession)) {
-      return withAgentSkills(await live.listSkills().catch(() => []));
+      const merge = harness === 'antigravity' ? withAgySkills : withAgentSkills;
+      return merge(await live.listSkills().catch(() => []));
     }
-    if (harness === 'zcode' || typeof bin !== 'string') return listAgentSkills(directory);
+    if (harness === 'zcode') return listAgentSkills(directory);
     if (harness === 'antigravity') {
-      const probed = await acpProbe(bin, makeEnv(key, harness), directory, session => session.listSkills()).catch(() => []);
-      return withAgentSkills(probed);
+      const probed = typeof bin === 'string' ? await acpProbe(bin, makeEnv(key, harness), directory, session => session.listSkills()).catch(() => []) : [];
+      return withAgySkills(probed);
     }
-    if (harness !== 'codex') return listAgentSkills(directory);
+    if (typeof bin !== 'string' || harness !== 'codex') return listAgentSkills(directory);
     const probe = new CodexSession(key, 'codex', () => {});
     const timer = setTimeout(() => probe.stop(), 10000);
     try {
@@ -1406,7 +1538,7 @@ function sessionPid(key) { const s = sessions.get(key); return s?.alive ? s.proc
 // Task manager roots: each live chat agent, keyed like a terminal (its chat tab / thread id).
 const sessionRoots = () => [...sessions.keys()].map(id => ({ id, pid: sessionPid(id) })).filter(r => r.pid);
 
-module.exports = { register, stopAll, stop, sessionPid, sessionRoots, resolveLaunch, zcodeModels, zcodeProviderFile, ZCodeSession, claudePermissionAsk, claudeQuestionAsk, codexAsk, codexAccess, codexTurnParams, acpModels, acpPermissionAsk, AcpSession, OpenCodeSession, openCodeModels, openCodeModel, openCodePermissionAsk, openCodeAccessReply };
+module.exports = { register, stopAll, stop, sessionPid, sessionRoots, resolveLaunch, zcodeModels, zcodeProviderFile, ZCodeSession, claudePermissionAsk, claudeQuestionAsk, extractToolQuestions, toolQuestionAsk, formatQuestionAnswers, codexAsk, codexAccess, codexTurnParams, acpModels, acpPermissionAsk, AcpSession, OpenCodeSession, openCodeModels, openCodeModel, openCodePermissionAsk, openCodeAccessReply };
 
 if (require.main === module) {
   const assert = require('assert');
@@ -1414,6 +1546,9 @@ if (require.main === module) {
   const shim = '@ECHO off\r\nIF EXIST "%dp0%\\node.exe" (\r\n  SET "_prog=%dp0%\\node.exe"\r\n)\r\n"%_prog%"  "%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js" %*\r\n';
   assert.deepStrictEqual(resolveLaunch('C:\\npm\\codex.cmd', ['app-server'], 'win32', () => shim),
     { file: 'node', args: ['C:\\npm\\node_modules\\@openai\\codex\\bin\\codex.js', 'app-server'] });
+  const codexNative = `C:\\npm\\node_modules\\@openai\\codex\\node_modules\\@openai\\${process.arch === 'arm64' ? 'codex-win32-arm64\\vendor\\aarch64-pc-windows-msvc' : 'codex-win32-x64\\vendor\\x86_64-pc-windows-msvc'}\\bin\\codex.exe`;
+  assert.deepStrictEqual(resolveLaunch('C:\\npm\\codex.cmd', ['app-server'], 'win32', () => shim, p => p === codexNative),
+    { file: codexNative, args: ['app-server'] }, 'codex.cmd resolves directly to native codex.exe when installed');
   assert.deepStrictEqual(resolveLaunch('C:\\bin\\claude.exe', ['-p'], 'win32'), { file: 'C:\\bin\\claude.exe', args: ['-p'] });
   assert.deepStrictEqual(resolveLaunch('/usr/bin/codex', ['app-server'], 'linux'), { file: '/usr/bin/codex', args: ['app-server'] });
   assert.deepStrictEqual(resolveLaunch('C:\\npm\\opencode.cmd', ['serve'], 'win32', () => '"%dp0%\\node_modules\\opencode-ai\\bin\\opencode.exe"   %*'),
@@ -1682,6 +1817,21 @@ if (require.main === module) {
       { role: 'usage', used: 13254, max: 1048576, model: 'gemini-4-neon' },
       { role: 'usage', turn: { input: 13235, cacheRead: 0, cacheWrite: 0, output: 19 }, max: 1048576, model: 'gemini-4-neon' },
     ]);
+    // Plugin-bundled skills installed into ~/.gemini/config/plugins/<plugin>/skills/ expand on already-open ACP sessions too.
+    const agyHome = fs.mkdtempSync(path.join(require('os').tmpdir(), 'tv-agy-plugin-'));
+    try {
+      const pSkill = path.join(agyHome, '.gemini', 'config', 'plugins', 'context-mode', 'skills', 'ctx-doctor');
+      fs.mkdirSync(pSkill, { recursive: true });
+      fs.writeFileSync(path.join(agyHome, '.gemini', 'config', 'plugins', 'context-mode', 'plugin.json'), JSON.stringify({ name: 'context-mode' }));
+      fs.writeFileSync(path.join(pSkill, 'SKILL.md'), '---\ndescription: Diagnose context-mode\n---\n');
+      agy.env = { GEMINI_DIR: path.join(agyHome, '.gemini') };
+      await agy.send('$ctx-doctor');
+      await agy.queue;
+      assert.deepStrictEqual(agyCall, { method: 'session/prompt', prompt: [{ type: 'text', text: '/ctx-doctor $ctx-doctor' }] });
+    } finally {
+      agy.env = undefined;
+      fs.rmSync(agyHome, { recursive: true, force: true });
+    }
     // Interrupting mid-turn must drop any waiting steered prompt instead of starting it after cancel.
     const agyPrompts = [];
     let finishFirst, firstStarted;
@@ -1718,6 +1868,104 @@ if (require.main === module) {
     assert.deepStrictEqual(steerRpc, ['make text bigger', 'in chat ui'], 'steered prompt runs right after cancel');
     assert.strictEqual(agySteerEvents.filter(e => e.type === 'idle').length, 1, 'session stays busy across cancel-and-steer without a false idle');
     assert.strictEqual(agySteerEvents.at(-1)?.error, undefined, 'cancel-and-steer must not surface a turn error');
+
+    // Antigravity (ACP) ask_question: surfaced in the answer tray (single-select, multi-select, multi-question, free text),
+    // not logged as duplicate raw-JSON tool rows, and answering sends the next turn.
+    assert.deepStrictEqual(extractToolQuestions({ questions: [{ is_multi_select: false, options: ['(Recommended) Use agy', 'Install gemini'], question: 'How to proceed?' }] }), [
+      { question: 'How to proceed?', header: '', multiSelect: false, options: [{ label: '(Recommended) Use agy', description: '' }, { label: 'Install gemini', description: '' }] },
+    ]);
+    assert.strictEqual(formatQuestionAnswers([{ question: 'Q1' }], ['A1']), 'A1');
+    assert.strictEqual(formatQuestionAnswers([{ question: 'Q1' }, { question: 'Q2' }], ['A1', 'A2']), '1. Q1: A1\n2. Q2: A2');
+
+    const agyQEvents = [], agyQRecords = [], agyQPrompts = [];
+    const agyQ = new AcpSession('test-q', 'antigravity', (_k, e) => agyQEvents.push(e));
+    Object.assign(agyQ, { alive: true, sessionId: 'ses_q', waiting: 0, queue: Promise.resolve(), tools: new Map(), asks: new Map(),
+      seenQuestionCalls: new Set(), turnQuestion: null, options: {}, applied: {}, apply: async () => {}, record: item => agyQRecords.push(item) });
+    agyQ.write = () => {};
+    let agyQTurn = 0;
+    agyQ.rpc = async (_m, { prompt }) => {
+      agyQPrompts.push(prompt[0].text);
+      agyQTurn++;
+      if (agyQTurn === 1) {
+        agyQ.onUpdate({ sessionUpdate: 'tool_call', toolCallId: 'q1', name: 'ask_question', title: 'Run ask_question',
+          rawInput: { questions: [{ is_multi_select: false, options: ['(Recommended) Install for agy', 'Install gemini CLI'], question: 'How would you like to proceed?' }] } });
+        agyQ.onUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'How would you like to proceed?' } });
+      } else if (agyQTurn === 2) {
+        // Turn 2 receives the late completion update for Turn 1's ask_question: must be ignored.
+        agyQ.onUpdate({ sessionUpdate: 'tool_call_update', toolCallId: 'q1', name: 'ask_question', status: 'completed',
+          rawInput: { questions: [{ is_multi_select: false, options: ['(Recommended) Install for agy', 'Install gemini CLI'], question: 'How would you like to proceed?' }] } });
+        agyQ.onUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Installing for agy.' } });
+      }
+      return { stopReason: 'end_turn' };
+    };
+    agyQ.send('install context-mode');
+    await agyQ.queue;
+    const askIdx = agyQEvents.findIndex(e => e.type === 'ask');
+    const idleIdx = agyQEvents.findIndex(e => e.type === 'idle');
+    assert.ok(askIdx >= 0 && askIdx < idleIdx, 'ask event fires before idle so UI stays waiting without flashing idle');
+    assert.strictEqual(agyQRecords.filter(r => r.role === 'tool').length, 0, 'ask_question is not recorded as a raw JSON tool row');
+    assert.strictEqual(agyQEvents[askIdx].ask.question, 'How would you like to proceed?');
+    assert.deepStrictEqual(agyQEvents[askIdx].ask.options.map(o => o.label), ['(Recommended) Install for agy', 'Install gemini CLI', ASK_INPUT]);
+    assert.strictEqual(agyQ.respond(agyQEvents[askIdx].ask.id, { index: 0 }), true);
+    await agyQ.queue;
+    assert.deepStrictEqual(agyQPrompts, ['install context-mode', '(Recommended) Install for agy']);
+    assert.strictEqual(agyQRecords.filter(r => r.role === 'tool').length, 0, 'late completion update does not log a duplicate ask_question row');
+    assert.strictEqual(agyQEvents.filter(e => e.type === 'ask').length, 1, 'late completion update does not re-open the ask tray');
+
+    // Multi-question + multi-select + free-text flow on ACP, plus clearing open asks on manual send / interrupt.
+    const agyMultiEvents = [], agyMultiPrompts = [];
+    const agyMulti = new AcpSession('test-mq', 'antigravity', (_k, e) => agyMultiEvents.push(e));
+    Object.assign(agyMulti, { alive: true, sessionId: 'ses_mq', waiting: 0, queue: Promise.resolve(), tools: new Map(), asks: new Map(),
+      seenQuestionCalls: new Set(), turnQuestion: null, options: {}, applied: {}, apply: async () => {}, record: () => {} });
+    agyMulti.write = () => {};
+    agyMulti.rpc = async (_m, { prompt }) => {
+      agyMultiPrompts.push(prompt[0].text);
+      if (agyMultiPrompts.length === 1) {
+        agyMulti.onUpdate({ sessionUpdate: 'tool_call', toolCallId: 'mq1', name: 'ask_question', rawInput: { questions: [
+          { question: 'Pick features', is_multi_select: true, options: ['Lint', 'Format', 'Typecheck'] },
+          { question: 'Target env?', is_multi_select: false, options: ['Node', 'Browser'] },
+        ] } });
+      }
+      return { stopReason: 'end_turn' };
+    };
+    agyMulti.send('setup project');
+    await agyMulti.queue;
+    const firstQ = agyMultiEvents.filter(e => e.type === 'ask').at(-1).ask;
+    assert.strictEqual(firstQ.header, 'Question 1 of 2');
+    assert.strictEqual(firstQ.multi, true);
+    agyMulti.respond(firstQ.id, { indices: [0, 2] });
+    const secondQ = agyMultiEvents.filter(e => e.type === 'ask').at(-1).ask;
+    assert.strictEqual(secondQ.header, 'Question 2 of 2');
+    agyMulti.respond(secondQ.id, { text: 'Both' });
+    await agyMulti.queue;
+    assert.strictEqual(agyMultiPrompts[1], '1. Pick features: Lint, Typecheck\n2. Target env?: Both');
+    // Direct send dismisses an open tool question without leaving a stale tray.
+    agyMulti.promptToolQuestions([{ question: 'Stale?', header: '', multiSelect: false, options: [{ label: 'A', description: '' }] }]);
+    assert.strictEqual(agyMulti.asks.size, 1);
+    agyMulti.send('manual override');
+    assert.strictEqual(agyMulti.asks.size, 0, 'sending a message dismisses an open tool question');
+    await agyMulti.queue;
+    // Interrupting while idle with an open tool question clears the ask tray.
+    agyMulti.promptToolQuestions([{ question: 'Cancel me?', header: '', multiSelect: false, options: [{ label: 'Yes', description: '' }] }]);
+    agyMulti.interrupt();
+    assert.strictEqual(agyMulti.asks.size, 0);
+
+    // ZCode: an AskUserQuestion tool call in stream-json surfaces in the answer tray and sends the reply next turn.
+    const zQEvents = [], zQRecords = [], zQSent = [];
+    const zQ = new ZCodeSession('pane-zq', 'zcode', (_k, e) => zQEvents.push(e));
+    Object.assign(zQ, { alive: true, sessionId: 'sess_zq', waiting: 1, tools: new Map(), asks: new Map(),
+      seenQuestionCalls: new Set(), turnQuestion: null, early: [], record: item => zQRecords.push(item) });
+    zQ.send = text => { zQSent.push(text); return Promise.resolve(true); };
+    zQ.onMessage({ type: 'model.streaming', payload: { kind: 'tool_call', toolCallId: 'zq1', toolName: 'AskUserQuestion',
+      input: { questions: [{ question: 'Use TS?', header: 'Language', options: [{ label: 'Yes', description: 'Strict' }, { label: 'No' }] }] } } });
+    zQ.onMessage({ type: 'tool.updated', payload: { kind: 'result', toolCallId: 'zq1', result: { success: true, content: 'asked' } } });
+    zQ.endTurn(null);
+    assert.strictEqual(zQRecords.filter(r => r.role === 'tool').length, 0, 'ZCode AskUserQuestion is not logged as a raw JSON tool row');
+    const zAsk = zQEvents.find(e => e.type === 'ask')?.ask;
+    assert.strictEqual(zAsk?.question, 'Use TS?');
+    assert.strictEqual(zAsk?.header, 'Language');
+    zQ.respond(zAsk.id, { index: 0 });
+    assert.deepStrictEqual(zQSent, ['Yes']);
 
     // OpenCode 2.x mid-turn steer posts immediately into the running turn and ends once on its single idle.
     const ocSteerPosts = [], ocSteerEvents = [];

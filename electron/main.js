@@ -1607,8 +1607,10 @@ ipcMain.handle('chat:title', async (_e, harness, text, model) => {
     args = ['exec', '--ephemeral', '--skip-git-repo-check', '-s', 'read-only', '-c', 'model_reasoning_effort="low"', ...(small ? ['-m', small] : []), prompt];
   }
   if (!bin || !args) return null; // ponytail: Claude Code and Codex only; other agents keep the first-message title
+  const launch = require('./chat-sdk').resolveLaunch(bin, args);
+  if (!launch) return null;
   const out = await new Promise(res => {
-    const child = require('child_process').execFile(bin, args, { cwd: require('os').tmpdir(), env, timeout: 60000, windowsHide: true },
+    const child = require('child_process').execFile(launch.file, launch.args, { cwd: require('os').tmpdir(), env, timeout: 60000, windowsHide: true },
       (err, stdout) => res(err ? '' : String(stdout)));
     // Non-interactive CLIs read piped stdin even with a prompt argument. Signal EOF so they can finish.
     child.stdin?.end();
@@ -1802,7 +1804,7 @@ ipcMain.handle('agent:release-session', async (event, sessionId, tabId) => {
 });
 // Chat input suggestions: the chat folder's files/folders (@) and the agent's slash commands (/).
 ipcMain.handle('chat:files', (_e, cwd) => require('./chat-complete').listFiles(cwd));
-ipcMain.handle('chat:commands', (_e, harness, cwd) => require('./chat-complete').listCommands(harness, cwd));
+ipcMain.handle('chat:commands', (_e, harness, cwd) => require('./chat-complete').listCommands(harness, cwd, undefined, providers.envFor(harness, terminalEnv())));
 // The model/effort of an agent started by hand in a terminal (its flags, else its config).
 ipcMain.handle('terminal:agent-settings', (_e, id, harness) => {
   const t = ptys.get(id);

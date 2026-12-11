@@ -217,5 +217,33 @@ function setup(segments, picks = { harness: 'claude', model: 'sonnet', effort: '
   assert.deepEqual([...multi.detail], ['☐ Notes topics ✔ Submit']);
   assert.deepEqual(JSON.parse(JSON.stringify(multi.options.map(o => [o.key, o.label, o.checked ?? null, !!o.submit, o.input]))),
     [['1', 'Tasks', false, false, false], ['2', 'Ideas', true, false, false], ['3', 'Type something', false, false, true], ['', 'Submit', null, true, false], ['4', 'Chat about this', null, false, false]]);
+  // Remaining terminal harnesses: unnumbered Ink/Copilot/Cursor/Amp selects, radio lists, [1]/1) lists, and Aider (Y)es/(N)o prompts.
+  const unnumbered = ask(['Allow running `npm test`?', '', '  ❯ Yes', '    Yes, always', '    No', '', 'Use arrow keys to navigate · Enter to select · Esc to cancel'].join('\n'), 100);
+  assert.equal(unnumbered.question, 'Allow running `npm test`?');
+  assert.equal(unnumbered.nav, true);
+  assert.deepEqual([...unnumbered.options.map(o => o.label)], ['Yes', 'Yes, always', 'No']);
+  const radio = ask(['Pick a strategy?', '  ● Refactor in place', '  ○ Create a new module', '  ○ Other'].join('\n'), 100);
+  assert.equal(radio.question, 'Pick a strategy?');
+  assert.equal(radio.nav, true);
+  assert.deepEqual(JSON.parse(JSON.stringify(radio.options.map(o => [o.label, o.selected, o.input]))),
+    [['Refactor in place', true, false], ['Create a new module', false, false], ['Other', false, true]]);
+  const paren = ask(['Choose package manager?', ' ▸ 1) npm', '   2) pnpm', '   3) bun'].join('\n'), 100);
+  assert.equal(paren.question, 'Choose package manager?');
+  assert.equal(paren.nav, true);
+  assert.deepEqual([...paren.options.map(o => o.label)], ['npm', 'pnpm', 'bun']);
+  const bracket = ask(['How would you like to proceed?', ' ❯ [1] Install for agy', '   [2] Install gemini'].join('\n'), 100);
+  assert.equal(bracket.question, 'How would you like to proceed?');
+  assert.equal(bracket.nav, true);
+  assert.deepEqual([...bracket.options.map(o => o.label)], ['Install for agy', 'Install gemini']);
+  const aider = ask(['src/app.js', 'Add src/app.js to the chat? (Y)es/(N)o/(D)on\'t ask again [Yes]: '].join('\n'), 100);
+  assert.equal(aider.question, 'Add src/app.js to the chat?');
+  assert.equal(aider.enter, true);
+  assert.deepEqual(JSON.parse(JSON.stringify(aider.options.map(o => [o.key, o.label, o.selected]))),
+    [['y', 'Yes', true], ['n', 'No', false], ['d', "Don't ask again", false]]);
+  const yn = ask('Create new file foo.js? [y/N] ', 100);
+  assert.equal(yn.question, 'Create new file foo.js?');
+  assert.equal(yn.enter, true);
+  assert.deepEqual(JSON.parse(JSON.stringify(yn.options.map(o => [o.key, o.label, o.selected]))),
+    [['y', 'Yes', false], ['n', 'No', true]]);
   console.log('PASS: terminal view resumes the owning harness/session/cwd, avoids duplicate launches and blank prompts, preserves busy processes, and handles restored ids.');
 })().catch(error => { console.error(error); process.exitCode = 1; });

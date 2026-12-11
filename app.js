@@ -10880,7 +10880,7 @@
   const sdkTurnOptions = o => ({ model: o.model, effort: o.effort, access: o.access,
     ...(o.harness === 'codex' && o.fast ? { serviceTier: CHAT_AGENTS.codex.models.find(m => m.id === o.model)?.fastTier } : {}) });
   // A session's question in the answer tray's shape (agentQuestion's).
-  const sdkTrayAsk = a => ({ sdk: true, id: a.id, question: a.question, detail: a.detail || [], multi: !!a.multi,
+  const sdkTrayAsk = a => ({ sdk: true, id: a.id, question: a.question, ...(a.header ? { header: a.header } : {}), detail: a.detail || [], multi: !!a.multi,
     options: a.options.map((o, i) => ({ key: o.submit ? '' : String(i + 1), label: o.label, desc: o.desc || '', selected: false, submit: !!o.submit, input: !!o.input,
       ...(a.multi && !o.submit && !o.input ? { checked: false } : {}) })) });
   if (!SETTINGS_ONLY) window.electronAPI?.onChatSdkEvent?.(ev => {
@@ -10890,7 +10890,12 @@
     if (ev.type === 'session') {
       s.sessionId = ev.sessionId;
       if (t._chatSeg && !t._chatSeg.sessionId) { t._chatSeg.sessionId = ev.sessionId; saveState(); }
-    } else if (ev.type === 'busy') { s.busy = true; t._agentWorking = true; }
+    } else if (ev.type === 'busy') {
+      const wasBusy = s.busy;
+      if (!wasBusy) t._workSince = Date.now();
+      s.busy = true; t._agentWorking = true;
+      if (!wasBusy && curChat() === t) refreshThreadFlow(t);
+    }
     else if (ev.type === 'idle') {
       const wasBusy = s.busy; // _turns can be gone by now (queued messages); a run that was busy still finished
       s.busy = false; s.idleAt = t._idleAt = Date.now(); t._agentWorking = false;
@@ -10908,7 +10913,8 @@
         syncTabAgentIcon(t);
         saveState();
       }
-      onTerminalFinished({ id: t.id, kind: 'agent', name: s.harness, completed });
+      if (!s.ask) onTerminalFinished({ id: t.id, kind: 'agent', name: s.harness, completed });
+      invalidateChatCatalogs(chatCwd(t));
       chatAgentIdle(t);
     } else if (ev.type === 'ask') {
       if (s.lastQuestionId !== ev.ask.id) {
@@ -10990,7 +10996,7 @@
     if (!toggle) tray.querySelectorAll('button, input').forEach(b => { b.disabled = true; });
     const enc = x => new TextEncoder().encode(x);
     try {
-      if (!ask.multi && !o.input && !ask.nav) { sendStdin(t.id, enc(o.key)); return; }
+      if (!ask.multi && !o.input && !ask.nav) { sendStdin(t.id, enc(o.key + (ask.enter ? '\r' : ''))); return; }
       const from = ask.options.findIndex(x => x.selected);
       if (i !== from) { sendStdin(t.id, enc((i > from ? '\x1b[B' : '\x1b[A').repeat(Math.abs(i - from)))); await sleep(80); }
       if (text != null) { sendStdin(t.id, enc(text)); await sleep(80); }
@@ -11939,8 +11945,13 @@
   // A choice's next lines are its label wrapped (the line above reached the screen's edge) or its description.
   // "Type something." (Claude Code's free-text choice) shows as a text field. A multi-select question
   // ("[ ]" boxes) has a "Submit" row after its choices and may say "Select all that apply." instead of asking.
-  const ASK_OPT_RE = /^\s*([❯›]\s*)?(\d)\.\s+(.+)$/, ASK_SUBMIT_RE = /^\s*([❯›]\s*)?Submit$/;
+  const ASK_OPT_RE = /^\s*([❯›▸▶●>]\s*)?(?:(\d)([.)])|\[(\d)\])\s+(.+)$/, ASK_SUBMIT_RE = /^\s*([❯›▸▶●>]\s*)?Submit$/;
   const ASK_RULE_RE = /^[─━╌┄═-]{8,}$/, ASK_BOX_RE = /^\[([ x✔✓])\]\s*/;
+  const ASK_HINT_RE = /\b(?:arrow keys?|↑\s*\/?\s*↓|up\/down|enter to (?:select|confirm|submit)|esc(?:ape)? to cancel|space to (?:select|toggle))\b/i;
+  const ASK_BREAK_RE = /^(?:Esc|Press|Enter|Use\s+arrow|↑|↓|Space\s+to)\b/i;
+  const ASK_INPUT_RE = /^(?:Type something|Type your own(?: answer)?|Other(?:\s*\(.*\))?)\.?…*$/i;
+  const ASK_AIDER_RE = /^(.*?)(\([A-Za-z]\)[^/\[\]:]+(?:\/\([A-Za-z]\)[^/\[\]:]+)+)(?:\s*\[([^\]]+)\])?\s*:?\s*$/;
+  const ASK_YN_RE = /^(.+\?)\s*(?:\[(y|Y)\/(n|N)\]|\((y|Y)\/(n|N)\))\s*:?\s*$/;
   function agentQuestion(t) {
     if (t?._sdk?.alive) return t._sdk.ask || null; // a structured session asks through its protocol
     if (!t?.term || !isLiveTerminal(t)) return null;
@@ -11959,26 +11970,77 @@
   }
   function parseAgentQuestion(screen, cols = 80) {
     const lines = screen.split('\n').map(l => l.trimEnd());
-    let first = lines.findLastIndex((l, i) => ASK_OPT_RE.exec(l)?.[2] === '1' && !ASK_OPT_RE.test(lines[i - 1] || '')), nav = false;
-    // Claude Code's trust question has no numbers ("❯ No, exit" over "  Yes, I trust this folder"): its rows are
-    // numbered here, and answered with the arrows and Enter (nav).
-    if (first < 0 && TRUST_RE.test(screen)) {
-      const at = lines.findLastIndex(l => /^\s*[❯›]\s+\S/.test(l)), row = l => /^\s{2,}\S/.test(l);
-      if (at < 0) return null;
-      let s = at, e = at;
-      while (s > 0 && row(lines[s - 1])) s--;
-      while (e + 1 < lines.length && row(lines[e + 1])) e++;
-      for (let i = s; i <= e; i++) lines[i] = lines[i].replace(/^(\s*)([❯›]\s*)?/, (_, sp, ptr) => `${sp}${ptr || ''}${i - s + 1}. `);
-      first = s; nav = true;
+    const optNum = m => m && (m[2] || m[4]);
+    let first = lines.findLastIndex((l, i) => optNum(ASK_OPT_RE.exec(l)) === '1' && !ASK_OPT_RE.test(lines[i - 1] || '')), nav = false;
+    // Unnumbered arrow-navigated menus (Claude trust screen, Copilot/Cursor/Qwen/Amp/OpenCode TUI Ink selects):
+    // numbered here and answered with the arrows and Enter (nav).
+    const radioRows = lines.slice(-15).some(l => /^\s*●\s+\S/.test(l)) && lines.slice(-15).some(l => /^\s*[○◯]\s+\S/.test(l));
+    if (first < 0 && (TRUST_RE.test(screen) || ASK_HINT_RE.test(screen) || radioRows)) {
+      const at = lines.findLastIndex(l => /^\s*[❯›▸▶●]\s+\S/.test(l));
+      if (at >= 0) {
+        const ptr = /^\s*([❯›▸▶●])\s+/.exec(lines[at])[1];
+        const radio = ptr === '●';
+        const row = l => {
+          const t = l.trim();
+          if (!t || ASK_RULE_RE.test(t) || ASK_BREAK_RE.test(t) || ASK_HINT_RE.test(t) || /^[╭╰│]/.test(t)) return false;
+          return radio ? /^\s*[○◯●]\s+\S/.test(l) : /^\s{2,}\S/.test(l);
+        };
+        let s = at, e = at;
+        while (s > 0 && row(lines[s - 1])) s--;
+        while (e + 1 < lines.length && row(lines[e + 1])) e++;
+        if (e > s) {
+          for (let i = s; i <= e; i++) {
+            lines[i] = lines[i].replace(/^(\s*)([❯›▸▶●]\s*|[○◯]\s*)?/, (_, sp, p) =>
+              `${sp}${p && /[❯›▸▶●]/.test(p) ? p : ''}${i - s + 1}. `);
+          }
+          first = s; nav = true;
+        }
+      }
     }
-    if (first < 0) return null;
+    // Inline readline yes/no or multi-key prompts (Aider "(Y)es/(N)o [Yes]:", "[y/N]", "(y/n)").
+    if (first < 0) {
+      let last = lines.length - 1;
+      while (last >= 0 && !lines[last].trim()) last--;
+      if (last < 0) return null;
+      const line = lines[last].trim();
+      const aider = ASK_AIDER_RE.exec(line);
+      if (aider) {
+        const choices = [...aider[2].matchAll(/\(([A-Za-z])\)([^/]+)/g)].map(m => ({ key: m[1].toLowerCase(), label: (m[1] + m[2]).trim(), desc: '' }));
+        if (choices.length >= 2) {
+          const def = (aider[3] || '').trim().toLowerCase();
+          let question = aider[1].trim();
+          const detail = [];
+          for (let i = last - 1; i >= Math.max(0, last - 6) && (!question || detail.length < 4); i--) {
+            const l = lines[i].trim();
+            if (!l || ASK_RULE_RE.test(l) || /^[╭╰│]/.test(l)) { if (question) break; continue; }
+            if (!question) question = l; else detail.unshift(l);
+          }
+          if (!question) return null;
+          return { question, detail, nav: false, enter: true, multi: false,
+            options: choices.map((c, idx) => ({ ...c, selected: def ? c.label.toLowerCase().startsWith(def) || c.key === def : idx === 0, input: false })) };
+        }
+      }
+      const yn = ASK_YN_RE.exec(line);
+      if (yn) {
+        const yDef = yn[2] === 'Y' || yn[4] === 'Y', nDef = yn[3] === 'N' || yn[5] === 'N';
+        return { question: yn[1].trim(), detail: [], nav: false, enter: true, multi: false,
+          options: [
+            { key: 'y', label: 'Yes', desc: '', selected: yDef || !nDef, input: false },
+            { key: 'n', label: 'No', desc: '', selected: nDef && !yDef, input: false },
+          ] };
+      }
+      return null;
+    }
     const options = [];
     for (let i = first; i < lines.length; i++) {
       const raw = lines[i], l = raw.trim(), m = ASK_OPT_RE.exec(raw), sub = ASK_SUBMIT_RE.exec(raw);
-      if (m) options.push({ key: m[2], label: m[3].trim(), desc: '', selected: !!m[1] });
+      if (m) {
+        if (m[4] || m[3] === ')') nav = true; // [1] / 1) menus are answered safely with arrows + Enter
+        options.push({ key: m[2] || m[4], label: m[5].trim(), desc: '', selected: !!m[1] });
+      }
       else if (sub) options.push({ key: '', label: 'Submit', desc: '', selected: !!sub[1], submit: true });
       else if (!l || ASK_RULE_RE.test(l)) continue; // gaps, and the divider before "Chat about this"
-      else if (/^(Esc|Press|Enter)\b/.test(l) || !/^\s/.test(raw)) break;
+      else if (ASK_BREAK_RE.test(l) || ASK_HINT_RE.test(l) || !/^\s/.test(raw)) break;
       else {
         const o = options[options.length - 1];
         if (!o.desc && lines[i - 1].length >= cols - 20) o.label += ' ' + l; else o.desc += (o.desc ? ' ' : '') + l;
@@ -12018,7 +12080,7 @@
       }
     }
     return { question, detail, nav, multi: options.some(o => o.checked !== undefined),
-      options: options.map(o => ({ ...o, input: !o.submit && /^Type something\.?$/i.test(o.label) })) };
+      options: options.map(o => ({ ...o, input: !o.submit && ASK_INPUT_RE.test(o.label) })) };
   }
   // Codex runs a conversation in one process at a time: while another copy holds it (often an orphan
   // from an earlier run) it shows a lock screen waiting for R. Typing there would press its keys
@@ -13084,13 +13146,18 @@
   };
   const showSkillsInSlash = harness => harness === 'opencode' || harness === 'antigravity';
   const chatCatalogs = new Map();
+  function invalidateChatCatalogs(cwd) {
+    for (const catalog of chatCatalogs.values()) {
+      if (!cwd || catalog.cwd === cwd) catalog.refreshAt = 0;
+    }
+  }
   function chatCatalog(kind, harness, cwd, tabId) {
     const api = window.electronAPI;
     if (kind === 'skill' ? !chatHasSkills(harness) || !api?.chatSdkSkills : !api?.chatCommands) return null;
     const key = JSON.stringify([kind, harness, cwd]);
     let catalog = chatCatalogs.get(key);
     if (!catalog) {
-      catalog = { items: undefined, refreshAt: 0, pending: null };
+      catalog = { cwd, items: undefined, refreshAt: 0, pending: null };
       chatCatalogs.set(key, catalog);
     }
     if (!catalog.pending && Date.now() >= catalog.refreshAt) {
@@ -13105,7 +13172,8 @@
         } catch { /* Keep the last catalog available if a refresh fails. */ }
         if (Array.isArray(items)) catalog.items = items;
         else catalog.items ??= null;
-        catalog.refreshAt = Date.now() + (Array.isArray(items) ? 60000 : 5000);
+        const ttl = Array.isArray(items) ? (kind === 'slash' ? 5000 : 30000) : 5000;
+        catalog.refreshAt = Date.now() + ttl;
         catalog.pending = null;
         if (_complete?.catalog === catalog || _complete?.skillCatalog === catalog) void updateChatComplete();
       });
@@ -13971,6 +14039,7 @@
     if (ws) syncChatPanels(ws);
   }
   function openChatSkills() {
+    invalidateChatCatalogs(chatCwd(curChat()));
     closeChatComplete();
     threadPart(thrPage, 'input-links')?._recordDraftUndo?.();
     thrInput.value = '$';
@@ -17984,7 +18053,7 @@
       } else {
         const enc = x => new TextEncoder().encode(x), press = async (keys, wait = 80) => { sendStdin(t.id, enc(keys)); await sleep(wait); };
         const moveTo = async i => { const from = Math.max(0, ask.options.findIndex(x => x.selected)); if (i !== from) await press((i > from ? '\x1b[B' : '\x1b[A').repeat(Math.abs(i - from))); };
-        if (answer.index != null && !ask.multi && !ask.nav && !ask.options[answer.index]?.input) await press(ask.options[answer.index].key);
+        if (answer.index != null && !ask.multi && !ask.nav && !ask.options[answer.index]?.input) await press(ask.options[answer.index].key + (ask.enter ? '\r' : ''));
         else if (answer.text != null) { const i = ask.options.findIndex(o => o.input); await moveTo(Math.max(0, i)); await press(answer.text); await press('\r', 150); }
         else if (answer.indices) {
           for (const i of answer.indices) if (!ask.options[i]?.checked) { await moveTo(i); await press('\r', 150); }

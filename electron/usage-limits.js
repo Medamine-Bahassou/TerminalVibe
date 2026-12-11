@@ -3,13 +3,16 @@
 // Claude Code's get_usage control request, Codex app-server's account/rateLimits/read, Antigravity's `agy -p /usage`.
 // Each window: { label, used (0-100), resetsAt (ms), mins (window length) }.
 const { spawn, execFile } = require('child_process');
+const { resolveLaunch } = require('./chat-sdk');
 
 // One JSON-lines exchange with a CLI: write `lines`, resolve with the first reply `pick` accepts (null on
 // timeout, exit or error). `onLine` may answer along the way.
 function ask(bin, args, env, lines, pick, onLine, timeoutMs = 15000) {
   return new Promise(resolve => {
+    const launch = resolveLaunch(bin, args);
+    if (!launch) { resolve(null); return; }
     let p;
-    try { p = spawn(bin, args, { env, stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true, shell: process.platform === 'win32' && /\.(cmd|bat)$/i.test(bin) }); }
+    try { p = spawn(launch.file, launch.args, { env, stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true }); }
     catch { resolve(null); return; }
     let buf = '', done = false;
     const finish = v => { if (done) return; done = true; clearTimeout(timer); try { p.kill(); } catch {} resolve(v); };
@@ -143,24 +146,43 @@ function parseAgyLogEmail(log) {
   }
   return null;
 }
-async function agyUsage(bin, env) {
+// Build an isolated temp home for `agy -p /usage` so it never boots configured MCP servers (plugins/mcp_config.json)
+// or its detached `--bg-updater` child (both spawn console processes without CREATE_NO_WINDOW and flash a console on Windows).
+// Keyring OAuth works directly; file-backed OAuth logins get only the token file copied over.
+function prepareAgyUsageHome(env, tmpBase = require('os').tmpdir()) {
   const fs = require('fs'), os = require('os'), path = require('path');
-  const shell = process.platform === 'win32' && /\.(cmd|bat)$/i.test(bin);
-  const logFile = path.join(os.tmpdir(), `tv-agy-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.log`);
+  const dir = fs.mkdtempSync(path.join(tmpBase, 'tv-agy-usage-'));
+  const appData = path.join(dir, '.gemini', 'antigravity-cli');
+  fs.mkdirSync(appData, { recursive: true });
+  // Touch last_check.timestamp so agy skips spawning `agy --bg-updater`.
+  fs.writeFileSync(path.join(appData, 'last_check.timestamp'), '');
+  const realHome = env?.HOME || env?.USERPROFILE || os.homedir();
+  const tokenSrc = path.join(realHome, '.gemini', 'antigravity-cli', 'antigravity-oauth-token');
+  try {
+    if (fs.existsSync(tokenSrc)) fs.writeFileSync(path.join(appData, 'antigravity-oauth-token'), fs.readFileSync(tokenSrc), { mode: 0o600 });
+  } catch {}
+  return dir;
+}
+async function agyUsage(bin, env) {
+  const fs = require('fs'), path = require('path');
+  const tmpHome = prepareAgyUsageHome(env);
+  const logFile = path.join(tmpHome, 'usage.log');
+  const usageEnv = { ...env, HOME: tmpHome, ...(process.platform === 'win32' ? { USERPROFILE: tmpHome } : {}) };
   const run = args => new Promise(resolve => {
-    const p = execFile(bin, args, { env, timeout: 20000, windowsHide: true, maxBuffer: 4 << 20, shell },
+    const launch = resolveLaunch(bin, args);
+    if (!launch) { resolve({ err: Error(`Cannot run ${bin}`), stdout: '', stderr: '' }); return; }
+    const p = execFile(launch.file, launch.args, { cwd: tmpHome, env: usageEnv, timeout: 20000, windowsHide: true, maxBuffer: 4 << 20 },
       (err, stdout, stderr) => resolve({ err, stdout: stdout || '', stderr: stderr || '' }));
     p.stdin?.end(); // signed out, it waits for a login code: answer nothing
   });
   let out = '', err = null, stderr = '', log = '';
   try {
-    const logArg = shell && /\s/.test(logFile) ? `"${logFile}"` : logFile;
-    let r = await run(['-p', '/usage', '--output-format', 'json', '--log-file', logArg]);
+    let r = await run(['-p', '/usage', '--output-format', 'json', '--log-file', logFile]);
     if (r.err && /log-file/i.test(r.stderr)) r = await run(['-p', '/usage', '--output-format', 'json']);
     ({ err, stdout: out, stderr } = r);
     try { log = fs.readFileSync(logFile, 'utf8'); } catch {}
   } finally {
-    try { fs.unlinkSync(logFile); } catch {}
+    try { fs.rmSync(tmpHome, { recursive: true, force: true }); } catch {}
   }
   let res;
   try { res = JSON.parse(out); } catch { res = out.split('\n').map(l => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean); }
@@ -205,7 +227,7 @@ async function usageLimits(found, envFor, fresh = false) {
   try { return await promise; } finally { if (pending?.promise === promise) pending = null; }
 }
 
-module.exports = { usageLimits };
+module.exports = { usageLimits, prepareAgyUsageHome };
 
 if (require.main === module) {
   const assert = require('assert');
@@ -250,5 +272,22 @@ if (require.main === module) {
   assert.strictEqual(parseAgyLogEmail('I1209 20:59:42.731057 1 server_oauth.go:258] OAuth: authenticated successfully as dev@example.org\n'), 'dev@example.org');
   assert.strictEqual(parseAgyLogEmail('applyAuthResult: email=, authMethod=consumer'), null);
   assert.strictEqual(parseAgyLogEmail('error getting token source: You are not logged into Antigravity.'), null);
+  // Isolated agy usage home: includes last_check.timestamp (no --bg-updater) and file-backed token if present, never plugins/mcp_config.
+  const fs = require('fs'), os = require('os'), path = require('path');
+  const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'tv-ul-home-'));
+  let isolated = null;
+  try {
+    fs.mkdirSync(path.join(fakeHome, '.gemini', 'antigravity-cli'), { recursive: true });
+    fs.mkdirSync(path.join(fakeHome, '.gemini', 'config', 'plugins', 'context-mode'), { recursive: true });
+    fs.writeFileSync(path.join(fakeHome, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), '{"id_token_email":"u@example.com"}');
+    fs.writeFileSync(path.join(fakeHome, '.gemini', 'config', 'plugins', 'context-mode', 'mcp_config.json'), '{"mcpServers":{}}');
+    isolated = prepareAgyUsageHome({ HOME: fakeHome });
+    assert.strictEqual(fs.existsSync(path.join(isolated, '.gemini', 'antigravity-cli', 'last_check.timestamp')), true);
+    assert.strictEqual(fs.readFileSync(path.join(isolated, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), 'utf8'), '{"id_token_email":"u@example.com"}');
+    assert.strictEqual(fs.existsSync(path.join(isolated, '.gemini', 'config')), false, 'isolated usage home must not expose plugins or mcp_config');
+  } finally {
+    if (isolated) fs.rmSync(isolated, { recursive: true, force: true });
+    fs.rmSync(fakeHome, { recursive: true, force: true });
+  }
   console.log('usage-limits ok');
 }
