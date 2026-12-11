@@ -272,6 +272,7 @@
     pullRequests: { ctrl: true, shift: true, key: 'G', label: 'Ctrl+Shift+G' },
     issues: { ctrl: true, shift: true, key: 'L', label: 'Ctrl+Shift+L' },
     usageLimits: { ctrl: true, shift: true, key: 'U', label: 'Ctrl+Shift+U' },
+    streamerMode: { ctrl: false, shift: false, alt: false, meta: false, key: '', label: '' },
   };
   // Shortcut → the button it clicks (also drives the tooltips).
   const BUTTON_SHORTCUTS = { taskManager: 'btn-servers', threads: 'btn-threads', pullRequests: 'ts-pulls', issues: 'ts-issues', usageLimits: 'ts-usage' };
@@ -287,6 +288,7 @@
     nextWorkspace: 'Next workspace', prevWorkspace: 'Previous workspace',
     maximizeTab: 'Maximize / restore tab', profiles: 'Profiles', toggleSidebar: 'Toggle sidebar', quitApp: 'Quit application (press twice to quit)',
     taskManager: 'Task manager', threads: 'Threads sidebar', pullRequests: 'Pull requests', issues: 'Issues', usageLimits: 'Usage limits',
+    streamerMode: 'Toggle streamer mode',
   };
 
   // Alt+N → jump to the workspace at sidebar position N (top-to-bottom order,
@@ -329,7 +331,7 @@
   function syncBrowserShortcuts() {
     refreshShortcutHints();
     window.electronAPI?.browserSetShortcuts?.([
-      ...Object.values(customShortcuts),
+      ...Object.values(customShortcuts).filter(s => s && s.key),
       { ctrl: true, key: 'Tab' }, { ctrl: true, shift: true, key: 'Tab' }, { ctrl: true, key: ',' },
     ]);
   }
@@ -1032,7 +1034,8 @@
   let pinnedCollapsed = false; // "Pinned" section collapsed state
   let sidebarMode = 'normal'; // 'normal' | 'hover' | 'hidden'
   let showWsProcs = true;     // show running processes in workspace buttons
-  let hideEmails = true;      // blur email addresses in terminal output (blurTermEmails)
+  let hideEmails = false;     // effective email blur flag (driven by streamerSettings)
+  let streamerSettings = { enabled: false, emails: true, usernames: true };
   let notifyOnCommandFinish = true; // notify when a command / agent response finishes
   let notificationSound = true;     // play the chime for finish notifications and agent questions
   let terminalLinkTarget = 'tab';     // 'tab' (browser tab beside the terminal) | 'external'
@@ -1050,6 +1053,75 @@
     refreshTerminalTabLabels(); // open terminals rescan their screen for usernames
     applyComposerParts();
   };
+  function syncStreamerSettingsUI() {
+    const master = document.getElementById('set-streamer-mode');
+    const emailsToggle = document.getElementById('set-hide-emails');
+    const usersToggle = document.getElementById('set-thread-usernames');
+    const card = document.getElementById('streamer-mode-card');
+    if (master) master.checked = !!streamerSettings.enabled;
+    if (emailsToggle) emailsToggle.checked = !!streamerSettings.emails;
+    if (usersToggle) usersToggle.checked = !!streamerSettings.usernames;
+    if (card) card.dataset.streamerOn = String(!!streamerSettings.enabled);
+  }
+  // Non-loopback IPv4 (blurred in Streamer mode across Settings & server URLs).
+  const NON_LOCAL_IP_RE = /\b(?!127\.0\.0\.1\b|0\.0\.0\.0\b)(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b/;
+  const bindStreamerSecret = el => {
+    el.classList.add('streamer-secret');
+    el.addEventListener('click', () => {
+      if (!document.body.classList.contains('streamer-mode')) return;
+      if (el.hasAttribute('data-revealed')) el.removeAttribute('data-revealed');
+      else el.setAttribute('data-revealed', 'true');
+    });
+  };
+  function applyStreamerSettings(resetRevealed = false) {
+    hideEmails = !!(streamerSettings.enabled && streamerSettings.emails);
+    const blurUsers = !!(streamerSettings.enabled && streamerSettings.usernames);
+    threadSettings = { ...threadSettings, usernames: blurUsers ? 'blur' : 'show' };
+    document.body.classList.toggle('streamer-mode', !!streamerSettings.enabled);
+    document.body.classList.toggle('show-emails', !hideEmails);
+    document.body.classList.toggle('blur-work-usernames', blurUsers);
+    if (resetRevealed && hideEmails) {
+      if (typeof _usageEmailsShown !== 'undefined') _usageEmailsShown.clear();
+      if (typeof _provEmailShown !== 'undefined') _provEmailShown.clear();
+    }
+    if (resetRevealed && streamerSettings.enabled) {
+      document.querySelectorAll('.streamer-secret[data-revealed]').forEach(el => el.removeAttribute('data-revealed'));
+    }
+    if (typeof _usageModal !== 'undefined' && _usageModal?.classList.contains('open')) renderUsageModal();
+    if (typeof _prov !== 'undefined' && _prov && document.querySelector('#providers-panel .prov-ed-status')) drawProviderStatus();
+    applyWorkUsernamePrivacy(document);
+    refreshTerminalTabLabels();
+    syncStreamerSettingsUI();
+  }
+  function loadStreamerSettings(state) {
+    const s = state && typeof state === 'object' ? state.streamerSettings : null;
+    if (s && typeof s === 'object') {
+      streamerSettings = {
+        enabled: !!s.enabled,
+        emails: s.emails !== false,
+        usernames: s.usernames !== false,
+      };
+    } else if (state?.threadSettings?.usernames === 'blur') {
+      // Migrate pre-streamer-mode state when the user explicitly opted into username blur.
+      streamerSettings = {
+        enabled: true,
+        emails: state.hideEmails !== false,
+        usernames: true,
+      };
+    } else {
+      streamerSettings = { enabled: false, emails: true, usernames: true };
+    }
+    applyStreamerSettings();
+  }
+  function toggleStreamerMode(next) {
+    const enabled = typeof next === 'boolean' ? next : !streamerSettings.enabled;
+    streamerSettings = { ...streamerSettings, enabled };
+    if (enabled && !streamerSettings.emails && !streamerSettings.usernames) {
+      streamerSettings = { enabled: true, emails: true, usernames: true };
+    }
+    applyStreamerSettings(true);
+    saveState();
+  }
   // Composer controls the user hid from its right-click menu (attach, interactive UI, mode, ctx).
   const COMPOSER_PARTS = [['attach', 'File upload', 'ph-paperclip'], ['genui', 'Interactive UI', 'ph-squares-four'], ['mode', 'Access mode', 'ph-shield'], ['ctx', 'Context and plan usage', 'ph-circle-half']];
   function applyComposerParts() {
@@ -2544,6 +2616,7 @@
         sidebarMode,
         showWsProcs,
         hideEmails,
+        ...(typeof streamerSettings !== 'undefined' ? { streamerSettings } : {}),
         notifyOnCommandFinish,
         notificationSound,
         terminalLinkTarget,
@@ -2589,6 +2662,7 @@
       sidebarMode,
       showWsProcs,
       hideEmails,
+      ...(typeof streamerSettings !== 'undefined' ? { streamerSettings } : {}),
       notifyOnCommandFinish,
       notificationSound,
       terminalLinkTarget,
@@ -2671,11 +2745,11 @@
       if (state.sidebarMode) sidebarMode = state.sidebarMode;
       if (state.showWsProcs !== undefined) showWsProcs = !!state.showWsProcs;
       if (state.hideEmails !== undefined) hideEmails = !!state.hideEmails;
-      document.body.classList.toggle('show-emails', !hideEmails);
       if (state.notifyOnCommandFinish !== undefined) notifyOnCommandFinish = !!state.notifyOnCommandFinish;
       if (state.notificationSound !== undefined) notificationSound = !!state.notificationSound;
       if (['tab', 'external'].includes(state.terminalLinkTarget)) terminalLinkTarget = state.terminalLinkTarget;
       loadThreadSettings(state.threadSettings);
+      loadStreamerSettings(state);
       if (state.backgroundMode) backgroundMode = state.backgroundMode;
       if (state.globalBackgroundImage) globalBackgroundImage = state.globalBackgroundImage;
       if (state.backgroundOpacity !== undefined) backgroundOpacity = state.backgroundOpacity;
@@ -3075,6 +3149,7 @@
           applyTheme(currentThemeName);  // builds the pane DOM (renderPaneArea) + sidebar
           applySidebarMode();
           applyWsProcsSetting();
+          applyStreamerSettings();
           restoreOrCreateInitial();      // spawn PTYs into the now-existing DOM
         }
       } finally {
@@ -8565,7 +8640,7 @@
       const plan = u.plan ? `<span class="um-plan">${escHtml(u.plan[0].toUpperCase() + u.plan.slice(1))}</span>` : '';
       // Blurred until clicked, so the account doesn't leak on a shared screen.
       const shown = _usageEmailsShown.has(id);
-      const email = u.email ? `<button type="button" class="um-email" data-act="email" data-id="${escHtml(id)}" aria-pressed="${shown}" title="${shown ? 'Hide' : 'Show'} email">${escHtml(u.email)}</button>` : '';
+      const email = u.email ? `<button type="button" class="um-email" data-act="email" data-id="${escHtml(id)}" aria-pressed="${shown}"${hideEmails ? ` title="${shown ? 'Hide' : 'Show'} email"` : ''}>${escHtml(u.email)}</button>` : '';
       return `<section class="um-agent" style="--um-agent:${usageColor(id)}"><div class="um-agent-head"><span class="um-logo">${procIconHtml(h.bin, 'ph-robot')}</span><span>${escHtml(h.name)}</span>${plan}${email}</div>${cards}</section>`;
     }).join('');
     body.innerHTML = sections || (_usageLoading
@@ -8777,6 +8852,7 @@
     overlay.addEventListener('click', e => {
       const btn = e.target.closest('[data-act]'), act = btn?.dataset.act;
       if (act === 'email') {
+        if (!hideEmails) return;
         const shown = !_usageEmailsShown.delete(btn.dataset.id);
         if (shown) _usageEmailsShown.add(btn.dataset.id);
         btn.setAttribute('aria-pressed', shown); btn.title = `${shown ? 'Hide' : 'Show'} email`;
@@ -11146,6 +11222,12 @@
     const line = location?.[1] || location?.[2] || '';
     const column = location?.[3] || '';
     let path = href.replace(/#.*$/, '').replace(/:\d+(:\d+)?$/, '');
+    // Standard markdown file:// URIs (POSIX, localhost, Windows drive, and UNC/WSL hosts).
+    if (/^file:\/\//i.test(path)) {
+      path = path.replace(/^file:\/\/(?:localhost(?=\/))?/i, '');
+      if (!path.startsWith('/')) path = '//' + path;
+      try { path = decodeURIComponent(path); } catch {}
+    }
     // Tool transcripts may encode Windows paths with a URI-style leading slash.
     path = path.replace(/^\/(?=[A-Za-z]:[\\/]|\\\\)/, '');
     const base = chatCwd(owner), cwd = base.replace(/[\\/]+$/, '');
@@ -16180,6 +16262,23 @@
     // `code` spans are cut out first so their contents never turn into emphasis.
     // `code` spans become placeholders first, so their contents never turn into emphasis or links, while emphasis
     // can still wrap them (**Create `media.html`**); they are put back as <code> at the end.
+    const linkLeadHtml = (icon, label) => {
+      if (!icon) return label;
+      // Glue the leading icon to the first word (or short prefix of a long unspaced URL)
+      // so the icon never strands alone at the end of a line when the link wraps.
+      if (!label.includes('<') && !label.includes('\u0000')) {
+        const m = label.match(/^(\S+)([\s\S]*)$/);
+        if (!m) return icon + label;
+        const [, word, rest] = m;
+        if (word.length <= 28) return `<span class="thr-link-lead">${icon}${word}</span>${rest}`;
+        const cut = word.match(/^(?:&[a-z#0-9]+;|[^&]){1,16}/i)?.[0] || word.slice(0, 16);
+        return `<span class="thr-link-lead">${icon}${cut}</span>${word.slice(cut.length)}${rest}`;
+      }
+      if (/^\u0000\d+\u0000$/.test(label)) return `<span class="thr-link-lead">${icon}${label}</span>`;
+      const tagged = label.replace(/^((?:<(?:strong|em|del)>)+)((?:&[a-z#0-9]+;|[^\s<&]){1,24})/i,
+        (_, open, first) => `${open}<span class="thr-link-lead">${icon}${first}</span>`);
+      return tagged !== label ? tagged : `${icon}${label}`;
+    };
     const inlineMd = t => {
       const codes = [], destinations = [];
       return escHtml(t.replace(/`([^`\n]+)`/g, (_, c) => `\u0000${codes.push(c) - 1}\u0000`))
@@ -16196,7 +16295,7 @@
           if (destination !== undefined) href = destinations[Number(destination)];
           if (bare) { href = label = bare; }
           const tip = /^https?:/i.test(href) ? href : href.split(/[\\/]/).filter(Boolean).at(-1) || href;
-          const link = label ? `<a href="#" class="thr-link" draggable="false" data-href="${href}" title="${tip}">${linkIconHtml(href)}${label}</a>` : '';
+          const link = label ? `<a href="#" class="thr-link" draggable="false" data-href="${href}" title="${tip}">${linkLeadHtml(linkIconHtml(href), label)}</a>` : '';
           const raw = href.replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
           // ![alt](https://…) and ![alt](data:image/…) are shown inline, never fetched until the markdown says so; a failed load falls back to the alt text.
           if (bang && !bare && (/^https?:\/\//i.test(raw) || /^data:image\/(png|jpe?g|gif|webp);base64,/i.test(raw)))
@@ -18457,7 +18556,7 @@
     if (!ws._procsOpen) return { bubble, tray: '' };
     const rows = procs.map((p, i) => {
       const cmd = escHtml(p.command || 'Process');
-      const urls = (p.urls || []).map(u => `<button type="button" class="thr-link" data-href="${escHtml(u)}" title="${escHtml(u)}">${escHtml(u)}</button>`).join('');
+      const urls = (p.urls || []).map(u => `<button type="button" class="thr-link${NON_LOCAL_IP_RE.test(u) ? ' streamer-secret' : ''}" data-href="${escHtml(u)}" title="${escHtml(u)}">${escHtml(u)}</button>`).join('');
       return `<div class="thr-side-row thr-proc-row" style="--i:${i}"><div class="thr-side-chip thr-proc-chip" style="--i:${i}"><i class="ph ph-terminal" aria-hidden="true"></i><span title="${cmd}">${cmd}</span>${urls}</div>`
         + `<button type="button" class="thr-side-del thr-procs-stop" data-pid="${p.pid}" aria-label="Stop process" data-tip="Stop"><i class="ph ph-stop-circle" aria-hidden="true"></i></button></div>`;
     }).join('');
@@ -20089,6 +20188,7 @@
       ['Toggle sidebar', 'toggleSidebar', 'ph-sidebar-simple', () => toggleSidebar()],
       ['Switch profile…', 'profiles', 'ph-user-switch', () => openProfilePicker()],
       ['New workspace', null, 'ph-folder-plus', () => createWorkspace()],
+      [`Streamer mode: ${streamerSettings.enabled ? 'Turn off' : 'Turn on'}`, 'streamerMode', 'ph-eye-slash', () => toggleStreamerMode()],
       ['Open settings', null, 'ph-gear', () => openSettingsGlobal()],
     ].map(([label, sc, icon, run]) => ({ label, meta: sc ? key(sc) : '', icon, run }));
     for (const w of workspaces) cmds.push({ label: 'Workspace: ' + w.label, meta: '', icon: 'ph-squares-four', run: () => activateWorkspace(w.id) });
@@ -20657,8 +20757,12 @@
     if (!status) { slot.replaceChildren(); slot.removeAttribute('title'); return; }
     const label = status.testing ? 'Testing' : status.ok ? `${status.ms} ms` : status.message;
     slot.innerHTML = `<i class="ph ${status.testing ? 'ph-circle-notch' : status.ok ? 'ph-check-circle' : 'ph-warning-circle'}"></i><span></span>`;
-    slot.querySelector('span').textContent = label;
-    slot.title = status.testing ? 'Testing connection' : status.ok ? `${status.message} · ${status.ms} ms` : status.message;
+    const span = slot.querySelector('span');
+    span.textContent = label;
+    const hasIp = !status.testing && !status.ok && NON_LOCAL_IP_RE.test(label || '');
+    if (hasIp) bindStreamerSecret(span);
+    if (hasIp && document.body.classList.contains('streamer-mode')) slot.removeAttribute('title');
+    else slot.title = status.testing ? 'Testing connection' : status.ok ? `${status.message} · ${status.ms} ms` : status.message;
   }
   function showSshError(error) {
     sshField('ssh-host-error').textContent = error || '';
@@ -20670,12 +20774,14 @@
     if (!section || !window.electronAPI?.mobilePairing) return;
     const p = await window.electronAPI.mobilePairing().catch(() => null);
     section.hidden = false;
-    const row = (icon, label, value, actions) => {
+    const row = (icon, label, value, actions, secret = false) => {
       const el = document.createElement('div');
       el.className = 'ssh-host-row';
       el.innerHTML = `<i class="ph ${icon}"></i><span class="ssh-host-text"><span class="ssh-host-name"></span><span class="ssh-host-address"></span></span>`;
       el.querySelector('.ssh-host-name').textContent = label;
-      el.querySelector('.ssh-host-address').textContent = value;
+      const addrEl = el.querySelector('.ssh-host-address');
+      addrEl.textContent = value;
+      if (secret) bindStreamerSecret(addrEl);
       for (const [cls, title, run] of actions) {
         const b = document.createElement('button');
         b.type = 'button'; b.className = 'ssh-host-btn'; b.title = title; b.setAttribute('aria-label', title);
@@ -20688,14 +20794,34 @@
     const copy = text => () => navigator.clipboard.writeText(text).catch(() => {});
     const list = document.getElementById('mobile-pairing-list');
     if (!p) { list.replaceChildren(row('ph-warning-circle', 'Off', 'Set "enabled": true in mobile.json and restart', [])); return; }
-    const rows = p.addresses.length ? p.addresses.map(a => row('ph-globe', 'Address', a, [['ph-copy', 'Copy address', copy(a)]]))
-      : [row('ph-warning-circle', 'Address', `No network found · port ${p.port}`, [])];
+    const rows = [];
+    if (p.listening && p.addresses.length && p.token && typeof window.qrcode === 'function') {
+      const rankAddr = a => /\/\/(192\.168\.|10\.)/.test(a) ? 0 : /\/\/172\.(1[6-9]|2\d|3[01])\./.test(a) ? 2 : 1;
+      const qrAddrs = [...p.addresses].sort((a, b) => rankAddr(a) - rankAddr(b)).slice(0, 4);
+      const qs = new URLSearchParams();
+      for (const a of qrAddrs) qs.append('url', a);
+      qs.set('token', p.token);
+      try {
+        const qr = window.qrcode(0, 'M');
+        qr.addData(`terminalvibe://connect?${qs.toString()}`);
+        qr.make();
+        const qrRow = document.createElement('div');
+        qrRow.className = 'mobile-qr-row';
+        qrRow.innerHTML = `<div class="mobile-qr-box" aria-label="Phone pairing QR code"></div><div class="mobile-qr-meta"><div class="mobile-qr-title">Scan to pair</div><div class="mobile-qr-desc">Open TerminalVibe mobile and tap <strong>Scan QR code</strong>, or point your phone camera at it.</div></div>`;
+        const qrBox = qrRow.querySelector('.mobile-qr-box');
+        qrBox.innerHTML = qr.createSvgTag({ scalable: true, margin: 2 });
+        bindStreamerSecret(qrBox);
+        rows.push(qrRow);
+      } catch {}
+    }
+    if (p.addresses.length) rows.push(...p.addresses.map(a => row('ph-globe', 'Address', a, [['ph-copy', 'Copy address', copy(a)]], true)));
+    else rows.push(row('ph-warning-circle', 'Address', `No network found · port ${p.port}`, []));
     if (!p.listening) rows.push(row('ph-warning-circle', 'Not running', `Port ${p.port} may be in use`, []));
     rows.push(row('ph-lock', 'Key', p.token, [
       ['ph-copy', 'Copy key', copy(p.token)],
       ['ph-arrows-clockwise', 'New key', () => showConfirm('Make a new key? Paired phones must enter the new one.',
         async () => { await window.electronAPI.mobileNewToken(); renderMobilePairing(); }, null, { okLabel: 'New key', danger: true })],
-    ]));
+    ], true));
     list.replaceChildren(...rows);
     // Windows only: a firewall row with a one-click fix (one UAC prompt) when the phone can't get in.
     const fw = await window.electronAPI.mobileFirewall?.().catch(() => null);
@@ -20731,8 +20857,12 @@
         + `<span class="ssh-host-status"></span><button type="button" class="ssh-host-btn" data-act="test" title="Test connection"><i class="ph ph-arrows-clockwise"></i></button>`
         + (host.editable ? `<button type="button" class="ssh-host-btn" data-act="edit" title="Edit"><i class="ph ph-pencil-simple"></i></button>`
           + `<button type="button" class="ssh-host-btn danger" data-act="delete" title="Delete"><i class="ph ph-trash"></i></button>` : '');
-      row.querySelector('.ssh-host-name').textContent = host.name;
-      row.querySelector('.ssh-host-address').textContent = address === host.name ? '' : address;
+      const nameEl = row.querySelector('.ssh-host-name');
+      const addrEl = row.querySelector('.ssh-host-address');
+      nameEl.textContent = host.name;
+      addrEl.textContent = address === host.name ? '' : address;
+      if (NON_LOCAL_IP_RE.test(host.name)) bindStreamerSecret(nameEl);
+      if (addrEl.textContent) bindStreamerSecret(addrEl);
       showSshStatus(row, sshStatus.get(host.name));
       row.querySelector('[data-act="test"]').addEventListener('click', async () => {
         sshStatus.set(host.name, { testing: true });
@@ -21136,16 +21266,8 @@
       };
     }
 
-    // Hide email addresses: the blurs stay in place, CSS shows or hides them all at once.
-    const hideEmailsToggle = document.getElementById('set-hide-emails');
-    if (hideEmailsToggle) {
-      hideEmailsToggle.checked = hideEmails;
-      hideEmailsToggle.onchange = e => {
-        hideEmails = e.target.checked;
-        document.body.classList.toggle('show-emails', !hideEmails);
-        saveState();
-      };
-    }
+    // Streamer mode & privacy blur switches
+    syncStreamerSettingsUI();
 
     // Font size
     document.getElementById('set-fontsize').value = currentFontSize;
@@ -21189,9 +21311,8 @@
     // Threads
     refreshThreadHarnessSetting();
     // (set-thread-titles is filled and set by refreshThreadHarnessSetting, which maps older picks.)
-    for (const [id, key] of [['set-thread-harness', 'harness'], ['set-thread-side-effort', 'sideEffort'], ['set-thread-folder', 'folder'], ['set-thread-usage', 'usageDisplay'], ['set-thread-markdown', 'markdown'], ['set-thread-usernames', 'usernames']]) {
-      if (key === 'usernames') document.getElementById(id).checked = threadSettings.usernames === 'blur';
-      else document.getElementById(id).value = threadSettings[key];
+    for (const [id, key] of [['set-thread-harness', 'harness'], ['set-thread-side-effort', 'sideEffort'], ['set-thread-folder', 'folder'], ['set-thread-usage', 'usageDisplay'], ['set-thread-markdown', 'markdown']]) {
+      document.getElementById(id).value = threadSettings[key];
       const dd = document.querySelector(`.custom-dropdown[data-for="${id}"]`);
       if (dd) initCustomDropdown(dd);
     }
@@ -21613,7 +21734,7 @@
       + row('Status', `<i class="ph ${st.icon} prov-${st.tone}" aria-hidden="true"></i>${st.text}`)
       + row('Path', a.path ? `<code>${escHtml(a.path)}</code>` : '')
       + row('Version', a.version ? `<code>${escHtml(a.version)}</code>` : '')
-      + row('Account', email ? `<button type="button" class="prov-email" data-act="email" data-id="${h.id}" aria-pressed="${shown}" title="Click to ${shown ? 'hide' : 'reveal'} email">${escHtml(email)}</button>`
+      + row('Account', email ? `<button type="button" class="prov-email" data-act="email" data-id="${h.id}" aria-pressed="${shown}"${hideEmails ? ` title="Click to ${shown ? 'hide' : 'reveal'} email"` : ''}>${escHtml(email)}</button>`
         : acct === true ? '<i class="ph ph-check-circle prov-success" aria-hidden="true"></i>Signed in'
         : checking ? '<i class="ph ph-circle-notch prov-spin prov-dim" aria-hidden="true"></i><span class="prov-dim">Checking…</span>'
         : a.path && provOn(h) && PROV_LOGIN[h.id] ? `<button type="button" class="prov-add" data-act="login" title="Opens the CLI's own sign-in in a new terminal tab"><i class="ph ph-sign-in" aria-hidden="true"></i>Sign in</button>` : '');
@@ -21727,6 +21848,7 @@
         drawProviderList(); drawProviderStatus(); drawProviderForm();
         panel.querySelector(`.prov-select[data-id="${btn.dataset.id}"]`)?.focus();
       } else if (act === 'email') {
+        if (!hideEmails) return;
         const shown = !_provEmailShown.delete(btn.dataset.id);
         if (shown) _provEmailShown.add(btn.dataset.id);
         btn.setAttribute('aria-pressed', shown); btn.title = `Click to ${shown ? 'hide' : 'reveal'} email`;
@@ -21847,11 +21969,11 @@
       }
       if (state.showWsProcs !== undefined) showWsProcs = !!state.showWsProcs;
       if (state.hideEmails !== undefined) hideEmails = !!state.hideEmails;
-      document.body.classList.toggle('show-emails', !hideEmails);
       if (state.notifyOnCommandFinish !== undefined) notifyOnCommandFinish = !!state.notifyOnCommandFinish;
       if (state.notificationSound !== undefined) notificationSound = !!state.notificationSound;
       if (['tab', 'external'].includes(state.terminalLinkTarget)) terminalLinkTarget = state.terminalLinkTarget;
       loadThreadSettings(state.threadSettings);
+      loadStreamerSettings(state);
       renderUsageModal();
       if (state.backgroundMode) backgroundMode = state.backgroundMode;
       if (state.globalBackgroundImage) globalBackgroundImage = state.globalBackgroundImage;
@@ -22013,6 +22135,7 @@
     }
     if (matchShortcut(e, 'profiles')) { e.preventDefault(); e.stopPropagation(); openProfilePicker(); return; }
     if (matchShortcut(e, 'toggleSidebar')) { e.preventDefault(); e.stopPropagation(); toggleSidebar(); return; }
+    if (matchShortcut(e, 'streamerMode')) { e.preventDefault(); e.stopPropagation(); toggleStreamerMode(); return; }
     for (const [a, id] of Object.entries(BUTTON_SHORTCUTS)) {
       const b = matchShortcut(e, a) && document.getElementById(id);
       if (b && !b.hidden) { e.preventDefault(); e.stopPropagation(); b.click(); return; }
@@ -22083,7 +22206,7 @@
       addResult(cat, category, category, '', null);
       for (const target of section.querySelectorAll('[data-setting]')) {
         if (target.style.display === 'none') continue;
-        const heading = target.querySelector('h3') || target.querySelector(':scope > .gap-1 > :first-child');
+        const heading = target.querySelector('h3') || target.querySelector('.settings-row-title') || target.querySelector(':scope > .gap-1 > :first-child');
         const label = heading?.textContent.trim() || target.textContent.trim() || target.title;
         const options = [...target.querySelectorAll('option')].map(option => option.textContent).join(' ');
         addResult(cat, category, label, `${target.textContent} ${target.dataset.setting} ${options}`, { target });
@@ -23081,14 +23204,22 @@
     terminalLinkTarget = e.target.value === 'external' ? 'external' : 'tab';
     saveState();
   });
-  for (const [id, key] of [['set-thread-harness', 'harness'], ['set-thread-side-model', 'sideModel'], ['set-thread-side-effort', 'sideEffort'], ['set-thread-folder', 'folder'], ['set-thread-titles', 'titles'], ['set-thread-usage', 'usageDisplay'], ['set-thread-markdown', 'markdown'], ['set-thread-usernames', 'usernames']])
-    document.getElementById(id).addEventListener('change', e => {
-      threadSettings = { ...threadSettings, [key]: key === 'usernames' ? (e.target.checked ? 'blur' : 'show') : e.target.value };
-      if (key === 'usernames') {
-        document.body.classList.toggle('blur-work-usernames', threadSettings.usernames === 'blur');
-        applyWorkUsernamePrivacy(document);
-        refreshTerminalTabLabels();
+  document.getElementById('set-streamer-mode')?.addEventListener('change', e => {
+    toggleStreamerMode(e.target.checked);
+  });
+  for (const [id, key] of [['set-hide-emails', 'emails'], ['set-thread-usernames', 'usernames']]) {
+    document.getElementById(id)?.addEventListener('change', e => {
+      streamerSettings = { ...streamerSettings, [key]: e.target.checked };
+      if (streamerSettings.enabled && !streamerSettings.emails && !streamerSettings.usernames) {
+        streamerSettings = { ...streamerSettings, enabled: false };
       }
+      applyStreamerSettings(true);
+      saveState();
+    });
+  }
+  for (const [id, key] of [['set-thread-harness', 'harness'], ['set-thread-side-model', 'sideModel'], ['set-thread-side-effort', 'sideEffort'], ['set-thread-folder', 'folder'], ['set-thread-titles', 'titles'], ['set-thread-usage', 'usageDisplay'], ['set-thread-markdown', 'markdown']])
+    document.getElementById(id).addEventListener('change', e => {
+      threadSettings = { ...threadSettings, [key]: e.target.value };
       if (key === 'usageDisplay') { renderUsageModal(); document.querySelectorAll('.thr-ctx-ring').forEach(el => setUsageMeter(el, 'meterPlan', el.dataset.meterPlan && JSON.parse(el.dataset.meterPlan))); }
       if (key === 'markdown') syncChatInputLinks();
       saveState();
@@ -23731,6 +23862,7 @@
       applyTheme(currentThemeName); // Also renders the sidebar and workspace pane.
       paneRendered = true;
       applyWsProcsSetting();
+      applyStreamerSettings();
     } catch (bootErr) {
       console.error('[BOOT-ERROR]', bootErr);
     }

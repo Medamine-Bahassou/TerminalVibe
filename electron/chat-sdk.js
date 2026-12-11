@@ -506,6 +506,20 @@ function acpPermissionAsk(params = {}) {
   return { ask: { question: `Allow ${what}?`, detail, options: opts.map(o => ({ label: String(o.name || o.optionId) })) },
     answer: i => opts[i] ? { outcome: { outcome: 'selected', optionId: opts[i].optionId } } : { outcome: { outcome: 'cancelled' } } };
 }
+// UI-only tools with no side effects that `agy acp` still routes through Step_Generic confirmation in every mode.
+const ACP_AUTO_TOOLS = new Set(['update_steps']);
+// Auto-approve a permission request when running in Full access (`agy acp --dangerously-skip-permissions` still
+// prompts for Step_Generic tools such as update_steps, manage_task, search_web) or for side-effect-free UI tools.
+// Always prefer allow_once so auto-approvals never write persistent rules into the user's config.
+function acpAutoApproveReply(params = {}, full = false) {
+  const name = String(params.toolCall?.name || '').trim();
+  if (!full && !ACP_AUTO_TOOLS.has(name)) return null;
+  const opts = params.options || [];
+  const allow = opts.find(o => o?.kind === 'allow_once')
+    || opts.find(o => /^allow/i.test(String(o?.kind || '')))
+    || opts.find(o => /^allow$/i.test(String(o?.optionId || '')) || /^allow$/i.test(String(o?.name || '')));
+  return allow ? { outcome: { outcome: 'selected', optionId: allow.optionId } } : null;
+}
 const ACP_TOOL_DETAIL = 4000;
 // ACP advertises custom slash actions and skills together with these built-in controls.
 const AGY_CONTROLS = new Set(['goal', 'compact', 'schedule', 'browser', 'plan', 'swarm']);
@@ -596,6 +610,8 @@ class AcpSession extends Session {
     if (m.method === 'session/update') { this.onUpdate(m.params?.update || {}); return; }
     if (m.id === undefined) return;
     if (m.method === 'session/request_permission') {
+      const auto = acpAutoApproveReply(m.params, this.full);
+      if (auto) { this.write({ id: m.id, result: auto }); return; }
       const c = acpPermissionAsk(m.params);
       const id = this.addAsk(c.ask, a => this.write({ id: m.id, result: c.answer(a.index ?? -1) }));
       this.asks.get(id).cancel = () => this.write({ id: m.id, result: { outcome: { outcome: 'cancelled' } } });
@@ -1538,7 +1554,7 @@ function sessionPid(key) { const s = sessions.get(key); return s?.alive ? s.proc
 // Task manager roots: each live chat agent, keyed like a terminal (its chat tab / thread id).
 const sessionRoots = () => [...sessions.keys()].map(id => ({ id, pid: sessionPid(id) })).filter(r => r.pid);
 
-module.exports = { register, stopAll, stop, sessionPid, sessionRoots, resolveLaunch, zcodeModels, zcodeProviderFile, ZCodeSession, claudePermissionAsk, claudeQuestionAsk, extractToolQuestions, toolQuestionAsk, formatQuestionAnswers, codexAsk, codexAccess, codexTurnParams, acpModels, acpPermissionAsk, AcpSession, OpenCodeSession, openCodeModels, openCodeModel, openCodePermissionAsk, openCodeAccessReply };
+module.exports = { register, stopAll, stop, sessionPid, sessionRoots, resolveLaunch, zcodeModels, zcodeProviderFile, ZCodeSession, claudePermissionAsk, claudeQuestionAsk, extractToolQuestions, toolQuestionAsk, formatQuestionAnswers, codexAsk, codexAccess, codexTurnParams, acpModels, acpPermissionAsk, acpAutoApproveReply, AcpSession, OpenCodeSession, openCodeModels, openCodeModel, openCodePermissionAsk, openCodeAccessReply };
 
 if (require.main === module) {
   const assert = require('assert');
@@ -1585,6 +1601,15 @@ if (require.main === module) {
   assert.deepStrictEqual(p.ask.detail, ['echo hi > hi.txt']);
   assert.deepStrictEqual(p.answer(1), { outcome: { outcome: 'selected', optionId: 'deny' } });
   assert.deepStrictEqual(p.answer(-1), { outcome: { outcome: 'cancelled' } });
+  const acpOpts = [{ optionId: 'allow_always', name: 'Always', kind: 'allow_always' }, { optionId: 'allow', name: 'Allow', kind: 'allow_once' }, { optionId: 'deny', name: 'Deny', kind: 'reject_once' }];
+  assert.deepStrictEqual(acpAutoApproveReply({ toolCall: { name: 'update_steps', kind: 'other' }, options: acpOpts }, false),
+    { outcome: { outcome: 'selected', optionId: 'allow' } }, 'update_steps auto-approves in non-full modes and prefers allow_once');
+  assert.strictEqual(acpAutoApproveReply({ toolCall: { name: 'manage_task', kind: 'other' }, options: acpOpts }, false),
+    null, 'other tools still prompt outside Full access');
+  assert.deepStrictEqual(acpAutoApproveReply({ toolCall: { name: 'manage_task', kind: 'other' }, options: acpOpts }, true),
+    { outcome: { outcome: 'selected', optionId: 'allow' } }, 'Full access auto-approves Step_Generic requests that agy acp still emits');
+  assert.strictEqual(acpAutoApproveReply({ toolCall: { name: 'update_steps' }, options: [{ optionId: 'deny', name: 'Deny', kind: 'reject_once' }] }, true),
+    null, 'never picks a reject option when no allow option is offered');
   // OpenCode: a model id keeps the model's own slashes; permissions reply through the SDK's choices.
   assert.deepStrictEqual(openCodeModel('nvidia/nvidia/active-speaker-detection'), { providerID: 'nvidia', modelID: 'nvidia/active-speaker-detection' });
   assert.strictEqual(openCodeModel('default'), null);
@@ -1949,6 +1974,23 @@ if (require.main === module) {
     agyMulti.promptToolQuestions([{ question: 'Cancel me?', header: '', multiSelect: false, options: [{ label: 'Yes', description: '' }] }]);
     agyMulti.interrupt();
     assert.strictEqual(agyMulti.asks.size, 0);
+
+    // ACP permission auto-approval on AcpSession.onMessage: update_steps always auto-approves, Full access auto-approves all.
+    const permEvents = [], permWrites = [];
+    const agyPerm = new AcpSession('test-perm', 'antigravity', (_k, e) => permEvents.push(e));
+    agyPerm.asks = new Map();
+    agyPerm.write = msg => permWrites.push(msg);
+    const permOpts = [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }, { optionId: 'deny', name: 'Deny', kind: 'reject_once' }];
+    agyPerm.full = false;
+    agyPerm.onMessage({ id: 'p1', method: 'session/request_permission', params: { toolCall: { name: 'update_steps', kind: 'other', title: 'Run update_steps' }, options: permOpts } });
+    assert.strictEqual(permEvents.length, 0, 'update_steps does not open a permission prompt');
+    assert.deepStrictEqual(permWrites, [{ id: 'p1', result: { outcome: { outcome: 'selected', optionId: 'allow' } } }]);
+    agyPerm.onMessage({ id: 'p2', method: 'session/request_permission', params: { toolCall: { name: 'search_web', kind: 'other', title: 'Run search_web' }, options: permOpts } });
+    assert.strictEqual(permEvents.length, 1, 'non-UI tool still opens a permission prompt outside Full access');
+    agyPerm.full = true;
+    agyPerm.onMessage({ id: 'p3', method: 'session/request_permission', params: { toolCall: { name: 'search_web', kind: 'other', title: 'Run search_web' }, options: permOpts } });
+    assert.strictEqual(permEvents.length, 1, 'Full access auto-approves Step_Generic requests without prompting');
+    assert.deepStrictEqual(permWrites.at(-1), { id: 'p3', result: { outcome: { outcome: 'selected', optionId: 'allow' } } });
 
     // ZCode: an AskUserQuestion tool call in stream-json surfaces in the answer tray and sends the reply next turn.
     const zQEvents = [], zQRecords = [], zQSent = [];

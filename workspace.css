@@ -5088,7 +5088,17 @@ body .thr-composer :is(.thr-reply-x, .thr-reply-text):focus-visible { outline:no
 .term-group.tg-chat-view:has(.tg-dock-side:not([hidden])) #sbr-thread .thr-find { margin-right:112px; }
 .term-group.tg-chat-view:has(.tg-dock-side:not([hidden])) .term-slot:not(.chat-panel-guest) #sbr-thread .thr-parent { padding-right:max(112px, calc((100% - 788px) / 2)); }
 
-/* Settings → Phone app: firewall row state (check / warning icon) and its Allow button. */
+/* Settings → Phone app: QR pairing block + firewall row state (check / warning icon) and its Allow button. */
+#settings-modal .mobile-qr-row { display:flex; align-items:center; gap:16px; padding:14px 16px; border-bottom:1px solid var(--ui-line); }
+#settings-modal .mobile-qr-box { width:132px; height:132px; padding:6px; border-radius:10px !important; background:#fff; flex-shrink:0; display:grid; place-items:center; overflow:hidden; }
+#settings-modal .mobile-qr-box svg { width:100%; height:100%; display:block; shape-rendering:crispEdges; transition:filter 150ms; }
+#settings-modal .mobile-qr-meta { flex:1; min-width:0; display:flex; flex-direction:column; gap:4px; }
+#settings-modal .mobile-qr-title { font-size:13px; font-weight:500; color:var(--fg); }
+#settings-modal .mobile-qr-desc { font-size:12px; line-height:1.45; color:var(--muted-text); }
+#settings-modal .mobile-qr-desc strong { color:var(--fg); font-weight:500; }
+body.streamer-mode .streamer-secret { cursor:pointer; transition:filter 150ms; }
+body.streamer-mode .streamer-secret:not(.mobile-qr-box):not([data-revealed]) { filter:blur(5px); user-select:none; }
+body.streamer-mode .mobile-qr-box.streamer-secret:not([data-revealed]) svg { filter:blur(10px); }
 #settings-modal .mobile-fw.ok > i.ph { color:var(--ui-success); }
 #settings-modal .mobile-fw.bad > i.ph { color:var(--ui-error); }
 #settings-modal .mobile-fw .theme-action-btn { height:28px; padding:0 12px; flex-shrink:0; }
@@ -5272,3 +5282,86 @@ body #close-confirm-modal .cc-proc { display:inline-flex; align-items:center; ga
 #close-confirm-modal .cc-proc-name { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 #close-confirm-modal .cc-proc-meta { font:400 11px/16px var(--mono-font); color:var(--dim-text); font-variant-numeric:tabular-nums; flex-shrink:0; }
 #close-confirm-modal .cc-proc-more { color:var(--muted-text); font-variant-numeric:tabular-nums; }
+
+/* ── Settings organization & Streamer mode ── */
+#settings-modal .settings-nav { gap:2px; }
+#settings-modal .settings-search-results:not([hidden]) ~ .settings-nav-group { display:none; }
+#settings-modal .settings-nav-group { display:flex; flex-direction:column; gap:2px; margin-top:14px; }
+#settings-modal .settings-nav-group:first-of-type { margin-top:4px; }
+#settings-modal .settings-nav-group-label {
+  padding:4px 10px 4px; font-size:11.5px; font-weight:500; line-height:16px;
+  color:var(--dim-text); text-transform:none; letter-spacing:0; user-select:none;
+}
+#settings-modal .settings-card {
+  background:var(--ui-sidebar); border:1px solid var(--ui-line);
+  border-radius:10px !important; margin-bottom:24px; overflow:hidden;
+}
+#settings-modal .settings-card > .settings-row {
+  padding:14px 16px; gap:16px; border:0;
+}
+#settings-modal .settings-card > .settings-row + .settings-row,
+#settings-modal .settings-card > #custom-fonts-list + .settings-row {
+  border-top:1px solid var(--ui-line);
+}
+#settings-modal .settings-card > #custom-fonts-list {
+  padding:10px 16px; border-top:1px solid var(--ui-line);
+}
+#settings-modal .settings-card > #set-default-shell-row[style*="display: none"] + .settings-row {
+  border-top:0;
+}
+#settings-modal .settings-row-copy { gap:2px; min-width:0; }
+#settings-modal .settings-row-title { font-size:13px; font-weight:500; color:var(--fg); line-height:1.4; }
+#settings-modal .settings-row-desc { font-size:12px; color:var(--muted-text); line-height:1.45; max-width:560px; }
+
+/* Streamer mode sub-options: recessed surface + indented inset hairline, no decorative bars or glow borders */
+#settings-modal .settings-subrows {
+  border-top:1px solid var(--ui-line);
+  padding:0 16px 0 28px;
+  background:color-mix(in srgb,var(--bg) 42%,var(--ui-sidebar));
+  transition:opacity 150ms;
+}
+#settings-modal .settings-subrow {
+  padding:12px 0; gap:16px;
+}
+#settings-modal .settings-subrow + .settings-subrow {
+  border-top:1px solid var(--ui-line);
+}
+#settings-modal .settings-subrow .settings-row-title {
+  font-size:12.5px; font-weight:500; color:color-mix(in srgb,var(--fg) 90%,var(--muted-text));
+}
+#settings-modal .streamer-card[data-streamer-on="false"] .settings-subrows {
+  opacity:.48;
+}
+#settings-modal .streamer-card[data-streamer-on="false"] .settings-subrows:hover {
+  opacity:.72;
+}
+
+/* Account emails in Usage Limits & Providers follow Streamer mode's email blur toggle */
+body.show-emails #usage-modal .um-email,
+body.show-emails #providers-panel .prov-email {
+  filter:none; user-select:text; cursor:default;
+}
+body.show-emails #usage-modal .um-email:hover,
+body.show-emails #providers-panel .prov-email:hover {
+  background:transparent; color:var(--muted-text);
+}
+
+@media (max-width:700px) {
+  #settings-modal .settings-card > .settings-row { flex-wrap:wrap; padding:12px; }
+  #settings-modal .settings-subrows { padding:0 12px 0 20px; }
+  #settings-modal .settings-subrow { flex-wrap:wrap; padding:11px 0; }
+}
+@media (max-width:440px) {
+  #settings-modal .settings-nav-group-label { padding:4px 6px; font-size:11px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  #settings-modal .settings-subrows { transition:none; }
+}
+
+/* ── Chat markdown links: keep leading file/web icon glued to the first word when wrapping ── */
+:is(#sbr-thread, .thr-snapshot) .thr-link .thr-link-lead { white-space:nowrap; }
+:is(#sbr-thread, .thr-snapshot) .thr-link .thr-link-lead > i { display:inline-block; font-size:14px; margin-right:3px; vertical-align:-2px; color:var(--muted-text); }
+:is(#sbr-thread, .thr-snapshot) .thr-link .thr-link-lead > .thr-favicon { display:inline-block; width:14px; height:14px; margin-right:4px; vertical-align:-2px; object-fit:contain; border-radius:4px !important; }
+:is(#sbr-thread, .thr-snapshot) .thr-link .thr-link-lead > i.ph-globe { color:var(--muted-text); }
+:is(#sbr-thread, .thr-snapshot) .thr-link .thr-link-lead > :is(i, img, .thr-favicon) { user-select:none; -webkit-user-select:none; }
+:is(#sbr-thread, .thr-snapshot) .thr-link .thr-link-lead > .thr-favicon.mono { background-color:currentColor; -webkit-mask:var(--icon) center / contain no-repeat; mask:var(--icon) center / contain no-repeat; }

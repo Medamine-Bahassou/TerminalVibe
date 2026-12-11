@@ -7,18 +7,20 @@ const { resolveLaunch } = require('./chat-sdk');
 
 // One JSON-lines exchange with a CLI: write `lines`, resolve with the first reply `pick` accepts (null on
 // timeout, exit or error). `onLine` may answer along the way.
-function ask(bin, args, env, lines, pick, onLine, timeoutMs = 15000) {
+function ask(bin, args, env, lines, pick, onLine, timeoutMs = 15000, opts = {}) {
   return new Promise(resolve => {
     const launch = resolveLaunch(bin, args);
-    if (!launch) { resolve(null); return; }
+    let cleaned = false;
+    const cleanup = () => { if (cleaned) return; cleaned = true; try { opts.onExit?.(); } catch {} };
+    if (!launch) { cleanup(); resolve(null); return; }
     let p;
-    try { p = spawn(launch.file, launch.args, { env, stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true }); }
-    catch { resolve(null); return; }
+    try { p = spawn(launch.file, launch.args, { cwd: opts.cwd, env, stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true }); }
+    catch { cleanup(); resolve(null); return; }
     let buf = '', done = false;
     const finish = v => { if (done) return; done = true; clearTimeout(timer); try { p.kill(); } catch {} resolve(v); };
     const timer = setTimeout(() => finish(null), timeoutMs);
-    p.on('error', () => finish(null));
-    p.on('exit', () => finish(null));
+    p.on('error', () => { cleanup(); finish(null); });
+    p.on('exit', () => { cleanup(); finish(null); });
     p.stdin.on('error', () => {});
     p.stdout.on('data', d => {
       buf += d;
@@ -133,7 +135,47 @@ function parseAgyUsage(res) {
       walk(v, keyed ? k : k === 'weeklyQuotaInfo' ? `${name} · Weekly` : name);
     }
   })(res);
-  return windows.size ? { plan: null, windows: [...windows.values()] } : null;
+  return windows.size ? { plan: parseAgyTier(res), windows: [...windows.values()] } : null;
+}
+function parseAgyTier(res) {
+  const tier = res?._meta?.antigravity?.tier ?? res?.tier;
+  if (typeof tier === 'string') return tier.trim() || null;
+  if (tier && typeof tier === 'object') {
+    const name = typeof tier.name === 'string' ? tier.name.trim() : '';
+    if (name) return name;
+    const id = typeof tier.id === 'string' ? tier.id.trim() : '';
+    if (id) return id.replace(/^g1-/, '').replace(/-tier$/, '').replace(/[-_]+/g, ' ').trim() || null;
+  }
+  const plan = res?.plan_tier ?? res?.command?.data?.plan_tier;
+  return typeof plan === 'string' && plan.trim() ? plan.trim() : null;
+}
+// Antigravity's subscription tier from `agy acp` (`session/new` returns `_meta.antigravity.tier`);
+// runs in its own isolated temp home so it never boots MCP servers or saves a session to real home.
+async function agyTier(bin, env) {
+  const fs = require('fs');
+  const tmpHome = prepareAgyUsageHome(env);
+  const tierEnv = { ...env, HOME: tmpHome, ...(process.platform === 'win32' ? { USERPROFILE: tmpHome } : {}) };
+  let tier = null;
+  const res = await ask(bin, ['acp'], tierEnv,
+    [{ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false } } }],
+    j => {
+      if (j.id === 1) return j.error || !j.result?.agentCapabilities?._meta?.antigravity?.tier ? null : undefined;
+      if (j.id === 2) {
+        tier = parseAgyTier(j.result);
+        return j.result?.sessionId ? undefined : tier;
+      }
+      if (j.id === 3) return tier;
+    },
+    (j, p) => {
+      if (j.id === 1 && !j.error && j.result?.agentCapabilities?._meta?.antigravity?.tier) {
+        p.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'session/new', params: { cwd: tmpHome, mcpServers: [] } }) + '\n');
+      } else if (j.id === 2 && j.result?.sessionId) {
+        p.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'session/close', params: { sessionId: j.result.sessionId } }) + '\n');
+      }
+    },
+    15000,
+    { cwd: tmpHome, onExit: () => fs.rmSync(tmpHome, { recursive: true, force: true }) });
+  return res ?? tier;
 }
 // Antigravity stores OAuth credentials in the OS keyring (not a JSON file), so ask it to write this run's
 // log to a temp file and read the authenticated email from there, falling back to the file-backed token.
@@ -165,6 +207,7 @@ function prepareAgyUsageHome(env, tmpBase = require('os').tmpdir()) {
 }
 async function agyUsage(bin, env) {
   const fs = require('fs'), path = require('path');
+  const tierPromise = agyTier(bin, env).catch(() => null);
   const tmpHome = prepareAgyUsageHome(env);
   const logFile = path.join(tmpHome, 'usage.log');
   const usageEnv = { ...env, HOME: tmpHome, ...(process.platform === 'win32' ? { USERPROFILE: tmpHome } : {}) };
@@ -192,7 +235,8 @@ async function agyUsage(bin, env) {
   const email = parseAgyLogEmail(log) || (authFailed ? null : agyEmail(env));
   // No quotas but signed in: still report the account (the Usage modal skips entries without windows).
   if (!usage && !email && !signedIn) return null;
-  return { ...(usage || { plan: null, windows: [] }), email, ...(signedIn && !email ? { signedIn: true } : {}) };
+  const plan = usage?.plan || (!authFailed ? await tierPromise : null);
+  return { ...(usage || { windows: [] }), plan, email, ...(signedIn && !email ? { signedIn: true } : {}) };
 }
 // Fallback for file-backed OAuth logins (older agy or environments without an OS keyring; tokens are never used).
 function agyEmail(env) {
@@ -272,6 +316,11 @@ if (require.main === module) {
   assert.strictEqual(parseAgyLogEmail('I1209 20:59:42.731057 1 server_oauth.go:258] OAuth: authenticated successfully as dev@example.org\n'), 'dev@example.org');
   assert.strictEqual(parseAgyLogEmail('applyAuthResult: email=, authMethod=consumer'), null);
   assert.strictEqual(parseAgyLogEmail('error getting token source: You are not logged into Antigravity.'), null);
+  assert.strictEqual(parseAgyTier({ _meta: { antigravity: { tier: { name: 'Google AI Pro', id: 'g1-pro-tier' } } } }), 'Google AI Pro');
+  assert.strictEqual(parseAgyTier({ _meta: { antigravity: { tier: { id: 'g1-ultra-tier' } } } }), 'ultra');
+  assert.strictEqual(parseAgyTier({ _meta: { antigravity: { tier: { id: 'free-tier' } } } }), 'free');
+  assert.strictEqual(parseAgyTier({ plan_tier: 'Google AI Plus' }), 'Google AI Plus');
+  assert.strictEqual(parseAgyTier({}), null);
   // Isolated agy usage home: includes last_check.timestamp (no --bg-updater) and file-backed token if present, never plugins/mcp_config.
   const fs = require('fs'), os = require('os'), path = require('path');
   const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'tv-ul-home-'));
