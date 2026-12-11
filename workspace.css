@@ -5165,3 +5165,100 @@ body #sidebar.expanded .ws-folder-row:not([data-color]) .ws-folder-icon { color:
 
 /* ── Profile picker pixel identicons (inside .pp-avatar-ph when no custom avatar image is set). ── */
 body .pp-avatar-ph .pp-identicon { display:block; width:35px; height:35px; flex-shrink:0; }
+
+/* ── Turn steps ("Worked for …" / live "Working"): capped height, scroll inside. The live turn's box is
+   column-reverse so it stays on the newest step as steps stream in. The 8px side padding keeps
+   hover tiles with negative margins (.thr-sub) from being clipped. ── */
+:is(#sbr-thread, .thr-snapshot) .thr-turn:not(.thr-turn-live) > .thr-turn-steps,
+:is(#sbr-thread, .thr-snapshot) .thr-turn-live > .thr-turn-scroll {
+  max-height:min(360px, 45vh); overflow-y:auto; overflow-x:hidden; margin:0 -8px; padding-left:8px; padding-right:8px;
+}
+:is(#sbr-thread, .thr-snapshot) .thr-turn-live > .thr-turn-scroll { display:flex; flex-direction:column-reverse; }
+
+/* ── Right panel: an image file opened from Files (or a link) shows whole, centered, never upscaled. ── */
+.chat-file-panel .cfp-image { display:grid; place-items:center; padding:16px; cursor:default; }
+.chat-file-panel .cfp-image > img { display:block; max-width:100%; height:auto; border-radius:6px !important; }
+
+/* ── Usage modal: Cost and Tokens tabs (filters as breadcrumb menus, range + view segmented groups,
+   summary + daily area chart, totals, by-type bar, breakdown table). Series colors arrive as --c. ── */
+#usage-modal .um-head { flex-wrap:wrap; height:auto; min-height:48px; row-gap:8px; padding-top:8px; padding-bottom:8px; }
+#usage-modal .um-icon[data-act="refresh"] { margin-left:0; }
+#usage-modal .um-crumb-btn { display:inline-flex; align-items:center; gap:4px; height:28px; padding:0 6px; background:transparent; border:0; border-radius:6px !important; color:var(--fg); font:500 13px var(--ui-font); cursor:pointer; transition:background-color 150ms, color 150ms; }
+#usage-modal .um-crumb-btn:hover { background:var(--ui-hover); }
+#usage-modal .um-crumb-btn > i { font-size:12px; color:var(--muted-text); }
+#usage-modal .um-seg { display:flex; gap:2px; padding:2px; height:32px; border:1px solid var(--border); border-radius:var(--control-radius) !important; flex:none; }
+#usage-modal .um-seg button { padding:0 10px; border:0; border-radius:calc(var(--control-radius) - 3px) !important; background:transparent; color:var(--muted-text); font:500 12.5px/1 var(--ui-font); cursor:pointer; transition:background-color 150ms, color 150ms; }
+#usage-modal .um-seg button:hover { color:var(--fg); }
+#usage-modal .um-seg button[aria-checked="true"] { background:var(--ui-hover); color:var(--fg); }
+#usage-modal :is(.um-seg button, .um-crumb-btn):focus-visible { outline:none; box-shadow:0 0 0 2px var(--bg), 0 0 0 4px color-mix(in srgb,var(--accent) 60%,transparent); }
+#usage-modal .um-range { margin-left:auto; }
+#usage-modal[data-tab="limits"] .um-filter { display:none; }
+#usage-modal[data-tab="limits"] .um-tabs { margin-left:auto; }
+#usage-modal .um-err { color:var(--ui-error); }
+.um-menu-logo { display:inline-grid; place-items:center; color:var(--c); }
+.um-menu-logo .ws-proc-icon { width:14px; height:14px; font-size:14px; fill:currentColor; }
+
+#usage-modal .um-stats { display:grid; gap:16px; max-width:1160px; margin:0 auto; font-size:13px; }
+#usage-modal .um-overview { display:grid; grid-template-columns:300px minmax(0,1fr); gap:16px; }
+#usage-modal .um-total { font-size:48px; font-weight:600; line-height:1.1; }
+#usage-modal .um-sub { margin-top:4px; font-size:12px; color:var(--muted-text); }
+#usage-modal .um-est { cursor:help; }
+#usage-modal .um-provs { margin-top:16px; }
+#usage-modal .um-prov { display:flex; align-items:flex-start; gap:10px; padding:10px 0; border-top:1px solid var(--ui-line); }
+#usage-modal .um-stats .um-logo { color:var(--c); flex:none; }
+#usage-modal .um-prov .um-logo { margin-top:1px; }
+#usage-modal .um-prov-main { flex:1; min-width:0; }
+#usage-modal .um-prov-line { display:flex; align-items:baseline; gap:8px; }
+#usage-modal .um-prov-name { flex:1; min-width:0; font-weight:500; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+#usage-modal .um-prov-val { font-weight:500; font-variant-numeric:tabular-nums; }
+#usage-modal .um-prov-meta { margin-top:2px; font-size:11.5px; color:var(--dim-text); font-variant-numeric:tabular-nums; }
+#usage-modal :is(.um-chart-card, .um-block, .um-totals) { padding:14px 16px; border:1px solid var(--ui-line); border-radius:10px !important; background:color-mix(in srgb,var(--fg) 2%,var(--bg)); }
+#usage-modal .um-card-head { display:flex; align-items:center; justify-content:space-between; gap:12px; min-height:28px; margin-bottom:12px; font-weight:500; }
+#usage-modal .um-legend { display:flex; flex-wrap:wrap; gap:6px 14px; font-size:12px; font-weight:400; color:var(--muted-text); }
+#usage-modal .um-legend-item { display:inline-flex; align-items:center; gap:6px; }
+#usage-modal .um-legend-item b { font-weight:500; color:var(--fg); font-variant-numeric:tabular-nums; }
+#usage-modal .um-key { display:inline-block; width:8px; height:8px; border-radius:2px !important; background:var(--c); flex:none; }
+
+#usage-modal .um-chart { display:grid; grid-template-columns:auto minmax(0,1fr); grid-template-rows:200px 22px; }
+#usage-modal .um-yaxis { position:relative; width:48px; }
+#usage-modal .um-yaxis span { position:absolute; right:8px; transform:translateY(50%); font-size:11px; color:var(--dim-text); font-variant-numeric:tabular-nums; white-space:nowrap; }
+#usage-modal .um-plot { position:relative; }
+#usage-modal .um-plot svg { display:block; width:100%; height:100%; overflow:visible; }
+#usage-modal .um-grid { stroke:var(--ui-line); stroke-width:1; }
+#usage-modal .um-area { fill:var(--c); fill-opacity:.1; stroke:none; }
+#usage-modal .um-line { fill:none; stroke:var(--c); stroke-width:2; stroke-linejoin:round; stroke-linecap:round; }
+#usage-modal .um-xaxis { grid-column:2; position:relative; }
+#usage-modal .um-xaxis span { position:absolute; top:6px; transform:translateX(-50%); font-size:11px; color:var(--dim-text); white-space:nowrap; }
+#usage-modal .um-xaxis span:first-child { transform:none; }
+#usage-modal .um-xaxis span:last-child:not(:first-child) { transform:translateX(-100%); }
+#usage-modal .um-cross { position:absolute; top:0; bottom:0; width:1px; background:var(--border); pointer-events:none; }
+#usage-modal .um-dot { position:absolute; width:8px; height:8px; border-radius:50% !important; background:var(--c); box-shadow:0 0 0 2px var(--bg); transform:translate(-50%,-50%); pointer-events:none; }
+#usage-modal .um-tip { position:absolute; top:8px; z-index:2; min-width:180px; padding:8px 10px; background:var(--bg); border:1px solid var(--border); border-radius:var(--ui-radius) !important; box-shadow:0 8px 24px #0005; font-size:12px; pointer-events:none; }
+#usage-modal .um-tip-head { margin-bottom:6px; color:var(--muted-text); }
+#usage-modal .um-tip-row { display:flex; align-items:center; gap:8px; line-height:20px; }
+#usage-modal .um-tip-row b { margin-left:auto; padding-left:12px; font-weight:500; font-variant-numeric:tabular-nums; }
+
+#usage-modal .um-totals { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:12px 16px; }
+#usage-modal .um-tot-k { font-size:12px; color:var(--muted-text); }
+#usage-modal .um-tot-v { margin-top:4px; font-size:20px; font-weight:600; font-variant-numeric:tabular-nums; }
+#usage-modal .um-tot[title] { cursor:help; }
+#usage-modal .um-typebar { display:flex; gap:2px; height:28px; }
+#usage-modal .um-type { flex-basis:0; min-width:2px; display:flex; align-items:center; padding-left:8px; background:var(--c); border-radius:4px !important; color:#0d1017; font-size:11.5px; font-weight:500; font-variant-numeric:tabular-nums; white-space:nowrap; overflow:hidden; }
+#usage-modal .um-type-legend { margin-top:10px; }
+#usage-modal .um-by { height:28px; }
+
+#usage-modal .um-table { width:100%; border-collapse:collapse; font-size:13px; }
+#usage-modal .um-table th { padding:6px 10px; border-bottom:1px solid var(--ui-line); color:var(--muted-text); font-size:12px; font-weight:500; text-align:left; }
+#usage-modal .um-table td { padding:8px 10px; border-bottom:1px solid var(--ui-line); }
+#usage-modal .um-table tr:last-child td { border-bottom:0; }
+#usage-modal .um-table tbody tr:hover td { background:var(--ui-hover); }
+#usage-modal .um-table .um-n { text-align:right; font-variant-numeric:tabular-nums; white-space:nowrap; }
+#usage-modal .um-table :is(th, td):first-child { width:32px; color:var(--dim-text); }
+#usage-modal .um-name { position:relative; display:flex; align-items:center; gap:8px; padding-bottom:5px; }
+#usage-modal .um-model { font:12px var(--mono-font); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+#usage-modal .um-share { position:absolute; left:0; bottom:0; height:2px; max-width:100%; background:var(--c); border-radius:1px !important; }
+#usage-modal .um-dim { color:var(--dim-text); cursor:help; }
+#usage-modal .um-note { display:flex; align-items:center; flex-wrap:wrap; gap:6px; margin:10px 0 0; font-size:12px; color:var(--muted-text); }
+#usage-modal .um-note code { font:11.5px var(--mono-font); }
+@media (max-width:900px) { #usage-modal .um-overview { grid-template-columns:minmax(0,1fr); } #usage-modal .um-range { margin-left:0; } }
+@media (prefers-reduced-motion: reduce) { #usage-modal :is(.um-seg button, .um-crumb-btn) { transition:none; } }

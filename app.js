@@ -1205,13 +1205,14 @@
     bar._input.focus(); bar._input.select();
     if (bar._input.value) bar._input.dispatchEvent(new Event('input'));
   }
-  // Ctrl+F while a browser tab's own chrome (address bar, toolbar) has focus: the same find bar.
+  // Ctrl+F / Ctrl+H while a browser tab's own chrome (address bar, toolbar, drawer) has focus: the find bar / history drawer.
   document.addEventListener('keydown', e => {
-    if (!(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey || e.key.toLowerCase() !== 'f') return;
+    const k = e.key.toLowerCase(), find = k === 'f' && (e.ctrlKey || e.metaKey), history = k === 'h' && e.ctrlKey && !e.metaKey;
+    if (e.shiftKey || e.altKey || !(find || history)) return;
     const t = activeTerminal();
     if (t?.type !== 'browser' || !t.browserContainer?.contains(document.activeElement)) return;
     e.preventDefault(); e.stopPropagation();
-    openBrowserFind(t);
+    if (find) openBrowserFind(t); else t._toggleHistory?.();
   }, true);
   const browserDevToolsDocks = { right: 'Dock right', left: 'Dock left', bottom: 'Dock bottom', external: 'Separate window' };
   const browserDevToolsSizes = {};
@@ -1229,6 +1230,7 @@
     // The key came from a tab's page, or from its DevTools (main sends the page's id for both).
     window.electronAPI.onBrowserDevToolsToggle?.(id => browserTabOfPage(id)?._toggleDevTools?.());
     window.electronAPI.onBrowserFind?.(id => { const t = browserTabOfPage(id); if (t) openBrowserFind(t); });
+    window.electronAPI.onBrowserHistory?.(id => browserTabOfPage(id)?._toggleHistory?.());
     // "Open link/image in new tab" (the page's right-click menu): a browser tab next to it, in the same pane.
     window.electronAPI.onBrowserOpenTab?.(({ id, url } = {}) => {
       const t = browserTabOfPage(id), ws = t && findTermById(t.id)?.ws;
@@ -6880,6 +6882,7 @@
             settleBrowserSurfaces();
           };
           entry._toggleDevTools = () => entry._devtools ? entry._closeDevTools() : entry._dockDevTools(browserDevToolsDock);
+          entry._toggleHistory = () => toggleBrowserHistoryDrawer(entry, contentWrap); // Ctrl+H
           toolbar.appendChild(btnMore);
         }
 
@@ -8453,9 +8456,13 @@
   // with an even-pace marker, reset time, and trend based on the remaining quota.
   let _usageModal = null, _usageReturnFocus = null, _usageLoading = false;
   const _usageEmailsShown = new Set(); // agent ids whose email is revealed; cleared on each open
+  // Antigravity has no brand color of its own (its logo is an image): a lavender whose bar fill is #39334f.
+  const usageColor = id => harnessOf(id)?.color || (id === 'antigravity' ? '#9784db' : 'var(--fg)');
   function renderUsageModal() {
     const body = _usageModal?.querySelector('.um-body');
     if (!body) return;
+    syncUsageHead();
+    if (_usageView.tab !== 'limits') { renderUsageStats(body); return; }
     const sections = Object.entries(_usageLimits || {}).map(([id, u]) => {
       const h = harnessOf(id);
       if (!h || !u.windows?.length) return '';
@@ -8474,13 +8481,185 @@
       // Blurred until clicked, so the account doesn't leak on a shared screen.
       const shown = _usageEmailsShown.has(id);
       const email = u.email ? `<button type="button" class="um-email" data-act="email" data-id="${escHtml(id)}" aria-pressed="${shown}" title="${shown ? 'Hide' : 'Show'} email">${escHtml(u.email)}</button>` : '';
-      // Antigravity has no brand color of its own (its logo is an image): a lavender whose bar fill is #39334f.
-      return `<section class="um-agent" style="--um-agent:${h.color || (id === 'antigravity' ? '#9784db' : 'var(--fg)')}"><div class="um-agent-head"><span class="um-logo">${procIconHtml(h.bin, 'ph-robot')}</span><span>${escHtml(h.name)}</span>${plan}${email}</div>${cards}</section>`;
+      return `<section class="um-agent" style="--um-agent:${usageColor(id)}"><div class="um-agent-head"><span class="um-logo">${procIconHtml(h.bin, 'ph-robot')}</span><span>${escHtml(h.name)}</span>${plan}${email}</div>${cards}</section>`;
     }).join('');
     body.innerHTML = sections || (_usageLoading
       ? '<div class="um-empty"><i class="ph ph-circle-notch um-spin" aria-hidden="true"></i>Reading usage…</div>'
       : '<div class="um-empty"><i class="ph ph-chart-bar" aria-hidden="true"></i>No usage limits to show. Claude Code, Codex and Antigravity CLI report them when signed in.</div>');
     _usageModal.querySelector('[data-act="refresh"]')?.classList.toggle('busy', _usageLoading);
+  }
+
+  // ── Usage modal: Cost and Tokens tabs. Token use is read from the agents' own transcripts (main process,
+  // electron/usage-stats.js) and priced as API calls from a live price list: an estimate, not a bill. ──
+  const USAGE_RANGES = [['24h', 'Past 24h'], [7, '7 days'], [30, '30 days'], [90, '90 days']];
+  const USAGE_TABS = [['cost', 'Cost'], ['tokens', 'Tokens'], ['limits', 'Limits']];
+  // Token types take theme ANSI colors (like chip kinds), so they follow the theme.
+  const USAGE_TYPES = [['input', 'Input', '--ansi-blue'], ['cacheRead', 'Cache read', '--ansi-cyan'], ['cacheWrite', 'Cache write', '--ansi-yellow'], ['output', 'Output', '--ansi-magenta']];
+  const _usageView = { tab: 'cost', range: 30, by: 'model', env: 'all', provider: 'all' };
+  try { // tab, range and breakdown are remembered; the filters start at "all" on each open
+    const v = JSON.parse(localStorage.getItem('tv-usage-view') || '{}');
+    if (USAGE_TABS.some(([id]) => id === v.tab)) _usageView.tab = v.tab;
+    if (USAGE_RANGES.some(([id]) => id === v.range)) _usageView.range = v.range;
+    if (v.by === 'day') _usageView.by = 'day';
+  } catch {}
+  const saveUsageView = () => { try { localStorage.setItem('tv-usage-view', JSON.stringify({ tab: _usageView.tab, range: _usageView.range, by: _usageView.by })); } catch {} };
+  let _usageStats = null, _usageStatsLoading = false, _usageStatsReq = 0, _usageStatsError = '';
+  const fmtTok = n => n >= 1e9 ? (n / 1e9).toFixed(2) + 'B' : n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e3 ? (n / 1e3).toFixed(1) + 'K' : String(Math.round(n));
+  const fmtUsd = n => n > 0 && n < 0.005 ? '<$0.01' : '$' + n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const fmtShare = x => !(x > 0) ? '0%' : x < 0.005 ? '<1%' : Math.round(x * 100) + '%';
+  const usageDay = (t, opts) => new Date(t).toLocaleDateString(undefined, opts || { month: 'short', day: 'numeric' });
+  async function loadUsageStats(fresh = false) {
+    if (!window.electronAPI?.usageStats || !_usageModal) return;
+    const req = ++_usageStatsReq;
+    _usageStatsLoading = true; renderUsageModal();
+    const { range, env, provider } = _usageView;
+    try {
+      const s = await window.electronAPI.usageStats({ range, env, provider }, fresh);
+      if (req === _usageStatsReq) { _usageStats = s; _usageStatsError = ''; }
+    } catch (e) {
+      if (req === _usageStatsReq) _usageStatsError = String(e?.message || e).replace(/^Error invoking remote method '[^']+': (Error: )?/, '');
+    } finally {
+      if (req === _usageStatsReq) { _usageStatsLoading = false; renderUsageModal(); }
+    }
+  }
+  function syncUsageHead() {
+    const m = _usageModal?.querySelector('#usage-modal');
+    if (!m) return;
+    const v = _usageView, s = _usageStats;
+    m.dataset.tab = v.tab;
+    for (const b of m.querySelectorAll('.um-seg button')) b.setAttribute('aria-checked', String(String(v[b.dataset.act]) === b.dataset.v));
+    m.querySelector('[data-act="env"] > span').textContent = v.env === 'all' ? 'All environments' : s?.envs?.find(e => e.id === v.env)?.label || v.env;
+    m.querySelector('[data-act="provider"] > span').textContent = v.provider === 'all' ? 'All providers' : harnessOf(v.provider)?.name || v.provider;
+    m.querySelector('[data-act="refresh"]')?.classList.toggle('busy', v.tab === 'limits' ? _usageLoading : _usageStatsLoading);
+  }
+  // Axis ticks: at most 5 even steps of 1, 2, 2.5 or 5 × a power of ten (0, 50M, 100M … 250M).
+  const usageTicks = m => {
+    if (!(m > 0)) return [0, 1];
+    const p = 10 ** Math.floor(Math.log10(m / 5)), step = [1, 2, 2.5, 5, 10].map(k => k * p).find(s => m / s <= 5);
+    return [...Array(Math.ceil(m / step - 1e-9) + 1).keys()].map(i => i * step);
+  };
+  const niceMax = m => usageTicks(m).at(-1);
+  // Smooth line that never overshoots (monotone cubic: tangents are the harmonic mean of the neighbouring slopes).
+  function monotonePath(pts) {
+    const n = pts.length;
+    if (n < 2) return n ? `M${pts[0][0]},${pts[0][1]}` : '';
+    const d = pts.slice(1).map((p, i) => (p[1] - pts[i][1]) / (p[0] - pts[i][0]));
+    const m = pts.map((_, i) => i === 0 ? d[0] : i === n - 1 ? d[n - 2] : d[i - 1] * d[i] <= 0 ? 0 : 2 / (1 / d[i - 1] + 1 / d[i]));
+    let path = `M${pts[0][0]},${pts[0][1]}`;
+    for (let i = 0; i < n - 1; i++) {
+      const h = (pts[i + 1][0] - pts[i][0]) / 3;
+      path += `C${pts[i][0] + h},${pts[i][1] + m[i] * h} ${pts[i + 1][0] - h},${pts[i + 1][1] - m[i + 1] * h} ${pts[i + 1][0]},${pts[i + 1][1]}`;
+    }
+    return path;
+  }
+  const USAGE_W = 600, USAGE_H = 200; // the chart's viewBox; it stretches to its box (strokes don't scale)
+  function usageChartHtml(s, metric) {
+    const n = s.buckets.length, ids = s.providers.map(p => p.id);
+    const fmt = metric === 'cost' ? fmtUsd : fmtTok;
+    const ticks = usageTicks(Math.max(0, ...s.buckets.flatMap(b => ids.map(id => b.byProvider[id]?.[metric] || 0)))), top = ticks.at(-1);
+    const x = i => n > 1 ? i / (n - 1) * USAGE_W : USAGE_W / 2, y = v => USAGE_H - v / top * USAGE_H;
+    const grid = ticks.map(v => v / top);
+    const series = ids.map(id => {
+      const pts = s.buckets.map((b, i) => [x(i), y(b.byProvider[id]?.[metric] || 0)]);
+      const line = monotonePath(pts);
+      return `<g style="--c:${usageColor(id)}"><path class="um-area" d="${line}L${x(n - 1)},${USAGE_H}L${x(0)},${USAGE_H}Z"/><path class="um-line" d="${line}" vector-effect="non-scaling-stroke"/></g>`;
+    }).join('');
+    const label = t => s.hourly ? new Date(t).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' }) : usageDay(t);
+    const xs = n > 2 ? [0, Math.floor((n - 1) / 2), n - 1] : [...Array(n).keys()];
+    const total = metric === 'cost' ? s.totals.cost : s.totals.tokens;
+    return `<div class="um-chart">
+      <div class="um-yaxis" aria-hidden="true">${grid.map(f => `<span style="bottom:${f * 100}%">${f ? fmt(f * top).replace(/\.0+(?=[KMB]?$)/, '') : '0'}</span>`).join('')}</div>
+      <div class="um-plot"><svg viewBox="0 0 ${USAGE_W} ${USAGE_H}" preserveAspectRatio="none" role="img" aria-label="${escHtml(`${metric === 'cost' ? 'Cost' : 'Tokens'} over the range by provider, ${fmt(total)} in total. The breakdown by day below lists the values.`)}">
+        ${grid.map(f => `<line class="um-grid" x1="0" x2="${USAGE_W}" y1="${y(f * top)}" y2="${y(f * top)}" vector-effect="non-scaling-stroke"/>`).join('')}${series}</svg>
+        <div class="um-cross" hidden></div><div class="um-tip" hidden></div></div>
+      <div class="um-xaxis" aria-hidden="true">${xs.map(i => `<span style="left:${n > 1 ? i / (n - 1) * 100 : 50}%">${escHtml(label(s.buckets[i].t))}</span>`).join('')}</div></div>`;
+  }
+  // Hover: a crosshair on the nearest bucket, a dot on each line, and a tooltip with every provider's value.
+  function bindUsageChart(body, s, metric) {
+    const plot = body.querySelector('.um-plot');
+    if (!plot || !s.buckets.length) return;
+    const cross = plot.querySelector('.um-cross'), tip = plot.querySelector('.um-tip'), n = s.buckets.length;
+    const fmt = metric === 'cost' ? fmtUsd : fmtTok;
+    const top = niceMax(Math.max(0, ...s.buckets.flatMap(b => s.providers.map(p => b.byProvider[p.id]?.[metric] || 0))));
+    plot.addEventListener('mousemove', e => {
+      const r = plot.getBoundingClientRect(), i = n > 1 ? Math.round(Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)) * (n - 1)) : 0;
+      const b = s.buckets[i], left = n > 1 ? i / (n - 1) * 100 : 50;
+      cross.hidden = tip.hidden = false;
+      cross.style.left = left + '%';
+      plot.querySelectorAll('.um-dot').forEach(d => d.remove());
+      for (const p of s.providers) {
+        const dot = document.createElement('span');
+        dot.className = 'um-dot';
+        dot.style.cssText = `left:${left}%;top:${100 - (b.byProvider[p.id]?.[metric] || 0) / top * 100}%;--c:${usageColor(p.id)}`;
+        plot.appendChild(dot);
+      }
+      const when = s.hourly ? `${usageDay(b.t)}, ${new Date(b.t).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })}` : usageDay(b.t, { weekday: 'short', month: 'short', day: 'numeric' });
+      tip.innerHTML = `<div class="um-tip-head">${escHtml(when)}</div>` + s.providers.map(p => `<div class="um-tip-row" style="--c:${usageColor(p.id)}"><i class="um-key" aria-hidden="true"></i><span>${escHtml(harnessOf(p.id)?.name || p.id)}</span><b>${fmt(b.byProvider[p.id]?.[metric] || 0)}</b></div>`).join('');
+      // Beside the crosshair, flipped to its left past the middle so it stays inside the plot.
+      tip.style.left = left > 55 ? '' : `calc(${left}% + 12px)`;
+      tip.style.right = left > 55 ? `calc(${100 - left}% + 12px)` : '';
+    });
+    plot.addEventListener('mouseleave', () => { cross.hidden = tip.hidden = true; plot.querySelectorAll('.um-dot').forEach(d => d.remove()); });
+  }
+  function renderUsageStats(body) {
+    const s = _usageStats, cost = _usageView.tab === 'cost', metric = cost ? 'cost' : 'tokens';
+    if (!s) {
+      body.innerHTML = _usageStatsError
+        ? `<div class="um-empty"><i class="ph ph-warning-circle um-err" aria-hidden="true"></i>${escHtml(_usageStatsError)}</div>`
+        : '<div class="um-empty"><i class="ph ph-circle-notch um-spin" aria-hidden="true"></i>Reading the agents’ sessions…</div>';
+      return;
+    }
+    const t = s.totals, total = cost ? t.cost : t.tokens, fmt = cost ? fmtUsd : fmtTok;
+    if (!t.tokens) {
+      body.innerHTML = '<div class="um-empty"><i class="ph ph-chart-bar" aria-hidden="true"></i>No Claude Code, Codex or Antigravity CLI sessions in this range.</div>';
+      return;
+    }
+    const pricedAt = s.pricing?.at ? `, updated ${usageDay(s.pricing.at)}` : '';
+    const estimate = `<span class="um-est" title="${escHtml(`What these tokens would cost at API prices (${s.pricing?.source === 'LiteLLM' ? `LiteLLM's price list${pricedAt}` : 'built-in prices: the live list could not be loaded'}). A subscription bills differently.`)}">API estimate</span>`;
+    const providers = s.providers.map(p => {
+      const h = harnessOf(p.id), share = total ? (cost ? p.cost : p.tokens) / total : 0;
+      return `<div class="um-prov" style="--c:${usageColor(p.id)}"><span class="um-logo">${procIconHtml(h?.bin || p.id, 'ph-robot')}</span>
+        <div class="um-prov-main"><div class="um-prov-line"><span class="um-prov-name">${escHtml(h?.name || p.id)}</span><span class="um-prov-val">${cost ? fmtUsd(p.cost) : fmtTok(p.tokens)}</span></div>
+        <div class="um-prov-meta">${p.sessions} session${p.sessions === 1 ? '' : 's'} · ${fmtShare(share)} of ${cost ? 'cost' : 'tokens'} · ${cost ? fmtTok(p.tokens) + ' tokens' : fmtUsd(p.cost)}</div></div></div>`;
+    }).join('');
+    const stats = [['Processed tokens', fmtTok(t.tokens)], ['Cached input', fmtTok(t.cacheRead)], ['Uncached input', fmtTok(t.input + t.cacheWrite), `${fmtTok(t.input)} new, ${fmtTok(t.cacheWrite)} written to the cache`],
+      ['Output', fmtTok(t.output)], ['Cache savings', fmtUsd(t.savings), 'What the cached input would have cost at the full input price']];
+    const typeVals = USAGE_TYPES.map(([k, name, c]) => [name, c, cost ? t['cost' + k[0].toUpperCase() + k.slice(1)] : t[k]]);
+    const typeSum = typeVals.reduce((a, [, , v]) => a + v, 0) || 1;
+    const bar = typeVals.filter(([, , v]) => v > 0).map(([name, c, v]) => `<span class="um-type" style="flex-grow:${v / typeSum};--c:var(${c})" title="${escHtml(`${name}: ${fmt(v)} · ${fmtShare(v / typeSum)}`)}">${v / typeSum >= 0.08 ? fmtShare(v / typeSum) : ''}</span>`).join('');
+    const legend = typeVals.map(([name, c, v]) => `<span class="um-legend-item" style="--c:var(${c})"><i class="um-key" aria-hidden="true"></i>${escHtml(name)}<b>${fmt(v)}</b></span>`).join('');
+    const byModel = _usageView.by === 'model';
+    const rows = (byModel ? [...s.models].sort((a, b) => (cost ? b.cost - a.cost : 0) || b.tokens - a.tokens) : s.days).map((r, i) => {
+      const share = total ? (cost ? r.cost : r.tokens) / total : 0;
+      const name = byModel
+        ? `<span class="um-logo" style="--c:${usageColor(r.provider)}">${procIconHtml(harnessOf(r.provider)?.bin || r.provider, 'ph-robot')}</span><span class="um-model">${escHtml(r.model)}</span>`
+        : `<span>${escHtml(usageDay(new Date(r.day + 'T12:00'), { weekday: 'short', month: 'short', day: 'numeric' }))}</span>`;
+      const price = byModel && !r.priced ? '<span class="um-dim" title="No price for this model: counted in tokens only">—</span>' : fmtUsd(r.cost);
+      return `<tr><td class="um-n">${i + 1}</td><td><div class="um-name" style="--c:${byModel ? usageColor(r.provider) : 'var(--muted-text)'}">${name}<i class="um-share" style="width:${share * 100}%" aria-hidden="true"></i></div></td>
+        <td class="um-n">${price}</td><td class="um-n">${fmtShare(share)}</td><td class="um-n">${fmtTok(r.tokens)}</td></tr>`;
+    }).join('');
+    const unpriced = s.unpriced?.length ? `<p class="um-note"><i class="ph ph-info" aria-hidden="true"></i>No price for ${s.unpriced.map(m => `<code>${escHtml(m)}</code>`).join(', ')}: counted in tokens, left out of the cost.</p>` : '';
+    body.innerHTML = `<div class="um-stats">
+      <div class="um-overview">
+        <div class="um-summary"><div class="um-total">${fmt(total)}</div><div class="um-sub">${t.sessions} session${t.sessions === 1 ? '' : 's'} · ${cost ? estimate : fmtUsd(t.cost) + ' ' + estimate}</div><div class="um-provs">${providers}</div></div>
+        <div class="um-chart-card"><div class="um-card-head"><span>${s.hourly ? 'Hourly' : 'Daily'} ${cost ? 'cost' : 'processed tokens'}</span>
+          ${s.providers.length > 1 ? `<span class="um-legend">${s.providers.map(p => `<span class="um-legend-item" style="--c:${usageColor(p.id)}"><i class="um-key" aria-hidden="true"></i>${escHtml(harnessOf(p.id)?.name || p.id)}</span>`).join('')}</span>` : ''}</div>
+          ${usageChartHtml(s, metric)}</div>
+      </div>
+      <div class="um-totals">${stats.map(([k, v, tip]) => `<div class="um-tot"${tip ? ` title="${escHtml(tip)}"` : ''}><div class="um-tot-k">${k}</div><div class="um-tot-v">${v}</div></div>`).join('')}</div>
+      <section class="um-block"><div class="um-card-head"><span>${cost ? 'Cost' : 'Tokens'} by type</span></div>
+        <div class="um-typebar" role="img" aria-label="${escHtml(typeVals.map(([name, , v]) => `${name} ${fmt(v)}, ${fmtShare(v / typeSum)}`).join('; '))}">${bar}</div><div class="um-legend um-type-legend">${legend}</div></section>
+      <section class="um-block"><div class="um-card-head"><span>Breakdown</span>
+        <div class="um-seg um-by" role="radiogroup" aria-label="Breakdown by">${[['model', 'Model'], ['day', 'Day']].map(([v, l]) => `<button type="button" role="radio" data-act="by" data-v="${v}" aria-checked="${_usageView.by === v}">${l}</button>`).join('')}</div></div>
+        <table class="um-table"><thead><tr><th class="um-n">#</th><th>${byModel ? 'Model' : 'Day'}</th><th class="um-n">Cost</th><th class="um-n">Share</th><th class="um-n">Tokens</th></tr></thead><tbody>${rows}</tbody></table>${unpriced}</section>
+    </div>`;
+    bindUsageChart(body, s, metric);
+  }
+  function usageMenu(btn, options, current, pick) {
+    if (ctxEl.classList.contains('open') && ctxEl._owner === btn) { hideCtxMenu(); return; } // a toggle
+    const r = btn.getBoundingClientRect();
+    showCtxMenu({ pageX: r.left, pageY: r.bottom + 6 }, 'choice', { options, current, pick: value => { pick(value); saveUsageView(); void loadUsageStats(); } });
+    ctxEl._owner = btn;
   }
   async function loadUsageModal(fresh) {
     _usageLoading = true; renderUsageModal();
@@ -8500,7 +8679,11 @@
     const overlay = document.createElement('div');
     overlay.id = 'usage-overlay';
     overlay.innerHTML = `<div id="usage-modal" role="dialog" aria-modal="true" aria-labelledby="usage-title">
-      <div class="um-head"><span class="um-crumb" id="usage-title">Usage</span><span class="um-sep" aria-hidden="true">/</span><span class="um-crumb current">Limits</span>
+      <div class="um-head"><span class="um-crumb" id="usage-title">Usage</span>
+        <span class="um-sep um-filter" aria-hidden="true">/</span><button type="button" class="um-crumb-btn um-filter" data-act="env" aria-haspopup="menu"><span></span><i class="ph ph-caret-down" aria-hidden="true"></i></button>
+        <span class="um-sep um-filter" aria-hidden="true">/</span><button type="button" class="um-crumb-btn um-filter" data-act="provider" aria-haspopup="menu"><span></span><i class="ph ph-caret-down" aria-hidden="true"></i></button>
+        <div class="um-seg um-range um-filter" role="radiogroup" aria-label="Range">${USAGE_RANGES.map(([v, l]) => `<button type="button" role="radio" data-act="range" data-v="${v}">${l}</button>`).join('')}</div>
+        <div class="um-seg um-tabs" role="radiogroup" aria-label="View">${USAGE_TABS.map(([v, l]) => `<button type="button" role="radio" data-act="tab" data-v="${v}">${l}</button>`).join('')}</div>
         <button type="button" class="um-icon" data-act="refresh" title="Refresh" aria-label="Refresh"><i class="ph ph-arrows-clockwise" aria-hidden="true"></i></button>
         <button type="button" class="um-icon" data-act="close" title="Close (Esc)" aria-label="Close"><i class="ph ph-x" aria-hidden="true"></i></button></div>
       <div class="um-body"></div></div>`;
@@ -8513,12 +8696,30 @@
         if (shown) _usageEmailsShown.add(btn.dataset.id);
         btn.setAttribute('aria-pressed', shown); btn.title = `${shown ? 'Hide' : 'Show'} email`;
       } else if (act === 'close') closeUsageModal();
-      else if (act === 'refresh' && !_usageLoading) void loadUsageModal(true);
+      else if (act === 'refresh') {
+        if (_usageView.tab === 'limits') { if (!_usageLoading) void loadUsageModal(true); }
+        else void loadUsageStats(true);
+      } else if (act === 'tab' || act === 'by' || act === 'range') {
+        const v = act === 'range' && btn.dataset.v !== '24h' ? Number(btn.dataset.v) : btn.dataset.v;
+        if (_usageView[act] === v) return;
+        _usageView[act] = v; saveUsageView();
+        if (act === 'range' || (act === 'tab' && v !== 'limits' && !_usageStats && !_usageStatsLoading)) void loadUsageStats();
+        else renderUsageModal();
+      } else if (act === 'env') {
+        usageMenu(btn, [['all', ['ph-stack', 'All environments']], ...(_usageStats?.envs || []).map(e => [e.id, [e.id === 'local' ? 'ph-desktop' : 'ph-terminal-window', e.label]])],
+          _usageView.env, v => { _usageView.env = v; });
+      } else if (act === 'provider') {
+        usageMenu(btn, [['all', ['ph-stack', 'All providers']], ...usageProviderIds.map(id => [id, [`<span class="um-menu-logo" style="--c:${usageColor(id)}">${procIconHtml(harnessOf(id)?.bin || id, 'ph-robot')}</span>`, harnessOf(id)?.name || id]])],
+          _usageView.provider, v => { _usageView.provider = v; });
+      }
     });
     document.body.appendChild(overlay);
     _usageModal = overlay;
     overlay.querySelector('[data-act="close"]').focus();
+    _usageView.env = _usageView.provider = 'all';
     void loadUsageModal(true); // opening the details always checks the providers again
+    if (window.electronAPI?.usageStats) void loadUsageStats();
+    else if (_usageView.tab !== 'limits') _usageView.tab = 'limits'; // an older main process without the stats
   }
   const usageButton = document.getElementById('ts-usage');
   usageButton?.addEventListener('click', openUsageModal);
@@ -9183,7 +9384,7 @@
     // "Thinking" ends the live turn's steps, and its timer moves up beside "Working".
     // A lock or a wait on the user stays outside, so folding the turn can't hide it.
     const live = flow.querySelector('.thr-turn-live'), inside = !!live && !w.wait && !w.lock;
-    const parent = inside ? live.querySelector(':scope > .thr-turn-steps') : flow;
+    const parent = inside ? live.querySelector(':scope > .thr-turn-scroll > .thr-turn-steps') : flow;
     const moved = !el || el.parentNode !== parent || (!inside && queue ? el.nextElementSibling !== queue : el !== parent.lastElementChild);
     const html = w.lock ? `<i class="ph ph-lock-simple" aria-hidden="true"></i><span>${escHtml(w.label)}</span>`
         + `<span class="thr-lock-actions">${window.electronAPI?.releaseAgentSession ? '<button type="button" class="thr-lock-btn primary" data-lock-act="take">Take over</button>' : ''}`
@@ -10800,6 +11001,13 @@
   // attachment: a file that can't be shown as text gets a tab saying why (with Show in folder) instead.
   async function openChatFileLink(owner, path, line, attachment = false) {
     const r = await window.electronAPI?.readAttachmentPreview?.(path).catch(() => null);
+    // Not text: an image (sniffed by content) shows as itself in the tab.
+    const img = r?.text == null && r?.error !== 'Not a file' ? await window.electronAPI?.readImageFile?.(path).catch(() => null) : null;
+    if (img?.data) {
+      openChatPanel(owner, { title: path.split(/[\\/]/).pop(), path, sub: path.split(/[\\/]/).slice(-2).join('/'), icon: linkFileIcon(path),
+        rows: `<div class="cfp-image"><img src="data:${escHtml(img.mediaType)};base64,${img.data}" alt="${escHtml(path.split(/[\\/]/).pop())}"></div>` });
+      return;
+    }
     if (r?.text == null && (!attachment || r?.error === 'Not a file')) { window.electronAPI?.showInFolder?.(path); return; }
     if (r?.text == null) {
       const reveal = window.electronAPI?.showInFolder ? '<button type="button" class="cfp-empty-btn" data-act="reveal">Show in folder</button>' : '';
@@ -11895,6 +12103,22 @@
   // Sessions a new agent can't resume, so it starts its own with their history handed over: a fork's copied
   // sessions, and a Claude Code subagent (its segment names the parent's session; an OpenCode subagent is its own).
   const unresumable = s => !!s && (s.frozen || (s.subagent && s.harness === 'claude'));
+  // /clear, like the CLI's: this tab starts a new thread in the same folder with the same picks; the old one
+  // stays in the threads list (splitChatThread).
+  async function clearChatThread(ws) {
+    const wsp = wsOf(ws);
+    if (!wsp) return false;
+    if (chatWorking(ws) || _chatStarting.has(ws.id) || _chatSending.has(ws.id)) { zoomBadge('Stop the agent before clearing'); return false; }
+    const t = liveThreadAgent(ws);
+    if (t && !await stopTabAgent(t)) { zoomBadge('The agent did not quit; stop it in its terminal first'); return false; }
+    const { opts, cwd, scratch } = ws.chat || {};
+    splitChatThread(ws, wsp);
+    if (opts) ws.chat.opts = { ...opts };
+    if (cwd && !scratch) ws.chat.cwd = cwd; // shares the folder (a worktree's too), never owns it
+    saveState();
+    if (curChat() === ws) { refreshThreadFlow(ws); syncThreadComposer(ws); thrInput.focus({ preventScroll: true }); }
+    return true;
+  }
   async function startChatAgent(ws, chatTab, text, replace, launch = {}) {
     const o = launch.options || chatOpts(ws), h = harnessOf(o.harness);
     const cancelled = () => launch.pending?.cancelled;
@@ -11905,8 +12129,7 @@
     const oldSeg = replace?._chatSeg;
     const lastUsed = [...segs].reverse().find(x => x.used);
     let resumeSeg = launch.resumeSegment || (replace ? ((replace._chatSent || oldSeg?.used) ? oldSeg : null)
-      : lastUsed?.harness === o.harness && !unresumable(lastUsed) ? lastUsed : null);
-    // A ZCode session keeps the model it started with: another model or effort starts a new one (handed the history).
+      : lastUsed?.harness === o.harness && !unresumable(lastUsed) ? lastUsed : null);    // A ZCode session keeps the model it started with: another model or effort starts a new one (handed the history).
     if (o.harness === 'zcode' && resumeSeg && !launch.resumeSegment && (resumeSeg.model !== o.model || resumeSeg.effort !== o.effort)) resumeSeg = null;
     const resumeSid = resumeSeg?.sessionId || null;
     const sid = resumeSid || (o.harness === 'claude' ? uuid() : null);
@@ -12222,9 +12445,9 @@
   function openChatAttachment(file, draftTab = null) {
     if (!file?.path) return;
     const image = file.image ?? /\.(png|jpe?g|gif|webp|bmp)$/i.test(file.path);
-    // The annotated copy is a new file in the thread's attachments; the draft then sends it instead.
+    // The annotated copy is a new file in the thread's attachments (own temp dir, so the same name is safe); the draft then sends it instead.
     const onEditFor = file => async (bytes, dataUrl) => {
-      const path = await window.electronAPI.saveThreadAttachment(threadKey(draftTab), `${(file.name || 'image').replace(/\.[^.]+$/, '')}-annotated.png`, bytes);
+      const path = await window.electronAPI.saveThreadAttachment(threadKey(draftTab), `${(file.name || 'image').replace(/\.[^.]+$/, '')}.png`, bytes);
       if (!path) throw Error('Could not save the annotated image');
       Object.assign(file, { path, preview: dataUrl, size: bytes.length, image: true });
       cacheThreadImage(path, dataUrl);
@@ -14764,6 +14987,8 @@
     return files.filter(f => touched.has(f.path) || said.includes(f.path.split(/[\\/]/).pop()));
   }
   async function deliverChatMessage(ws, message, steer = false) {
+    // Every send (composer, slash picker, queue, phone) passes here: /clear never reaches the agent.
+    if (/^\/clear$/i.test(String(message.typed ?? message.text ?? '').trim()) && !message.files?.length) return clearChatThread(ws);
     if (_chatSending.has(ws.id) || _chatStarting.has(ws.id) || !findTermById(ws.id)) return false;
     _chatSending.add(ws.id);
     const { text, typed } = message;
@@ -16052,9 +16277,13 @@
     const interruptions = all.filter(item => item.why !== 'error');
     if (tab.chat?.interruptedAt && !all.some(item => item.at === tab.chat.interruptedAt)) interruptions.push({ at: tab.chat.interruptedAt });
     const prompts = interruptions.length ? [...flow.querySelectorAll(':is(.thr-msg.user, .thr-resumed, .thr-merge-status)[data-ts]')] : [];
+    // A history over MAX_ITEMS shows only its latest items: a stop before them lost the prompt that followed it,
+    // and with nothing to go before its row would drop to the bottom, under the turn running now.
+    const shownFrom = Math.max(0, ...[...flow.querySelectorAll('.thr-note[data-from]')].map(el => Number(el.dataset.from) || 0));
     // Where each interruption row belongs, ignoring the rows already shown (placed by an earlier call).
     const want = [];
     for (const { at, promptTs, why } of interruptions.sort((a, b) => a.at - b.at)) {
+      if (at < shownFrom) continue;
       const next = prompts.find(el => Number(el.dataset.ts) > Math.max(at, promptTs || 0));
       let anchor = next;
       // A model header introduces the next prompt. Keep the previous turn's
@@ -16675,7 +16904,8 @@
       const used = (o = {}) => (o.harness || seg.harness) === seg.harness ? res.usedModel : null;
       addAgentHeader(firstOptions || seg, seg.harness, firstOptions ? first.ts : seg.since, used(firstOptions || seg));
       if (seg.handoff) html += `<div class="thr-note"><i class="ph ph-arrows-left-right" aria-hidden="true"></i>Started with the full history of the ${i} earlier session${i > 1 ? 's' : ''}</div>`;
-      if (res.trimmed) html += `<div class="thr-note">${res.trimmed} earlier items not shown</div>`;
+      // data-from: where the shown part starts (renderChatResume leaves out stops from the hidden part).
+      if (res.trimmed) html += `<div class="thr-note" data-from="${Date.parse(res.items[0]?.ts) || 0}">${res.trimmed} earlier items not shown</div>`;
       // A run of tool calls opens to every call and its full command or arguments.
       const toolsHtml = (tools, key, completed, changedFiles) => {
         const last = tools[tools.length - 1];
@@ -16856,7 +17086,7 @@
           // Where "Worked for" lands when it ends. Open until the user folds it; its own key,
           // so the finished turn still starts folded. syncWorking puts "Thinking" inside and the timer beside "Working".
           html += `<details class="thr-turn thr-turn-live" data-key="live:${i}:${prompt.j}"><summary><span class="thr-shimmer">Working</span><span class="thr-working-time"></span>`
-            + `<i class="ph ph-caret-right thr-turn-caret" aria-hidden="true"></i></summary><div class="thr-turn-steps">${stepsHtml(steps, i + ':' + prompt.j)}</div></details>`;
+            + `<i class="ph ph-caret-right thr-turn-caret" aria-hidden="true"></i></summary><div class="thr-turn-scroll"><div class="thr-turn-steps">${stepsHtml(steps, i + ':' + prompt.j)}</div></div></details>`;
         }
         else if (steps.length) {
           const tk = 'turn:' + i + ':' + prompt.j;
@@ -18291,7 +18521,7 @@
     } else if (type === 'choice') {
       // A single-choice list: options are [value, [icon, label]] (the Pull requests page's Sort / Filter / Repo).
       for (const [value, [icon, label]] of data.options) {
-        const el = item(`<i class="ph ${icon}" aria-hidden="true"></i>`, escHtml(label), '<i class="ph ph-check" aria-hidden="true"></i>', () => data.pick(value));
+        const el = item(icon.startsWith('<') ? icon : `<i class="ph ${icon}" aria-hidden="true"></i>`, escHtml(label), '<i class="ph ph-check" aria-hidden="true"></i>', () => data.pick(value));
         el.setAttribute('role', 'menuitemradio');
         el.setAttribute('aria-checked', String(value === data.current));
       }
@@ -18547,7 +18777,7 @@
       item('<i class="ph ph-copy"></i>', 'Copy link', '', () => { void copyPrivateText(url()).catch(() => {}); });
     } else if (type === 'browser-more') {
       const { entry, history } = data;
-      item('<i class="ph ph-clock-counter-clockwise"></i>', 'History', '', history);
+      item('<i class="ph ph-clock-counter-clockwise"></i>', 'History', 'Ctrl+H', history);
       const available = browserHasContent(entry);
       const trigger = item('<i class="ph ph-code"></i>', 'Developer tools', '<span class="ci-sub-caret"><i class="ph ph-caret-right"></i></span>',
         () => { if (available) trigger.focus(); }, false, ctxEl, true);

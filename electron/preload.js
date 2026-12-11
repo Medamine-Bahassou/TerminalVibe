@@ -110,6 +110,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   codexImage: (query) => ipcRenderer.invoke('history:codex-image', query),
   threadAgents: (names) => ipcRenderer.invoke('threads:agents', names),
   usageLimits: (fresh) => ipcRenderer.invoke('usage:limits', !!fresh),
+  usageStats: (view, fresh) => ipcRenderer.invoke('usage:stats', view, !!fresh),
   providersStatus: (names) => ipcRenderer.invoke('providers:status', names),
   providersCheckUpdates: () => ipcRenderer.invoke('providers:check-updates'),
   providersUpdateAgent: id => ipcRenderer.invoke('providers:update-agent', id),
@@ -213,6 +214,12 @@ contextBridge.exposeInMainWorld('electronAPI', {
     const l = (_e, id) => cb(id);
     ipcRenderer.on('browser:find', l);
     return () => ipcRenderer.removeListener('browser:find', l);
+  },
+  // A browser tab's page got Ctrl+H (its history drawer): the page's webContents id.
+  onBrowserHistory: (cb) => {
+    const l = (_e, id) => cb(id);
+    ipcRenderer.on('browser:history', l);
+    return () => ipcRenderer.removeListener('browser:history', l);
   },
   // "Open link/image in new tab" from a page's right-click menu: { id (the page's webContents id), url }.
   onBrowserOpenTab: (cb) => {

@@ -4,10 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
-const { readEdges } = require('./claude-sessions');
 
-// shortcut: a transcript over 2 x 2 MB loses its middle, read it in chunks if long threads need it.
-const EDGE = 2 * 1024 * 1024;
 const MAX_ITEMS = 600;
 const PREVIEW_ITEMS = 100;
 
@@ -111,13 +108,31 @@ function addImages(items, start, ts, images) {
   it.images = images;
 }
 
+// The whole transcript, so a long thread keeps its middle (a cut-out middle ran a turn on into a much later one and
+// lost the prompts the chat places its lines by). Transcripts only grow: after the first read, only new bytes are parsed.
+const PARSED_BYTES = 96 * 1024 * 1024; // the cache holds at most this much transcript (its rows), newest files kept
 async function parseFile(file, parse) {
   const st = await fs.promises.stat(file);
   const hit = parsed.get(file);
   if (hit && hit.size === st.size && hit.mtimeMs === st.mtimeMs) return hit.result;
-  const result = parse(rows(await readEdges(file, EDGE)));
-  if (parsed.size > 50) parsed.delete(parsed.keys().next().value);
-  parsed.set(file, { size: st.size, mtimeMs: st.mtimeMs, result });
+  const grew = hit && hit.ino === st.ino && st.size > hit.size;
+  const from = grew ? hit.size : 0;
+  const chunk = Buffer.alloc(st.size - from);
+  const handle = await fs.promises.open(file, 'r');
+  try { await handle.read(chunk, 0, chunk.length, from); } finally { await handle.close(); }
+  // A line still being written waits (as bytes, so a split UTF-8 character stays whole) for the rest of it.
+  const buf = grew ? Buffer.concat([hit.rest, chunk]) : chunk, cut = buf.lastIndexOf(10) + 1;
+  const all = (grew ? hit.rows : []).concat(rows(buf.subarray(0, cut).toString()));
+  const rest = buf.subarray(cut);
+  const result = parse(rest.length ? all.concat(rows(rest.toString())) : all); // a last line without its newline still counts
+  parsed.delete(file);
+  parsed.set(file, { size: st.size, mtimeMs: st.mtimeMs, ino: st.ino, rows: all, rest, result });
+  let bytes = 0;
+  for (const e of parsed.values()) bytes += e.size;
+  for (const [k, e] of parsed) {
+    if (parsed.size <= 1 || (bytes <= PARSED_BYTES && parsed.size <= 50)) break;
+    parsed.delete(k); bytes -= e.size;
+  }
   return result;
 }
 

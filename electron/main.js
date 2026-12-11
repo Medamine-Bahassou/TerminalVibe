@@ -1206,6 +1206,11 @@ ipcMain.handle('usage:limits', (_e, fresh) => {
   const env = terminalEnv();
   return require('./usage-limits').usageLimits(providers.detect(['claude', 'codex', 'agy'], env), id => providers.envFor(id, env), fresh === true);
 });
+// Usage modal Cost/Tokens tabs: token use from the agents' transcripts here and in each WSL distro, priced live.
+ipcMain.handle('usage:stats', async (_e, view, fresh) => {
+  const distros = (await listShellsFresh()).filter(s => s.id.startsWith('wsl:')).map(s => s.id.slice(4));
+  return require('./usage-stats').usageStats(view || {}, { distros, fresh: fresh === true, pricesFile: path.join(CONFIG_DIR, 'model-prices.json') });
+});
 ipcMain.handle('threads:save-attachment', (_e, id, name, bytes) => require('./threads').saveThreadAttachment(id, name, bytes));
 ipcMain.handle('threads:history', (_e, query) => require('./threads').threadHistory(query));
 ipcMain.handle('threads:history-preview', (_e, query) => require('./threads').threadHistoryPreview(query));
@@ -2181,6 +2186,13 @@ app.whenReady().then(async () => {
           event.preventDefault();
           const host = wc.hostWebContents;
           if (host && !host.isDestroyed()) host.send('browser:find', wc.id);
+          return;
+        }
+        // Ctrl+H in a page: the tab's history drawer, as in Chrome.
+        if (input.type === 'keyDown' && input.key.toLowerCase() === 'h' && input.control && !input.shift && !input.alt && !input.meta) {
+          event.preventDefault();
+          const host = wc.hostWebContents;
+          if (host && !host.isDestroyed()) host.send('browser:history', wc.id);
           return;
         }
         const host = wc.hostWebContents;
