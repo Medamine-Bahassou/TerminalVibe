@@ -1593,33 +1593,86 @@ ipcMain.handle('git:checkout', async (_e, cwd, branch) => {
   const r = await runGit(cwd, ['switch', branch]);
   return { ok: r.ok, error: r.error };
 });
-// A short title for a new chat, from its first message, by the small model of the agent the chat uses
-// (so it runs on that agent's own login/plan), or the model picked in Settings > Threads > Title generator.
+// A short title for a new chat, from its first message, by the small/default model of the agent the chat uses
+// (so it runs on that agent's own login/plan), or the harness/model picked in Settings > Threads > Title generator.
 // Run outside any project so no CLAUDE.md/AGENTS.md is loaded.
+const TITLE_BIN = { antigravity: 'agy' };
 ipcMain.handle('chat:title', async (_e, harness, text, model) => {
-  if (typeof text !== 'string' || !text.trim()) return null;
-  const pick = typeof model === 'string' && /^[\w.:/-]{1,80}$/.test(model) && !model.startsWith('-') ? model : null; // a model name, never a flag
+  if (typeof text !== 'string' || !text.trim() || typeof harness !== 'string' || !/^[\w-]{1,40}$/.test(harness)) return null;
+  const pick = typeof model === 'string' && model !== 'default' && /^[\w.:/@+#-]{1,160}$/.test(model) && !model.startsWith('-') ? model : null; // a model name, never a flag
   const prompt = 'Write a 3-6 word title for a coding chat that starts with the message below. Reply with the title only: no quotes, no trailing period.\n\nMessage:\n' + text.slice(0, 2000);
-  if (harness !== 'claude' && harness !== 'codex') return null;
-  const env = providers.envFor(harness, terminalEnv()), bin = providers.detect([harness], env)[harness];
-  let args;
-  if (harness === 'claude') args = ['-p', '--output-format', 'text', '--model', pick || 'haiku', '--effort', 'low', '--tools', '', '--no-session-persistence', '--setting-sources', '', prompt];
-  else if (harness === 'codex') {
+  const os = require('os'), tmpdir = os.tmpdir();
+  const baseEnv = providers.envFor(harness, terminalEnv());
+  const binName = TITLE_BIN[harness] || harness;
+  const bin = providers.detect([binName], baseEnv)[binName];
+  if (!bin) return null;
+  let args, env = baseEnv, mode = 'text', cleanupFile = null;
+  if (harness === 'claude') {
+    args = ['-p', '--output-format', 'text', '--model', pick || 'haiku', '--effort', 'low', '--tools', '', '--no-session-persistence', '--setting-sources', '', prompt];
+  } else if (harness === 'codex') {
     let small = pick;
-    if (!small) try { small = JSON.parse(fs.readFileSync(path.join(process.env.CODEX_HOME || path.join(require('os').homedir(), '.codex'), 'models_cache.json'), 'utf8')).models
+    if (!small) try { small = JSON.parse(fs.readFileSync(path.join(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'models_cache.json'), 'utf8')).models
       .find(m => m.visibility === 'list' && /luna|mini|nano/.test(m.slug))?.slug; } catch {}
     args = ['exec', '--ephemeral', '--skip-git-repo-check', '-s', 'read-only', '-c', 'model_reasoning_effort="low"', ...(small ? ['-m', small] : []), prompt];
+  } else if (harness === 'antigravity') {
+    args = ['-p', '--output-format', 'text', '--mode', 'plan', '--effort', 'low', '--disable-slash-commands', ...(pick ? ['--model', pick] : []), prompt];
+  } else if (harness === 'opencode') {
+    args = ['run', '--format', 'json', '--agent', 'plan', ...(pick ? ['-m', pick] : []), prompt];
+    mode = 'opencode-json';
+  } else if (harness === 'zcode') {
+    args = [`--prompt=${prompt}`, '--output-format', 'stream-json', '--no-color', '--mode', 'plan', '--cwd', tmpdir, '--disallowed-tools', 'AskUserQuestion EnterPlanMode ExitPlanMode'];
+    mode = 'zcode-json';
+    if (pick) {
+      const f = path.join(tmpdir, `tv-zcode-title-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.json`);
+      try {
+        const written = require('./chat-sdk').zcodeProviderFile(f, os.homedir(), { model: pick, effort: 'low' });
+        if (written) { cleanupFile = written; env = { ...baseEnv, ZCODE_PERSONAL_PROVIDER_CONFIG_FILE: written }; }
+      } catch {}
+    }
+  } else if (harness === 'cursor-agent') {
+    args = ['-p', '--output-format', 'text', ...(pick ? ['--model', pick] : []), prompt];
+  } else if (harness === 'copilot') {
+    args = ['-p', prompt, '--silent', ...(pick ? ['--model', pick] : [])];
+  } else if (harness === 'amp') {
+    args = ['-x', prompt];
+  } else if (harness === 'qwen') {
+    args = ['-p', prompt, ...(pick ? ['--model', pick] : [])];
+  } else if (harness === 'aider') {
+    args = ['--message', prompt, '--no-auto-commits', '--no-git', '--yes-always', ...(pick ? ['--model', pick] : [])];
   }
-  if (!bin || !args) return null; // ponytail: Claude Code and Codex only; other agents keep the first-message title
+  if (!args) return null;
   const launch = require('./chat-sdk').resolveLaunch(bin, args);
-  if (!launch) return null;
-  const out = await new Promise(res => {
-    const child = require('child_process').execFile(launch.file, launch.args, { cwd: require('os').tmpdir(), env, timeout: 60000, windowsHide: true },
-      (err, stdout) => res(err ? '' : String(stdout)));
-    // Non-interactive CLIs read piped stdin even with a prompt argument. Signal EOF so they can finish.
-    child.stdin?.end();
-  });
-  const title = out.trim().split('\n').pop().trim().replace(/^["'`*#\s]+|["'`*.\s]+$/g, '');
+  if (!launch) { if (cleanupFile) try { fs.unlinkSync(cleanupFile); } catch {} return null; }
+  let raw = '';
+  try {
+    raw = await new Promise(res => {
+      const child = require('child_process').execFile(launch.file, launch.args, { cwd: tmpdir, env, timeout: 60000, windowsHide: true },
+        (err, stdout) => res(err ? '' : String(stdout)));
+      // Non-interactive CLIs read piped stdin even with a prompt argument. Signal EOF so they can finish.
+      child.stdin?.end();
+    });
+  } finally {
+    if (cleanupFile) try { fs.unlinkSync(cleanupFile); } catch {}
+  }
+  let out = raw;
+  if (mode === 'opencode-json' || mode === 'zcode-json') {
+    let textParts = '';
+    for (const line of raw.split('\n')) {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith('{')) continue;
+      let ev; try { ev = JSON.parse(trimmed); } catch { continue; }
+      if (mode === 'opencode-json') {
+        if (ev.type === 'text' && ev.part?.text) textParts += ev.part.text;
+        else if (ev.type === 'session.text.ended' && ev.data?.text) textParts += ev.data.text;
+      } else if (ev.type === 'model.streaming' && ev.payload?.kind === 'text_delta' && ev.payload.delta) {
+        textParts += ev.payload.delta;
+      }
+    }
+    if (textParts.trim()) out = textParts;
+  }
+  const clean = out.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '').trim();
+  const lines = clean.split('\n').map(l => l.trim()).filter(Boolean);
+  const title = (lines.pop() || '').replace(/^["'`*#\s]+|["'`*.\s]+$/g, '');
   return title && title.length <= 80 ? title : null;
 });
 ipcMain.handle('terminal:session-context', (event, id, sessionId) => {

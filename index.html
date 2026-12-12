@@ -1013,11 +1013,22 @@ The quick brown fox jumps over the lazy dog
             <p id="providers-status" class="skills-description" role="status" aria-live="polite"></p>
           </div>
           <div class="settings-section select-none" data-cat="skills">
-            <div data-setting="agent splits panes" class="settings-section-label mt-0 mb-1.5 ml-1">TerminalVibe orchestration</div>
-            <p class="skills-description">Lets an agent open and arrange splits, inspect output, and use browser panes. Every agent in a TerminalVibe chat already has it, with nothing to install. Install it here only for agents you start yourself in a terminal.</p>
+            <div class="skills-toolbar" data-setting="TerminalVibe orchestration agent splits panes skills">
+              <label class="skills-search">
+                <i class="ph ph-magnifying-glass" aria-hidden="true"></i>
+                <input id="skills-search" type="search" placeholder="Filter skills by name or description…" aria-label="Filter skills" spellcheck="false" autocomplete="off">
+              </label>
+              <div class="skills-segs" role="tablist" aria-label="Filter skills by status">
+                <button type="button" role="tab" class="skills-seg on" data-filter="all" aria-selected="true">All <span id="skills-count-all" class="skills-seg-cnt"></span></button>
+                <button type="button" role="tab" class="skills-seg" data-filter="active" aria-selected="false">Active</button>
+                <button type="button" role="tab" class="skills-seg" data-filter="disabled" aria-selected="false">Disabled</button>
+              </div>
+              <button type="button" id="skills-open-folder" class="skills-icon-btn" title="Open skills folder" aria-label="Open skills folder"><i class="ph ph-folder-open" aria-hidden="true"></i></button>
+              <button type="button" id="skills-refresh" class="skills-icon-btn" title="Refresh skills" aria-label="Refresh skills"><i class="ph ph-arrows-clockwise" aria-hidden="true"></i></button>
+            </div>
             <div id="skills-list" aria-busy="false"></div>
-            <p id="skills-status" class="skills-description" role="status" aria-live="polite"></p>
-            <p class="skills-description">Available across projects for your user account. Start a new agent session after installing or toggling. Deactivation affects future discovery; a running conversation may still have the skill loaded. Separately installed project copies remain available.</p>
+            <p id="skills-status" class="skills-status" role="status" aria-live="polite"></p>
+            <p class="skills-note"><i class="ph ph-info" aria-hidden="true"></i><span>Changes take effect in new agent sessions. Chat threads include TerminalVibe orchestration automatically.</span></p>
           </div>
           <!-- Advanced -->
           <div class="settings-section select-none" data-cat="advanced">

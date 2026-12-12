@@ -59,6 +59,32 @@ const { handleSkillRequest } = require('../electron/skill-http');
     assert.equal(both.setEnabled('all', false)[0].enabled, false);
     assert(both.details().every(skill => skill.installed && !skill.enabled));
 
+    // User skills in ~/.claude/skills and ~/.agents/skills are discovered, deduplicated, and toggleable.
+    const userHome = path.join(home, 'user-skills');
+    const claudeSkill = path.join(userHome, '.claude', 'skills', 'my-skill');
+    const sharedSkill = path.join(userHome, '.agents', 'skills', 'my-skill');
+    const claudeOnly = path.join(userHome, '.claude', 'skills', 'solo-skill');
+    fs.mkdirSync(claudeSkill, { recursive: true });
+    fs.mkdirSync(sharedSkill, { recursive: true });
+    fs.mkdirSync(claudeOnly, { recursive: true });
+    fs.writeFileSync(path.join(claudeSkill, 'SKILL.md'), '---\nname: my-skill\ndescription: Helps verify multi-root skills.\n---\nBody\n');
+    fs.writeFileSync(path.join(sharedSkill, 'SKILL.md'), '---\nname: my-skill\ndescription: Helps verify multi-root skills.\n---\nBody\n');
+    fs.writeFileSync(path.join(claudeOnly, 'SKILL.md'), '---\ndescription: >\n  Folded multiline\n  description.\n---\n');
+    const userMgr = createSkillManager({ home: userHome, env: {} });
+    const discovered = userMgr.list();
+    assert.equal(discovered.length, 3);
+    const mySkill = discovered.find(s => s.id === 'skill:my-skill');
+    assert.deepEqual(mySkill.sources, ['Claude', 'Shared']);
+    assert.equal(mySkill.description, 'Helps verify multi-root skills.');
+    assert.equal(mySkill.enabled, true);
+    const solo = discovered.find(s => s.id === 'skill:solo-skill');
+    assert.equal(solo.description, 'Folded multiline description.');
+    assert.equal(userMgr.setEnabled('skill:my-skill', false).find(s => s.id === 'skill:my-skill').enabled, false);
+    assert(!fs.existsSync(claudeSkill) && !fs.existsSync(sharedSkill), 'disabling moves all roots out of discovery');
+    assert.equal(userMgr.setEnabled('skill:my-skill', true).find(s => s.id === 'skill:my-skill').enabled, true);
+    assert(fs.existsSync(path.join(claudeSkill, 'SKILL.md')) && fs.existsSync(path.join(sharedSkill, 'SKILL.md')));
+    assert.throws(() => userMgr.setEnabled('skill:../escape', false), /Unknown/);
+
     server = http.createServer((req, res) => handleSkillRequest(req, res, manager));
     server.listen(0, '127.0.0.1');
     await once(server, 'listening');

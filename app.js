@@ -10905,7 +10905,11 @@
     const h = harnessOf(id);
     return !h.retired && (!_chatAgentsFound || _chatAgentsFound[h.bin]);
   });
-  window.electronAPI?.chatModels?.().then(r => { if (r?.codex?.length) CHAT_AGENTS.codex.models = r.codex; syncThreadComposer(curChat()); }).catch(() => {});
+  window.electronAPI?.chatModels?.().then(r => {
+    if (r?.codex?.length) CHAT_AGENTS.codex.models = r.codex;
+    syncThreadComposer(curChat());
+    refreshSettingsModelPickers();
+  }).catch(() => {});
   let _chatAgents = null; // { found: {bin: path|null} }
   let _chatAgentsFound = null; // the resolved `found`, for synchronous menus
   function loadChatAgents() {
@@ -10929,6 +10933,9 @@
   // Settings > Providers changed (enabled, binary path): look the agents up again.
   function reloadChatAgents() {
     _chatAgents = null;
+    _chatAgentsFound = null;
+    agyModelsRequest = null;
+    if (typeof _smpRequested === 'object') Object.assign(_smpRequested, { antigravity: false, opencode: false, codex: false });
     openCodeCatalogs.clear(); saveOpenCodeCatalogs(); openCodeModelRequests.clear(); openCodeFetchedAt.clear();
     if (!SETTINGS_ONLY) loadChatAgents().then(() => syncThreadComposer(curChat()));
   }
@@ -15155,9 +15162,11 @@
   function autoTitleChat(ws, text, force) {
     const first = ws.chat.title, pick = threadSettings.titles;
     if (pick === 'off' && !force) return Promise.resolve(false); // Regenerate title still works
-    // "harness|model" (Settings > Threads > Title generator), "claude"/"codex" (that agent's small model), or the thread's agent.
-    const [pickHarness, model] = (pick || '').split('|');
-    const harness = ['claude', 'codex'].includes(pickHarness) ? pickHarness : chatOpts(ws).harness;
+    // "harness|model" (Settings > Threads > Title generator), "<harness>" (that agent's default/small model), or the thread's agent.
+    const sep = (pick || '').indexOf('|');
+    const pickHarness = sep >= 0 ? pick.slice(0, sep) : (pick || '');
+    const model = sep >= 0 ? pick.slice(sep + 1) : '';
+    const harness = CHAT_AGENTS[pickHarness] && !harnessOf(pickHarness)?.retired ? pickHarness : chatOpts(ws).harness;
     ws._titling = true; renderThreadsSidebar(); // its card's title shimmers meanwhile
     return (window.electronAPI?.chatTitle?.(harness, text, model || undefined) || Promise.resolve(null)).then(t => {
       if (!t || (!force && ws.chat?.title !== first)) return false;
@@ -21422,6 +21431,417 @@
   // Init all custom dropdowns
   document.querySelectorAll('.custom-dropdown').forEach(initCustomDropdown);
 
+  // ── Two-column harness + model picker for Settings > Threads (Title generator & Side chat model) ──
+  const _settingsModelPickers = new Set();
+  function refreshSettingsModelPickers() {
+    for (const fn of _settingsModelPickers) fn();
+  }
+  const _smpLoading = { antigravity: false, opencode: false };
+  const _smpRequested = { antigravity: false, opencode: false, codex: false };
+  function settingsModelHarnessOf(value) {
+    if (!value) return '';
+    const sep = value.indexOf('|');
+    const h = sep >= 0 ? value.slice(0, sep) : value;
+    return CHAT_AGENTS[h] && !harnessOf(h)?.retired ? h : '';
+  }
+  function settingsModelEntries(harnessId, mode) {
+    const h = harnessOf(harnessId);
+    if (!h || h.retired || !CHAT_AGENTS[harnessId]) return [];
+    const splitName = raw => {
+      const s = String(raw || '');
+      const at = s.lastIndexOf(' · ');
+      return at > 0 ? { name: s.slice(0, at), hint: s.slice(at + 3) } : { name: s, hint: '' };
+    };
+    const ocAll = () => [...new Map([...openCodeCatalogs.values()].flat().map(m => [m.id, m])).values()];
+    if (mode === 'titles') {
+      if (harnessId === 'claude') {
+        return chatModels('claude', null).filter(m => m.id !== 'default').map(m => ({
+          value: `claude|${m.id}`, name: m.name || m.id, fullName: m.name || m.id, hint: m.id === 'haiku' ? 'Fast' : '', harnessId,
+        }));
+      }
+      if (harnessId === 'codex') {
+        return [
+          { value: 'codex', name: 'Small model', fullName: 'Small model', hint: 'Auto', isDefault: true, harnessId },
+          ...chatModels('codex', null).filter(m => m.id !== 'default').map(m => ({
+            value: `codex|${m.id}`, name: m.name || m.id, fullName: m.name || m.id, hint: '', harnessId,
+          })),
+        ];
+      }
+      if (harnessId === 'opencode') {
+        return [
+          { value: 'opencode', name: 'OpenCode default', fullName: 'OpenCode default', hint: 'Auto', isDefault: true, harnessId },
+          ...ocAll().filter(m => m.id !== 'default').map(m => {
+            const p = splitName(m.name || m.id);
+            return { value: `opencode|${m.id}`, name: p.name, fullName: m.name || m.id, hint: p.hint, harnessId };
+          }),
+        ];
+      }
+      if (harnessId === 'zcode') {
+        return [
+          { value: 'zcode', name: 'ZCode default', fullName: 'ZCode default', hint: 'Auto', isDefault: true, harnessId },
+          ...CHAT_AGENTS.zcode.models.filter(m => m.id !== 'default').map(m => {
+            const p = splitName(m.name || m.id);
+            return { value: `zcode|${m.id}`, name: p.name, fullName: m.name || m.id, hint: p.hint, harnessId };
+          }),
+        ];
+      }
+      if (harnessId === 'antigravity') {
+        return [
+          { value: 'antigravity', name: 'Antigravity default', fullName: 'Antigravity default', hint: 'Auto', isDefault: true, harnessId },
+          ...CHAT_AGENTS.antigravity.models.filter(m => m.id !== 'default').map(m => ({
+            value: `antigravity|${m.id}`, name: m.name || m.id, fullName: m.name || m.id, hint: '', harnessId,
+          })),
+        ];
+      }
+      const list = (CHAT_AGENTS[harnessId]?.models || []).filter(m => m.id !== 'default');
+      return [
+        { value: harnessId, name: `${h.name} default`, fullName: `${h.name} default`, hint: 'Auto', isDefault: true, harnessId },
+        ...list.map(m => ({ value: `${harnessId}|${m.id}`, name: m.name || m.id, fullName: m.name || m.id, hint: '', harnessId })),
+      ];
+    }
+    // mode === 'side'
+    const models = harnessId === 'opencode'
+      ? [{ id: 'default', name: 'OpenCode default' }, ...ocAll()]
+      : chatModels(harnessId, null);
+    return models.map(m => {
+      const isDefault = m.id === 'default';
+      const p = isDefault ? { name: `${h.name} default`, hint: 'Auto' } : splitName(m.name || m.id);
+      return { value: `${harnessId}|${m.id}`, name: p.name, fullName: isDefault ? `${h.name} default` : (m.name || m.id), hint: p.hint, isDefault, harnessId };
+    });
+  }
+  function requestSettingsModels(harnessId, found, force = false) {
+    if (!found) return;
+    if (harnessId === 'codex' && found.codex && (!_smpRequested.codex || force) && !CHAT_AGENTS.codex.models.length && window.electronAPI?.chatModels) {
+      _smpRequested.codex = true;
+      window.electronAPI.chatModels().then(r => {
+        if (r?.codex?.length) CHAT_AGENTS.codex.models = r.codex;
+        refreshSettingsModelPickers();
+      }).catch(() => { _smpRequested.codex = false; });
+    }
+    if (harnessId === 'zcode' && found.zcode) {
+      loadZcodeModels()?.then(() => refreshSettingsModelPickers());
+    }
+    if (harnessId === 'antigravity' && found.agy && (!_smpRequested.antigravity || force) && window.electronAPI?.chatSdkModels) {
+      _smpRequested.antigravity = true;
+      _smpLoading.antigravity = !CHAT_AGENTS.antigravity.models.length;
+      refreshSettingsModelPickers();
+      loadAgyModels(found.agy).finally(() => {
+        _smpLoading.antigravity = false;
+        refreshSettingsModelPickers();
+      });
+    }
+    if (harnessId === 'opencode' && found.opencode && (!_smpRequested.opencode || force) && window.electronAPI?.chatSdkModels) {
+      _smpRequested.opencode = true;
+      const cwd = activeWs?.() ? (chatCwd(curChat()) || activeWs().cwd || '') : '';
+      _smpLoading.opencode = !openCodeCatalogs.size;
+      refreshSettingsModelPickers();
+      loadOpenCodeModels(found.opencode, cwd).finally(() => {
+        _smpLoading.opencode = false;
+        refreshSettingsModelPickers();
+      });
+    }
+  }
+  function initSettingsModelPicker(dd, config) {
+    const select = document.getElementById(dd.dataset.for);
+    if (!select) return;
+    if (dd._smpConfig) {
+      dd._smpConfig = config;
+      dd._refreshPicker?.();
+      return;
+    }
+    dd._disposeDropdown?.();
+    dd._smpConfig = config;
+    const lifetime = new AbortController();
+    let openedEvents = null;
+    let activeHarness = '';
+    let query = '';
+    dd.replaceChildren();
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.id = select.id + '-trigger';
+    btn.className = 'custom-dropdown-btn';
+    btn.setAttribute('aria-haspopup', 'dialog');
+    btn.setAttribute('aria-expanded', 'false');
+    btn.innerHTML = '<span class="custom-dropdown-label"></span><i class="ph ph-caret-down dropdown-arrow" aria-hidden="true"></i>';
+    const menu = document.createElement('div');
+    menu.className = 'tv-settings-model-picker';
+    menu.id = `dropdown-options-${++dropdownSequence}`;
+    menu.popover = 'manual';
+    menu.setAttribute('role', 'dialog');
+    menu.setAttribute('aria-label', select.getAttribute('aria-label') || dd.dataset.for.replace(/^set-/, '').replaceAll('-', ' '));
+    btn.setAttribute('aria-controls', menu.id);
+    dd.append(btn, menu);
+    const label = btn.querySelector('.custom-dropdown-label');
+    const arrow = btn.querySelector('.dropdown-arrow');
+
+    const cfg = () => dd._smpConfig;
+    const getHarnesses = () => cfg().getHarnesses();
+    const getEntries = id => settingsModelEntries(id, cfg().mode);
+
+    function ensureOption(value, text, agentId) {
+      let opt = [...select.options].find(o => o.value === value);
+      if (!opt) {
+        opt = new Option(text, value);
+        if (agentId) opt.dataset.agent = agentId;
+        select.add(opt);
+      }
+      return opt;
+    }
+    function describeValue(value) {
+      const special = cfg().specials.find(s => s.value === value);
+      if (special) return { text: special.label, title: special.label, agentId: '' };
+      const hId = settingsModelHarnessOf(value);
+      const h = hId ? harnessOf(hId) : null;
+      if (!h) {
+        const opt = select.selectedOptions[0];
+        return { text: opt?.textContent || cfg().specials[0]?.label || '', title: opt?.textContent || '', agentId: '' };
+      }
+      const entry = getEntries(hId).find(e => e.value === value);
+      if (entry) {
+        const startsWithHarness = entry.name.toLowerCase().startsWith(h.name.split(' ')[0].toLowerCase());
+        const text = entry.isDefault && !startsWithHarness ? `${h.name} · ${entry.name}` : entry.name;
+        return { text, title: `${h.name} · ${entry.fullName}`, agentId: hId };
+      }
+      const sep = value.indexOf('|');
+      const modelId = sep >= 0 ? value.slice(sep + 1) : '';
+      const fallbackText = !modelId || modelId === 'default' ? `${h.name} · Default` : modelId;
+      return { text: fallbackText, title: `${h.name} · ${fallbackText}`, agentId: hId };
+    }
+    function refresh() {
+      const info = describeValue(select.value);
+      label.replaceChildren();
+      if (info.agentId) {
+        const h = harnessOf(info.agentId);
+        if (h) {
+          const icon = document.createElement('span');
+          icon.className = 'dropdown-icon dropdown-agent-icon';
+          icon.style.color = h.color || 'var(--fg)';
+          icon.innerHTML = procIconHtml(h.bin, 'ph-robot');
+          label.append(icon);
+        }
+      }
+      label.append(document.createTextNode(info.text));
+      btn.title = info.title;
+      const accessibleName = select.getAttribute('aria-label');
+      if (accessibleName) btn.setAttribute('aria-label', accessibleName + ': ' + info.text);
+      btn.disabled = select.disabled;
+    }
+    function pickValue(value, text, agentId) {
+      ensureOption(value, text, agentId);
+      close(true);
+      if (select.value !== value) {
+        select.value = value;
+        select.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+      refresh();
+    }
+    function close(restoreFocus = false) {
+      openedEvents?.abort(); openedEvents = null;
+      if (menu.matches(':popover-open')) menu.hidePopover();
+      menu.classList.remove('open'); btn.classList.remove('open');
+      btn.setAttribute('aria-expanded', 'false');
+      arrow.classList.replace('ph-caret-up', 'ph-caret-down');
+      if (closeActiveDropdown === close) closeActiveDropdown = null;
+      if (restoreFocus && btn.isConnected) btn.focus({ preventScroll: true });
+    }
+    function renderPopover() {
+      const harnesses = getHarnesses();
+      const found = cfg().getFound();
+      const curVal = select.value;
+      if (!activeHarness || !harnesses.some(h => h.id === activeHarness)) {
+        const curH = settingsModelHarnessOf(curVal);
+        activeHarness = harnesses.some(h => h.id === curH) ? curH : (harnesses[0]?.id || '');
+      }
+      const q = query.trim().toLowerCase();
+      if (q) {
+        for (const h of harnesses) requestSettingsModels(h.id, found);
+      } else if (activeHarness) {
+        requestSettingsModels(activeHarness, found);
+      }
+      const modesEl = menu.querySelector('.smp-modes');
+      if (modesEl) {
+        modesEl.innerHTML = cfg().specials.map(s => {
+          const sel = curVal === s.value;
+          return `<button type="button" role="radio" class="smp-mode-btn${sel ? ' selected' : ''}" data-value="${escHtml(s.value)}" aria-checked="${sel}">`
+            + `<i class="ph ${s.icon}" aria-hidden="true"></i><span>${escHtml(s.label)}</span></button>`;
+        }).join('');
+      }
+      const railEl = menu.querySelector('.smp-harnesses');
+      if (railEl) {
+        railEl.innerHTML = harnesses.map(h => {
+          const on = !q && activeHarness === h.id;
+          const entries = getEntries(h.id);
+          const loading = (h.id === 'antigravity' && _smpLoading.antigravity) || (h.id === 'opencode' && _smpLoading.opencode);
+          const count = !loading && entries.length > 1 ? `<span class="smp-h-count">${entries.length}</span>` : '';
+          const logo = `<span class="smp-h-logo"${h.color ? ` style="color:${h.color}"` : ''}>${procIconHtml(h.bin, 'ph-robot')}</span>`;
+          return `<button type="button" role="tab" class="smp-harness-btn${on ? ' active' : ''}" data-h="${h.id}" title="${escHtml(h.name)}" aria-selected="${on}">`
+            + logo + `<span class="smp-h-name">${escHtml(h.name)}</span>${count}</button>`;
+        }).join('');
+      }
+      const listEl = menu.querySelector('.smp-list');
+      if (!listEl) return;
+      if (!harnesses.length) {
+        listEl.innerHTML = '<div class="smp-empty">No installed agent harnesses detected</div>';
+        return;
+      }
+      const rows = q
+        ? harnesses.flatMap(h => getEntries(h.id)
+          .filter(e => `${e.name} ${e.fullName} ${e.hint} ${h.name} ${e.value}`.toLowerCase().includes(q))
+          .map(e => ({ h, e })))
+        : activeHarness ? getEntries(activeHarness).map(e => ({ h: harnessOf(activeHarness), e })) : [];
+      const rowLogos = new Map(harnesses.map(h => [h.id, `<span class="smp-row-logo"${h.color ? ` style="color:${h.color}"` : ''}>${procIconHtml(h.bin, 'ph-robot')}</span>`]));
+      const rowHtml = rows.map(({ h, e }) => {
+        const sel = curVal === e.value;
+        const logo = rowLogos.get(h.id) || '';
+        const rightHint = q ? (e.hint && e.hint !== 'Auto' ? `${h.name} · ${e.hint}` : h.name) : e.hint;
+        return `<button type="button" role="option" class="smp-row${sel ? ' selected' : ''}" data-value="${escHtml(e.value)}" data-h="${h.id}" data-label="${escHtml(`${h.name} · ${e.fullName}`)}" aria-selected="${sel}" title="${escHtml(`${h.name} · ${e.fullName}`)}">`
+          + logo + `<span class="smp-row-name">${escHtml(e.name)}</span>`
+          + (rightHint ? `<span class="smp-hint">${escHtml(rightHint)}</span>` : '')
+          + '</button>';
+      }).join('');
+      const loadingH = !q ? (activeHarness === 'antigravity' && _smpLoading.antigravity ? 'Antigravity CLI' : activeHarness === 'opencode' && _smpLoading.opencode ? 'OpenCode' : '')
+        : (_smpLoading.opencode ? 'OpenCode' : _smpLoading.antigravity ? 'Antigravity CLI' : '');
+      const ocErr = !q && activeHarness === 'opencode' && !_smpLoading.opencode && !openCodeCatalogs.size && _smpRequested.opencode;
+      const statusHtml = loadingH
+        ? `<div class="smp-status" role="status"><span class="tv-loading-spinner" aria-hidden="true"></span>Loading ${escHtml(loadingH)} models…</div>`
+        : ocErr
+          ? `<button type="button" class="smp-status smp-retry">Could not load OpenCode models — click to retry</button>`
+          : (!rows.length ? '<div class="smp-empty">No models match</div>' : '');
+      const prevScroll = listEl.scrollTop;
+      listEl.innerHTML = rowHtml + statusHtml;
+      listEl.scrollTop = prevScroll;
+    }
+    function positionPopover() {
+      const anchor = btn.getBoundingClientRect();
+      const modal = dd.closest('#settings-modal, dialog')?.getBoundingClientRect();
+      const bounds = {
+        left: Math.max(8, (modal?.left ?? 0) + 8),
+        right: Math.min(innerWidth - 8, (modal?.right ?? innerWidth) - 8),
+        top: Math.max(8, (modal?.top ?? 0) + 8),
+        bottom: Math.min(innerHeight - 8, (modal?.bottom ?? innerHeight) - 8),
+      };
+      const width = Math.min(440, bounds.right - bounds.left);
+      const below = Math.max(0, bounds.bottom - anchor.bottom - 6);
+      const above = Math.max(0, anchor.top - bounds.top - 6);
+      const desired = 340;
+      const upward = below < desired && above > below;
+      const height = Math.max(180, Math.min(desired, upward ? above : below));
+      menu.style.width = `${width}px`;
+      menu.style.height = `${height}px`;
+      menu.style.left = `${Math.max(bounds.left, Math.min(anchor.right - width, bounds.right - width))}px`;
+      menu.style.top = `${upward ? anchor.top - 6 - height : anchor.bottom + 6}px`;
+    }
+    function open() {
+      if (select.disabled) return;
+      closeActiveDropdown?.();
+      query = '';
+      const curH = settingsModelHarnessOf(select.value);
+      const harnesses = getHarnesses();
+      activeHarness = harnesses.some(h => h.id === curH) ? curH : (harnesses[0]?.id || '');
+      menu.innerHTML = `<div class="smp-modes" role="radiogroup" aria-label="Quick options"></div>`
+        + `<div class="smp-body"><div class="smp-harnesses" role="tablist" aria-label="Agent harnesses"></div>`
+        + `<div class="smp-main"><label class="smp-search"><i class="ph ph-magnifying-glass" aria-hidden="true"></i>`
+        + `<input type="search" placeholder="Search harnesses or models…" aria-label="Search models" spellcheck="false" autocomplete="off"></label>`
+        + `<div class="smp-list" role="listbox" aria-label="Models"></div></div></div>`;
+      const searchInput = menu.querySelector('.smp-search input');
+      searchInput.addEventListener('input', () => {
+        query = searchInput.value;
+        const listEl = menu.querySelector('.smp-list');
+        if (listEl) listEl.scrollTop = 0;
+        renderPopover();
+      });
+      menu.querySelector('.smp-modes').addEventListener('click', e => {
+        const b = e.target.closest('.smp-mode-btn');
+        if (!b) return;
+        const spec = cfg().specials.find(s => s.value === b.dataset.value);
+        pickValue(b.dataset.value, spec?.label || b.textContent.trim(), '');
+      });
+      menu.querySelector('.smp-harnesses').addEventListener('click', e => {
+        const b = e.target.closest('.smp-harness-btn');
+        if (!b) return;
+        activeHarness = b.dataset.h;
+        query = searchInput.value = '';
+        const listEl = menu.querySelector('.smp-list');
+        if (listEl) listEl.scrollTop = 0;
+        renderPopover();
+        searchInput.focus({ preventScroll: true });
+      });
+      menu.querySelector('.smp-list').addEventListener('click', e => {
+        if (e.target.closest('.smp-retry')) {
+          requestSettingsModels('opencode', cfg().getFound(), true);
+          return;
+        }
+        const r = e.target.closest('.smp-row');
+        if (!r) return;
+        pickValue(r.dataset.value, r.dataset.label, r.dataset.h);
+      });
+      renderPopover();
+      btn.classList.add('open'); menu.classList.add('open');
+      btn.setAttribute('aria-expanded', 'true');
+      arrow.classList.replace('ph-caret-down', 'ph-caret-up');
+      Object.assign(menu.style, { position: 'fixed', inset: 'auto', margin: '0', visibility: 'hidden' });
+      menu.showPopover();
+      positionPopover();
+      menu.style.visibility = '';
+      const selectedRow = menu.querySelector('.smp-row.selected');
+      if (selectedRow) selectedRow.scrollIntoView({ block: 'nearest' });
+      searchInput.focus({ preventScroll: true });
+      closeActiveDropdown = close;
+      openedEvents = new AbortController();
+      const signal = openedEvents.signal;
+      document.addEventListener('pointerdown', e => { if (!dd.contains(e.target)) close(); }, { capture: true, signal });
+      document.addEventListener('scroll', e => { if (!menu.contains(e.target)) close(); }, { capture: true, signal });
+      window.addEventListener('resize', () => close(), { signal });
+      window.addEventListener('blur', () => close(), { signal });
+    }
+    btn.addEventListener('click', () => menu.matches(':popover-open') ? close() : open(), { signal: lifetime.signal });
+    dd.addEventListener('keydown', e => {
+      const isOpen = menu.matches(':popover-open');
+      if (e.key === 'Escape' && isOpen) { e.preventDefault(); e.stopPropagation(); close(true); return; }
+      if (e.key === 'Tab' && isOpen) { close(true); return; }
+      if (!isOpen && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) { e.preventDefault(); open(); return; }
+      if (!isOpen) return;
+      const rows = [...menu.querySelectorAll('.smp-row')];
+      const searchInput = menu.querySelector('.smp-search input');
+      if (e.target === searchInput) {
+        if (e.key === 'Enter') { e.preventDefault(); rows[0]?.click(); }
+        else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+          e.preventDefault();
+          const target = e.key === 'ArrowDown' ? rows[0] : rows.at(-1);
+          target?.focus({ preventScroll: true }); target?.scrollIntoView({ block: 'nearest' });
+        }
+        return;
+      }
+      if (rows.includes(document.activeElement)) {
+        if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+          e.preventDefault();
+          const i = rows.indexOf(document.activeElement);
+          const next = rows[(i + (e.key === 'ArrowDown' ? 1 : rows.length - 1)) % rows.length];
+          next?.focus({ preventScroll: true }); next?.scrollIntoView({ block: 'nearest' });
+        } else if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          document.activeElement.click();
+        }
+      }
+    }, { signal: lifetime.signal });
+    select.addEventListener('change', refresh, { signal: lifetime.signal });
+    dd.closest('dialog')?.addEventListener('close', () => close(), { signal: lifetime.signal });
+    const onExternalRefresh = () => {
+      refresh();
+      if (menu.matches(':popover-open')) renderPopover();
+    };
+    _settingsModelPickers.add(onExternalRefresh);
+    dd._refreshPicker = onExternalRefresh;
+    dd._disposeDropdown = () => {
+      close();
+      _settingsModelPickers.delete(onExternalRefresh);
+      delete dd._smpConfig;
+      delete dd._refreshPicker;
+      lifetime.abort();
+    };
+    refresh();
+  }
+
   const settingsOverlay = document.getElementById('settings-overlay');
 
   function renderThemeCards() {
@@ -21483,9 +21903,9 @@
     const select = document.getElementById('set-thread-harness');
     if (!select) return;
     const render = found => {
+      const installed = THREAD_HARNESSES.filter(h => !h.retired && CHAT_AGENTS[h.id] && found[h.bin]);
       select.replaceChildren(new Option('Last used', ''));
-      for (const h of THREAD_HARNESSES) {
-        if (h.retired || !CHAT_AGENTS[h.id] || !found[h.bin]) continue;
+      for (const h of installed) {
         const option = new Option(h.name, h.id);
         option.dataset.agent = h.id;
         select.add(option);
@@ -21493,41 +21913,79 @@
       select.value = [...select.options].some(o => o.value === threadSettings.harness) ? threadSettings.harness : '';
       const dd = document.querySelector('.custom-dropdown[data-for="set-thread-harness"]');
       if (dd) initCustomDropdown(dd);
-      // Side chats: "Same as thread", or one model of an installed agent ("Claude · Opus").
+      if (found.codex && !CHAT_AGENTS.codex.models.length && typeof requestSettingsModels === 'function') requestSettingsModels('codex', found);
+      if (found.zcode && typeof requestSettingsModels === 'function') requestSettingsModels('zcode', found);
+      // Side chats: "Same as thread", or any model of a dynamically detected installed harness.
       const side = document.getElementById('set-thread-side-model');
-      if (!side) return;
-      side.replaceChildren(new Option('Same as thread', ''));
-      for (const h of THREAD_HARNESSES) {
-        if (h.retired || !CHAT_AGENTS[h.id] || !found[h.bin]) continue;
-        const models = h.id === 'opencode' // its catalog is per folder: every one seen so far
-          ? [{ id: 'default', name: 'OpenCode default' }, ...new Map([...openCodeCatalogs.values()].flat().map(m => [m.id, m])).values()]
-          : chatModels(h.id, null);
-        for (const m of models) {
-          const option = new Option(`${h.name} · ${m.id === 'default' ? 'Default' : m.name || m.id}`, `${h.id}|${m.id}`);
-          option.dataset.agent = h.id;
-          side.add(option);
+      if (side) {
+        side.replaceChildren(new Option('Same as thread', ''));
+        for (const h of installed) {
+          const entries = typeof settingsModelEntries === 'function'
+            ? settingsModelEntries(h.id, 'side')
+            : chatModels(h.id, null).map(m => ({ value: `${h.id}|${m.id}`, fullName: m.id === 'default' ? 'Default' : m.name || m.id }));
+          for (const e of entries) {
+            const option = new Option(`${h.name} · ${e.fullName}`, e.value);
+            option.dataset.agent = h.id;
+            side.add(option);
+          }
+        }
+        const savedSide = threadSettings.sideModel || '';
+        const savedSideHarness = typeof settingsModelHarnessOf === 'function' ? settingsModelHarnessOf(savedSide) : '';
+        if (savedSide && savedSideHarness && found[harnessOf(savedSideHarness)?.bin] && ![...side.options].some(o => o.value === savedSide)) {
+          const opt = new Option(savedSide, savedSide);
+          opt.dataset.agent = savedSideHarness;
+          side.add(opt);
+        }
+        side.value = [...side.options].some(o => o.value === savedSide) ? savedSide : '';
+        const sideDd = document.querySelector('.custom-dropdown[data-for="set-thread-side-model"]');
+        if (sideDd) {
+          if (typeof initSettingsModelPicker === 'function') {
+            initSettingsModelPicker(sideDd, {
+              mode: 'side',
+              specials: [{ value: '', label: 'Same as thread', icon: 'ph-chats-circle' }],
+              getHarnesses: () => THREAD_HARNESSES.filter(h => !h.retired && CHAT_AGENTS[h.id] && (_chatAgentsFound || found)[h.bin]),
+              getFound: () => _chatAgentsFound || found,
+            });
+          } else initCustomDropdown(sideDd);
         }
       }
-      side.value = [...side.options].some(o => o.value === threadSettings.sideModel) ? threadSettings.sideModel : '';
-      const sideDd = document.querySelector('.custom-dropdown[data-for="set-thread-side-model"]');
-      if (sideDd) initCustomDropdown(sideDd);
-      // Title generator: the thread's agent, a Claude Code or Codex model ("Small model" = Codex picks one), or Off.
-      // (Titles run on those two CLIs only, see main.js chat:title.)
+      // Title generator: the thread's agent, any dynamically detected harness + model, or Off.
       const titles = document.getElementById('set-thread-titles');
       if (titles) {
         titles.replaceChildren(new Option("The thread's agent", 'agent'));
-        for (const id of ['claude', 'codex']) {
-          const h = harnessOf(id);
-          if (!h || h.retired || !CHAT_AGENTS[id] || !found[h.bin]) continue;
-          const add = (label, value) => { const o = new Option(`${h.name} · ${label}`, value); o.dataset.agent = id; titles.add(o); };
-          if (id === 'codex') add('Small model', 'codex');
-          for (const m of chatModels(id, null)) if (m.id !== 'default') add(m.name || m.id, `${id}|${m.id}`);
+        for (const h of installed) {
+          const entries = typeof settingsModelEntries === 'function'
+            ? settingsModelEntries(h.id, 'titles')
+            : chatModels(h.id, null).filter(m => m.id !== 'default').map(m => ({ value: `${h.id}|${m.id}`, fullName: m.name || m.id }));
+          for (const e of entries) {
+            const o = new Option(`${h.name} · ${e.fullName}`, e.value);
+            o.dataset.agent = h.id;
+            titles.add(o);
+          }
         }
         titles.add(new Option('Off', 'off'));
         const legacy = threadSettings.titles === 'claude' ? 'claude|haiku' : threadSettings.titles; // older pick
+        const savedHarness = typeof settingsModelHarnessOf === 'function' ? settingsModelHarnessOf(legacy) : '';
+        if (legacy && savedHarness && found[harnessOf(savedHarness)?.bin] && ![...titles.options].some(o => o.value === legacy)) {
+          const opt = new Option(legacy, legacy);
+          opt.dataset.agent = savedHarness;
+          titles.add(opt);
+        }
         titles.value = [...titles.options].some(o => o.value === legacy) ? legacy : 'agent';
         const titlesDd = document.querySelector('.custom-dropdown[data-for="set-thread-titles"]');
-        if (titlesDd) initCustomDropdown(titlesDd);
+        if (titlesDd) {
+          if (typeof initSettingsModelPicker === 'function') {
+            initSettingsModelPicker(titlesDd, {
+              mode: 'titles',
+              specials: [
+                { value: 'agent', label: "The thread's agent", icon: 'ph-sparkle' },
+                { value: 'off', label: 'Off', icon: 'ph-minus-circle' },
+              ],
+              getHarnesses: () => THREAD_HARNESSES.filter(h => !h.retired && CHAT_AGENTS[h.id] && (_chatAgentsFound || found)[h.bin]),
+              getFound: () => _chatAgentsFound || found,
+            });
+          } else initCustomDropdown(titlesDd);
+        }
       }
     };
     render(_chatAgentsFound || {});
@@ -21866,7 +22324,18 @@
     }
   });
 
-  let skillsBusy = false;
+  const SKILLS_CACHE_KEY = 'tv-skills-cache';
+  let skillsBusy = false, _skillsData = null, _skillsFilter = 'all', _skillsQuery = '', _skillsWired = false;
+  function readSkillsCache() {
+    try {
+      const raw = JSON.parse(localStorage.getItem(SKILLS_CACHE_KEY) || 'null');
+      return Array.isArray(raw) ? raw : null;
+    } catch { return null; }
+  }
+  function writeSkillsCache(skills) {
+    if (!Array.isArray(skills)) return;
+    try { localStorage.setItem(SKILLS_CACHE_KEY, JSON.stringify(skills)); } catch {}
+  }
   async function skillRequest(id, enabled) {
     if (window.electronAPI?.listSkills) {
       return id === undefined ? window.electronAPI.listSkills() : window.electronAPI.setSkillEnabled(id, enabled);
@@ -21878,71 +22347,182 @@
     if (!response.ok) throw new Error(data.error || 'Could not update skills');
     return data;
   }
+  function wireSkillsControls() {
+    if (_skillsWired) return;
+    _skillsWired = true;
+    const search = document.getElementById('skills-search');
+    search?.addEventListener('input', () => {
+      _skillsQuery = search.value;
+      if (_skillsData) drawSkillRows(_skillsData);
+    });
+    document.querySelectorAll('.skills-segs .skills-seg').forEach(btn => {
+      btn.addEventListener('click', () => {
+        _skillsFilter = btn.dataset.filter || 'all';
+        document.querySelectorAll('.skills-segs .skills-seg').forEach(b => {
+          const on = b === btn;
+          b.classList.toggle('on', on);
+          b.setAttribute('aria-selected', String(on));
+        });
+        if (_skillsData) drawSkillRows(_skillsData);
+      });
+    });
+    document.getElementById('skills-refresh')?.addEventListener('click', () => renderSkillsSettings());
+    const folderBtn = document.getElementById('skills-open-folder');
+    if (folderBtn) {
+      if (!window.electronAPI?.showInFolder) folderBtn.hidden = true;
+      folderBtn.addEventListener('click', () => {
+        const firstPath = (_skillsData || []).map(s => String(s.path || '').split('\n').find(Boolean)).find(Boolean);
+        if (firstPath) window.electronAPI?.showInFolder?.(firstPath);
+      });
+    }
+  }
 
   async function renderSkillsSettings() {
+    wireSkillsControls();
     if (skillsBusy) return;
     const list = document.getElementById('skills-list');
     const status = document.getElementById('skills-status');
+    const refreshBtn = document.getElementById('skills-refresh');
+    if (!_skillsData) {
+      const cached = readSkillsCache();
+      if (cached) { _skillsData = cached; drawSkillRows(_skillsData); }
+    }
     skillsBusy = true;
     list.setAttribute('aria-busy', 'true');
-    status.textContent = 'Loading skills…';
+    if (refreshBtn) { refreshBtn.classList.add('busy'); refreshBtn.disabled = true; }
+    if (!_skillsData) status.textContent = 'Loading skills…';
     try {
-      drawSkillRows(await skillRequest());
+      const fresh = await skillRequest();
+      _skillsData = fresh;
+      writeSkillsCache(fresh);
+      drawSkillRows(fresh);
       status.textContent = '';
     } catch (error) {
       status.textContent = error.message;
     } finally {
       skillsBusy = false;
       list.setAttribute('aria-busy', 'false');
+      if (refreshBtn) { refreshBtn.classList.remove('busy'); refreshBtn.disabled = false; }
     }
   }
 
   function drawSkillRows(skills) {
     const list = document.getElementById('skills-list');
+    const countAll = document.getElementById('skills-count-all');
+    if (countAll) countAll.textContent = skills.length ? String(skills.length) : '';
+    const q = _skillsQuery.trim().toLowerCase();
+    const filtered = skills.filter(skill => {
+      if (_skillsFilter === 'active' && !skill.enabled) return false;
+      if (_skillsFilter === 'disabled' && skill.enabled) return false;
+      if (!q) return true;
+      const hay = `${skill.name || ''} ${skill.description || ''} ${(skill.sources || []).join(' ')} ${skill.path || ''}`.toLowerCase();
+      return hay.includes(q);
+    });
     list.replaceChildren();
-    for (const skill of skills) {
+    if (!filtered.length) {
+      const empty = document.createElement('div');
+      empty.className = 'skills-empty';
+      empty.textContent = q || _skillsFilter !== 'all' ? 'No skills match your filter' : 'No skills found';
+      list.append(empty);
+      return;
+    }
+    const canOpen = !!(window.electronAPI?.openInVSCode || window.electronAPI?.showInFolder);
+    for (const skill of filtered) {
       const row = document.createElement('div');
-      row.className = 'skill-row';
-      const info = document.createElement('div');
-      info.className = 'skill-info';
-      const name = document.createElement('div');
+      row.className = `skill-row${skill.enabled ? '' : ' off'}`;
+
+      const mid = document.createElement('div');
+      mid.className = 'skill-mid';
+      const topLine = document.createElement('div');
+      topLine.className = 'skill-top-line';
+      const name = document.createElement('span');
       name.className = 'skill-name';
       name.textContent = skill.name;
-      const state = document.createElement('span');
-      state.className = 'skill-state';
-      state.textContent = skill.conflict ? 'Conflicting copies' : skill.enabled ? 'Active' : skill.installed ? 'Inactive' : 'Not installed';
-      name.append(' ', state);
-      const location = document.createElement('div');
-      location.className = 'skill-path';
-      location.textContent = skill.path;
-      info.append(name, location);
-      const button = document.createElement('button');
-      button.type = 'button';
-      button.className = 'skill-action';
-      button.textContent = skill.enabled ? 'Deactivate' : skill.installed ? 'Activate' : 'Install';
-      button.setAttribute('aria-label', `${button.textContent} TerminalVibe skill for ${skill.name}`);
-      button.disabled = skill.conflict;
-      button.dataset.conflict = String(skill.conflict);
-      button.addEventListener('click', async () => {
-        if (skillsBusy) return;
+      topLine.append(name);
+      if (skill.bundled) {
+        const chip = document.createElement('span');
+        chip.className = 'skill-chip';
+        chip.textContent = 'Bundled';
+        topLine.append(chip);
+      }
+      if (skill.conflict) {
+        const chip = document.createElement('span');
+        chip.className = 'skill-chip skill-chip-err';
+        chip.textContent = 'Conflict';
+        topLine.append(chip);
+      }
+      mid.append(topLine);
+      if (skill.description) {
+        const desc = document.createElement('div');
+        desc.className = 'skill-desc';
+        desc.textContent = skill.description;
+        desc.title = skill.description;
+        mid.append(desc);
+      }
+
+      const right = document.createElement('div');
+      right.className = 'skill-right';
+      const sources = Array.isArray(skill.sources) && skill.sources.length ? skill.sources.join(' · ') : '';
+      if (sources) {
+        const srcChip = document.createElement('span');
+        srcChip.className = 'skill-chip';
+        srcChip.textContent = sources;
+        if (skill.path) srcChip.title = skill.path;
+        right.append(srcChip);
+      }
+      if (canOpen && skill.skillFile) {
+        const openBtn = document.createElement('button');
+        openBtn.type = 'button';
+        openBtn.className = 'skill-open-btn';
+        openBtn.title = `Open ${skill.skillFile}`;
+        openBtn.setAttribute('aria-label', `Open ${skill.name} skill file`);
+        openBtn.innerHTML = '<i class="ph ph-file-text" aria-hidden="true"></i>';
+        openBtn.addEventListener('click', async () => {
+          const opened = window.electronAPI?.openInVSCode ? await window.electronAPI.openInVSCode(skill.skillFile).catch(() => false) : false;
+          if (!opened) window.electronAPI?.showInFolder?.(skill.skillFile);
+        });
+        right.append(openBtn);
+      }
+
+      const toggleLabel = document.createElement('label');
+      toggleLabel.className = 'skill-switch';
+      const input = document.createElement('input');
+      input.type = 'checkbox';
+      input.setAttribute('role', 'switch');
+      input.checked = !!skill.enabled;
+      input.disabled = !!skill.conflict;
+      input.dataset.conflict = String(!!skill.conflict);
+      input.dataset.skillId = skill.id;
+      const actionVerb = skill.enabled ? 'Disable' : skill.installed ? 'Enable' : 'Install';
+      input.setAttribute('aria-label', `${actionVerb} ${skill.name}`);
+      const track = document.createElement('span');
+      track.setAttribute('aria-hidden', 'true');
+      toggleLabel.append(input, track);
+      input.addEventListener('change', async () => {
+        if (skillsBusy) { input.checked = !!skill.enabled; return; }
         skillsBusy = true;
         const status = document.getElementById('skills-status');
         list.setAttribute('aria-busy', 'true');
-        list.querySelectorAll('button').forEach(b => { b.disabled = true; });
-        status.textContent = 'Updating skill…';
+        list.querySelectorAll('input[type="checkbox"]').forEach(el => { el.disabled = true; });
         try {
-          drawSkillRows(await skillRequest(skill.id, !skill.enabled));
-          status.textContent = `Skill ${skill.enabled ? 'deactivated' : 'activated'} for ${skill.name}. Start a new agent session to apply.`;
-          list.querySelector(`[aria-label$="for ${skill.name}"]`)?.focus();
+          const next = await skillRequest(skill.id, !skill.enabled);
+          _skillsData = next;
+          writeSkillsCache(next);
+          drawSkillRows(next);
+          status.textContent = '';
+          list.querySelector(`input[data-skill-id="${CSS.escape(skill.id)}"]`)?.focus();
         } catch (error) {
+          input.checked = !!skill.enabled;
           status.textContent = error.message;
-          list.querySelectorAll('button').forEach(b => { b.disabled = b.dataset.conflict === 'true'; });
+          list.querySelectorAll('input[type="checkbox"]').forEach(el => { el.disabled = el.dataset.conflict === 'true'; });
         } finally {
           skillsBusy = false;
           list.setAttribute('aria-busy', 'false');
         }
       });
-      row.append(info, button);
+      right.append(toggleLabel);
+
+      row.append(mid, right);
       list.append(row);
     }
   }
@@ -21950,10 +22530,35 @@
   // ── Settings > Providers (T3 Code's layout): a list of the agent CLIs beside the selected one's editor.
   // Overrides live in the main process (electron/providers.js) and apply to chats started after a change.
   const PROVIDER_CONFIG_ENV = { claude: ['CLAUDE_CONFIG_DIR', '~/.claude'], codex: ['CODEX_HOME', '~/.codex'] };
-  let _prov = null, _provSelected = null, _provLoading = false, _provUsageLoading = false, _provUsageSeq = 0, _provNeedsFreshUsage = false, _provAccounts = {};
+  const PROVIDERS_CACHE_KEY = 'tv-providers-cache';
+  let _prov = null, _provSelected = null, _provLoading = false, _provConfigLoaded = false, _provPendingEnable = {};
+  let _provUsageLoading = false, _provUsageSeq = 0, _provNeedsFreshUsage = false, _provAccounts = {}, _provPlans = {};
   const _provEmailShown = new Set();
+  function readProvidersCache() {
+    try {
+      const raw = JSON.parse(localStorage.getItem(PROVIDERS_CACHE_KEY) || 'null');
+      if (!raw || typeof raw !== 'object' || !raw.agents || typeof raw.agents !== 'object') return null;
+      const config = {};
+      for (const [id, on] of Object.entries(raw.enabled || {})) {
+        if (typeof on === 'boolean') config[id] = { enabled: on };
+      }
+      return { agents: raw.agents, config, at: Number(raw.at) || 0 };
+    } catch { return null; }
+  }
+  function writeProvidersCache(prov) {
+    if (!prov?.agents) return;
+    // Persist non-secret metadata only (detected paths, versions, enabled flags) — never env/API keys.
+    const enabled = {};
+    for (const [id, c] of Object.entries(prov.config || {})) {
+      if (typeof c?.enabled === 'boolean') enabled[id] = c.enabled;
+    }
+    try { localStorage.setItem(PROVIDERS_CACHE_KEY, JSON.stringify({ agents: prov.agents, enabled, at: prov.at || Date.now() })); } catch {}
+  }
   const provAccountsFrom = limits => Object.fromEntries(Object.entries(limits || {})
     .map(([id, u]) => [id, typeof u?.email === 'string' && u.email ? u.email : (u?.signedIn || u?.windows?.length ? true : null)])
+    .filter(([, v]) => v));
+  const provPlansFrom = limits => Object.fromEntries(Object.entries(limits || {})
+    .map(([id, u]) => [id, typeof u?.plan === 'string' && u.plan.trim() ? u.plan.trim()[0].toUpperCase() + u.plan.trim().slice(1) : ''])
     .filter(([, v]) => v));
   function cacheUsageLimits(limits) {
     if (!limits || !Object.keys(limits).length) return;
@@ -21980,25 +22585,47 @@
     if (_provLoading) return;
     const forceUsage = fresh || _provNeedsFreshUsage;
     _provNeedsFreshUsage = false;
-    _provLoading = true; drawProvidersHead(); if (!_prov) panel.innerHTML = '<div class="prov-empty"><i class="ph ph-circle-notch prov-spin" aria-hidden="true"></i>Checking providers…</div>';
+    const cachedUsage = _usageLimits || readUsageCache();
+    // Show cached providers immediately (or a skeleton from known harnesses) and refresh in the background.
+    if (!_prov) {
+      const cachedProv = readProvidersCache();
+      _prov = cachedProv || {
+        agents: Object.fromEntries(THREAD_HARNESSES.map(h => [h.bin, { path: _chatAgentsFound?.[h.bin] || null, version: null }])),
+        config: {},
+        at: 0,
+      };
+      _provAccounts = provAccountsFrom(cachedUsage);
+      _provPlans = provPlansFrom(cachedUsage);
+      if (!provHarnesses().some(h => h.id === _provSelected)) _provSelected = provHarnesses()[0]?.id || null;
+    }
+    _provLoading = true;
+    if (!document.querySelector('#providers-panel .prov-list')) drawProviders();
+    else drawProvidersHead();
     let bgUsage = null, usageSeq = 0;
+    const wasConfigLoaded = _provConfigLoaded;
     try {
       // The account comes with the usage read (main process caches for 1 min; Refresh bypasses cache).
-      const cached = _usageLimits || readUsageCache();
       if (api.usageLimits) {
         usageSeq = ++_provUsageSeq;
         _provUsageLoading = true;
         bgUsage = api.usageLimits(forceUsage).catch(() => null);
       }
       const [status, usage] = await Promise.all([api.providersStatus(THREAD_HARNESSES.map(h => h.bin)), forceUsage ? bgUsage : null]);
-      const keep = _prov?.config; // edits made while it loaded win
-      _prov = { ...status, config: keep || status.config || {}, at: Date.now() };
+      const nextConfig = wasConfigLoaded && _prov?.config ? _prov.config : { ...(status.config || {}) };
+      const pendingEntries = Object.entries(_provPendingEnable);
+      for (const [id, on] of pendingEntries) (nextConfig[id] ||= {}).enabled = on;
+      _provPendingEnable = {};
+      _provConfigLoaded = true;
+      _prov = { ...status, config: nextConfig, at: Date.now() };
+      writeProvidersCache(_prov);
+      if (pendingEntries.length) void saveProviders(false);
       if (forceUsage && usageSeq === _provUsageSeq) {
         _provUsageLoading = false;
-        if (usage) { _provAccounts = provAccountsFrom(usage); cacheUsageLimits(usage); }
-        else _provAccounts = provAccountsFrom(cached);
+        if (usage) { _provAccounts = provAccountsFrom(usage); _provPlans = provPlansFrom(usage); cacheUsageLimits(usage); }
+        else { _provAccounts = provAccountsFrom(cachedUsage); _provPlans = provPlansFrom(cachedUsage); }
       } else {
-        _provAccounts = provAccountsFrom(cached);
+        _provAccounts = provAccountsFrom(cachedUsage);
+        _provPlans = provPlansFrom(cachedUsage);
       }
       document.getElementById('providers-status').textContent = '';
     } catch (e) {
@@ -22007,12 +22634,18 @@
     } finally { _provLoading = false; }
     if (!_prov) { panel.innerHTML = '<div class="prov-empty">Could not read providers.</div>'; drawProvidersHead(); return; }
     if (!provHarnesses().some(h => h.id === _provSelected)) _provSelected = provHarnesses()[0].id;
-    drawProviders();
+    const formEl = document.querySelector('#providers-panel .prov-form');
+    const editingForm = !!formEl?.contains(document.activeElement);
+    if (!document.querySelector('#providers-panel .prov-list')) drawProviders();
+    else {
+      drawProvidersHead(); drawProviderList(); drawProviderStatus();
+      if (!editingForm || !wasConfigLoaded) drawProviderForm();
+    }
     if (!forceUsage && bgUsage) {
       bgUsage.then(usage => {
         if (usageSeq !== _provUsageSeq) return;
         _provUsageLoading = false;
-        if (usage) { _provAccounts = provAccountsFrom(usage); cacheUsageLimits(usage); }
+        if (usage) { _provAccounts = provAccountsFrom(usage); _provPlans = provPlansFrom(usage); cacheUsageLimits(usage); }
         if (_prov && document.querySelector('#providers-panel .prov-ed-status')) drawProviderStatus();
       });
     }
@@ -22056,21 +22689,24 @@
     if (!btn || !_prov) return;
     provCfg(btn.dataset.id).enabled = true;
     _provSelected = btn.dataset.id;
+    writeProvidersCache(_prov);
     drawProviderList(); drawProviderStatus(); drawProviderForm();
     document.querySelector('#prov-add-dialog .prov-add-row button')?.focus();
-    void saveProviders(false);
+    if (_provConfigLoaded) void saveProviders(false);
+    else _provPendingEnable[btn.dataset.id] = true;
   });
   function drawProviderStatus() {
-    const h = harnessOf(_provSelected), a = _prov.agents[h.bin] || {}, st = provState(h), acct = _provAccounts[h.id], email = typeof acct === 'string' ? acct : '', shown = _provEmailShown.has(h.id);
+    const h = harnessOf(_provSelected), a = _prov.agents[h.bin] || {}, st = provState(h), acct = _provAccounts[h.id], plan = acct ? _provPlans[h.id] : '', email = typeof acct === 'string' ? acct : '', shown = _provEmailShown.has(h.id);
     const checking = _provUsageLoading && !acct && a.path && provOn(h) && usageProviderIds.includes(h.id);
+    const planBadge = plan ? `<span class="prov-plan">${escHtml(plan)}</span>` : '';
     const row = (label, value) => value ? `<div class="prov-kv"><span class="prov-label">${label}</span><span class="prov-value">${value}</span></div>` : '';
     document.querySelector('#providers-panel .prov-ed-status').innerHTML =
       `<div class="prov-ed-head"><span class="prov-logo" style="--prov-color:${h.color || 'var(--fg)'}">${procIconHtml(h.bin, 'ph-robot')}</span><span class="prov-ed-title">${escHtml(h.name)}</span>${provSwitch(h, provOn(h))}</div>`
       + row('Status', `<i class="ph ${st.icon} prov-${st.tone}" aria-hidden="true"></i>${st.text}`)
       + row('Path', a.path ? `<code>${escHtml(a.path)}</code>` : '')
       + row('Version', a.version ? `<code>${escHtml(a.version)}</code>` : '')
-      + row('Account', email ? `<button type="button" class="prov-email" data-act="email" data-id="${h.id}" aria-pressed="${shown}"${hideEmails ? ` title="Click to ${shown ? 'hide' : 'reveal'} email"` : ''}>${escHtml(email)}</button>`
-        : acct === true ? '<i class="ph ph-check-circle prov-success" aria-hidden="true"></i>Signed in'
+      + row('Account', email ? `<button type="button" class="prov-email" data-act="email" data-id="${h.id}" aria-pressed="${shown}"${hideEmails ? ` title="Click to ${shown ? 'hide' : 'reveal'} email"` : ''}>${escHtml(email)}</button>${planBadge}`
+        : acct === true ? `<i class="ph ph-check-circle prov-success" aria-hidden="true"></i>Signed in${planBadge}`
         : checking ? '<i class="ph ph-circle-notch prov-spin prov-dim" aria-hidden="true"></i><span class="prov-dim">Checking…</span>'
         : a.path && provOn(h) && PROV_LOGIN[h.id] ? `<button type="button" class="prov-add" data-act="login" title="Opens the CLI's own sign-in in a new terminal tab"><i class="ph ph-sign-in" aria-hidden="true"></i>Sign in</button>` : '');
   }
@@ -22109,7 +22745,8 @@
       + `<div class="prov-items${act === 'arg-add' ? ' prov-args' : ''}" role="list" aria-label="${label}">${items}</div>${foot ? `<p class="prov-desc prov-foot">${foot}</p>` : ''}</div>`;
     const input = (key, value, placeholder) => `<input type="text" id="prov-${key}" class="prov-input" data-f="${key}" value="${escHtml(value || '')}" placeholder="${escHtml(placeholder)}" spellcheck="false" autocomplete="off">`;
     const secret = new Set(c.secret || []);
-    document.querySelector('#providers-panel .prov-form').innerHTML =
+    const formEl = document.querySelector('#providers-panel .prov-form');
+    formEl.innerHTML =
       '<div class="prov-sec-title">Runtime</div>'
       + field('bin', 'Binary path', 'A command name or full path. Empty: found on PATH.', input('bin', c.bin, h.bin))
       + (cfgEnv ? field('config', `${cfgEnv[0]} path`, 'Leave empty for the default. Agents you start in a terminal use it too.', input('config', c.configDir, cfgEnv[1])) : '')
@@ -22120,6 +22757,7 @@
         Object.entries(c.env || {}).map(([k, v], i) => provVarHtml(i, k, v, secret.has(k))).join(''),
         'Sensitive values are hidden here. All values are saved as plain text in ~/.terminalvibe/providers.json.')
       + `<p class="prov-desc prov-note">Changes apply to chats started after you save.</p>`;
+    if (!_provConfigLoaded) formEl.querySelectorAll('input, button').forEach(el => { el.disabled = true; });
     if (focus) document.querySelector(`#providers-panel [data-f="${focus}"]`)?.focus();
   }
   // The form's values into the selected provider's config (rows kept as typed; the main process drops empty ones).
@@ -22137,8 +22775,9 @@
   async function saveProviders(redrawStatus = true) {
     try {
       await window.electronAPI.providersSave(_prov.config);
+      writeProvidersCache(_prov);
+      reloadChatAgents();
       if (SETTINGS_ONLY) window.electronAPI.settingsChanged?.(); // the main window looks its agents up again
-      else reloadChatAgents();
       document.getElementById('providers-status').textContent = '';
     } catch (e) { document.getElementById('providers-status').textContent = `Could not save: ${e.message}`; return; }
     if (!redrawStatus) return;
@@ -22146,6 +22785,7 @@
     try {
       const status = await window.electronAPI.providersStatus(THREAD_HARNESSES.map(h => h.bin));
       _prov.agents = status.agents; _prov.at = Date.now();
+      writeProvidersCache(_prov);
       drawProvidersHead(); drawProviderList(); drawProviderStatus();
     } catch {}
   }
@@ -22156,10 +22796,12 @@
       if (e.target.dataset.act === 'enable') {
         const where = e.target.closest('.prov-list') ? '.prov-list' : '.prov-ed-status';
         provCfg(e.target.dataset.id).enabled = e.target.checked;
+        writeProvidersCache(_prov);
         drawProviderList(); drawProviderStatus();
         panel.querySelector(`${where} [data-act="enable"][data-id="${e.target.dataset.id}"]`)?.focus();
-        void saveProviders(false);
-      } else if (e.target.dataset.f) { readProviderForm(); void saveProviders(e.target.dataset.f === 'bin'); }
+        if (_provConfigLoaded) void saveProviders(false);
+        else _provPendingEnable[e.target.dataset.id] = e.target.checked;
+      } else if (e.target.dataset.f && _provConfigLoaded) { readProviderForm(); void saveProviders(e.target.dataset.f === 'bin'); }
     });
     // A variable name the CLI could not read is flagged as you type (the main process drops it on save).
     panel?.addEventListener('input', e => {
@@ -22229,6 +22871,7 @@
     saveState();
     if (cat === 'skills') renderSkillsSettings();
     if (cat === 'providers') renderProvidersSettings();
+    if (cat === 'threads') refreshThreadHarnessSetting();
     if (cat === 'advanced') renderMobilePairing();
   }
 
