@@ -1,12 +1,74 @@
 ---
 name: terminalvibe-orchestration
-description: Open agents or browser tabs in existing TerminalVibe splits or new splits, navigate browser panes, arrange panes, inspect terminal output and browser content, and send follow-up input. Use when the user asks to open, inspect, or coordinate panes, agents, terminals, or embedded browser tabs inside TerminalVibe.
+description: Open agents or browser tabs in existing TerminalVibe splits or new splits, navigate browser panes, arrange panes, inspect terminal output and browser content, send follow-up input, and securely request user secrets (API keys, tokens, passwords) as environment variable names without revealing plaintext values. Use when coordinating TerminalVibe panes/tabs or whenever you need a secret or credential from the user.
 ---
 
 Use the bundled Node.js client `scripts/tv.js` relative to this skill directory.
 TerminalVibe must be running with agent control support, either the Electron app
 or `npm run dev` with one TerminalVibe browser tab open. The client needs Node.js
 18+. After updating the server, restart dev mode and refresh the browser tab.
+
+## Request secrets safely (never ask for plaintext secrets in chat)
+
+Whenever you need an API key, token, password, or other credential from the user,
+**NEVER ask the user to type or paste the plaintext secret into chat.** Use
+TerminalVibe's secret request flow instead: TerminalVibe prompts the user in a
+masked dialog, stores the value only in main-process memory for this session
+(scoped to your pane, never written to disk, and cleared when the pane or app
+closes), and returns **only the environment variable name** to you.
+
+1. Check which secret variable names are already available for this pane:
+
+```sh
+node scripts/tv.js secret-list
+```
+
+Returns `{"secrets":["STRIPE_API_KEY"]}` (names only, never values).
+
+2. Request a secret from the user (suggest a descriptive POSIX variable name and
+a clear reason):
+
+```sh
+node scripts/tv.js secret-request '{"name":"STRIPE_API_KEY","reason":"Run Stripe webhook tests"}'
+```
+
+The user may confirm or adjust the variable name before approving. On approval,
+TerminalVibe returns only the variable name:
+`{"approved":true,"name":"STRIPE_API_KEY","envVar":"STRIPE_API_KEY"}`
+(or `{"approved":false,"denied":true}` if declined — respect a denial and do not
+re-prompt repeatedly). Pass `"replace":true` only if the user needs to update an
+already-set secret.
+
+3. Use the secret strictly by its variable name without ever reading its value:
+
+- **Run a command with the secret injected into its environment**:
+
+```sh
+node scripts/tv.js secret-exec '{"secrets":["STRIPE_API_KEY"],"cwd":"/absolute/project","command":"curl -s -H \"Authorization: Bearer $STRIPE_API_KEY\" https://api.stripe.com/v1/balance"}'
+```
+
+Or without a shell using `argv` (preferred when possible; avoids shell quoting
+and works identically across OSes):
+
+```sh
+node scripts/tv.js secret-exec '{"secrets":["STRIPE_API_KEY"],"cwd":"/absolute/project","argv":["node","scripts/test-stripe.js"]}'
+```
+
+`cwd` defaults to the current working directory if omitted; optional `timeoutMs`
+accepts `1000`–`300000` (default `60000`). On Windows shells, reference
+`$env:VAR_NAME` in `command` or use `argv`. TerminalVibe injects the secret only
+into that child process, strips `TERMINALVIBE_CONTROL_FILE`, and automatically
+redacts secret values (including URL, base64, hex, and JSON-escaped forms) from
+`stdout` and `stderr` before returning output.
+
+- **Launch a terminal pane with the secret injected**:
+Add `"secrets":["STRIPE_API_KEY"]` to a terminal leaf in `launch`. TerminalVibe
+injects the secret directly into that pane's PTY environment and redacts secret
+values from `read` output.
+
+Never attempt to echo, log, encode, exfiltrate, or write secret values to files
+or chat. Check `list.capabilities.secretRequest` if unsure whether the running
+instance supports secret requests.
 
 ## Subagents: use `delegate_task`, not panes
 

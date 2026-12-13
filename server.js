@@ -16,6 +16,7 @@ const { WebSocketServer } = require("ws");
 const pty = require("node-pty");
 const { hasRunningProcess, runningProcessInfo, runningProcessDetails, processWorkingDirectory } = require("./electron/proc");
 const { startAgentControl, validateLaunch, dispatchWithCapabilities, canReplaceSession } = require('./electron/agent-control');
+const { createSecretStore, validateSecretRequestParams, validateSecretName } = require('./electron/secrets');
 const { listRunningServers, killServer } = require('./electron/servers');
 const { terminalEnv } = require('./electron/terminal-env');
 const { prepareShellStartup } = require('./electron/shell-startup');
@@ -24,15 +25,30 @@ const { randomUUID, createHash, timingSafeEqual } = require('crypto');
 let agentControl;
 const agentClients = new Set();
 const agentRequests = new Map();
+const secretStore = createSecretStore();
+const pendingSecretRequests = new Map();
 const controlReady = startAgentControl({
   directory: path.join(os.homedir(), '.terminalvibe', 'control'),
-  dispatch(request) {
-    if (!request || !['list', 'launch', 'read', 'send', 'focus', 'arrange', 'resize', 'place', 'navigate'].includes(request.method)) throw new Error('Unknown method');
+  async dispatch(request) {
+    if (!request || !['list', 'launch', 'read', 'send', 'focus', 'arrange', 'resize', 'place', 'navigate', 'secret-request', 'secret-list', 'secret-exec'].includes(request.method)) throw new Error('Unknown method');
+    if (request.method === 'secret-list') {
+      const paneId = typeof request.params?.paneId === 'string' && request.params.paneId.trim() ? request.params.paneId.trim() : null;
+      return { secrets: secretStore.listNames(paneId) };
+    }
+    if (request.method === 'secret-exec') {
+      return secretStore.exec(request.params);
+    }
     if (request.method === 'launch') validateLaunch(request.params);
+    if (request.method === 'secret-request') {
+      const parsed = validateSecretRequestParams(request.params);
+      if (!parsed.replace && secretStore.has(parsed.paneId, parsed.name)) {
+        return { approved: true, name: parsed.name, envVar: parsed.name, alreadySet: true };
+      }
+    }
     const clients = [...agentClients].filter(client => client.readyState === client.OPEN);
     if (clients.length !== 1) throw new Error(clients.length ? 'Multiple browser tabs connected. Keep one TerminalVibe browser tab open for orchestration.' : 'No ready browser tab. Open or refresh TerminalVibe in your browser.');
     const client = clients[0];
-    return dispatchWithCapabilities(request, request => new Promise((resolve, reject) => {
+    const sendClient = req => new Promise((resolve, reject) => {
       if (client.readyState !== client.OPEN || !agentClients.has(client) || agentClients.size !== 1) return reject(new Error('Browser connection changed; inspect list before retrying'));
       const id = randomUUID();
       const timer = setTimeout(() => {
@@ -40,8 +56,31 @@ const controlReady = startAgentControl({
         reject(new Error('Browser request timed out; inspect list before retrying a mutation'));
       }, 15000);
       agentRequests.set(id, { client, resolve, reject, timer });
-      client.send(JSON.stringify({ ...request, id, type: 'agent:request' }));
-    }));
+      client.send(JSON.stringify({ ...req, id, type: 'agent:request' }));
+    });
+    const result = await dispatchWithCapabilities(request, req => {
+      if (req.method === 'secret-request') {
+        const parsed = validateSecretRequestParams(req.params);
+        return new Promise((resolve, reject) => {
+          if (client.readyState !== client.OPEN || !agentClients.has(client) || agentClients.size !== 1) return reject(new Error('Browser connection changed; inspect list before retrying'));
+          const id = randomUUID();
+          const timer = setTimeout(() => {
+            pendingSecretRequests.delete(id);
+            reject(new Error('Secret request timed out waiting for user input'));
+          }, 300000);
+          pendingSecretRequests.set(id, { client, resolve, reject, timer, paneId: parsed.paneId, name: parsed.name });
+          client.send(JSON.stringify({ type: 'secret:request', id, name: parsed.name, reason: parsed.reason, paneId: parsed.paneId, replace: parsed.replace }));
+        });
+      }
+      if (req.method === 'launch') {
+        return sendClient({ ...req, params: secretStore.prepareLaunch(req.params) });
+      }
+      return sendClient(req);
+    });
+    if (request.method === 'read' && result && typeof result.text === 'string') {
+      return { ...result, text: secretStore.redact(result.text) };
+    }
+    return result;
   }
 }).then(control => {
   agentControl = control;
@@ -93,6 +132,7 @@ const MIME_TYPES = {
 // ─────────────────────────────────────────────────────────────
 
 const skillManager = require('./electron/skill-manager').createSkillManager();
+try { skillManager.syncBundled(); } catch {}
 
 const appServer = http.createServer((req, res) => {
   // Refuse DNS-rebinding: a hostile page resolving its own name to 127.0.0.1 could otherwise read /local/* and kill servers.
@@ -209,7 +249,7 @@ const appServer = http.createServer((req, res) => {
 // ─────────────────────────────────────────────────────────────
 
 class PTYSession {
-  constructor(sessionId, cols, rows, sendCb, cwd, executable, argv, returnToShell = false) {
+  constructor(sessionId, cols, rows, sendCb, cwd, executable, argv, returnToShell = false, secretEnv = null) {
     this.id = sessionId;
     this.cols = cols;
     this.rows = rows;
@@ -222,6 +262,7 @@ class PTYSession {
     this.executable = executable;
     this.argv = argv;
     this.returnToShell = returnToShell;
+    this.secretEnv = secretEnv;
   }
 
   start() {
@@ -249,6 +290,7 @@ class PTYSession {
       env: {
         ...terminalEnv(),
         ...extraEnv,
+        ...(this.secretEnv || {}),
         TERMINALVIBE_PANE_ID: this.id,
         ...(agentControl ? { TERMINALVIBE_CONTROL_FILE: agentControl.file } : {}),
       },
@@ -407,6 +449,24 @@ wss.on("connection", (ws) => {
           if (msg.error) pending.reject(new Error(msg.error)); else pending.resolve(msg.result);
           break;
         }
+        case 'secret:resolve': {
+          const pending = pendingSecretRequests.get(msg.id);
+          if (!pending || pending.client !== ws) break;
+          clearTimeout(pending.timer);
+          pendingSecretRequests.delete(msg.id);
+          if (!msg.approved) {
+            pending.resolve({ approved: false, denied: true });
+            break;
+          }
+          try {
+            const finalName = validateSecretName(typeof msg.name === 'string' && msg.name.trim() ? msg.name.trim() : pending.name);
+            secretStore.set(pending.paneId, finalName, typeof msg.value === 'string' ? msg.value : '');
+            pending.resolve({ approved: true, name: finalName, envVar: finalName });
+          } catch (err) {
+            pending.reject(err);
+          }
+          break;
+        }
         case "create": {
           await controlReady;
           const sid = msg.id || "";
@@ -423,9 +483,17 @@ wss.on("connection", (ws) => {
           }
           if (sid && !SESSIONS[sid]) {
             try {
+              let secretEnv = null;
+              if (msg.secretGrant !== undefined) {
+                secretEnv = secretStore.consumeGrant(msg.secretGrant);
+                if (!secretEnv) {
+                  if (msg.requestId) ws.send(JSON.stringify({ type: 'agent:created', requestId: msg.requestId, started: false }));
+                  break;
+                }
+              }
               const session = new PTYSession(sid, cols, rows, (data) => {
                 if (ws.readyState === ws.OPEN) ws.send(data);
-              }, cwd, msg.executable, msg.argv, msg.returnToShell === true);
+              }, cwd, msg.executable, msg.argv, msg.returnToShell === true, secretEnv);
               session.start();
               SESSIONS[sid] = session;
               if (!localSessions.includes(sid)) localSessions.push(sid);
@@ -447,6 +515,7 @@ wss.on("connection", (ws) => {
         }
         case "close": {
           const sid = msg.id || "";
+          secretStore.revokePane(sid);
           const session = SESSIONS[sid];
           if (session) {
             delete SESSIONS[sid];
@@ -479,7 +548,14 @@ wss.on("connection", (ws) => {
       agentRequests.delete(id);
       pending.reject(new Error('Browser disconnected; inspect list before retrying a mutation'));
     }
+    for (const [id, pending] of pendingSecretRequests) {
+      if (pending.client !== ws) continue;
+      clearTimeout(pending.timer);
+      pendingSecretRequests.delete(id);
+      pending.reject(new Error('Browser disconnected during secret request'));
+    }
     for (const sid of localSessions) {
+      secretStore.revokePane(sid);
       const session = SESSIONS[sid];
       if (session) {
         delete SESSIONS[sid];
@@ -494,6 +570,12 @@ wss.on("connection", (ws) => {
 // ─────────────────────────────────────────────────────────────
 
 function shutdownGracefully() {
+  for (const [id, pending] of pendingSecretRequests) {
+    clearTimeout(pending.timer);
+    pendingSecretRequests.delete(id);
+    pending.reject(new Error('Server shutting down'));
+  }
+  secretStore.clear();
   if (agentControl) agentControl.close();
   console.log("[server] Shutting down gracefully...");
 

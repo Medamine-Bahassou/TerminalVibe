@@ -10,7 +10,7 @@ const { spawn } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { OPENUI_BRIEF } = require('./delegate-mcp'); // Codex gets the OpenUI brief as developer instructions
+const { OPENUI_BRIEF, ORCHESTRATION_INSTRUCTIONS } = require('./delegate-mcp'); // Codex gets the orchestration + OpenUI briefs as developer instructions
 
 const ASK_INPUT = 'Type something';
 const skillReferences = text => text.matchAll(/(?:^|[\s([{])\$([\w:.-]+?)(?=$|[\s,!?;)\]}]|\.(?=$|\s))/g);
@@ -371,7 +371,7 @@ class CodexSession extends Session {
     this.options = options;
     const a = codexAccess(options.access);
     const params = { cwd, ...(options.model && options.model !== 'default' ? { model: options.model } : {}), ...(a.approvalPolicy ? { approvalPolicy: a.approvalPolicy, sandbox: a.sandbox } : {}),
-      ...(options.serviceTier ? { serviceTier: options.serviceTier } : {}), developerInstructions: OPENUI_BRIEF };
+      ...(options.serviceTier ? { serviceTier: options.serviceTier } : {}), developerInstructions: `${ORCHESTRATION_INSTRUCTIONS}\n\n${OPENUI_BRIEF}` };
     await this.initialize({ bin, cwd, env, clientVersion, extraArgs });
     const r = resume ? await this.rpc('thread/resume', { ...params, threadId: resume, excludeTurns: true })
       : fork ? await this.rpc('thread/fork', { ...params, threadId: fork, excludeTurns: true })

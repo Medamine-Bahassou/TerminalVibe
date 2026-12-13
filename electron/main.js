@@ -14,6 +14,7 @@ const yaml = require('js-yaml');
 const { hasRunningProcess, runningProcessInfo, runningProcessInfoFresh, processWorkingDirectory } = require('./proc');
 const { createPtyFlow } = require('./pty-flow');
 const { startAgentControl, validateLaunch, dispatchWithCapabilities, canReplaceSession } = require('./agent-control');
+const { createSecretStore, validateSecretRequestParams, validateSecretName } = require('./secrets');
 const { listRunningServers, killServer } = require('./servers');
 const { terminalEnv } = require('./terminal-env');
 const { prepareShellStartup } = require('./shell-startup');
@@ -39,6 +40,8 @@ if (process.platform === 'win32') {
 }
 let agentControl = null;
 const agentRequests = new Map();
+const secretStore = createSecretStore();
+const pendingSecretRequests = new Map();
 ipcMain.on('agent:result', (event, { id, result, error }) => {
   const pending = agentRequests.get(id);
   if (!pending || event.sender !== pending.sender) return;
@@ -46,12 +49,50 @@ ipcMain.on('agent:result', (event, { id, result, error }) => {
   agentRequests.delete(id);
   if (error) pending.reject(new Error(error)); else pending.resolve(result);
 });
-function dispatchAgentRequest(request) {
-  if (!request || !['list', 'launch', 'read', 'send', 'focus', 'arrange', 'resize', 'place', 'navigate'].includes(request.method)) throw new Error('Unknown method');
+ipcMain.on('secret:resolve', (event, payload = {}) => {
+  const pending = pendingSecretRequests.get(payload.id);
+  if (!pending || event.sender !== pending.sender) return;
+  clearTimeout(pending.timer);
+  pendingSecretRequests.delete(payload.id);
+  if (!payload.approved) {
+    pending.resolve({ approved: false, denied: true });
+    return;
+  }
+  try {
+    const finalName = validateSecretName(typeof payload.name === 'string' && payload.name.trim() ? payload.name.trim() : pending.name);
+    secretStore.set(pending.paneId, finalName, typeof payload.value === 'string' ? payload.value : '');
+    // Return ONLY the variable name, never the secret value.
+    pending.resolve({ approved: true, name: finalName, envVar: finalName });
+  } catch (err) {
+    pending.reject(err);
+  }
+});
+function clearPendingSecrets(reason = 'Secret request cancelled') {
+  for (const [id, pending] of pendingSecretRequests) {
+    clearTimeout(pending.timer);
+    pendingSecretRequests.delete(id);
+    pending.reject(new Error(reason));
+  }
+}
+async function dispatchAgentRequest(request) {
+  if (!request || !['list', 'launch', 'read', 'send', 'focus', 'arrange', 'resize', 'place', 'navigate', 'secret-request', 'secret-list', 'secret-exec'].includes(request.method)) throw new Error('Unknown method');
+  if (request.method === 'secret-list') {
+    const paneId = typeof request.params?.paneId === 'string' && request.params.paneId.trim() ? request.params.paneId.trim() : null;
+    return { secrets: secretStore.listNames(paneId) };
+  }
+  if (request.method === 'secret-exec') {
+    return secretStore.exec(request.params);
+  }
   if (request.method === 'launch') validateLaunch(request.params);
+  if (request.method === 'secret-request') {
+    const parsed = validateSecretRequestParams(request.params);
+    if (!parsed.replace && secretStore.has(parsed.paneId, parsed.name)) {
+      return { approved: true, name: parsed.name, envVar: parsed.name, alreadySet: true };
+    }
+  }
   if (!mainWindow || mainWindow.isDestroyed() || mainWindow.webContents.isLoading()) throw new Error('Main window is not ready');
   const sender = mainWindow.webContents;
-  return dispatchWithCapabilities(request, request => new Promise((resolve, reject) => {
+  const sendRenderer = req => new Promise((resolve, reject) => {
     if (sender.isDestroyed() || sender.isLoading()) return reject(new Error('Main window is not ready'));
     const id = require('crypto').randomUUID();
     const timer = setTimeout(() => {
@@ -59,8 +100,32 @@ function dispatchAgentRequest(request) {
       reject(new Error('Control request timed out; inspect list before retrying a mutation'));
     }, 15000);
     agentRequests.set(id, { resolve, reject, timer, sender });
-    sender.send('agent:request', { ...request, id });
-  }));
+    sender.send('agent:request', { ...req, id });
+  });
+  const result = await dispatchWithCapabilities(request, req => {
+    if (req.method === 'secret-request') {
+      const parsed = validateSecretRequestParams(req.params);
+      return new Promise((resolve, reject) => {
+        if (sender.isDestroyed() || sender.isLoading()) return reject(new Error('Main window is not ready'));
+        const id = require('crypto').randomUUID();
+        const timer = setTimeout(() => {
+          pendingSecretRequests.delete(id);
+          reject(new Error('Secret request timed out waiting for user input'));
+        }, 300000);
+        pendingSecretRequests.set(id, { resolve, reject, timer, sender, paneId: parsed.paneId, name: parsed.name });
+        try { if (!mainWindow.isFocused()) mainWindow.flashFrame(true); } catch {}
+        sender.send('secret:request', { id, name: parsed.name, reason: parsed.reason, paneId: parsed.paneId, replace: parsed.replace });
+      });
+    }
+    if (req.method === 'launch') {
+      return sendRenderer({ ...req, params: secretStore.prepareLaunch(req.params) });
+    }
+    return sendRenderer(req);
+  });
+  if (request.method === 'read' && result && typeof result.text === 'string') {
+    return { ...result, text: secretStore.redact(result.text) };
+  }
+  return result;
 }
 
 // ── Helpers ──
@@ -699,6 +764,7 @@ const skillManager = require('./skill-manager').createSkillManager({
     ? path.join(process.resourcesPath, 'skills', 'terminalvibe-orchestration')
     : path.join(__dirname, '..', 'skills', 'terminalvibe-orchestration'),
 });
+try { skillManager.syncBundled(); } catch {}
 ipcMain.handle('skills:list', () => skillManager.list());
 ipcMain.handle('skills:set-enabled', (_event, id, enabled) => skillManager.setEnabled(id, enabled));
 
@@ -1700,10 +1766,15 @@ ipcMain.handle('ssh:save-host', sshSettings((host, oldName) => saveSshHost(host,
 ipcMain.handle('ssh:remove-host', sshSettings(name => removeSshHost(String(name || ''))));
 ipcMain.handle('ssh:test-host', sshSettings(name => testSshHost(String(name || ''))));
 
-function createTerminal(_e, { id, cols, rows, cwd, argv, executable, replaceIdle, replaceClaude, returnToShell, inheritFromId, shell: shellId, restoreOnly, provider, openCodeV2 }) {
+function createTerminal(_e, { id, cols, rows, cwd, argv, executable, replaceIdle, replaceClaude, returnToShell, inheritFromId, shell: shellId, restoreOnly, provider, openCodeV2, secretGrant }) {
   if (restoreOnly === true && ptys.has(id)) return true;
   let startup;
   try {
+    let secretEnv = null;
+    if (secretGrant !== undefined) {
+      secretEnv = secretStore.consumeGrant(secretGrant);
+      if (!secretEnv) return false;
+    }
     if (replaceIdle && ptys.has(id) && !canReplaceSession(runningProcessInfo(ptys.get(id).pid), replaceClaude === true)) return false;
     if (ptys.has(id)) {
       // Replace old PTY — remove exit listener first to avoid sending
@@ -1753,7 +1824,7 @@ function createTerminal(_e, { id, cols, rows, cwd, argv, executable, replaceIdle
       cols: cols || 80,
       rows: rows || 24,
       cwd: spawnCwd,
-      env: { ...env, ...startup.env, TERMINALVIBE_PANE_ID: id,
+      env: { ...env, ...startup.env, ...(secretEnv || {}), TERMINALVIBE_PANE_ID: id,
         ...(agentControl ? { TERMINALVIBE_CONTROL_FILE: agentControl.file } : {}) },
     });
     if (ssh) t.tvSshKill = ssh.killArgs;
@@ -1844,6 +1915,7 @@ ipcMain.on('terminal:write', (_e, { id, data }) => {
 // xterm parsed `n` chars of this terminal's output (see pty-flow.js).
 ipcMain.on('terminal:ack', (_e, { id, n }) => ptyFlow.get(id)?.ack(n));
 ipcMain.on('terminal:close', (_e, id) => {
+  secretStore.revokePane(id);
   require('./chat-sdk').stop(id); // a Chat tab's agent session goes with its tab
   notifyBusy.delete(id); ptyIO.delete(id);
   const t = ptys.get(id);
@@ -1885,6 +1957,8 @@ ipcMain.handle('providers:update-agent', (e, id) => providers.updateAgent(id, te
 }));
 ipcMain.handle('providers:save', (_e, config) => providers.save(config));
 ipcMain.on('terminal:kill-all', () => {
+  clearPendingSecrets();
+  secretStore.clear();
   require('./chat-sdk').stopAll();
   notifyBusy.clear(); ptyIO.clear();
   // A flow-paused PTY stops draining ConPTY output, and closing a pseudo-console whose output isn't drained can block.

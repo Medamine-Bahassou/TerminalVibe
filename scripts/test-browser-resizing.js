@@ -102,6 +102,8 @@ app.whenReady().then(async () => {
     check(!drawer.inert && contentWrap.querySelectorAll('.browser-history-drawer').length === 1,
       'Reopening did not reuse the closing drawer');
     toggleBrowserHistoryDrawer(entry, contentWrap);
+    // Closed from its search box (Ctrl+H / Esc): focus returns to the page, so the next Ctrl+H reaches it.
+    check(document.activeElement === contentWrap.querySelector('webview.browser-surface'), 'Closing history left focus off the page');
     await slide.finished;
     await frame();
     check(!drawer.isConnected, 'History drawer remained after closing');

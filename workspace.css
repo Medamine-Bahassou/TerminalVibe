@@ -916,17 +916,18 @@ body #sidebar.expanded .ws-folder-row.drop-below .ws-folder-header { background:
 
 /* Overlay motion is opt-in via Appearance and follows the OS motion preference. */
 @media (prefers-reduced-motion: no-preference) {
-  body.ui-animations :is(#prompt-overlay, #close-confirm-overlay, #settings-overlay) {
+  body.ui-animations :is(#prompt-overlay, #close-confirm-overlay, #secret-request-overlay, #settings-overlay) {
     opacity:0;
     transition:opacity 180ms ease-out, display 180ms allow-discrete;
   }
-  body.ui-animations :is(#prompt-overlay, #close-confirm-overlay, #settings-overlay).open { opacity:1; }
-  body.ui-animations :is(#prompt-modal, #close-confirm-modal, #settings-modal) {
+  body.ui-animations :is(#prompt-overlay, #close-confirm-overlay, #secret-request-overlay, #settings-overlay).open { opacity:1; }
+  body.ui-animations :is(#prompt-modal, #close-confirm-modal, #secret-request-modal, #settings-modal) {
     transform:scale(.96);
     transition:transform 180ms cubic-bezier(.2,.8,.2,1);
   }
   body.ui-animations #prompt-overlay.open #prompt-modal,
   body.ui-animations #close-confirm-overlay.open #close-confirm-modal,
+  body.ui-animations #secret-request-overlay.open #secret-request-modal,
   body.ui-animations #settings-overlay.open #settings-modal { transform:scale(1); }
   /* Usage modal is created/removed, not toggled: enter via @starting-style, leave via .closing. */
   body.ui-animations :is(#usage-overlay, #pulls-overlay) { transition:opacity 180ms ease-out; }
@@ -970,11 +971,12 @@ body #sidebar.expanded .ws-folder-row.drop-below .ws-folder-header { background:
   }
   body.ui-animations #ctx.open { opacity:1; }
   @starting-style {
-    body.ui-animations :is(#prompt-overlay, #close-confirm-overlay, #settings-overlay).open,
+    body.ui-animations :is(#prompt-overlay, #close-confirm-overlay, #secret-request-overlay, #settings-overlay).open,
     body.ui-animations :is(#profile-picker, #tab-search, #usage-overlay, #pulls-overlay) { opacity:0; }
     body.ui-animations :is(#usage-modal, #pulls-modal),
     body.ui-animations #prompt-overlay.open #prompt-modal,
     body.ui-animations #close-confirm-overlay.open #close-confirm-modal,
+    body.ui-animations #secret-request-overlay.open #secret-request-modal,
     body.ui-animations #settings-overlay.open #settings-modal,
     body.ui-animations :is(#profile-picker .pp-inner, #tab-search .ts-inner) { transform:scale(.96); }
     body.ui-animations #ctx.open { opacity:0; }
@@ -989,7 +991,7 @@ body #sidebar.expanded .ws-folder-row.drop-below .ws-folder-header { background:
 /* The old settings opacity utility must also obey the toggle and reduced motion. */
 #settings-overlay { transition:none; }
 
-:is(#prompt-overlay, #close-confirm-overlay, #settings-overlay):not(.open) { pointer-events:none; }
+:is(#prompt-overlay, #close-confirm-overlay, #secret-request-overlay, #settings-overlay):not(.open) { pointer-events:none; }
 
 
 
@@ -1326,10 +1328,14 @@ body .ctx-item:hover .ctx-shell-icon { fill:var(--fg); }
 body #sidebar.expanded:not(.hover-overlay) { flex-shrink:0; }
 
 /* ── Terminal: email addresses blurred until clicked (decoration from blurTermEmails) ── */
-.xterm .xterm-decoration:is(.term-email-blur, .term-user-blur) {
-  -webkit-backdrop-filter:blur(4px); backdrop-filter:blur(4px);
-  background:color-mix(in srgb,var(--fg) 6%,transparent);
-  border-radius:4px !important;
+/* Blur lives on a slightly larger ::before with feathered edges, so it reads as a soft smudge, not a hard box. */
+.xterm .xterm-decoration:is(.term-email-blur, .term-user-blur) { overflow:visible; }
+.xterm .xterm-decoration:is(.term-email-blur, .term-user-blur):not(.shown)::before {
+  content:''; position:absolute; inset:-3px -6px;
+  -webkit-backdrop-filter:blur(5px); backdrop-filter:blur(5px);
+  -webkit-mask-image:linear-gradient(90deg,transparent,#000 6px,#000 calc(100% - 6px),transparent), linear-gradient(transparent,#000 3px,#000 calc(100% - 3px),transparent);
+  -webkit-mask-composite:source-in; mask-composite:intersect;
+  pointer-events:none;
 }
 .xterm .xterm-decoration.term-email-blur { pointer-events:auto; cursor:pointer; }
 .xterm .xterm-decoration.term-user-blur { pointer-events:none; }
@@ -1339,7 +1345,7 @@ body:not(.blur-work-usernames) .xterm .xterm-decoration.term-user-blur { display
 /* Settings → Hide email addresses off (xterm sets display inline, hence !important). */
 body.show-emails .xterm .xterm-decoration.term-email-blur { display:none !important; }
 /* Keep revealed addresses clickable so the next click restores their blur. */
-.xterm .xterm-decoration.term-email-blur.shown { -webkit-backdrop-filter:none; backdrop-filter:none; background:transparent; pointer-events:auto; cursor:pointer; }
+.xterm .xterm-decoration.term-email-blur.shown { background:transparent; pointer-events:auto; cursor:pointer; }
 
 /* ── Thread history tab: the history page covers its tab's (unused) shell ── */
 #pane-area .term-slot > #sbr-thread { position:absolute; inset:0; z-index:5; background:var(--bg); color:var(--fg); font-family:var(--ui-font); }
@@ -5877,3 +5883,212 @@ html body #settings-modal .skills-search > input:is(:hover, :focus) { background
   white-space:nowrap;
   flex-shrink:0;
 }
+
+/* ── Secret request modal (prompt-modal shell: --bg body, --ui-surface footer strip, --input-* fields) ── */
+#secret-request-overlay {
+  padding:0;
+  border:0;
+  background:transparent;
+  color:var(--fg);
+  max-width:calc(100vw - 32px);
+  overflow:visible;
+}
+#secret-request-overlay::backdrop {
+  background:rgba(0,0,0,0.5);
+  backdrop-filter:blur(8px);
+  -webkit-backdrop-filter:blur(8px);
+}
+body #secret-request-modal {
+  width:440px;
+  max-width:calc(100vw - 32px);
+  padding:0;
+  background:var(--bg);
+  border:1px solid color-mix(in srgb,var(--bg) 86%,var(--fg));
+  border-radius:12px !important;
+  overflow:hidden;
+  box-shadow:0 1px 2px #0006, 0 8px 24px #0006, 0 32px 80px #0008;
+}
+#secret-request-modal .sr-body { padding:18px 18px 16px; display:flex; flex-direction:column; gap:12px; }
+#secret-request-modal .sr-head { display:flex; align-items:center; gap:8px; min-width:0; }
+#secret-request-modal .sr-icon { color:var(--muted-text); font-size:16px; line-height:1; flex-shrink:0; }
+#secret-request-modal #sr-title { margin:0; font:600 14px/20px var(--ui-font); color:var(--fg); flex-shrink:0; }
+#secret-request-modal .sr-source {
+  margin-left:auto;
+  font:400 12px/18px var(--ui-font);
+  color:var(--dim-text);
+  overflow:hidden;
+  text-overflow:ellipsis;
+  white-space:nowrap;
+  min-width:0;
+}
+#secret-request-modal .sr-queue {
+  flex-shrink:0;
+  padding:2px 6px;
+  border-radius:4px !important;
+  background:var(--ui-hover);
+  color:var(--dim-text);
+  font:500 11px/16px var(--ui-font);
+  font-variant-numeric:tabular-nums;
+}
+#secret-request-modal .sr-reason {
+  margin:-4px 0 0;
+  font:400 13px/19px var(--ui-font);
+  color:var(--muted-text);
+  overflow-wrap:anywhere;
+}
+#secret-request-modal .sr-field { display:flex; flex-direction:column; gap:6px; }
+#secret-request-modal .sr-label { font:500 12px/16px var(--ui-font); color:var(--muted-text); }
+body #secret-request-modal .sr-input {
+  width:100%;
+  height:34px;
+  padding:0 10px;
+  background:var(--input-bg);
+  border:1px solid var(--input-border);
+  border-radius:var(--control-radius) !important;
+  color:var(--fg);
+  font:400 13px/20px var(--ui-font);
+  box-shadow:none;
+  outline:none;
+  transition:border-color 140ms, box-shadow 140ms;
+}
+body #secret-request-modal .sr-input.sr-mono { font:400 12.5px/20px var(--mono-font); }
+body #secret-request-modal .sr-input:focus {
+  border-color:var(--input-border-focus);
+  box-shadow:var(--input-ring);
+}
+body #secret-request-modal .sr-secret-wrap {
+  display:flex;
+  align-items:center;
+  height:34px;
+  padding:0 4px 0 10px;
+  background:var(--input-bg);
+  border:1px solid var(--input-border);
+  border-radius:var(--control-radius) !important;
+  transition:border-color 140ms, box-shadow 140ms;
+}
+body #secret-request-modal .sr-secret-wrap:focus-within {
+  border-color:var(--input-border-focus);
+  box-shadow:var(--input-ring);
+}
+body #secret-request-modal .sr-secret-input,
+body #secret-request-modal .sr-secret-input:hover,
+body #secret-request-modal .sr-secret-input:focus {
+  flex:1;
+  min-width:0;
+  height:100%;
+  padding:0;
+  border:0;
+  background:transparent;
+  color:var(--fg);
+  font:400 13px/20px var(--mono-font);
+  box-shadow:none;
+  outline:none;
+}
+body #secret-request-modal .sr-secret-input::placeholder {
+  font-family:var(--ui-font);
+  color:var(--dim-text);
+}
+body #secret-request-modal .sr-toggle {
+  width:26px;
+  height:26px;
+  display:grid;
+  place-items:center;
+  flex-shrink:0;
+  border:0;
+  border-radius:6px !important;
+  background:transparent;
+  color:var(--muted-text);
+  font-size:14px;
+  cursor:pointer;
+  transition:background-color 140ms, color 140ms;
+}
+body #secret-request-modal .sr-toggle:hover { background:var(--ui-hover); color:var(--fg); }
+body #secret-request-modal .sr-toggle:focus-visible {
+  outline:none;
+  box-shadow:0 0 0 2px var(--bg), 0 0 0 4px color-mix(in srgb,var(--accent) 60%,transparent);
+}
+#secret-request-modal .sr-note {
+  font:400 11.5px/16px var(--ui-font);
+  color:var(--dim-text);
+}
+body #secret-request-modal .prompt-actions {
+  display:flex;
+  align-items:center;
+  gap:8px;
+  margin:0;
+  min-height:44px;
+  padding:8px 12px 8px 18px;
+  background:var(--ui-surface);
+  border-top:1px solid var(--ui-line);
+}
+#secret-request-modal .sr-error {
+  margin-right:auto;
+  font:400 12px/16px var(--ui-font);
+  color:var(--ui-error);
+  min-width:0;
+  overflow:hidden;
+  text-overflow:ellipsis;
+  white-space:nowrap;
+}
+body #secret-request-modal .prompt-actions button {
+  height:24px;
+  min-height:0;
+  padding:0 10px;
+  border-radius:6px !important;
+  font:500 13px/1 var(--ui-font);
+  cursor:pointer;
+  transition:background-color 140ms, color 140ms, border-color 140ms, box-shadow 140ms;
+}
+body #secret-request-modal #sr-deny {
+  background:transparent;
+  border:1px solid var(--border);
+  color:var(--fg);
+}
+body #secret-request-modal #sr-deny:hover { background:var(--ui-hover); }
+body #secret-request-modal #sr-approve {
+  background:var(--accent);
+  border:1px solid transparent;
+  color:#0d1017;
+}
+body #secret-request-modal #sr-approve:hover:not(:disabled) {
+  background:color-mix(in srgb,var(--accent) 85%,#fff);
+}
+body #secret-request-modal #sr-approve:disabled { opacity:.45; cursor:default; }
+body #secret-request-modal .prompt-actions button:focus-visible {
+  outline:none;
+  box-shadow:0 0 0 2px var(--ui-surface), 0 0 0 4px color-mix(in srgb,var(--accent) 60%,transparent);
+}
+@media (prefers-reduced-motion: reduce) {
+  body #secret-request-modal :is(.sr-input, .sr-secret-wrap, .sr-toggle, .prompt-actions button) { transition:none; }
+}
+
+/* ── Chat math (KaTeX, renderMathBlocks) ── raw TeX shows until KaTeX loads; display math scrolls sideways when wide. */
+.thr-msg-text .thr-math { white-space:normal; overflow-wrap:normal; }
+.thr-msg-text .thr-math-display { display:block; margin:8px 0; overflow-x:auto; overflow-y:hidden; }
+.thr-msg-text .thr-math-display .katex-display { margin:0; }
+.thr-msg-text .thr-math:not(:has(.katex)) { font-family:var(--mono-font); font-size:12px; color:var(--muted-text); }
+
+/* Thread resumed: a filled green play triangle (the Lucide font glyph is outline-only). */
+.thr-resumed .ph.ph-play { color:var(--ui-success) !important; }
+.thr-resumed .ph.ph-play::before { content:""; display:block; width:.62em; height:.72em; margin:.14em .19em .14em .25em; background:currentColor; clip-path:polygon(0 0, 100% 50%, 0 100%); }
+
+/* ── Chat: a sent reply (a leading "> " quote, userTextHtml) shows the composer's reply card (.thr-reply) at the top of
+   the bubble instead of a link chip (user pick A over a headless card, a card above the bubble and a bare quote).
+   It keeps .thr-cite for copy, select and the chip menu; a click scrolls to the replied message (scrollToRepliedMessage).
+   :is() with an id outranks the chip's #sbr-thread rules and still reaches cloned chat surfaces. ── */
+:is(#sbr-thread, .thr-flow, .thr-snapshot) .thr-msg-text a.thr-cite.thr-cite-reply { position:relative; display:flex; flex-direction:column; align-items:stretch; gap:2px; max-width:none; margin-bottom:4px; text-align:left;
+  padding:6px 8px 8px 12px; background:color-mix(in srgb,var(--bg) 82%,var(--fg)); border-radius:8px !important; font:400 12px/16px var(--ui-font); color:var(--muted-text);
+  white-space:normal; vertical-align:baseline; }
+:is(#sbr-thread, .thr-flow, .thr-snapshot) .thr-msg-text a.thr-cite.thr-cite-reply::before { content:''; position:absolute; left:5px; top:8px; bottom:8px; width:2px; border-radius:2px !important; background:var(--muted-text); }
+:is(#sbr-thread, .thr-flow, .thr-snapshot) .thr-msg-text a.thr-cite.thr-cite-reply > span { overflow:hidden; white-space:normal; text-decoration:none; }
+:is(#sbr-thread, .thr-flow, .thr-snapshot) .thr-msg-text .thr-cite-reply-head { display:flex; align-items:center; justify-content:flex-start; gap:6px; font-weight:500; }
+:is(#sbr-thread, .thr-flow, .thr-snapshot) .thr-msg-text .thr-cite-reply-head > i { font-size:14px; color:var(--muted-text); }
+:is(#sbr-thread, .thr-flow, .thr-snapshot) .thr-msg-text .thr-cite-reply-text { display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow-wrap:anywhere; transition:color 140ms; }
+:is(#sbr-thread, .thr-flow, .thr-snapshot) .thr-msg-text a.thr-cite.thr-cite-reply:hover .thr-cite-reply-text { color:var(--fg); }
+:is(#sbr-thread, .thr-flow, .thr-snapshot) .thr-msg-text a.thr-cite.thr-cite-reply:focus-visible { outline:none; box-shadow:0 0 0 2px color-mix(in srgb,var(--accent) 60%,transparent); }
+@media (prefers-reduced-motion: reduce) { :is(#sbr-thread, .thr-flow, .thr-snapshot) .thr-msg-text .thr-cite-reply-text { transition:none; } }
+
+/* Annotate › tool shortcut number in the button's bottom-right corner (Excalidraw-style) */
+body .claude-image-viewer .civ-edit-bar .civ-tools button { position:relative; }
+body .claude-image-viewer .civ-edit-bar .civ-key { position:absolute; right:1px; bottom:0; font:400 10px/1 var(--mono-font); color:var(--dim-text); pointer-events:none; font-variant-numeric:tabular-nums; }
+body .claude-image-viewer .civ-edit-bar .civ-tools button:is(:hover, [aria-pressed="true"]) .civ-key { color:var(--muted-text); }

@@ -108,7 +108,7 @@ async function resolveLauncher(provider) {
   throw new Error(`${provider} launcher unavailable${failures.length ? ` (failed --version: ${failures.join(', ')})` : ''}. No provider was substituted.`);
 }
 
-async function rpc(descriptor, method, params = {}) {
+async function rpc(descriptor, method, params = {}, timeoutMs = 20000) {
   const d = readJson(descriptor);
   const url = new URL(d.url);
   if (url.protocol !== 'http:' || url.hostname !== '127.0.0.1' || url.pathname !== '/rpc') throw new Error('Invalid local control endpoint');
@@ -126,7 +126,7 @@ async function rpc(descriptor, method, params = {}) {
         } catch (err) { reject(err); }
       });
     });
-    req.setTimeout(20000, () => req.destroy(new Error('Request timed out; inspect list before retrying a mutation')));
+    req.setTimeout(timeoutMs, () => req.destroy(new Error('Request timed out; inspect list before retrying a mutation')));
     req.on('error', reject);
     req.end(body);
   });
@@ -145,7 +145,7 @@ async function main(args) {
   const originalArgs = [...args];
   const method = args.shift();
   if (!method || method === '--help') {
-    console.log('tv.js pair --provider claude|codex [--prompt TEXT] [--cwd DIR]\ntv.js context [--provider claude|codex]\ntv.js instances | list | launch|arrange --file FILE|- | read|send|focus|resize|place|navigate JSON\nnavigate: {paneId,url:"https://example.com/"}\nlaunch in current split: {workspaceId,anchorPaneId,placement:{mode:"tab"},layout:LEAF}\nlaunch browser leaf: {name:"Browser",type:"browser",url:"https://example.com/"}\nread: terminal {paneId,lines:100} or browser {paneId,maxChars:20000,offset:0}\nresize: {paneId,width:"min"|"auto"|PIXELS,height:"min"|"auto"|PIXELS}\nplace: {paneId,anchorPaneId,side:"left"|"right"|"top"|"bottom",compact:true}\nThe instance hosting this process is selected automatically, then TERMINALVIBE_CONTROL_FILE, then a sole live instance. Use --instance FILE otherwise.\nlaunch --inspect includes pane snapshots. JSON also accepts --file FILE|- (UTF-8 BOM supported).');
+    console.log('tv.js pair --provider claude|codex [--prompt TEXT] [--cwd DIR]\ntv.js context [--provider claude|codex]\ntv.js instances | list | launch|arrange --file FILE|- | read|send|focus|resize|place|navigate JSON\ntv.js secret-list | secret-request JSON | secret-exec JSON\nsecret-request: {name:"API_KEY",reason:"Why it is needed",replace?:false} (prompts user; returns only variable name, never value)\nsecret-exec: {secrets:["API_KEY"],cwd:"/abs/dir",command:"..."|argv:[...],timeoutMs?:60000} (injects secrets and redacts output)\nnavigate: {paneId,url:"https://example.com/"}\nlaunch in current split: {workspaceId,anchorPaneId,placement:{mode:"tab"},layout:LEAF}\nlaunch browser leaf: {name:"Browser",type:"browser",url:"https://example.com/"}\nread: terminal {paneId,lines:100} or browser {paneId,maxChars:20000,offset:0}\nresize: {paneId,width:"min"|"auto"|PIXELS,height:"min"|"auto"|PIXELS}\nplace: {paneId,anchorPaneId,side:"left"|"right"|"top"|"bottom",compact:true}\nThe instance hosting this process is selected automatically, then TERMINALVIBE_CONTROL_FILE, then a sole live instance. Use --instance FILE otherwise.\nlaunch --inspect includes pane snapshots. JSON also accepts --file FILE|- (UTF-8 BOM supported).');
     return;
   }
   let descriptor = process.env.TERMINALVIBE_CONTROL_FILE;
@@ -172,7 +172,7 @@ async function main(args) {
     console.log(JSON.stringify(found, null, 2));
     return;
   }
-  if (!['context', 'pair', 'list', 'launch', 'arrange', 'read', 'send', 'focus', 'resize', 'place', 'navigate'].includes(method)) throw new Error('Unknown method (use --help)');
+  if (!['context', 'pair', 'list', 'launch', 'arrange', 'read', 'send', 'focus', 'resize', 'place', 'navigate', 'secret-request', 'secret-list', 'secret-exec'].includes(method)) throw new Error('Unknown method (use --help)');
   if (index === -1) descriptor = selectInstance(found, descriptor);
   if (!descriptor) throw new Error('No live instance found. Start TerminalVibe or pass --instance FILE from the backend OS.');
   if (method === 'context' || method === 'pair') {
@@ -216,15 +216,26 @@ async function main(args) {
   else if (args.length) throw new Error('Pass one JSON argument or --file FILE|-');
   const hasBrowser = node => !!node && (node.type === 'browser' || node.url !== undefined ||
     (Array.isArray(node.children) && node.children.some(hasBrowser)));
+  const hasSecrets = node => !!node && (Array.isArray(node.secrets) && node.secrets.length > 0 ||
+    (Array.isArray(node.children) && node.children.some(hasSecrets)));
+  if (['secret-request', 'secret-list', 'secret-exec'].includes(method) || (method === 'launch' && hasSecrets(params.layout))) {
+    if (params.paneId === undefined && process.env.TERMINALVIBE_PANE_ID) params.paneId = process.env.TERMINALVIBE_PANE_ID;
+  }
+  if (method === 'secret-exec' && params.cwd === undefined) {
+    params.cwd = path.resolve(process.cwd());
+  }
   if (method === 'launch' && params.placement?.mode === 'tab' && !(await rpc(descriptor, 'list')).capabilities?.launchAsTab) {
     throw new Error('The running TerminalVibe backend/page lacks launchAsTab. No panes were changed. Save active terminal work, restart the backend and refresh the page (or restart Electron), then retry.');
   }
   const capability = method === 'navigate' ? 'browserNavigate'
-    : method === 'launch' && hasBrowser(params.layout) ? 'browserLaunch' : null;
+    : method === 'launch' && hasBrowser(params.layout) ? 'browserLaunch'
+    : (['secret-request', 'secret-list', 'secret-exec'].includes(method) || (method === 'launch' && hasSecrets(params.layout))) ? 'secretRequest'
+    : null;
   if (capability && !(await rpc(descriptor, 'list')).capabilities?.[capability]) {
     throw new Error(`The running TerminalVibe backend/page lacks ${capability}. No panes were changed. Save active terminal work, restart the dev backend and refresh the tab (or restart Electron), then retry. Do not relaunch to work around this mismatch.`);
   }
-  const result = await rpc(descriptor, method, params);
+  const timeoutMs = method === 'secret-request' || method === 'secret-exec' ? 310000 : 20000;
+  const result = await rpc(descriptor, method, params, timeoutMs);
   if (inspect) result.snapshots = await snapshots(descriptor, result.launches);
   console.log(JSON.stringify(result, null, 2));
 }

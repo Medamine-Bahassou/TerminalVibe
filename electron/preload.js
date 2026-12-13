@@ -53,6 +53,12 @@ contextBridge.exposeInMainWorld('electronAPI', {
     ipcRenderer.on('agent:request', listener);
     return () => ipcRenderer.removeListener('agent:request', listener);
   },
+  onSecretRequest: (cb) => {
+    const listener = (_event, request) => cb(request);
+    ipcRenderer.on('secret:request', listener);
+    return () => ipcRenderer.removeListener('secret:request', listener);
+  },
+  resolveSecretRequest: (payload) => ipcRenderer.send('secret:resolve', payload),
 
   // External links
   openExternal: (url) => ipcRenderer.invoke('shell:open-external', url),

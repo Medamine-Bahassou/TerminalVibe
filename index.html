@@ -325,6 +325,39 @@
       </div>
     </div>
   </dialog>
+  <!-- Agent secret request modal (value goes straight to main-process memory; agent only gets the variable name) -->
+  <dialog id="secret-request-overlay" aria-labelledby="sr-title" aria-describedby="sr-note">
+    <form id="secret-request-modal" method="dialog" autocomplete="off">
+      <div class="sr-body">
+        <div class="sr-head">
+          <i class="ph ph-lock sr-icon" aria-hidden="true"></i>
+          <div id="sr-title">Secret request</div>
+          <span id="sr-source" class="sr-source" hidden></span>
+          <span id="sr-queue" class="sr-queue" hidden></span>
+        </div>
+        <div id="sr-reason" class="sr-reason" hidden></div>
+        <div class="sr-field">
+          <label class="sr-label" for="sr-name">Variable name</label>
+          <input id="sr-name" class="sr-input sr-mono" type="text" autocomplete="off" spellcheck="false" />
+        </div>
+        <div class="sr-field">
+          <label class="sr-label" for="sr-value">Secret value</label>
+          <div class="sr-secret-wrap">
+            <input id="sr-value" class="sr-secret-input" type="password" autocomplete="off" spellcheck="false" placeholder="Enter secret value…" />
+            <button type="button" id="sr-toggle" class="sr-toggle" title="Show secret" aria-label="Show secret" aria-pressed="false">
+              <i class="ph ph-eye" aria-hidden="true"></i>
+            </button>
+          </div>
+        </div>
+        <div id="sr-note" class="sr-note">Stored in memory for this session only. The agent receives only the variable name, never the secret value.</div>
+      </div>
+      <div class="prompt-actions">
+        <div id="sr-error" class="sr-error" role="alert"></div>
+        <button type="button" id="sr-deny">Deny</button>
+        <button type="submit" id="sr-approve" disabled>Provide secret</button>
+      </div>
+    </form>
+  </dialog>
   <!-- Settings -->
   <div id="settings-overlay" tabindex="-1"
     class="fixed inset-0 z-[10000] hidden flex flex-col opacity-0 transition-opacity duration-150">

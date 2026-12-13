@@ -3,6 +3,7 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { validateSecretNames } = require('./secrets');
 
 async function startAgentControl({ directory, dispatch }) {
   const token = crypto.randomBytes(32).toString('hex');
@@ -73,13 +74,14 @@ function validateLaunch(plan) {
       names.add(node.name);
       if (node.type !== undefined && !['terminal', 'browser'].includes(node.type)) throw new Error('Pane type must be terminal or browser');
       if (node.type === 'browser' || node.url !== undefined) {
-        if (node.type === 'terminal' || node.argv !== undefined || node.cwd !== undefined) throw new Error('Browser panes use url, not argv or cwd');
+        if (node.type === 'terminal' || node.argv !== undefined || node.cwd !== undefined || node.secrets !== undefined) throw new Error('Browser panes use url, not argv, cwd, or secrets');
         let url;
         try { url = typeof node.url === 'string' && new URL(node.url); } catch {}
         if (!url || !['http:', 'https:'].includes(url.protocol)) throw new Error('Browser url must be an absolute http(s) URL');
         return;
       }
       if (node.returnToShell !== undefined && typeof node.returnToShell !== 'boolean') throw new Error('returnToShell must be boolean');
+      if (node.secrets !== undefined) validateSecretNames(node.secrets);
       if (!Array.isArray(node.argv) || !node.argv.length || node.argv.some(x => typeof x !== 'string' || x.includes('\0')) || !node.argv[0]) throw new Error('Each pane needs a nonempty argv array');
       if (typeof node.cwd !== 'string' || !path.isAbsolute(node.cwd) || !fs.statSync(node.cwd).isDirectory()) throw new Error('Each pane needs an existing absolute cwd');
     }
@@ -93,12 +95,16 @@ function validateLaunch(plan) {
 async function dispatchWithCapabilities(request, dispatch) {
   const hasBrowser = node => !!node && (node.type === 'browser' || node.url !== undefined ||
     (Array.isArray(node.children) && node.children.some(hasBrowser)));
+  const hasSecrets = node => !!node && (Array.isArray(node.secrets) && node.secrets.length > 0 ||
+    (Array.isArray(node.children) && node.children.some(hasSecrets)));
   if (request.method === 'launch' && request.params?.placement?.mode === 'tab') {
     const state = await dispatch({ method: 'list', params: {} });
     if (!state.capabilities?.launchAsTab) throw new Error('The running TerminalVibe page lacks launchAsTab. No panes were changed. Save active terminal work, then refresh the page or restart Electron to load the update.');
   }
   const capability = request.method === 'navigate' ? 'browserNavigate'
-    : request.method === 'launch' && hasBrowser(request.params?.layout) ? 'browserLaunch' : null;
+    : request.method === 'launch' && hasBrowser(request.params?.layout) ? 'browserLaunch'
+    : (['secret-request', 'secret-list', 'secret-exec'].includes(request.method) || (request.method === 'launch' && hasSecrets(request.params?.layout))) ? 'secretRequest'
+    : null;
   if (capability) {
     const state = await dispatch({ method: 'list', params: {} });
     if (!state.capabilities?.[capability]) throw new Error(

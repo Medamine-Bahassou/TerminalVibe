@@ -216,7 +216,32 @@ function createSkillManager({ home = os.homedir(), source = path.join(__dirname,
       }
     }
   }
-  return { list, details, setEnabled };
+  // Refresh bundled files inside already-installed active copies (skipping symlinks and preserving extra user files).
+  function syncBundled() {
+    if (!exists(source)) return;
+    const bundledFiles = ['SKILL.md', path.join('scripts', 'tv.js'), path.join('agents', 'openai.yaml')];
+    for (const provider of providers) {
+      const p = locations(provider.id, NAME);
+      let st;
+      try { st = fs.lstatSync(p.active); } catch { continue; }
+      if (!st.isDirectory() || st.isSymbolicLink()) continue;
+      for (const rel of bundledFiles) {
+        const srcFile = path.join(source, rel);
+        if (!exists(srcFile)) continue;
+        const dstFile = path.join(p.active, rel);
+        try {
+          const srcBuf = fs.readFileSync(srcFile);
+          let same = false;
+          try { same = fs.readFileSync(dstFile).equals(srcBuf); } catch {}
+          if (!same) {
+            fs.mkdirSync(path.dirname(dstFile), { recursive: true });
+            fs.writeFileSync(dstFile, srcBuf, { mode: fs.statSync(srcFile).mode & 0o777 });
+          }
+        } catch {}
+      }
+    }
+  }
+  return { list, details, setEnabled, syncBundled };
 }
 
 module.exports = { createSkillManager };

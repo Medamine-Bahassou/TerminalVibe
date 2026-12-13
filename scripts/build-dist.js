@@ -38,6 +38,11 @@ ensureVendorFile('coloris.min.js', path.join('node_modules', '@melloware', 'colo
 ensureVendorFile('coloris.min.css', path.join('node_modules', '@melloware', 'coloris', 'dist', 'coloris.min.css'));
 // Mermaid diagrams in chat replies; loaded on demand by app.js (renderMermaidBlocks), not from index.html.
 ensureVendorFile('mermaid.min.js', path.join('node_modules', 'mermaid', 'dist', 'mermaid.min.js'));
+// KaTeX for $…$ / $$…$$ math in chat replies; loaded on demand by app.js (renderMathBlocks). Only woff2 fonts are shipped.
+ensureVendorFile(path.join('katex', 'katex.min.js'), path.join('node_modules', 'katex', 'dist', 'katex.min.js'));
+ensureVendorFile(path.join('katex', 'katex.min.css'), path.join('node_modules', 'katex', 'dist', 'katex.min.css'));
+for (const f of fs.readdirSync(path.join(root, 'node_modules', 'katex', 'dist', 'fonts')).filter(f => f.endsWith('.woff2')))
+  ensureVendorFile(path.join('katex', 'fonts', f), path.join('node_modules', 'katex', 'dist', 'fonts', f));
 ensureVendorFile('highlight.min.js', path.join('node_modules', '@highlightjs', 'cdn-assets', 'highlight.min.js'));
 ensureVendorFile('qrcode.js', path.join('node_modules', 'qrcode-generator', 'dist', 'qrcode.js'));
 // @git-diff-view/core parses the chat's diff panel; it ships ESM only, so it is bundled into a global (GitDiffViewCore).

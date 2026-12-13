@@ -172,14 +172,15 @@ const TOOL = {
 const SKILL = 'terminalvibe-orchestration';
 const skillDir = () => [process.env.TERMINALVIBE_SKILL_DIR, path.join(__dirname, '..', 'skills', SKILL), path.join(__dirname, '..', '..', 'skills', SKILL)]
   .find(dir => dir && fs.existsSync(path.join(dir, 'SKILL.md')));
-const INSTRUCTIONS = 'You are running inside TerminalVibe, a terminal workspace app. When the user asks to open, arrange or inspect '
-  + 'TerminalVibe panes, splits, terminal tabs, agents in tabs or embedded browser tabs (or to read their output or send them input), '
-  + 'call the orchestration_guide tool first: it returns how to do it with TerminalVibe\'s CLI. For a subagent, use delegate_task instead.';
+const INSTRUCTIONS = 'You are running inside TerminalVibe. When asked to open, arrange or inspect panes, splits, terminal tabs, '
+  + 'agents in tabs or embedded browser tabs, or whenever you need a secret (API key, token, password) from the user, '
+  + 'call orchestration_guide first. Never ask the user to paste plaintext secrets into chat: request them through '
+  + 'TerminalVibe so you receive only the environment variable name. For a subagent, use delegate_task instead.';
 const GUIDE = {
   name: 'orchestration_guide',
   description: 'How to control TerminalVibe: open agents, terminals or browser tabs in existing or new splits, navigate browser panes, '
-    + 'arrange panes, read terminal output and browser content, and send follow-up input. Call this before doing any of that; '
-    + 'it returns the full instructions and the path of the CLI to run.',
+    + 'arrange panes, read terminal output and browser content, send follow-up input, and securely request user secrets as environment '
+    + 'variable names without seeing plaintext values. Call this before doing any of that; it returns the full instructions and CLI path.',
   inputSchema: { type: 'object', properties: {} },
   annotations: { title: 'TerminalVibe orchestration guide', readOnlyHint: true, destructiveHint: false, openWorldHint: false },
 };
@@ -255,4 +256,4 @@ if (require.main === module) {
   process.on('SIGINT', quit);
 }
 
-module.exports = { delegateKey, childArgs, OPENUI_BRIEF };
+module.exports = { delegateKey, childArgs, OPENUI_BRIEF, ORCHESTRATION_INSTRUCTIONS: INSTRUCTIONS };

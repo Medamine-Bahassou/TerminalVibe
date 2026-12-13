@@ -106,12 +106,15 @@
     // A mosaic of up to 5 tiles (one large, the rest small, "+N" on the last); a click opens them all in the viewer.
     ImageGallery(p, ctx) {
       const el = h('div', 'oui-gallery'), failed = new Set();
-      const list = (p.images || []).map(x => ({ src: str(x?.src), label: str(x?.alt || x?.details) })).filter(x => safeUrl(x.src));
+      // Local files too (like Image): read through opts.loadImage; the viewer gets the loaded data: src.
+      const list = (p.images || []).map(x => ({ src: str(x?.src), label: str(x?.alt || x?.details) })).filter(x => safeUrl(x.src) || isLocal(x.src));
       const count = () => { el.dataset.count = String(Math.min(5, list.length - failed.size)); };
       el.append(...list.slice(0, 5).map((x, i) => {
         const tile = h('button', 'oui-gallery-tile'), img = fadeIn(h('img'));
         tile.type = 'button'; tile.title = x.label; tile.setAttribute('aria-label', x.label || `Image ${i + 1}`);
-        img.src = x.src; img.alt = x.label; img.referrerPolicy = 'no-referrer'; img.loading = 'lazy'; img.decoding = 'async';
+        if (safeUrl(x.src)) img.src = x.src;
+        else ctx.opts.loadImage?.(x.src.replace(/^file:\/\//i, '')).then(s => { if (s) img.src = x.src = s; else img.dispatchEvent(new Event('error')); });
+        img.alt = x.label; img.referrerPolicy = 'no-referrer'; img.loading = 'lazy'; img.decoding = 'async';
         img.addEventListener('error', () => { failed.add(x); tile.remove(); count(); el.hidden = failed.size === list.length; });
         tile.append(img);
         if (i === 4 && list.length > 5) tile.append(h('span', 'oui-gallery-more', `+${list.length - 5}`));
@@ -762,14 +765,16 @@
     // The answers people read (label, shown value) ride along: the chat shows them instead of the JSON.
     const answers = !form ? [] : form.answers ? form.answers() : form.fields.map(f => [f.label, f.text()]).filter(([, t]) => t);
     b.opts.onAction?.({ message: ev.humanFriendlyMessage, form: ev.formName || null, values, answers, context: ev.params?.context });
-    if (b.el.querySelector('input, textarea, select')) lock(b.el); // a submitted form is answered (a row of buttons alone stays usable)
+    lock(b.el); // a submitted form is answered (a row of buttons alone stays usable)
   }
 
   // A submitted form (or one whose turn has passed): its inputs and buttons stop working, still showing the answers.
+  // Chips / OptionCards are buttons with a radio/checkbox role, so they count as fields too.
+  const FIELDS = 'input, textarea, select, [role=radio], [role=checkbox]';
   const blocks = new WeakMap();
   function lock(el) {
     const b = blocks.get(el);
-    if (!b || b.locked || !el.querySelector('input, textarea, select')) return;
+    if (!b || b.locked || !el.querySelector(FIELDS)) return;
     b.locked = true;
     el.classList.add('oui-locked');
     el.querySelectorAll('input, textarea, select, button:not(.oui-chart-toggle, .oui-tab, .oui-carousel-btn, .oui-img-expand, .oui-gallery-tile)').forEach(c => {

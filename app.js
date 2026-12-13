@@ -1594,6 +1594,8 @@
               result => { if (connection.readyState === WebSocket.OPEN) connection.send(JSON.stringify({ type: 'agent:result', id: msg.id, result })); },
               error => { if (connection.readyState === WebSocket.OPEN) connection.send(JSON.stringify({ type: 'agent:result', id: msg.id, error: error.message })); }
             );
+          } else if (msg.type === 'secret:request') {
+            enqueueSecretRequest(msg);
           } else if (msg.type === 'session-context:result' || msg.type === 'workspace-context:result') {
             const pending=sessionContextRequests.get(msg.requestId);
             if(pending) {clearTimeout(pending.timer);sessionContextRequests.delete(msg.requestId);if(msg.error) pending.reject(new Error(msg.error));else pending.resolve(msg.result);}
@@ -4187,12 +4189,18 @@
       sync();
     };
     const setTool = id => { commitText(); st.tool = id; if (id !== 'select') st.sel = -1; canvas.style.cursor = id === 'select' ? 'default' : id === 'text' ? 'text' : 'crosshair'; redraw(); sync(); };
-    const TOOLS = [['select', 'cursor', 'Select, move and resize (V)', 'v'], ['rect', 'square', 'Box (B)', 'b'], ['ellipse', 'circle', 'Ellipse (O)', 'o'],
-      ['arrow', 'arrow-up-right', 'Arrow (A)', 'a'], ['line', 'line-segment', 'Line (L)', 'l'], ['pen', 'pencil-simple-line', 'Pen (P)', 'p'],
-      ['highlight', 'highlighter', 'Highlight (H)', 'h'], ['text', 'text-t', 'Text (T)', 't']];
+    // Each tool has a letter and a number key (as in Excalidraw); the number shows in the button's corner.
+    const TOOLS = [['select', 'cursor', 'Select, move and resize', 'v'], ['rect', 'square', 'Box', 'b'], ['ellipse', 'circle', 'Ellipse', 'o'],
+      ['arrow', 'arrow-up-right', 'Arrow', 'a'], ['line', 'line-segment', 'Line', 'l'], ['pen', 'pencil-simple-line', 'Pen', 'p'],
+      ['highlight', 'highlighter', 'Highlight', 'h'], ['text', 'text-t', 'Text', 't']];
     group('civ-group civ-tools', 'Tools');
     // select | box, ellipse, arrow, line, pen, highlight | text
-    const tools = TOOLS.map(([id, icon, title], i) => { if (i === 1 || i === 7) sep(); return [id, button(`<i class="ph ph-${icon}"></i>`, title, () => setTool(id))]; });
+    const tools = TOOLS.map(([id, icon, title, k], i) => {
+      if (i === 1 || i === 7) sep();
+      const b = button(`<i class="ph ph-${icon}"></i><span class="civ-key" aria-hidden="true">${i + 1}</span>`, `${title} — ${k.toUpperCase()} or ${i + 1}`, () => setTool(id));
+      b.setAttribute('aria-keyshortcuts', `${k.toUpperCase()} ${i + 1}`);
+      return [id, b];
+    });
     // Style: one trigger showing the current colour and stroke; the choices open in a popover above it.
     group('civ-group civ-style', 'Style');
     const styleBtn = button('<span class="civ-swatch"></span><span class="civ-width"></span><i class="ph ph-caret-down"></i>', 'Colour and stroke', () => togglePop(), 'civ-style-btn');
@@ -4242,7 +4250,7 @@
     wrap.append(canvas, bar);
     canvas.style.cursor = 'crosshair';
     redraw(); sync();
-    const keys = Object.fromEntries(TOOLS.map(([id, , , k]) => [k, () => setTool(id)]));
+    const keys = Object.fromEntries(TOOLS.flatMap(([id, , , k], i) => [[k, () => setTool(id)], [String(i + 1), () => setTool(id)]]));
     keys.Delete = keys.Backspace = del;
     return { el: wrap, undo, redo, keys };
   }
@@ -9147,10 +9155,13 @@
       while (lines.length && !lines[0].trim()) lines.shift();
     }
     const citeHtml = q => `<a href="#" class="thr-cite" title="${escHtml(q)}"><i class="ph ph-quotes" aria-hidden="true"></i><span>${escHtml(q.replace(/\s+/g, ' '))}</span></a>`;
+    // A leading quote (a Reply, or a Cite without an inline spot) shows as the composer's reply card atop the bubble.
+    const replyHtml = q => `<a href="#" class="thr-cite thr-cite-reply" title="${escHtml(q)}"><span class="thr-cite-reply-head"><i class="ph ph-reply" aria-hidden="true"></i>Reply</span>`
+      + `<span class="thr-cite-reply-text">${escHtml(q.replace(/\s+/g, ' '))}</span></a>`;
     // A citation placed mid-message is sent as "\n> …\n" at its spot: show it inline there, not as a blockquote.
     // shortcut: also catches "> " lines the user typed inside a code fence; skip fences if that ever matters.
     const inlineCites = [...quotes];
-    text = quotes.map((_, n) => `\u0000C${n}\u0000 `).join('') + lines.join('\n').replace(/(?:^|\n)((?:> .*(?:\n|$))+)/g, (_, block) => {
+    text = quotes.map((_, n) => `\u0000C${n}\u0000`).join('') + lines.join('\n').replace(/(?:^|\n)((?:> .*(?:\n|$))+)/g, (_, block) => {
       inlineCites.push(block.trimEnd().split('\n').map(line => line.replace(/^> ?/, '')).join('\n'));
       return `\u0000C${inlineCites.length - 1}\u0000`;
     });
@@ -9176,7 +9187,7 @@
       return `<a href="#" class="thr-thread-mention" data-thread-key="${escHtml(key)}" title="Thread: ${escHtml(r.title)}"><i class="ph ph-chats-circle" aria-hidden="true"></i><span>${escHtml(r.title)}</span></a>`;
     }).replace(/\u0000I(\d+)\u0000/g, (_, n) => {
       return `<span class="thr-inline-ref">${chatImageReferenceHtml({ path: attachments[n] })}</span>`;
-    }).replace(/\u0000C(\d+)\u0000/g, (_, n) => citeHtml(inlineCites[n])).trim()
+    }).replace(/\u0000C(\d+)\u0000/g, (_, n) => (n < quotes.length ? replyHtml : citeHtml)(inlineCites[n])).trim()
       // A leading /command and $skill words show as chips, like in the composer; tags and code are left alone.
       // ponytail: any lowercase $word counts (catalogs load late); "$HOME"-style env vars stay text.
       .split(/(<(?:pre|code)\b[\s\S]*?<\/(?:pre|code)>|<[^>]+>)/).map((part, n) => n % 2 ? part
@@ -11159,7 +11170,7 @@
     const skillRef = e.target.closest('.thr-skill-ref[data-skill-ref]');
     if (skillRef) { e.preventDefault(); void showChatSkillInfo(skillRef.dataset.skillRef, skillRef); return; }
     const cite = e.target.closest('.thr-cite');
-    if (cite) { e.preventDefault(); jumpToCitation({ cite: cite.title }); return; }
+    if (cite) { e.preventDefault(); (cite.matches('.thr-cite-reply') ? scrollToRepliedMessage : jumpToCitation)({ cite: cite.title }); return; }
     // A sent @file chip opens the file beside the chat (openChatFileLink); a folder, or an unreadable file, in the file manager.
     const atRef = e.target.closest('.thr-msg a.thr-at-ref[data-path]');
     if (atRef) {
@@ -14490,15 +14501,20 @@
       _chatFiles = _chatFiles.filter(f => !f.reply);
       renderChatFiles(); autosizeThreadInput(); saveState(); thrInput.focus({ preventScroll: true });
     } else if (e.target.closest('.thr-reply-text')) {
-      // Scrolls to the top of the replied message, no flash (the citation flash would only light its first block).
-      const reply = _chatFiles.find(f => f.reply), flow = threadPart(thrPage, 'flow');
-      const msg = reply && findCitationRange(reply, flow)?.startContainer.parentElement?.closest('.thr-msg');
-      if (!msg) { if (reply) zoomBadge('The message is no longer available in this chat.'); return; }
-      for (let el = msg.parentElement; el && el !== flow; el = el.parentElement) if (el.tagName === 'DETAILS') el.open = true;
-      const smooth = document.body.classList.contains('ui-animations') && !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-      flow.scrollTo({ top: flow.scrollTop + msg.getBoundingClientRect().top - flow.getBoundingClientRect().top - 12, behavior: smooth ? 'smooth' : 'auto' });
+      const reply = _chatFiles.find(f => f.reply);
+      if (reply) scrollToRepliedMessage(reply);
     }
   });
+  // Scrolls to the top of the replied message, no flash (the citation flash would only light its first block).
+  // Shared by the composer's reply card and a sent message's reply card.
+  function scrollToRepliedMessage(citation) {
+    const flow = threadPart(thrPage, 'flow');
+    const msg = findCitationRange(citation, flow)?.startContainer.parentElement?.closest('.thr-msg');
+    if (!msg) { zoomBadge('The message is no longer available in this chat.'); return; }
+    for (let el = msg.parentElement; el && el !== flow; el = el.parentElement) if (el.tagName === 'DETAILS') el.open = true;
+    const smooth = document.body.classList.contains('ui-animations') && !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    flow.scrollTo({ top: flow.scrollTop + msg.getBoundingClientRect().top - flow.getBoundingClientRect().top - 12, behavior: smooth ? 'smooth' : 'auto' });
+  }
   // "Scroll to end": a pill over the composer while the chat is scrolled up from its latest message.
   const scrollEndBtn = threadPart(thrPage, 'scroll-end');
   const promptNav = threadPart(thrPage, 'prompts');
@@ -16270,6 +16286,7 @@
     if (node.nodeType !== Node.ELEMENT_NODE) return '';
     const el = node, tag = el.nodeName;
     if (tag === 'I' || tag === 'IMG' || el.matches('.thr-actions, .thr-table-copy, .thr-code-copy, .thr-code-run, .thr-svg-toggle, .thr-svg-preview, .thr-pending-kind, .thr-seg, .thr-worked, .thr-tools > summary, .thr-tool > summary, .thr-turn > summary, button[data-act]')) return ''; // icons, chrome
+    if (el.matches('.thr-math[data-tex]')) return el.matches('.thr-math-display') ? block('$$\n' + el.dataset.tex + '\n$$') : '$' + el.dataset.tex + '$';
     if (el.matches('.thr-msg-text, .thr-queued-text') || tag === 'P') return block(kids(el).trim());
     if (tag === 'BR') return '\n';
     if (tag === 'PRE') return block('```' + (el.matches('.thr-tool-detail') ? 'sh' : el.dataset.lang || '') + '\n' + el.textContent.replace(/\n$/, '') + '\n```');
@@ -16372,6 +16389,31 @@
         });
     }
   }
+  // KaTeX (~270KB + fonts): loaded the first time a reply has math. mdLite leaves .thr-math[data-tex] holding the raw TeX,
+  // drawn here; trust stays off, so \href and friends never produce links.
+  const _mathHtml = new Map();
+  let _katexLib = null;
+  function loadKatex() {
+    return _katexLib ||= new Promise((resolve, reject) => {
+      document.head.appendChild(Object.assign(document.createElement('link'), { rel: 'stylesheet', href: 'vendor/katex/katex.min.css' }));
+      const s = Object.assign(document.createElement('script'), { src: 'vendor/katex/katex.min.js' });
+      s.onload = () => resolve(window.katex);
+      s.onerror = () => { _katexLib = null; reject(new Error('katex failed to load')); };
+      document.head.appendChild(s);
+    });
+  }
+  function renderMathBlocks(root) {
+    const els = [...root.querySelectorAll('.thr-math[data-tex]:not([data-drawn])')];
+    if (!els.length) return;
+    els.forEach(el => el.setAttribute('data-drawn', ''));
+    loadKatex().then(k => {
+      for (const el of els) {
+        const display = el.classList.contains('thr-math-display'), key = (display ? 'D' : 'I') + el.dataset.tex;
+        if (!_mathHtml.has(key)) _mathHtml.set(key, k.renderToString(el.dataset.tex, { displayMode: display, throwOnError: false }));
+        el.innerHTML = _mathHtml.get(key);
+      }
+    }).catch(() => {}); // stays as raw TeX
+  }
   function svgPreviewHtml(lang, code) {
     if (!/^(svg|xml|html|)$/i.test(lang) || code.length > 200000) return '';
     const svg = code.trim();
@@ -16411,9 +16453,18 @@
         (_, open, first) => `${open}<span class="thr-link-lead">${icon}${first}</span>`);
       return tagged !== label ? tagged : `${icon}${label}`;
     };
+    // Math becomes a \u0000M<n>\u0000 placeholder (so _ and * inside TeX never turn into emphasis), drawn by renderMathBlocks.
+    // $…$ needs no space inside its edges and no digit/word after it, so "$5 and $10" stays text.
+    const maths = [];
+    const mathHtml = i => {
+      const { tex, display } = maths[i], tag = display ? 'div' : 'span';
+      return `<${tag} class="thr-math${display ? ' thr-math-display' : ''}" data-tex="${escHtml(tex)}">${escHtml(tex)}</${tag}>`;
+    };
     const inlineMd = t => {
       const codes = [], destinations = [];
-      return escHtml(t.replace(/`([^`\n]+)`/g, (_, c) => `\u0000${codes.push(c) - 1}\u0000`))
+      return escHtml(t.replace(/`([^`\n]+)`/g, (_, c) => `\u0000${codes.push(c) - 1}\u0000`)
+        .replace(/\\\((.+?)\\\)|(?<![\\$\w])\$(?=[^\s$])([^$\n]*?[^\s$\\])\$(?![\w$])/g,
+          (_, a, b) => `\u0000M${maths.push({ tex: a ?? b, display: false }) - 1}\u0000`))
         .replace(/(\]\()&lt;((?:(?!&[lg]t;)[^\n\u0000])+)&gt;(?=\))/g,
           (_, start, href) => start + '\u0000L' + (destinations.push(href) - 1) + '\u0000')
         .replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')
@@ -16436,7 +16487,8 @@
           const img = `<span class="thr-img-wrap thr-md-img"><img class="thr-img" data-path="${escHtml(chatLinkPath(raw).path)}" alt="${label}"></span>`;
           return (bang ? '' : link) + img;
         })
-        .replace(/\u0000(\d+)\u0000/g, (_, i) => `<code>${escHtml(codes[i])}</code>`);
+        .replace(/\u0000(\d+)\u0000/g, (_, i) => `<code>${escHtml(codes[i])}</code>`)
+        .replace(/\u0000M(\d+)\u0000/g, (_, i) => mathHtml(i));
     };
     const LIST = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/;
     // Consecutive list items (blank lines between them allowed) as nested <ul>/<ol> by indent.
@@ -16457,6 +16509,8 @@
     };
     // Lines in; headings, lists, tables, quotes and rules come out as blocks (which take the line breaks around them).
     const inline = t => {
+      // $$…$$ and \[…\] (may span lines) become a display-math line of their own.
+      t = t.replace(/\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\]/g, (_, a, b) => `\n\u0000M${maths.push({ tex: (a ?? b).trim(), display: true }) - 1}\u0000\n`);
       const lines = t.split('\n'), segs = [];
       const isRow = l => /^\s*\|.*\|\s*$/.test(l);
       const cells = l => l.trim().replace(/^\||\|$/g, '').split('|').map(c => c.trim());
@@ -16486,6 +16540,7 @@
           for (; i < lines.length && /^\s*>/.test(lines[i]); i++) q.push(lines[i].replace(/^\s*>\s?/, ''));
           i--; segs.push({ html: `<blockquote class="thr-quote">${q.map(inlineMd).join('\n')}</blockquote>`, block: true });
         } else if (/^\s*([-*_])\s*(\1\s*){2,}$/.test(l)) segs.push({ html: '<hr class="thr-hr">', block: true });
+        else if ((m = l.match(/^\s*\u0000M(\d+)\u0000\s*$/)) && maths[m[1]].display) segs.push({ html: mathHtml(m[1]), block: true });
         else segs.push({ html: inlineMd(l) });
       }
       // Blank lines next to a block (or at a chunk's edges) would show as empty lines in pre-wrap text.
@@ -17906,6 +17961,7 @@
       if (img.complete && !img.naturalWidth) fail(); else img.addEventListener('error', fail, { once: true });
     });
     if (typeof renderMermaidBlocks === 'function') renderMermaidBlocks(root);
+    if (typeof renderMathBlocks === 'function') renderMathBlocks(root);
     // A diagram/SVG preview pans by dragging, zooms with the wheel (toward the cursor), and resets on double-click.
     root.querySelectorAll('.thr-svg-wrap > .thr-svg-preview').forEach(box => {
       if (box._svgBound) return;
@@ -19921,6 +19977,168 @@
     document.addEventListener('keydown', onKey, true);
   }
 
+  // ── Secret request modal (agent-requested secrets; value stays in main-process memory) ──
+  const secretOverlay = document.getElementById('secret-request-overlay');
+  const secretForm = document.getElementById('secret-request-modal');
+  const secretSourceEl = document.getElementById('sr-source');
+  const secretQueueEl = document.getElementById('sr-queue');
+  const secretReasonEl = document.getElementById('sr-reason');
+  const secretNameInput = document.getElementById('sr-name');
+  const secretValueInput = document.getElementById('sr-value');
+  const secretToggleBtn = document.getElementById('sr-toggle');
+  const secretErrorEl = document.getElementById('sr-error');
+  const secretDenyBtn = document.getElementById('sr-deny');
+  const secretApproveBtn = document.getElementById('sr-approve');
+  const _secretQueue = [];
+  let _activeSecretReq = null;
+  const SECRET_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
+  const SECRET_BLOCKED = new Set([
+    'PATH', 'PATHEXT', 'COMSPEC', 'IFS', 'ENV', 'BASH_ENV', 'PROMPT_COMMAND',
+    'ZDOTDIR', 'SHELL', 'SHELLOPTS', 'BASHOPTS', 'PS4', 'CDPATH', 'GLOBIGNORE',
+    'NODE_OPTIONS', 'NODE_PATH', 'NODE_EXTRA_CA_CERTS', 'NODE_TLS_REJECT_UNAUTHORIZED',
+    'PYTHONSTARTUP', 'PYTHONPATH', 'PYTHONHOME', 'RUBYOPT', 'RUBYLIB', 'PERL5OPT', 'PERL5LIB',
+    'GIT_SSH', 'GIT_SSH_COMMAND', 'GIT_EXEC_PATH', 'GIT_TEMPLATE_DIR', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM',
+    'EDITOR', 'VISUAL', 'PAGER', 'BROWSER',
+    'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'SSL_CERT_FILE', 'SSL_CERT_DIR', 'CURL_HOME',
+    'HOME', 'USER', 'USERNAME', 'LOGNAME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA',
+    'SYSTEMROOT', 'WINDIR', 'TEMP', 'TMP', 'TMPDIR', 'WSLENV',
+    'TERM', 'TERM_PROGRAM', 'TERM_PROGRAM_VERSION', 'COLORTERM',
+    'CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'OPENCODE_CONFIG_CONTENT', 'ZCODE_PERSONAL_PROVIDER_CONFIG_FILE',
+    'MCP_TOOL_TIMEOUT',
+  ]);
+  const SECRET_BLOCKED_PREFIXES = ['TERMINALVIBE_', 'LD_', 'DYLD_', 'ELECTRON_', 'CLAUDE_CODE_'];
+
+  function validateSecretVarName(name) {
+    if (!name) return 'Enter a variable name';
+    if (!SECRET_NAME_RE.test(name)) return 'Use letters, digits, and _ (start with a letter or _)';
+    const upper = name.toUpperCase();
+    if (SECRET_BLOCKED.has(upper) || SECRET_BLOCKED_PREFIXES.some(p => upper.startsWith(p))) {
+      return `${name} is reserved`;
+    }
+    return '';
+  }
+
+  function sendSecretResolution(payload) {
+    if (window.electronAPI?.resolveSecretRequest) {
+      window.electronAPI.resolveSecretRequest(payload);
+    } else if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'secret:resolve', ...payload }));
+    }
+  }
+
+  function syncSecretModalState() {
+    if (!secretNameInput || !secretValueInput || !secretApproveBtn) return;
+    const name = secretNameInput.value.trim();
+    const err = validateSecretVarName(name);
+    if (secretErrorEl) secretErrorEl.textContent = err;
+    secretApproveBtn.disabled = !!err || !secretValueInput.value.length;
+  }
+
+  function clearSecretInputs() {
+    if (secretValueInput) {
+      secretValueInput.value = '';
+      secretValueInput.type = 'password';
+    }
+    if (secretToggleBtn) {
+      secretToggleBtn.setAttribute('aria-pressed', 'false');
+      secretToggleBtn.title = 'Show secret';
+      secretToggleBtn.setAttribute('aria-label', 'Show secret');
+      const icon = secretToggleBtn.querySelector('i');
+      if (icon) icon.className = 'ph ph-eye';
+    }
+    if (secretErrorEl) secretErrorEl.textContent = '';
+  }
+
+  function finishSecretRequest(approved) {
+    const req = _activeSecretReq;
+    if (!req) return;
+    const name = secretNameInput ? secretNameInput.value.trim() : req.name;
+    const value = secretValueInput ? secretValueInput.value : '';
+    clearSecretInputs();
+    _activeSecretReq = null;
+    if (secretOverlay) {
+      secretOverlay.classList.remove('open');
+      if (secretOverlay.open) secretOverlay.close();
+    }
+    if (approved) {
+      sendSecretResolution({ id: req.id, approved: true, name, value });
+    } else {
+      sendSecretResolution({ id: req.id, approved: false });
+    }
+    if (_secretQueue.length) showNextSecretRequest();
+  }
+
+  function showNextSecretRequest() {
+    if (_activeSecretReq || !_secretQueue.length || !secretOverlay) return;
+    const req = _secretQueue.shift();
+    _activeSecretReq = req;
+    const found = req.paneId ? findTermById(req.paneId) : null;
+    const src = found ? `${found.ws?.label ? found.ws.label + ' · ' : ''}${found.term.chat?.title || found.term.label || 'Agent'}` : (req.paneId ? 'Agent' : 'External process');
+    if (secretSourceEl) {
+      secretSourceEl.textContent = src;
+      secretSourceEl.title = src;
+      secretSourceEl.hidden = false;
+    }
+    if (secretQueueEl) {
+      const total = _secretQueue.length + 1;
+      secretQueueEl.textContent = total > 1 ? `1 of ${total}` : '';
+      secretQueueEl.hidden = total <= 1;
+    }
+    if (secretReasonEl) {
+      secretReasonEl.textContent = req.reason || '';
+      secretReasonEl.hidden = !req.reason;
+    }
+    if (secretNameInput) secretNameInput.value = req.name || '';
+    clearSecretInputs();
+    syncSecretModalState();
+    if (!secretOverlay.open) secretOverlay.showModal();
+    requestAnimationFrame(() => {
+      secretOverlay.classList.add('open');
+      if (secretValueInput) secretValueInput.focus();
+    });
+  }
+
+  function enqueueSecretRequest(req) {
+    if (!req || !req.id) return;
+    _secretQueue.push(req);
+    if (_activeSecretReq && secretQueueEl) {
+      const total = _secretQueue.length + 1;
+      secretQueueEl.textContent = `1 of ${total}`;
+      secretQueueEl.hidden = false;
+    } else {
+      showNextSecretRequest();
+    }
+  }
+
+  if (secretOverlay) {
+    secretNameInput?.addEventListener('input', syncSecretModalState);
+    secretValueInput?.addEventListener('input', syncSecretModalState);
+    secretToggleBtn?.addEventListener('click', () => {
+      if (!secretValueInput) return;
+      const show = secretValueInput.type === 'password';
+      secretValueInput.type = show ? 'text' : 'password';
+      secretToggleBtn.setAttribute('aria-pressed', String(show));
+      secretToggleBtn.title = show ? 'Hide secret' : 'Show secret';
+      secretToggleBtn.setAttribute('aria-label', show ? 'Hide secret' : 'Show secret');
+      const icon = secretToggleBtn.querySelector('i');
+      if (icon) icon.className = show ? 'ph ph-eye-slash' : 'ph ph-eye';
+      secretValueInput.focus();
+    });
+    secretDenyBtn?.addEventListener('click', () => finishSecretRequest(false));
+    secretForm?.addEventListener('submit', e => {
+      e.preventDefault();
+      syncSecretModalState();
+      if (!secretApproveBtn?.disabled) finishSecretRequest(true);
+    });
+    secretOverlay.addEventListener('cancel', e => {
+      e.preventDefault();
+      finishSecretRequest(false);
+    });
+    secretOverlay.addEventListener('mousedown', e => {
+      if (e.target === secretOverlay) finishSecretRequest(false);
+    });
+  }
+
   const closeConfirmOverlay = document.getElementById('close-confirm-overlay');
   const closeConfirmTitle = document.getElementById('cc-title');
   const closeConfirmMessage = document.getElementById('cc-message');
@@ -20643,10 +20861,12 @@
     const remove = () => { stopOutside(); drawer.remove(); };
     const finish = () => {
       if (drawer.inert) return;
-      if (!slide || matchMedia('(prefers-reduced-motion: reduce)').matches) { remove(); return; }
-      drawer.inert = true;
-      slide.onfinish = remove;
-      slide.reverse();
+      // Closed from inside (Esc, Ctrl+H, ✕): focus goes back to the page, as in Chrome. Left on <body>, the next
+      // Ctrl+H reached neither the page nor the tab's chrome, so it did nothing until the page was clicked.
+      const refocus = drawer.contains(document.activeElement); // read before inert/remove drops the focus
+      if (!slide || matchMedia('(prefers-reduced-motion: reduce)').matches) remove();
+      else { drawer.inert = true; slide.onfinish = remove; slide.reverse(); }
+      if (refocus) (page || entry.browserContainer?.querySelector('[data-history-toggle]'))?.focus({ preventScroll: true });
     };
     drawer._toggle = () => {
       if (!drawer.inert) { finish(); return; }
@@ -21658,17 +21878,20 @@
       } else if (activeHarness) {
         requestSettingsModels(activeHarness, found);
       }
+      // Model lists finish loading while the picker is open and re-render it: replacing unchanged buttons
+      // between mousedown and mouseup lost the click (it lands on the container), so only changed markup is swapped.
+      const setHtml = (el, html) => { if (el._smpHtml !== html) { el.innerHTML = el._smpHtml = html; } };
       const modesEl = menu.querySelector('.smp-modes');
       if (modesEl) {
-        modesEl.innerHTML = cfg().specials.map(s => {
+        setHtml(modesEl, cfg().specials.map(s => {
           const sel = curVal === s.value;
           return `<button type="button" role="radio" class="smp-mode-btn${sel ? ' selected' : ''}" data-value="${escHtml(s.value)}" aria-checked="${sel}">`
             + `<i class="ph ${s.icon}" aria-hidden="true"></i><span>${escHtml(s.label)}</span></button>`;
-        }).join('');
+        }).join(''));
       }
       const railEl = menu.querySelector('.smp-harnesses');
       if (railEl) {
-        railEl.innerHTML = harnesses.map(h => {
+        setHtml(railEl, harnesses.map(h => {
           const on = !q && activeHarness === h.id;
           const entries = getEntries(h.id);
           const loading = (h.id === 'antigravity' && _smpLoading.antigravity) || (h.id === 'opencode' && _smpLoading.opencode);
@@ -21676,12 +21899,12 @@
           const logo = `<span class="smp-h-logo"${h.color ? ` style="color:${h.color}"` : ''}>${procIconHtml(h.bin, 'ph-robot')}</span>`;
           return `<button type="button" role="tab" class="smp-harness-btn${on ? ' active' : ''}" data-h="${h.id}" title="${escHtml(h.name)}" aria-selected="${on}">`
             + logo + `<span class="smp-h-name">${escHtml(h.name)}</span>${count}</button>`;
-        }).join('');
+        }).join(''));
       }
       const listEl = menu.querySelector('.smp-list');
       if (!listEl) return;
       if (!harnesses.length) {
-        listEl.innerHTML = '<div class="smp-empty">No installed agent harnesses detected</div>';
+        setHtml(listEl, '<div class="smp-empty">No installed agent harnesses detected</div>');
         return;
       }
       const rows = q
@@ -21708,7 +21931,7 @@
           ? `<button type="button" class="smp-status smp-retry">Could not load OpenCode models — click to retry</button>`
           : (!rows.length ? '<div class="smp-empty">No models match</div>' : '');
       const prevScroll = listEl.scrollTop;
-      listEl.innerHTML = rowHtml + statusHtml;
+      setHtml(listEl, rowHtml + statusHtml);
       listEl.scrollTop = prevScroll;
     }
     function positionPopover() {
@@ -23932,7 +24155,7 @@
           bounds: rect ? { x: rect.x, y: rect.y, width: rect.width, height: rect.height } : null };
       }) });
     if (method === 'list') return {
-      capabilities: { launchAsTab: true, launchIntoWorkspace: true, launchBesidePane: true, paneSizing: true, panePlacement: true, compactPanes: true, browserRead: true, browserLaunch: true, browserNavigate: true },
+      capabilities: { launchAsTab: true, launchIntoWorkspace: true, launchBesidePane: true, paneSizing: true, panePlacement: true, compactPanes: true, browserRead: true, browserLaunch: true, browserNavigate: true, secretRequest: true },
       minimumPaneSize: { width: SPLIT_MIN_PX, height: SPLIT_MIN_PX },
       activeWorkspaceId: activeWsId,
       activePaneId: findWs(activeWsId)?.activeTermId || null,
@@ -24002,7 +24225,7 @@
         const spec = specs.get(t.id);
         // A background tab has no visible rectangle yet; use its selected sibling.
         const slot = getSlotDimensions(asTab ? findTermById(anchorGroup.activeTermId)?.term || t : t);
-        const started = await createAgentTerminal({ id: t.id, ...slot, cwd: spec.cwd, executable: spec.argv[0], argv: spec.argv.slice(1), returnToShell: spec.returnToShell !== false });
+        const started = await createAgentTerminal({ id: t.id, ...slot, cwd: spec.cwd, executable: spec.argv[0], argv: spec.argv.slice(1), returnToShell: spec.returnToShell !== false, ...(spec.secretGrant ? { secretGrant: spec.secretGrant } : {}) });
         if (!started) {
           t.dead = true;
           t.term.write('\r\n[Could not launch agent. Check executable and cwd.]\r\n');
@@ -25148,6 +25371,7 @@
     if (!SETTINGS_ONLY && window.electronAPI?.browserDevToolsBounds) watchBrowserModalLayers();
     if (!SETTINGS_ONLY && window.electronAPI?.onAgentRequest) {
       window.electronAPI.onAgentRequest(handleAgentRequest);
+      window.electronAPI.onSecretRequest?.(enqueueSecretRequest);
     } else if (!isDesktop() && !SETTINGS_ONLY) {
       agentBrowserReady = true;
       if (wsReady) ws.send(JSON.stringify({ type: 'agent:ready' }));
