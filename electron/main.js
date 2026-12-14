@@ -1,4 +1,28 @@
 const { app, BaseWindow, BrowserWindow, WebContentsView, ipcMain, shell, clipboard, screen, dialog, Menu, webContents } = require('electron');
+// GPU-process tile rasterization is the app's biggest memory item: settled,
+// the GPU process holds ~130 MB private of tile textures with it enabled vs
+// ~85 MB without (measured), while WebGL contexts (xterm), video decode and
+// all other hardware acceleration are unaffected by turning it off — only
+// the compositor's tile rasterization moves to the CPU. The switch only
+// takes effect from the real command line on this Electron build
+// (app.commandLine.appendSwitch is ignored for it), so relaunch once with it
+// appended; the relaunched process sees it in argv and proceeds. Headless
+// commands (list/close/help) exit in milliseconds and skip the relaunch.
+// TV_NO_GPU_RASTER_RELAUNCH=1 opts out entirely (e.g. if a wrapper inspects
+// parentage). parseCli is a hoisted function declaration.
+if (app?.commandLine && !process.env.TV_NO_GPU_RASTER_RELAUNCH && !app.commandLine.hasSwitch('disable-gpu-rasterization')) {
+  const _cliCmd = typeof parseCli === 'function' ? parseCli().cmd : null;
+  if (_cliCmd !== 'list' && _cliCmd !== 'close' && _cliCmd !== 'help') {
+    // app.relaunch REPLACES argv with the given args (measured: the original
+    // ones are dropped), so pass the user's own arguments through explicitly.
+    // argv[1] is the app path in dev (`electron .`) and may be the asar path
+    // when packaged; drop it only when it really is app.getAppPath().
+    const _argv = process.argv;
+    const _userArgs = _argv[1] && _argv[1] === app.getAppPath() ? _argv.slice(2) : _argv.slice(1);
+    app.relaunch({ args: [..._userArgs, '--disable-gpu-rasterization'] });
+    app.exit(0);
+  }
+}
 const fs = require('fs');
 const path = require('path');
 // node-pty forks a helper (conpty_console_list_agent) on every terminal kill without windowsHide: on Windows a

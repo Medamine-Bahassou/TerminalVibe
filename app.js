@@ -3710,6 +3710,8 @@
   // Below Chromium's ~16 context cap; keeps WebGL available to the active and
   // recently-active terminals without ever exhausting the pool (blank canvas).
   const _WEBGL_MAX = 8;
+  // (Measured: WebGL contexts are cheap once GPU tile rasterization is off
+  // in main — the tile textures, not GL contexts, were the GPU memory.)
   // Keep an explicitly selected Courier font, but don't fall back to its thin,
   // serif glyphs just because the preferred coding font isn't installed.
   function terminalFontFamily(family) {
@@ -3749,19 +3751,44 @@
     term._canvasAddon?.dispose();
     term._canvasAddon = null;
   }
-  // Attach WebGL on first show and KEEP it while hidden (dispose+recreate on
-  // every tab switch paid a full context/shaders rebuild each time and stalled
-  // switching). Contexts are only released when the live count hits _WEBGL_MAX,
-  // evicting the least-recently-used terminal. Closing a terminal releases its
+  // Attach WebGL on first show. While hidden the renderer is kept for a short
+  // grace period (dispose+recreate on every tab switch paid a full
+  // context/shaders rebuild each time and stalled switching), then the
+  // terminal PARKS: WebGL and Canvas addons are disposed so their GPU
+  // textures and backing stores are freed, leaving xterm's DOM renderer
+  // behind the display:none slot. Output keeps flowing into the buffer;
+  // showing the terminal again re-attaches here. Visible contexts are still
+  // capped at _WEBGL_MAX with LRU eviction. Closing a terminal releases its
   // addon via xterm's dispose, so the count self-heals (we scan, not count).
+  const _PARK_GRACE_MS = 8000;
+  function _parkTermRenderers(entry) {
+    const term = entry?.term;
+    entry._parkTimer = null;
+    if (!term || entry.dead) return;
+    // Shown again meanwhile (a show path that missed _syncWebgl): leave it.
+    const el = entry.el;
+    if (el && el.offsetParent !== null && el.style.display !== 'none') return;
+    try { term._webglAddon?.dispose(); } catch {}
+    term._webglAddon = null;
+    try { term._canvasAddon?.dispose(); } catch {}
+    term._canvasAddon = null;
+    entry._parked = true;
+  }
+  function _schedulePark(entry) {
+    if (!entry?.term || entry._parked || entry._parkTimer) return;
+    if (!entry.term._webglAddon && !entry.term._canvasAddon) return; // DOM renderer only: nothing to free
+    entry._parkTimer = setTimeout(() => _parkTermRenderers(entry), _PARK_GRACE_MS);
+  }
   function _syncWebgl(entry, visible) {
     if (!entry || entry.type === 'browser' || !entry.term) return;
     const term = entry.term;
     // The chat hides its shell. Promoting that shell to WebGL can block the
     // tab switch and evict a renderer that is in use by a visible terminal.
     visible = visible && (!entry.threadHistory || entry._cliView);
+    if (visible) { clearTimeout(entry._parkTimer); entry._parkTimer = null; entry._parked = false; }
     if (!visible || entry._webglUnavailable) {
-      if (!term._webglAddon) _useCanvas(entry);
+      if (!term._webglAddon && !entry._parked) _useCanvas(entry);
+      _schedulePark(entry);
       return;
     }
     if (term._webglAddon) { entry._webglLastUse = performance.now(); return; }
@@ -3776,6 +3803,7 @@
     }
     if (live >= _WEBGL_MAX && oldest && oldest.term._webglAddon) {
       _releaseWebgl(oldest);
+      _schedulePark(oldest); // evicted + hidden: free its Canvas backing store too
     }
     try {
       if (term._canvasAddon) {
@@ -3796,6 +3824,16 @@
       console.warn('[terminal] WebGL unavailable; using Canvas', e);
     }
   }
+  // Minimizing/backgrounding the window hides every slot at once: schedule a
+  // park for each terminal instead of holding their GPU textures indefinitely.
+  // Coming back re-syncs from real slot visibility (visible ones unpark).
+  document.addEventListener('visibilitychange', () => {
+    if (!workspaces?.length) return;
+    for (const wsp of workspaces) for (const t of getWorkspaceTerminals(wsp)) {
+      if (t.type === 'browser' || !t.term) continue;
+      _syncWebgl(t, !document.hidden && !!t.el && t.el.offsetParent !== null && t.el.style.display !== 'none');
+    }
+  });
 
   function _loadTerminalImages(term) {
     // Install before processing PTY output so capability probes advertise SIXEL
@@ -14075,6 +14113,9 @@
     let last = maxLn > 1000 ? Math.min(maxLn, first + initialRows) : maxLn;
     const page = openChatPanel(owner, { title, path: file, sub: file.split(/[\\/]/).slice(-2).join('/'), icon: linkFileIcon(file),
       rows: renderRows(first, last), line: linked ? line - first : 0, maxLn });
+    // Highlight.js is lazy: if it lands after this plain render (and the panel
+    // is still open), swap the same-key page for the highlighted one.
+    if (!window.hljs && !plain) ensureHljs().then(() => { if (window.hljs && page?.isConnected) openChatFilePanel(owner, file, title, text, line); });
     if (!page || (first === 0 && last === maxLn)) return;
     const code = page.querySelector('.cfp-code');
     const fill = () => {
@@ -14090,6 +14131,14 @@
   // A turn's changed files as one read-only diff beside the chat, drawn from @git-diff-view/core (vendor/git-diff-view-core.min.js,
   // colored by the app's highlight.js): sticky file headers, old/new line numbers.
   function openChatDiffPanel(owner, files, cwd, key) {
+    // git-diff-view + highlight.js are lazy: pull them in, then build the panel.
+    if (!window.GitDiffViewCore || !window.hljs) {
+      Promise.all([
+        window.GitDiffViewCore ? null : loadVendorScript('vendor/git-diff-view-core.min.js'),
+        ensureHljs(),
+      ]).then(() => { if (window.GitDiffViewCore && owner && !owner._diffLibRetried) { owner._diffLibRetried = true; openChatDiffPanel(owner, files, cwd, key); } }).catch(() => {});
+      return;
+    }
     const add = files.reduce((s, f) => s + f.add, 0), del = files.reduce((s, f) => s + f.del, 0);
     const { texts, unnumbered, maxLn } = unifiedDiff(files, cwd);
     const panel = openChatPanel(owner, { key, title: `${files.length} changed file${files.length > 1 ? 's' : ''}`, sub: `+${add} -${del}`, icon: 'ph-file-diff', rows: '', diff: true, maxLn });
@@ -16685,6 +16734,7 @@
   const _hlFenceCache = new Map();
   const HL_AUTO = ['javascript', 'typescript', 'json', 'bash', 'python', 'css', 'xml', 'diff', 'yaml', 'sql']; // auto-detect over all ~190 languages cost 300ms+ at startup
   function hlFence(code, tag) {
+    if (!window.hljs) ensureHljs(); // lazy: first fence pulls highlight.js in, then the flow re-renders colored
     const key = tag + '\u0000' + code;
     if (_hlFenceCache.has(key)) return _hlFenceCache.get(key);
     let html = escHtml(code);
@@ -16696,6 +16746,50 @@
     if (_hlFenceCache.size > 300) _hlFenceCache.clear(); // ponytail: wholesale clear, LRU if long chats thrash it
     _hlFenceCache.set(key, html);
     return html;
+  }
+  // ── Lazy vendor libraries ──
+  // highlight.js, the OpenUI runtime (+ openui.js glue), git-diff-view and
+  // qrcode only serve chat surfaces, so they load on first use (the mermaid /
+  // KaTeX / vosk pattern) instead of being parsed at boot for every session:
+  // tens of MB of renderer heap most sessions never touch. On first arrival
+  // the visible chat re-renders: fence caches (plain-escaped until now) are
+  // dropped and the flow rebuilt, so blocks end up highlighted/mounted.
+  const _vendorScripts = new Map();
+  function loadVendorScript(src) {
+    let p = _vendorScripts.get(src);
+    if (p) return p;
+    p = new Promise((resolve, reject) => {
+      const s = Object.assign(document.createElement('script'), { src });
+      s.onload = () => resolve();
+      s.onerror = () => { _vendorScripts.delete(src); reject(new Error('Failed to load ' + src)); };
+      document.head.appendChild(s);
+    });
+    _vendorScripts.set(src, p);
+    return p;
+  }
+  function _onVendorWarm() {
+    try { _hlFenceCache.clear(); } catch {}
+    try { _mdLiteCache.clear(); } catch {}
+    const cw = curChat?.();
+    if (cw) refreshThreadFlow(cw);
+  }
+  let _hljsWarm = false;
+  function ensureHljs() {
+    if (window.hljs) return Promise.resolve(window.hljs);
+    return loadVendorScript('vendor/highlight.min.js').then(() => {
+      if (window.hljs && !_hljsWarm) { _hljsWarm = true; _onVendorWarm(); }
+      return window.hljs || null;
+    }).catch(() => null);
+  }
+  let _openuiWarm = false;
+  function ensureOpenUI() {
+    if (window.OpenUIView) return Promise.resolve(window.OpenUIView);
+    return loadVendorScript('vendor/openui.min.js')
+      .then(() => loadVendorScript('openui.js')) // defines window.OpenUIView from window.OpenUI
+      .then(() => {
+        if (window.OpenUIView && !_openuiWarm) { _openuiWarm = true; _onVendorWarm(); }
+        return window.OpenUIView || null;
+      }).catch(() => null);
   }
   function hlJson(text) {
     const re = /("(?:\\.|[^"\\\n])*")(\s*:)?|\b(true|false|null)\b|(-?\b\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b)/g;
@@ -17195,6 +17289,7 @@
       const m = Object.assign(['', f[4], body], { index: f.index + f[1].length }), end = f.index + f[0].length;
       // A complete ```openui block (OpenUI Lang) renders as part of the reply, not as code: an empty host that
       // mountOpenui fills after render. (An unfinished one, still streaming, shows as code until it closes.)
+      if (/^openui(-lang)?$/i.test(m[1].trim()) && closed && !window.OpenUIView) ensureOpenUI();
       if (/^openui(-lang)?$/i.test(m[1].trim()) && closed && window.OpenUIView?.isProgram(m[2])) {
         out += inline(text.slice(last, m.index)) + `<div class="thr-oui oui-host" data-src="${escHtml(m[2])}"></div>`;
         last = end;
@@ -18757,7 +18852,7 @@
   const _oui = new Map();
   function mountOpenui(ws, host, claimed = new Set()) {
     const src = host.dataset.src || '';
-    if (!window.OpenUIView) return;
+    if (!window.OpenUIView) { ensureOpenUI(); return; }
     let blocks = _oui.get(ws.id);
     if (!blocks) _oui.set(ws.id, blocks = new Map());
     // Keyed by its source, not the message's key: that key can shift while a turn streams in (live items, then the
@@ -22044,12 +22139,13 @@
     const list = document.getElementById('mobile-pairing-list');
     if (!p) { list.replaceChildren(row('ph-warning-circle', 'Off', 'Set "enabled": true in mobile.json and restart', [])); return; }
     const rows = [];
-    if (p.listening && p.addresses.length && p.token && typeof window.qrcode === 'function') {
+    if (p.listening && p.addresses.length && p.token) {
       const rankAddr = a => /\/\/(192\.168\.|10\.)/.test(a) ? 0 : /\/\/172\.(1[6-9]|2\d|3[01])\./.test(a) ? 2 : 1;
       const qrAddrs = [...p.addresses].sort((a, b) => rankAddr(a) - rankAddr(b)).slice(0, 4);
       const qs = new URLSearchParams();
       for (const a of qrAddrs) qs.append('url', a);
       qs.set('token', p.token);
+      if (!window.qrcode) await loadVendorScript('vendor/qrcode.js').catch(() => null); // lazy: pairing QR only
       try {
         const qr = window.qrcode(0, 'M');
         qr.addData(`terminalvibe://connect?${qs.toString()}`);

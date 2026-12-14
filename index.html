@@ -1153,13 +1153,12 @@ Examples:
   <script defer src="vendor/xterm/xterm-addon-image.js"></script>
   <script defer src="vendor/coloris.min.js"></script>
   <script defer src="vendor/split.min.js"></script>
-  <script defer src="vendor/highlight.min.js"></script>
-  <script defer src="vendor/qrcode.js"></script>
-  <script defer src="vendor/git-diff-view-core.min.js"></script>
+  <!-- highlight.min.js, qrcode.js, git-diff-view-core.min.js, vendor/openui.min.js and
+       openui.js are NOT loaded here: app.js fetches them on first use (chat code
+       highlighting, OpenUI blocks, diff panel, mobile pairing QR) so their parse
+       cost isn't paid at boot. -->
   <script defer src="browser-snapshot.js"></script>
   <script defer src="proc-icons.js"></script>
-  <script defer src="vendor/openui.min.js"></script>
-  <script defer src="openui.js"></script>
   <script defer src="app.js"></script>
   <script>
     // Boot watchdog: if app.js never executed (parse error, missing vendor

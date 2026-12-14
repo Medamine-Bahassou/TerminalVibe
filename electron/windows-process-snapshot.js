@@ -2,7 +2,25 @@ const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 let worker, pending, buffer = '';
+// The persistent PowerShell worker costs ~60-90 MB resident. It exists to
+// avoid a cold PowerShell spawn per snapshot, but once snapshots stop coming
+// (window minimized/backgrounded, no terminals) it should give the memory
+// back; the next snapshot respawns it transparently (async table refresh
+// already tolerates the slower first call).
+const IDLE_KILL_MS = 30000;
+let _idleTimer = null;
+function armIdleKill() {
+  clearTimeout(_idleTimer);
+  _idleTimer = setTimeout(() => {
+    if (!worker) return;
+    const stale = worker;
+    worker = null; buffer = '';
+    try { stale.kill(); } catch {}
+  }, IDLE_KILL_MS);
+  _idleTimer.unref?.();
+}
 function snapshot() {
+  clearTimeout(_idleTimer);
   if (pending) return pending.promise;
   if (!worker) {
     // Read the script in Node: PowerShell cannot open a file inside app.asar.
@@ -25,7 +43,7 @@ function snapshot() {
       if (!pending) return;
       const job = pending; pending = null; clearTimeout(job.timer);
       if (result.includes('ERROR')) job.reject(new Error('Native process snapshot failed'));
-      else job.resolve(result);
+      else { job.resolve(result); armIdleKill(); }
     });
     child.unref(); child.stdin.unref(); child.stdout.unref();
   }
