@@ -5716,6 +5716,7 @@
           try {
             if (entry.term) { _disposeTermRenderers(entry.term); entry.term.dispose(); }
           } catch { }
+          _phoneTerms.delete(termId); // release the phone-mirror ring (up to 512KB of decoded output) with the terminal
         });
       }
     } else {
@@ -9452,6 +9453,7 @@
     _termFitObserver.unobserve(entry.el);
     _disposeTermRenderers(entry.term);
     entry.term.dispose();
+    _phoneTerms.delete(entry.id); // as in removeTerminal: drop the phone-mirror ring with the terminal
     const shown = !entry.el.hidden;
     entry.el.remove();
     if (owner._bottomTerminal !== entry) { renderChatBottomTabs(owner); return; }
@@ -17196,7 +17198,7 @@
       const src = el.dataset.src;
       const show = svg => { el.innerHTML = `<img class="thr-rimg" src="data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}" alt="Mermaid diagram">`; };
       if (_mermaidSvg.has(src)) { show(_mermaidSvg.get(src)); continue; }
-      loadMermaid().then(m => m.render(`thr-mermaid-${++_mermaidSeq}`, src)).then(({ svg }) => { _mermaidSvg.set(src, svg); show(svg); })
+      loadMermaid().then(m => m.render(`thr-mermaid-${++_mermaidSeq}`, src)).then(({ svg }) => { _mermaidSvg.set(src, svg); if (_mermaidSvg.size > 50) _mermaidSvg.delete(_mermaidSvg.keys().next().value); show(svg); })
         .catch(() => { // invalid diagram: fall back to the code, with no toggle to a broken picture
           const wrap = el.closest('.thr-svg-wrap');
           if (wrap) { wrap.dataset.view = 'code'; wrap.querySelector('.thr-svg-toggle')?.remove(); }
