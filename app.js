@@ -23293,19 +23293,6 @@
     const sbModeDD = document.querySelector('.custom-dropdown[data-for="set-sidebar-mode"]');
     if (sbModeDD) initCustomDropdown(sbModeDD);
 
-    // Low memory mode (desktop only): app-wide flag file, applied on next launch
-    const lowMemToggle = document.getElementById('set-low-memory');
-    if (lowMemToggle && window.electronAPI?.getLowMemory) {
-      const desc = document.getElementById('low-memory-desc');
-      const baseDesc = desc.textContent;
-      const show = s => {
-        lowMemToggle.checked = s.enabled;
-        desc.textContent = s.enabled !== s.active ? baseDesc + ' (restart pending)' : baseDesc;
-      };
-      window.electronAPI.getLowMemory().then(s => { show(s); document.getElementById('low-memory-section').hidden = false; });
-      lowMemToggle.onchange = e => window.electronAPI.setLowMemory(e.target.checked).then(show);
-    }
-
     // Notify when a command finishes
     const notifyFinishToggle = document.getElementById('set-notify-finish');
     if (notifyFinishToggle) {

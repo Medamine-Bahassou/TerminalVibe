@@ -10,14 +10,8 @@ const { app, BaseWindow, BrowserWindow, WebContentsView, ipcMain, shell, clipboa
 // NetworkServiceInProcess is a no-op on this Chromium; NetworkServiceInProcess2
 // is the effective feature name (both listed so older/newer Chromium builds keep
 // working). Not enabled on Windows/macOS: untested there.
-// Settings → Advanced "Low memory mode" (the flag file, app-wide, read before
-// 'ready'): no GPU acceleration at all, ~20% less memory; terminals draw with
-// xterm's canvas renderer. Takes effect on the next launch.
-const LOW_MEMORY_FILE = require('path').join(require('os').homedir(), '.terminalvibe', 'low-memory');
-const lowMemoryMode = require('fs').existsSync(LOW_MEMORY_FILE);
-// It still needs the in-process flags below: alone, Chromium starts a software
-// GPU process and measures no better than with acceleration on.
-if (lowMemoryMode) app?.disableHardwareAcceleration();
+// (A GPU-off "Low memory mode" saved another ~10% but made the whole UI lag:
+// every hover and transition was painted in software. Removed.)
 if (process.platform === 'linux') {
   app.commandLine.appendSwitch('in-process-gpu');
   app.commandLine.appendSwitch('enable-features', 'NetworkServiceInProcess,NetworkServiceInProcess2');
@@ -1241,14 +1235,6 @@ ipcMain.handle('config:readImage', async (_e, id) => {
 ipcMain.handle('config:writeState', (_e, state) => {
   if (state?.bootBg) saveBootBg(state.bootBg);
   return writeConfigFileAsync(currentStatePath(), state, true);
-});
-
-// Low memory mode: the file is the setting; `active` is what this launch runs with.
-ipcMain.handle('app:getLowMemory', () => ({ enabled: fs.existsSync(LOW_MEMORY_FILE), active: lowMemoryMode }));
-ipcMain.handle('app:setLowMemory', async (_e, on) => {
-  if (on) { ensureConfigDir(); await fs.promises.writeFile(LOW_MEMORY_FILE, '1'); }
-  else await fs.promises.rm(LOW_MEMORY_FILE, { force: true });
-  return { enabled: !!on, active: lowMemoryMode };
 });
 
 ipcMain.handle('config:readCustomThemes', () => readConfigFileAsync(CONFIG_CUSTOM_THEMES_FILE));
