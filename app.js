@@ -19705,13 +19705,13 @@
       const { task } = data, port = task.ports[0];
       const copy = text => navigator.clipboard.writeText(text).catch(() => {});
       if (port) item('<i class="ph ph-arrow-square-out"></i>', 'Open in browser tab', '↵', data.open);
-      item('<i class="ph ph-terminal-window"></i>', 'Go to tab', '⇧↵', data.goToTab);
+      if (data.goToTab) item('<i class="ph ph-terminal-window"></i>', 'Go to tab', '⇧↵', data.goToTab);
       sep();
       if (port) item('<i class="ph ph-copy"></i>', 'Copy URL', '', () => copy(port.url));
       item('<i class="ph ph-copy"></i>', 'Copy command', '', () => copy(task.command));
       item('<i class="ph ph-copy"></i>', 'Copy PID', '', () => copy(String(task.pid)));
-      sep();
-      item('<i class="ph ph-stop-circle"></i>', 'End process', 'Del', data.end, true);
+      if (data.end) sep();
+      if (data.end) item('<i class="ph ph-stop-circle"></i>', 'End process', 'Del', data.end, true);
     } else if (type === 'composer') {
       for (const [k, label, icon] of COMPOSER_PARTS) {
         if (k === 'mic' && !window.electronAPI?.sttModel) continue; // dictation is desktop-only
@@ -24217,11 +24217,11 @@
         <button type="button" class="tm-close" title="Close" aria-label="Close"><i class="ph ph-x"></i></button></div>
       <div class="tm-ribbon" aria-label="Live telemetry">
         <div class="tm-rcell">
-          <div class="tm-rinfo"><div class="tm-rtop"><span class="tm-rlabel">CPU</span><span class="tm-rval" data-sys="cpu">–</span></div><span class="tm-rsub">Terminals <span data-total="cpu">–</span></span></div>
+          <div class="tm-rinfo"><div class="tm-rtop"><span class="tm-rlabel">CPU</span><span class="tm-rval" data-sys="cpu">–</span></div><span class="tm-rsub">TerminalVibe <span data-total="cpu">–</span></span></div>
           <svg class="tm-rspark" data-spark="cpu" viewBox="0 0 108 36" preserveAspectRatio="none" aria-hidden="true"></svg>
         </div>
         <div class="tm-rcell">
-          <div class="tm-rinfo"><div class="tm-rtop"><span class="tm-rlabel">Memory</span><span class="tm-rval" data-sys="mem">–</span></div><span class="tm-rsub"><span data-sys="mempct"></span>Terminals <span data-total="mem">–</span></span></div>
+          <div class="tm-rinfo"><div class="tm-rtop"><span class="tm-rlabel">Memory</span><span class="tm-rval" data-sys="mem">–</span></div><span class="tm-rsub"><span data-sys="mempct"></span>TerminalVibe <span data-total="mem">–</span></span></div>
           <svg class="tm-rspark" data-spark="mem" viewBox="0 0 108 36" preserveAspectRatio="none" aria-hidden="true"></svg>
         </div>
         <div class="tm-rcell">
@@ -24237,7 +24237,7 @@
         <div class="tm-legend" role="listbox" aria-label="Processes"></div></div>
       <div class="tm-foot"><span class="tm-keys"><kbd>↑↓</kbd>Move<kbd>↵</kbd>Open<kbd>⇧↵</kbd>Go to tab<kbd>Del</kbd>End</span><span class="tm-note" role="status"></span><button type="button" class="tm-done">Close</button></div></div>`;
     const list = overlay.querySelector('.tm-list'), input = overlay.querySelector('.tm-search input');
-    let tasks = null, system = null, error = '', kind = 'all', sort = 'mem', poll = null, loading = false, selPid = null, lastShape = '', view = 'list', legendShape = '';
+    let tasks = null, system = null, error = '', kind = 'all', sort = 'mem', poll = null, loading = false, selKey = null, lastShape = '', view = 'list', legendShape = '';
     const folded = new Set();
     const map = overlay.querySelector('.tm-map'), legend = overlay.querySelector('.tm-legend'), chart = overlay.querySelector('.tm-chart');
     const sparks = {
@@ -24246,7 +24246,7 @@
       term: overlay.querySelector('[data-spark="term"]'),
     };
     const HISTORY = 40; // 60 s at POLL_MS
-    const history = []; // [{ pid: cpu% }] oldest first; only collected while open
+    const history = []; // [{ key: cpu% }] oldest first; only collected while open
     const sysHistory = []; // [{ cpu, memPct, termCpu }] oldest first; always collected while open, even when idle
     // One color per process, never shared: its logo's brand color, else (or if taken/too dark) the next free hue.
     const colors = new Map();
@@ -24259,14 +24259,14 @@
       return '#' + f(0) + f(8) + f(4);
     };
     const colorFor = task => {
-      if (colors.has(task.pid)) return colors.get(task.pid);
+      if (colors.has(task.key)) return colors.get(task.key);
       const key = String(task.name).toLowerCase().replace(/[\d.]+$/, '');
       const brand = window.PROC_ICON_COLORS?.[window.PROC_ICON_ALIAS?.[key] || key];
       const used = [...colors.values()];
       let c = brand && vivid(brand) && !used.some(u => near(u, brand)) ? brand : null;
       for (let i = 0; !c && i < 96; i++) if (!used.some(u => near(u, hue(i)))) c = hue(i);
       for (let i = 96; !c || used.includes(c); i++) c = hue(i); // more processes than distinct hues: still never equal
-      colors.set(task.pid, c);
+      colors.set(task.key, c);
       return c;
     };
     // Squarified treemap (Bruls et al.): rows of boxes laid along the short side, kept close to square.
@@ -24297,8 +24297,13 @@
       }
       // A thread's chat agent is keyed by the thread (workspace) itself.
       const wsp = workspaces.find(w => w.id === termId);
-      return wsp ? { wsp, t: { id: termId, label: 'Chat' } } : null;
+      if (wsp) return { wsp, t: { id: termId, label: 'Chat' } };
+      // TerminalVibe's own processes, and ones still running after their terminal closed (or from an earlier session).
+      return termId === 'app' ? { wsp: APP_GROUP, t: { id: termId, label: 'App' } } : { wsp: BG_GROUP, t: { id: termId, label: 'Terminal closed' } };
     };
+    const APP_GROUP = { id: 'tm:app', label: 'TerminalVibe', icon: { phosphor: 'terminal-window' } };
+    const BG_GROUP = { id: 'tm:background', label: 'Background', icon: { phosphor: 'clock' } };
+    const inTab = task => workspaces.includes(where(task.termId)?.wsp);
     const load = async () => {
       if (loading) return;
       loading = true;
@@ -24313,13 +24318,13 @@
         tasks = Array.isArray(payload) ? payload : (payload?.tasks || []);
         system = !Array.isArray(payload) && payload?.system ? payload.system : null;
         error = '';
-        history.push(Object.fromEntries(tasks.map(t => [t.pid, t.cpu])));
+        history.push(Object.fromEntries(tasks.map(t => [t.key, t.cpu])));
         if (history.length > HISTORY) history.shift();
         const termCpu = tasks.filter(t => where(t.termId)).reduce((s, t) => s + t.cpu, 0);
         const memPct = system?.memTotal ? system.memUsed / system.memTotal * 100 : 0;
         sysHistory.push({ cpu: system ? system.cpu : termCpu, memPct, termCpu });
         if (sysHistory.length > HISTORY) sysHistory.shift();
-        for (const pid of colors.keys()) if (!tasks.some(t => t.pid === pid)) colors.delete(pid);
+        for (const key of colors.keys()) if (!tasks.some(t => t.key === key)) colors.delete(key);
       } catch (e) {
         console.warn('[tasks]', e);
         error = tasks ? '' : 'Could not list processes.';
@@ -24394,15 +24399,15 @@
         if (closed) continue;
         for (const { task, at } of rows) {
           const port = task.ports[0];
-          html += `<div class="tm-row${task.pid === selPid ? ' sel' : ''}" role="option" id="tm-row-${task.pid}" data-pid="${task.pid}" aria-selected="${task.pid === selPid}" title="${escHtml(task.command)}">`
+          html += `<div class="tm-row${task.key === selKey ? ' sel' : ''}" role="option" id="tm-row-${escHtml(task.key)}" data-key="${escHtml(task.key)}" aria-selected="${task.key === selKey}" title="${escHtml(task.command)}">`
             + `<span class="tm-icon">${procIconHtml(task.name)}</span>`
             + `<span class="tm-name"><span>${escHtml(task.name)}</span><span class="tm-sub">${escHtml(at.t.label || 'Terminal')}${task.children ? ` · ${task.children} child${task.children > 1 ? 'ren' : ''}` : ''}</span></span>`
             + `<span class="tm-cpu">${fmtCpu(task.cpu)}</span>`
             + `<span class="tm-mem"><span class="tm-meter"><span style="width:${(task.mem / maxMem * 100).toFixed(1)}%"></span></span>${fmtMem(task.mem)}</span>`
             + `<span class="tm-port">${port ? ':' + port.port + (task.ports.length > 1 ? ` +${task.ports.length - 1}` : '') : ''}</span>`
             + `<span class="tm-acts">${port ? `<button type="button" data-act="open" title="Open in browser tab" aria-label="Open in browser tab"><i class="ph ph-arrow-square-out"></i></button>` : ''}`
-            + `<button type="button" data-act="tab" title="Go to tab" aria-label="Go to tab"><i class="ph ph-terminal-window"></i></button>`
-            + `<button type="button" data-act="end" class="tm-end" title="End process" aria-label="End process"><i class="ph ph-stop-circle"></i></button></span></div>`;
+            + (inTab(task) ? `<button type="button" data-act="tab" title="Go to tab" aria-label="Go to tab"><i class="ph ph-terminal-window"></i></button>` : '')
+            + (task.self ? '' : `<button type="button" data-act="end" class="tm-end" title="End process" aria-label="End process"><i class="ph ph-stop-circle"></i></button>`) + '</span></div>';
         }
       }
       // Polls only change numbers: patch them in place so the hovered row's buttons and tooltips survive.
@@ -24420,21 +24425,21 @@
     };
     const renderGraph = (shown, live) => {
       overlay.querySelector('[data-total="cpu2"]').textContent = fmtCpu(live.reduce((s, t) => s + t.cpu, 0));
-      // Treemap: boxes keyed by pid and moved in place, so hover and tooltips survive polls.
+      // Treemap: boxes keyed by task and moved in place, so hover and tooltips survive polls.
       const W = map.clientWidth || 600, H = map.clientHeight || 260;
       const rects = squarify(shown.map(t => ({ t, value: Math.max(t.mem, 1) })), 0, 0, W, H);
-      const keep = new Set(rects.map(r => String(r.t.pid)));
-      map.querySelectorAll('.tm-box').forEach(b => { if (!keep.has(b.dataset.pid)) b.remove(); });
+      const keep = new Set(rects.map(r => r.t.key));
+      map.querySelectorAll('.tm-box').forEach(b => { if (!keep.has(b.dataset.key)) b.remove(); });
       for (const { t, x, y, w, h } of rects) {
-        let box = map.querySelector(`.tm-box[data-pid="${t.pid}"]`);
+        let box = map.querySelector(`.tm-box[data-key="${CSS.escape(t.key)}"]`);
         if (!box) {
           box = map.appendChild(Object.assign(document.createElement('div'), { className: 'tm-box' }));
-          box.dataset.pid = t.pid;
+          box.dataset.key = t.key;
           box.innerHTML = '<span class="tm-box-name"></span><span class="tm-box-meta"></span>';
         }
         const at = where(t.termId);
         box.style.cssText = `--c:${colorFor(t)};left:${x / W * 100}%;top:${y / H * 100}%;width:${w / W * 100}%;height:${h / H * 100}%`;
-        box.classList.toggle('sel', t.pid === selPid);
+        box.classList.toggle('sel', t.key === selKey);
         box.classList.toggle('tiny', w < 72 || h < 44);
         box.title = `${t.name} · ${fmtMem(t.mem)} · ${at?.wsp.label || ''}\n${t.command}`;
         box.children[0].textContent = t.name;
@@ -24442,18 +24447,18 @@
       }
       // CPU: stacked areas over the collected history, same order and colors as the map.
       const n = history.length;
-      const sums = history.map(h => shown.reduce((s, t) => s + (h[t.pid] || 0), 0));
+      const sums = history.map(h => shown.reduce((s, t) => s + (h[t.key] || 0), 0));
       const top = Math.max(5, ...sums) * 1.1;
       const px = i => n < 2 ? 100 : i / (HISTORY - 1) * 100 + (HISTORY - n) / (HISTORY - 1) * 100;
       const base = new Array(n).fill(0);
       chart.innerHTML = [...shown].reverse().map(t => {
-        const upper = base.map((b, i) => b + (history[i][t.pid] || 0));
+        const upper = base.map((b, i) => b + (history[i][t.key] || 0));
         const pts = upper.map((v, i) => `${px(i).toFixed(2)},${(40 - v / top * 40).toFixed(2)}`).concat(base.map((v, i) => `${px(i).toFixed(2)},${(40 - v / top * 40).toFixed(2)}`).reverse());
         base.splice(0, n, ...upper);
         return n ? `<polygon points="${pts.join(' ')}" style="--c:${colorFor(t)}"/>` : '';
       }).join('');
       // Legend rows: rebuilt only when the set/order changes, otherwise numbers are patched.
-      const html = shown.map(t => `<div class="tm-row tm-lrow${t.pid === selPid ? ' sel' : ''}" role="option" id="tm-row-${t.pid}" data-pid="${t.pid}" aria-selected="${t.pid === selPid}" title="${escHtml(t.command)}">`
+      const html = shown.map(t => `<div class="tm-row tm-lrow${t.key === selKey ? ' sel' : ''}" role="option" id="tm-row-${escHtml(t.key)}" data-key="${escHtml(t.key)}" aria-selected="${t.key === selKey}" title="${escHtml(t.command)}">`
         + `<span class="tm-swatch" style="--c:${colorFor(t)}"></span><span class="tm-icon">${procIconHtml(t.name)}</span><span class="tm-lname">${escHtml(t.name)}</span>`
         + `<span class="tm-cpu">${fmtCpu(t.cpu)}</span><span class="tm-lmem">${fmtMem(t.mem)}</span></div>`).join('');
       const shape = html.replace(/<span class="tm-(cpu|lmem)">[^<]*<\/span>/g, '').replace(/ ?sel(?=")|aria-selected="\w+"/g, '');
@@ -24467,14 +24472,14 @@
     };
     const rows = () => [...(view === 'graph' && overlay.querySelector('.tm-dlg.graph') ? legend : list).querySelectorAll('.tm-row')];
     const select = row => {
-      selPid = row ? Number(row.dataset.pid) : null;
-      map.querySelectorAll('.tm-box').forEach(b => b.classList.toggle('sel', Number(b.dataset.pid) === selPid));
+      selKey = row ? row.dataset.key : null;
+      map.querySelectorAll('.tm-box').forEach(b => b.classList.toggle('sel', b.dataset.key === selKey));
       rows().forEach(r => { r.classList.toggle('sel', r === row); r.setAttribute('aria-selected', String(r === row)); });
       if (row) { input.setAttribute('aria-activedescendant', row.id); row.scrollIntoView({ block: 'nearest' }); } else input.removeAttribute('aria-activedescendant');
     };
-    const taskOf = row => row && tasks?.find(t => t.pid === Number(row.dataset.pid));
+    const taskOf = row => row && tasks?.find(t => t.key === row.dataset.key);
     const goToTab = task => {
-      const at = task && where(task.termId);
+      const at = task && inTab(task) && where(task.termId);
       if (!at) return;
       close();
       activateWorkspace(at.wsp.id);
@@ -24488,12 +24493,12 @@
       if (wsp) addBrowserTab(wsp.id, null, port.url); else openExternalUrl(port.url);
     };
     const endTask = task => {
-      if (!task) return;
+      if (!task || task.self) return;
       showConfirm(`End ${task.name} (PID ${task.pid})${task.children ? ` and ${task.children} child process${task.children > 1 ? 'es' : ''}` : ''}?`, async () => {
         try {
-          if (window.electronAPI?.endTask) await window.electronAPI.endTask(task.pid);
+          if (window.electronAPI?.endTask) await window.electronAPI.endTask(task.key);
           else {
-            const response = await fetch('/api/tasks/end', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ pid: task.pid }) });
+            const response = await fetch('/api/tasks/end', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ key: task.key }) });
             if (!response.ok) throw new Error((await response.json().catch(() => ({}))).error || 'Could not end the process.');
           }
         } catch (e) { overlay.querySelector('.tm-note').textContent = (String(e.message || e).replace(/^Error invoking remote method '[^']+': (Error: )?/, '')); }
@@ -24516,7 +24521,7 @@
       button.setAttribute('aria-expanded', 'false');
     };
     // A treemap box stands for its legend row.
-    const rowAt = el => { const box = el.closest('.tm-box'); return box ? legend.querySelector(`.tm-row[data-pid="${box.dataset.pid}"]`) : el.closest('.tm-row'); };
+    const rowAt = el => { const box = el.closest('.tm-box'); return box ? legend.querySelector(`.tm-row[data-key="${CSS.escape(box.dataset.key)}"]`) : el.closest('.tm-row'); };
     new ResizeObserver(() => { if (view === 'graph' && overlay.style.display !== 'none') render(); }).observe(map);
     button.title = 'Task manager'; button.setAttribute('aria-label', 'Task manager');
     button.addEventListener('click', () => overlay.style.display === 'none' ? open() : close());
@@ -24537,13 +24542,13 @@
       if (!task) return;
       e.preventDefault();
       select(row);
-      showCtxMenu(e, 'task', { task, open: () => openTask(task), goToTab: () => goToTab(task), end: () => endTask(task) });
+      showCtxMenu(e, 'task', { task, open: () => openTask(task), goToTab: inTab(task) ? () => goToTab(task) : null, end: task.self ? null : () => endTask(task) });
     });
     overlay.addEventListener('mousemove', e => { const r = rowAt(e.target); if (r && !r.classList.contains('sel')) select(r); });
     overlay.addEventListener('click', e => {
       if (e.target.closest('.tm-close, .tm-done')) { close(); return; }
       const viewBtn = e.target.closest('[data-view]');
-      if (viewBtn) { view = viewBtn.dataset.view; overlay.querySelectorAll('[data-view]').forEach(b => b.setAttribute('aria-checked', String(b === viewBtn))); selPid = null; render(); input.focus(); return; }
+      if (viewBtn) { view = viewBtn.dataset.view; overlay.querySelectorAll('[data-view]').forEach(b => b.setAttribute('aria-checked', String(b === viewBtn))); selKey = null; render(); input.focus(); return; }
       const seg = e.target.closest('.tm-seg button[data-kind]');
       if (seg) { kind = seg.dataset.kind; overlay.querySelectorAll('.tm-seg button').forEach(b => b.setAttribute('aria-checked', String(b === seg))); render(); input.focus(); return; }
       const sortBtn = e.target.closest('[data-sort]');

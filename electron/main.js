@@ -1851,8 +1851,7 @@ function createTerminal(_e, { id, cols, rows, cwd, argv, executable, replaceIdle
       cols: cols || 80,
       rows: rows || 24,
       cwd: spawnCwd,
-      env: { ...env, ...startup.env, ...(secretEnv || {}), TERMINALVIBE_PANE_ID: id,
-        ...(agentControl ? { TERMINALVIBE_CONTROL_FILE: agentControl.file } : {}) },
+      env: { ...env, ...startup.env, ...(secretEnv || {}), ...paneEnv(id, { ...env, ...startup.env }) },
     });
     if (ssh) t.tvSshKill = ssh.killArgs;
     ptys.set(id, t);
@@ -1921,6 +1920,12 @@ async function openCodeIsV2(bin) {
   if (!openCodeMajors.has(key)) openCodeMajors.set(key, providers.agentVersion(bin, terminalEnv()).then(v => parseInt(v) >= 2));
   return openCodeMajors.get(key);
 }
+// Everything a pane starts inherits its id: the task manager finds a pane's processes by it, detached ones too. WSL passes
+// a Windows variable on to Linux only when WSLENV names it. (Kept inside the slice test-history-terminal.js evaluates.)
+function paneEnv(id, env) {
+  return { TERMINALVIBE_PANE_ID: id, ...(agentControl ? { TERMINALVIBE_CONTROL_FILE: agentControl.file } : {}),
+    ...(process.platform === 'win32' ? { WSLENV: [env.WSLENV, 'TERMINALVIBE_PANE_ID'].filter(Boolean).join(':') } : {}) };
+}
 ipcMain.handle('terminal:create', async (e, spec) => createTerminal(e,
   spec?.provider === 'opencode' && spec.executable ? { ...spec, openCodeV2: await openCodeIsV2(spec.executable) } : spec));
 ipcMain.on('terminal:resize', (_e, { id, cols, rows }) => {
@@ -1973,7 +1978,7 @@ ipcMain.handle('terminal:hasRunningProcess', (_e, id, fresh) => {
 // Chat tabs' Claude Code / Codex sessions, driven through their structured protocols (chat-sdk.js).
 require('./chat-sdk').register(ipcMain, {
   send: sendToRenderer, version: app.getVersion(), dataDir: CONFIG_DIR,
-  env: (key, harness) => ({ ...providers.envFor(harness, terminalEnv()), TERMINALVIBE_PANE_ID: key, ...(agentControl ? { TERMINALVIBE_CONTROL_FILE: agentControl.file } : {}) }),
+  env: (key, harness) => { const env = providers.envFor(harness, terminalEnv()); return { ...env, ...paneEnv(key, env) }; },
   args: harness => providers.argsFor(harness),
 });
 // Settings > Providers (providers.js).

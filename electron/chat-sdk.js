@@ -892,17 +892,28 @@ const openCodeAccessReply = (access, permission) => {
   if (access === 'accept-edits' && openCodeEditPermission.test(String(permission || ''))) return 'once';
   return null;
 };
+// OpenCode allows every tool by default, so it never asks and every pick ran as Full access. Make the risky
+// actions ask; each request is then answered by the chat's current pick (openCodeAccessReply), so a pick
+// changed mid-session applies at once. 1.x calls the shell "bash", 2.x "shell". A rule the user set to deny stays.
+const OPENCODE_ASK = ['edit', 'write', 'patch', 'multiedit', 'apply_patch', 'bash', 'shell', 'webfetch', 'external_directory'];
+function openCodeAskConfig(content) {
+  let config; try { config = JSON.parse(content || '{}') || {}; } catch { config = {}; }
+  const own = typeof config.permission === 'string' ? { '*': config.permission } : config.permission || {};
+  config.permission = { ...own, ...Object.fromEntries(OPENCODE_ASK.map(k => [k, own[k] === 'deny' ? 'deny' : 'ask'])) };
+  return JSON.stringify(config);
+}
 // OpenCode (`opencode serve` + its SDK): the server's events carry messages, tools and questions; the
 // agent's own history is only in its database, so this session records what the chat shows instead.
 class OpenCodeSession extends Session {
+  jobs = new Map(); endedJobs = new Map(); // background jobs running / ended (id -> { status, text }): endJob
   async start({ bin, cwd, env, options = {}, resume, fork, transcriptDir }) {
-    this.options = options; this.dir = transcriptDir; this.cwd = cwd;
+    this.options = options; this.dir = transcriptDir; this.cwd = cwd; this.env = env;
     this.tools = new Map(); this.parts = new Map(); this.waiting = 0; this.userMsgs = new Set();
     this.recordedTools = new Set(); this.recordedParts = new Set(); this.queue = Promise.resolve(); this.lastError = null;
     this.pendingIdle = false;
     this.children = new Set(); // subagent (task tool) sessions: their steps are recorded to their own transcript
-    this.startedCalls = new Set(); // delegate_task calls recorded as running
-    const server = await startOpenCodeServer(bin, env, cwd);
+    this.startedCalls = new Set(); // delegate_task and subagent calls recorded as running
+    const server = await startOpenCodeServer(bin, { ...env, OPENCODE_CONFIG_CONTENT: openCodeAskConfig(env?.OPENCODE_CONFIG_CONTENT) }, cwd);
     this.client = server.client; this.server = server.child;
     this.alive = true;
     this.server.once('exit', code => {
@@ -954,7 +965,26 @@ class OpenCodeSession extends Session {
     if (event.type === 'message.updated') {
       if (p.info?.role === 'user') this.userMsgs.add(p.info.id);
       // The assistant message is complete after its last text delta — flush before the UI reads the transcript.
-      else if (p.info?.role === 'assistant' && (p.info.time?.completed || p.info.finish)) this.flushParts();
+      else if (p.info?.role === 'assistant' && (p.info.time?.completed || p.info.finish)) {
+        this.flushParts();
+        // 1.x: the message's tokens and cost (2.x sends session.usage). shortcut: 1.x's cost restarts at a resume.
+        const info = p.info;
+        if (info.time?.completed && info.tokens && info.sessionID === this.sessionId && !(this.usageMsgs ||= new Set()).has(info.id)) {
+          this.usageMsgs.add(info.id);
+          this.cost = (this.cost || 0) + (Number(info.cost) || 0);
+          this.recordUsage({ tokens: info.tokens, cost: this.cost, model: info.providerID && info.modelID ? `${info.providerID}/${info.modelID}` : null });
+        }
+      }
+    } else if (event.type === 'session.usage') {
+      this.recordUsage(p);
+    } else if (event.type === 'session.job') {
+      const job = p.job || {};
+      if (job.id && job.status === 'running' && !this.endedJobs.has(job.id)) { this.jobs.set(job.id, { ...this.jobs.get(job.id), ...job }); this.emitTasks(); }
+      else if (job.id && job.status !== 'running') this.endJob(job.id, job.status, null, job);
+    } else if (event.type === 'session.background') {
+      this.endJob(p.id, p.state, p.text, { kind: p.kind, title: p.description, command: p.command });
+      // The result is posted to the agent, which answers it: a turn of its own, unless the running turn takes it in.
+      if (!this.waiting) { this.waiting = 1; this.setBusy(true); }
     } else if (event.type === 'message.part.updated') {
       this.onPart(p.part || {});
     } else if (event.type === 'permission.asked') {
@@ -998,11 +1028,21 @@ class OpenCodeSession extends Session {
       const status = part.state?.status;
       // A subagent starting: follow its session, and record the call now so the chat shows it running.
       const child = part.tool === 'task' && part.state?.metadata?.sessionId;
-      if (child && !this.children.has(child)) {
+      if (child) {
         this.children.add(child);
-        if (status === 'running') this.recordTool(part, true);
-        const prompt = part.state?.input?.prompt;
-        if (prompt) this.record({ role: 'user', text: String(prompt) }, child);
+        // Each call (a follow-up to the same subagent too) shows running, its prompt in the subagent's own thread.
+        if (status === 'running' && !this.startedCalls.has(part.id)) {
+          this.startedCalls.add(part.id);
+          this.recordTool(part, true);
+          const prompt = part.state?.input?.prompt;
+          if (prompt) this.record({ role: 'user', text: String(prompt) }, child);
+        }
+        // Its call returned while it works on: a background job, which its result ends (endJob), not the turn's end.
+        if (part.state?.metadata?.background && !this.endedJobs.has(child)) {
+          this.tools.delete(part.id);
+          this.jobs.set(child, { kind: 'subagent', startedAt: Date.now(), title: String(part.state.input?.description || ''), ...this.jobs.get(child), id: child, part });
+          this.emitTasks();
+        }
       }
       // A delegated subagent (TerminalVibe's delegate_task): shown running too.
       if (DELEGATE_TOOL.test(part.tool || '') && status === 'running' && !this.startedCalls.has(part.id)) {
@@ -1013,9 +1053,34 @@ class OpenCodeSession extends Session {
         this.flushParts();
         this.tools.delete(part.id);
         this.recordTool(part);
+        // A command moved to the background: it runs on (and shows running) until its job ends.
+        const shell = part.state?.input?.background && part.state.metadata?.shellID;
+        if (status === 'completed' && shell && !this.endedJobs.has(shell)) {
+          this.jobs.set(shell, { kind: 'shell', startedAt: Date.now(), title: String(part.state.input.description || part.state.input.command || ''), ...this.jobs.get(shell), id: shell, part });
+          this.emitTasks();
+        }
       }
     }
   }
+  // Background jobs (2.x): a command run in the background and a subagent outlive the call that started them. One
+  // running is in the composer's background-tasks bubble (Stop cancels it) and its call's row shows it running; its
+  // end updates that row (same callId) and adds the event line that the agent's answer to its result follows.
+  endJob(id, status, text, info = {}) {
+    if (!id || this.endedJobs.has(id)) return;
+    const st = /^complete|^succe/.test(status || '') ? 'completed' : /fail|error/.test(status || '') ? 'failed' : 'stopped';
+    const job = this.jobs.get(id) || {};
+    this.endedJobs.set(id, { status: st, text });
+    this.jobs.delete(id);
+    this.emitTasks();
+    if (job.part) { this.recordedTools.delete(job.part.id); this.recordTool(job.part, false, { status: st, text }); }
+    this.record({ role: 'event', ...(this.busy ? { inTurn: true } : {}), kind: (job.kind || info.kind) === 'subagent' ? 'agent' : 'bg', status: st,
+      text: short(String(text || ''), 400), title: String(job.title || info.title || ''), command: String(job.command || info.command || '') });
+  }
+  emitTasks() {
+    this.emit('tasks', { tasks: [...this.jobs.values()].map(j => ({ id: j.id, description: j.title || 'Background task', startedAt: j.startedAt || Date.now(),
+      toolUseId: j.part?.id || null, output: j.file || j.part?.state?.metadata?.file || null })) });
+  }
+  stopTask(id) { if (this.jobs.has(id)) this.client.job?.cancel({ id }).catch(() => {}); }
   recordPart(id) {
     const p = this.parts.get(id);
     if (!p || this.recordedParts.has(id)) return;
@@ -1027,6 +1092,26 @@ class OpenCodeSession extends Session {
   flushParts() {
     for (const id of [...this.parts.keys()]) this.recordPart(id);
   }
+  // A model call's tokens (the context it filled) and/or the session's cost so far, for the chat's context meter.
+  async recordUsage({ tokens, cost, model }) {
+    const t = tokens || {}, turn = { input: Number(t.input) || 0, cacheRead: Number(t.cache?.read) || 0, cacheWrite: Number(t.cache?.write) || 0,
+      output: (Number(t.output) || 0) + (Number(t.reasoning) || 0) };
+    const used = turn.input + turn.cacheRead + turn.cacheWrite + turn.output;
+    const costed = Number.isFinite(cost) ? { cost } : {};
+    if (!used) { if (costed.cost != null) this.record({ role: 'usage', ...costed }); return; }
+    const max = model ? await this.contextLimit(model) : 0;
+    this.record({ role: 'usage', used, turn, ...(max ? { max } : {}), ...(model ? { model } : {}), ...costed });
+  }
+  // The model's context window, once per model: 2.x reports the session's, 1.x lists it in the provider catalog.
+  contextLimit(model) {
+    this.limits ||= new Map();
+    if (!this.limits.has(model)) this.limits.set(model, (async () => {
+      if (this.client.session.contextLimit) return await this.client.session.contextLimit({ sessionID: this.sessionId });
+      const m = openCodeModel(model), { data } = await this.client.provider.list({ directory: this.cwd });
+      return Number(data?.all?.find(p => p.id === m?.providerID)?.models?.[m?.modelID]?.limit?.context) || 0;
+    })().catch(() => 0));
+    return this.limits.get(model);
+  }
   // sid: the session the item belongs to (a subagent's steps go to its own transcript).
   record(item, sid) {
     sid = sid && this.children.has(sid) ? sid : this.sessionId;
@@ -1037,21 +1122,29 @@ class OpenCodeSession extends Session {
     } catch (err) { console.error('[chat-sdk] opencode transcript', err.message); }
   }
   // started: a subagent's call recorded when it starts; its result is recorded again under the same callId.
-  recordTool(part, started = false) {
+  // end: a background job's end ({ status, text }), which updates its call's record the same way.
+  recordTool(part, started = false, end = null) {
     if (this.recordedTools.has(part.id)) return;
     if (!started) this.recordedTools.add(part.id);
     const state = part.state || {}, input = state.input ?? {};
     const detail = typeof input === 'string' ? input : JSON.stringify(input, null, 2);
     const meta = state.metadata || {}, threads = require('./threads');
+    const ms = end ? Date.now() - (state.time?.start || Date.now()) : state.time?.end && state.time?.start ? state.time.end - state.time.start : null;
     const agent = part.tool === 'task' && meta.sessionId ? { agent: { toolUseId: part.id, sessionId: meta.sessionId, type: String(input.subagent_type || 'general'),
       description: String(input.description || state.title || ''), prompt: String(input.prompt || ''), model: meta.model?.modelID || null,
-      status: started ? 'running' : state.status === 'error' ? 'failed' : 'completed',
-      ms: state.time?.end && state.time?.start ? state.time.end - state.time.start : null }, callId: part.id } : {};
-    // A task's output wraps its report in <task …><task_result>: the report itself.
-    const output = state.status === 'completed' && state.output !== undefined ? threads.toolOutput(state.output) : undefined;
+      status: started || (meta.background && !end) ? 'running' : end?.status || (state.status === 'error' ? 'failed' : 'completed'), ms }, callId: part.id } : {};
+    // A command run in the background (its job may have ended before its call's record).
+    const jobEnd = end || (meta.shellID && this.endedJobs.get(meta.shellID)) || null;
+    const bg = input.background && meta.shellID ? { bg: { command: String(input.command || ''), description: String(input.description || ''), status: jobEnd?.status || 'running',
+      taskId: meta.shellID, file: meta.file || null, startedAt: new Date(state.time?.start || Date.now()).toISOString(),
+      ...(jobEnd ? { endedAt: new Date().toISOString() } : {}) }, callId: part.id } : {};
+    // A task's output wraps its report in <task …><task_result>: the report itself. A job's result is its report / output.
+    const output = jobEnd?.text != null ? threads.toolOutput(jobEnd.text)
+      : state.status === 'completed' && state.output !== undefined ? threads.toolOutput(state.output) : undefined;
     const report = agent.agent && output ? (/<task_result>\n?([\s\S]*?)\n?<\/task_result>/.exec(output)?.[1] ?? output).trim() : output;
-    this.record({ role: 'tool', name: String(part.tool || 'tool'),
-      summary: short(state.title || toolSummaryOf(input), 200), detail: short(detail, ACP_TOOL_DETAIL), ...agent,
+    const files = state.status === 'completed' ? threads.openCodeFiles(part.tool, input, meta, this.cwd) : null; // the changed-files card
+    this.record({ role: 'tool', name: String(part.tool || 'tool'), ...(files ? { files } : {}),
+      summary: short(state.title || toolSummaryOf(input), 200), detail: short(detail, ACP_TOOL_DETAIL), ...agent, ...bg,
       ...(DELEGATE_TOOL.test(part.tool || '') ? { input, callId: part.id } : {}), // a delegated subagent (threads.js delegatedSubagents)
       ...(!started && report !== undefined ? { output: report } : {}),
       ...(state.status === 'error' ? { error: true, ...(state.error ? { output: threads.toolOutput(state.error) } : {}) } : {}) }, part.sessionID);
@@ -1110,8 +1203,7 @@ class OpenCodeSession extends Session {
         if (!this.alive || rev !== (this.interruptRevision || 0)) return false;
         this.inPrompt = true;
         try {
-          const r = await this.client.session.promptAsync({ sessionID: this.sessionId, directory: this.cwd,
-            ...(model ? { model } : {}), ...(model && variant ? { variant } : {}), ...(this.options.access === 'plan' ? { agent: 'plan' } : {}), parts });
+          const r = await this.post(text, parts, model, variant);
           const error = openCodeError(r?.data?.info?.error) || this.lastError;
           if (error) {
             if (!this.aborted && this.waiting) this.endTurn(error);
@@ -1149,8 +1241,7 @@ class OpenCodeSession extends Session {
         // after 5 minutes of waiting for response headers, so a long turn dies with a bare "fetch failed" while
         // OpenCode is still working. The async endpoint returns at once; the SSE stream carries the result and
         // the turn's idle event, so a turn can run for hours.
-        const r = await this.client.session.promptAsync({ sessionID: this.sessionId, directory: this.cwd,
-          ...(model ? { model } : {}), ...(model && variant ? { variant } : {}), ...(this.options.access === 'plan' ? { agent: 'plan' } : {}), parts });
+        const r = await this.post(text, parts, model, variant);
         const error = openCodeError(r?.data?.info?.error) || this.lastError;
         if (error) this.endTurn(this.aborted ? null : error);
         else if (this.pendingIdle) { this.pendingIdle = false; this.endTurn(this.aborted ? null : this.lastError || null); }
@@ -1163,6 +1254,24 @@ class OpenCodeSession extends Session {
     };
     this.queue = this.queue.then(run);
     return Promise.resolve(true);
+  }
+  // One message to the server: "/compact" compacts, "/name args" runs one of OpenCode's own commands (the server fills
+  // in its template; as a prompt it would stay plain text), anything else is a prompt, its $skills named for the skill tool.
+  // shortcut: 1.x answers command/summarize only when the turn ends; past Node's 5-minute fetch limit that reads as a lost connection.
+  async post(text, parts, model, variant) {
+    const base = { sessionID: this.sessionId, directory: this.cwd }, agent = this.options.access === 'plan' ? { agent: 'plan' } : {};
+    const cmd = parts.length === 1 && /^\/([\w:.\/-]+)(?:\s+([\s\S]*))?$/.exec(text.trim());
+    if (cmd?.[1] === 'compact') return this.client.session.summarize({ ...base, ...(model ? { providerID: model.providerID, modelID: model.modelID } : {}) });
+    if (cmd && require('./chat-complete').listCommands('opencode', this.cwd, undefined, this.env).some(c => c.custom && c.name === cmd[1])) {
+      return this.client.session.command({ ...base, command: cmd[1], arguments: cmd[2] || '', ...agent,
+        ...(model ? { model: `${model.providerID}/${model.modelID}` } : {}), ...(model && variant ? { variant } : {}) });
+    }
+    const skills = [...new Set([...skillReferences(text)].map(m => m[1]))];
+    if (skills.length) {
+      const known = new Set((await this.listSkills().catch(() => [])).map(s => s.name)), used = skills.filter(n => known.has(n));
+      if (used.length) parts = [{ type: 'text', text: `${text}\n\n(Load and follow the skill${used.length > 1 ? 's' : ''} ${used.map(n => `"${n}"`).join(', ')} with your skill tool.)` }, ...parts.slice(1)];
+    }
+    return this.client.session.promptAsync({ ...base, ...(model ? { model } : {}), ...(model && variant ? { variant } : {}), ...agent, parts });
   }
   endTurn(error) {
     if (!this.waiting) return; // a fatal status already ended this turn; the prompt settles later
@@ -1628,6 +1737,10 @@ if (require.main === module) {
   assert.strictEqual(openCodeAccessReply('accept-edits', 'edit'), 'once');
   assert.strictEqual(openCodeAccessReply('accept-edits', 'write'), 'once');
   assert.strictEqual(openCodeAccessReply('accept-edits', 'bash'), null);
+  const askCfg = JSON.parse(openCodeAskConfig('{"permission":{"bash":"deny","read":"allow"},"theme":"t"}'));
+  assert.deepStrictEqual([askCfg.theme, askCfg.permission.bash, askCfg.permission.shell, askCfg.permission.edit, askCfg.permission.read], ['t', 'deny', 'ask', 'ask', 'allow'],
+    'OpenCode asks for risky actions so the pick decides; the user\'s own denies and other config stay');
+  assert.strictEqual(JSON.parse(openCodeAskConfig('{"permission":"allow"}')).permission['*'], 'allow');
   // A retry with an action (quota, auth) ends the turn with its message instead of spinning forever.
   const oce = [], ocs = new OpenCodeSession('test', 'opencode', (_k, e) => oce.push(e));
   ocs.waiting = 1; ocs.busy = true; ocs.sessionId = 'ses_test'; ocs.tools = new Map(); ocs.parts = new Map();
@@ -1767,6 +1880,73 @@ if (require.main === module) {
     dropSession.send('hello');
     await dropSession.queue;
     assert.strictEqual(dropEvents.at(-1)?.error, 'connection lost', 'a dropped fetch must not surface as a bare "fetch failed"');
+    // Slash commands run server-side, $skills are named for the skill tool, usage feeds the context meter, edits list their files.
+    const ocDir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'tv-oc-'));
+    fs.mkdirSync(path.join(ocDir, '.opencode', 'commands'), { recursive: true });
+    fs.writeFileSync(path.join(ocDir, '.opencode', 'commands', 'ship.md'), '---\ndescription: Ship\n---\nShip $ARGUMENTS\n');
+    const ocCalls = [], oc = new OpenCodeSession('test', 'opencode', () => {});
+    Object.assign(oc, { sessionId: 'ses_cmd', cwd: ocDir, env: {}, options: {}, recordedTools: new Set() });
+    oc.listSkills = async () => [{ name: 'tidy' }];
+    oc.client = { session: Object.fromEntries(['promptAsync', 'command', 'summarize'].map(k => [k, async a => { ocCalls.push([k, a]); return {}; }])) };
+    oc.client.session.contextLimit = async () => 200000;
+    const model = { providerID: 'opencode', modelID: 'big-pickle' }, one = t => [{ type: 'text', text: t }];
+    await oc.post('/compact', one('/compact'), model);
+    await oc.post('/ship v2 now', one('/ship v2 now'), model, 'high');
+    await oc.post('/nope x', one('/nope x'));
+    await oc.post('Use $tidy and $missing.', one('Use $tidy and $missing.'));
+    assert.deepStrictEqual(ocCalls.map(c => c[0]), ['summarize', 'command', 'promptAsync', 'promptAsync']);
+    assert.deepStrictEqual([ocCalls[0][1].modelID, ocCalls[1][1].command, ocCalls[1][1].arguments, ocCalls[1][1].model, ocCalls[1][1].variant],
+      ['big-pickle', 'ship', 'v2 now', 'opencode/big-pickle', 'high']);
+    assert.ok(/skill "tidy" with your skill tool/.test(ocCalls[3][1].parts[0].text) && !/missing/.test(ocCalls[3][1].parts[0].text.split('\n\n')[1]));
+    const ocRecords = []; oc.record = r => ocRecords.push(r);
+    await oc.recordUsage({ tokens: { input: 224, output: 10, reasoning: 4, cache: { read: 11508, write: 0 } }, model: 'opencode/big-pickle' });
+    await oc.recordUsage({ cost: 0.25 });
+    assert.deepStrictEqual(ocRecords, [{ role: 'usage', used: 11746, turn: { input: 224, cacheRead: 11508, cacheWrite: 0, output: 14 }, max: 200000, model: 'opencode/big-pickle' },
+      { role: 'usage', cost: 0.25 }]);
+    const ctx = require('./threads').parseAcp([{ role: 'user', text: 'hi' }, ...ocRecords]).ctx;
+    assert.deepStrictEqual([ctx.used, ctx.max, ctx.session.cost], [11746, 200000, 0.25], 'the chat reads it as its context meter');
+    oc.recordTool({ id: 'e1', tool: 'edit', state: { status: 'completed', input: { path: path.join(ocDir, 'a.txt') }, output: 'Edited',
+      metadata: { files: [{ file: 'a.txt', patch: 'Index: a.txt\n===\n--- a.txt\n+++ a.txt\n@@ -1,2 +1,2 @@\n one\n-two\n+TWO\n' }] } } });
+    assert.deepStrictEqual(ocRecords.at(-1).files, [{ path: path.join(ocDir, 'a.txt'), add: 1, del: 1, patch: '@@ -1,2 +1,2 @@\n one\n-two\n+TWO' }]);
+    fs.rmSync(ocDir, { recursive: true, force: true });
+    // 2.x background jobs, as the server sends them: a subagent and a background command outlive their calls; each one's
+    // result starts a turn of its own. Rows stay running until then, the composer lists them, Stop cancels them.
+    {
+      const tr = require('./opencode-v2').translator(), recs = [], evs = [], cancels = [];
+      const bj = new OpenCodeSession('test', 'opencode', (_k, e) => evs.push(e));
+      Object.assign(bj, { sessionId: 'P', cwd: '/w', options: {}, alive: true, waiting: 0, parts: new Map(), tools: new Map(), recordedTools: new Set(), recordedParts: new Set(),
+        userMsgs: new Set(), children: new Set(), startedCalls: new Set(), record: r => recs.push(r), client: { job: { cancel: async a => cancels.push(a.id) } } });
+      const feed = (type, data) => tr({ type, data }).forEach(e => bj.onEvent(e));
+      feed('session.tool.input.started', { sessionID: 'P', id: 'c1', name: 'subagent' });
+      feed('session.tool.called', { sessionID: 'P', id: 'c1', input: { agent: 'general', description: 'Count lines', prompt: 'count' } });
+      feed('session.tool.progress', { sessionID: 'P', id: 'c1', metadata: { sessionID: 'K', status: 'running' } });
+      feed('experimental.job.updated', { info: { kind: 'subagent', id: 'K', sessionID: 'P', status: 'running', title: 'Count lines', childSessionID: 'K', time: { started: 1 } } });
+      feed('session.tool.success', { sessionID: 'P', id: 'c1', content: [{ type: 'text', text: 'The subagent is working in the background' }], metadata: { sessionID: 'K', status: 'running' } });
+      feed('session.tool.input.started', { sessionID: 'P', id: 'c2', name: 'shell' });
+      feed('session.tool.called', { sessionID: 'P', id: 'c2', input: { command: 'ping', background: true } });
+      feed('shell.created', { info: { id: 'sh_1', file: '/d/opencode/shell/p1/sh_1.out', metadata: { sessionID: 'P' } } });
+      feed('session.tool.progress', { sessionID: 'P', id: 'c2', metadata: { shellID: 'sh_1' } });
+      feed('experimental.job.updated', { info: { kind: 'shell', id: 'sh_1', sessionID: 'P', status: 'running', title: 'ping', shellID: 'sh_1', command: 'ping', time: { started: 2 } } });
+      feed('session.tool.success', { sessionID: 'P', id: 'c2', content: [{ type: 'text', text: 'Command moved to the background' }], metadata: {} });
+      assert.deepStrictEqual(evs.filter(e => e.type === 'tasks').at(-1).tasks.map(t => [t.id, t.description, t.output]),
+        [['K', 'Count lines', null], ['sh_1', 'ping', '/d/opencode/shell/p1/sh_1.out']], 'both jobs are in the composer bubble');
+      assert.ok(recs.some(r => r.agent?.status === 'running') && !recs.some(r => r.agent?.status === 'completed'), 'the launch notice is not the subagent finishing');
+      assert.strictEqual(recs.find(r => r.bg)?.bg.status, 'running');
+      bj.stopTask('sh_1'); await new Promise(r => setTimeout(r, 0));
+      assert.deepStrictEqual(cancels, ['sh_1']);
+      feed('session.inbox.enqueued', { sessionID: 'P', inboxID: 'i1', item: { type: 'synthetic', payload: { text: '<background-result kind="subagent" sessionID="K" state="completed" description="Count lines">\n3\n</background-result>' } } });
+      feed('experimental.job.updated', { info: { kind: 'subagent', id: 'K', sessionID: 'P', status: 'completed', childSessionID: 'K' } });
+      assert.ok(bj.busy && bj.waiting === 1, 'the result starts a turn of its own');
+      feed('session.inbox.delivered', { sessionID: 'P', inboxID: 'i1' });
+      feed('session.execution.succeeded', { sessionID: 'P' });
+      assert.ok(!bj.busy, 'which ends on its idle');
+      feed('session.inbox.enqueued', { sessionID: 'P', inboxID: 'i2', item: { type: 'synthetic', payload: { text: '<background-result kind="shell" id="sh_1" state="cancelled" command="ping">\nbye\n</background-result>' } } });
+      assert.deepStrictEqual(evs.filter(e => e.type === 'tasks').at(-1).tasks, [], 'ended jobs leave the bubble');
+      const items = require('./threads').parseAcp(recs.map((r, i) => ({ ...r, ts: new Date(1e12 + i).toISOString() })));
+      assert.deepStrictEqual(items.filter(x => x.agent).map(x => [x.agent.status, x.output]), [['completed', '3']], 'one row per subagent, its report from the result');
+      assert.deepStrictEqual(items.filter(x => x.bg).map(x => [x.bg.status, x.bg.file, x.output]), [['stopped', '/d/opencode/shell/p1/sh_1.out', 'bye']]);
+      assert.deepStrictEqual(items.filter(x => x.role === 'event').map(x => [x.kind, x.status, x.title, !!x.inTurn]), [['agent', 'completed', 'Count lines', false], ['bg', 'stopped', 'ping', false]]);
+    }
     // A clean SSE end (server closing an idle connection) must resubscribe, not fail the turn.
     const subs = [], sse = new OpenCodeSession('test', 'opencode', () => {});
     Object.assign(sse, { alive: true, cwd: '/tmp', sseRetryMs: 5, lastError: null });

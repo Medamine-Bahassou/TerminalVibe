@@ -6254,3 +6254,25 @@ body.thr-hide-mic .thr-composer .thr-mic { display:none !important; }
 #sbr-thread .thr-changes-actions .thr-diff-btn { position:static; }
 #sbr-thread .thr-changes:has(.thr-undo-btn) .thr-changes-head { padding-right:176px; }
 #sbr-thread .thr-undo-btn:hover { color:var(--ui-error); background:color-mix(in srgb,var(--ui-error) 10%,transparent); }
+
+/* ── Older components brought in line with later rules (consistency pass) ──────────────
+   Hover edges use the input hover edge, never near-white --muted-text (lessons 128/132).
+   Focus is never an outer glow (lesson 124). Bordered controls use --control-radius (lesson 125). */
+#settings-modal .theme-action-btn:hover,
+#settings-modal .bg-upload-area.compact:hover,
+body .skill-pop .skill-pop-view:hover,
+body .skill-pop .el-pop-thumb:hover,
+body .cc-dont-again input:hover:not(:checked),
+#sbr-thread .oui-checkbox:hover:not(:checked),
+#sbr-thread .thr-ask-opt:hover:not(:active) .thr-ask-radio { border-color:var(--input-border-hover); }
+#sbr-thread .thr-scroll-end:hover { border-color:var(--input-border-hover); }
+
+/* Bordered controls still on the 6px popover radius. */
+html body :is(#settings-modal .theme-action-btn, #sbr-thread .thr-claude-sign-in, #chat-schedule .chat-schedule-tabs) { border-radius:var(--control-radius) !important; }
+
+/* Schedule message: segmented tabs like .ts-modes (inset radius, 500 weight, ring focus, no outline);
+   countdown / clock readouts are boxed like inputs. */
+html body #chat-schedule .chat-schedule-tabs button { border-radius:calc(var(--control-radius) - 5px) !important; }
+#chat-schedule .chat-schedule-tabs [aria-selected="true"] { font-weight:500; }
+#chat-schedule .chat-schedule-tabs button:focus-visible { outline:none; box-shadow:0 0 0 2px var(--bg), 0 0 0 4px color-mix(in srgb,var(--accent) 60%,transparent); }
+html body #chat-schedule :is(.chat-schedule-countdown, .chat-clock-readout) { background:var(--input-bg); border-color:var(--input-border); border-radius:var(--control-radius) !important; }
