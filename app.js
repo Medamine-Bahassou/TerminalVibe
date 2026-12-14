@@ -17793,6 +17793,21 @@
     showCtxMenu(e, 'composer');
   });
   async function refreshThreadFlow(ws, surface = thrPage) {
+    // Lazy gate (the one entry every history load routes through): a chat that
+    // isn't actually shown — an inactive tab/workspace, a maximized-away pane,
+    // a chat in terminal (CLI) view — never fetches or renders its transcript.
+    // syncThreadPanel shows a chat (tab/workspace switch, sidebar open, split
+    // or side-panel pairing) and calls this once shown, so deferring here just
+    // makes the first refresh after showing do the load. Status for hidden
+    // chats (working/unread/sound) never goes through here: it reads chat
+    // metadata only. Mirrors loadThreadFlow's current() checks, but before
+    // any fetch instead of after it.
+    const shown = surface === thrPage
+      ? !ws?._cliView && curChat() === ws
+      : !!ws?.el && surface.isConnected && surface.parentElement === ws.el
+        && (ws.el.style.display !== 'none' || ws.el.classList.contains('chat-panel-on'))
+        && ws.el.closest('.ws-pane-container')?.style.display !== 'none';
+    if (!shown) return;
     const flow = surface.querySelector('.thr-flow');
     const storeId = ws.chat?.storeId;
     const pending = flow._historyLoad;
