@@ -18,12 +18,13 @@ if (process.platform === 'win32') {
     : fork(modulePath, { windowsHide: true, ...args });
 }
 const pty = require('node-pty');
-const yaml = require('js-yaml');
 const { hasRunningProcess, runningProcessInfo, runningProcessInfoFresh, processWorkingDirectory } = require('./proc');
 const { createPtyFlow } = require('./pty-flow');
 const { startAgentControl, validateLaunch, dispatchWithCapabilities, canReplaceSession } = require('./agent-control');
 const { createSecretStore, validateSecretRequestParams, validateSecretName } = require('./secrets');
-const { listRunningServers, killServer } = require('./servers');
+// Process listing (task manager) only: loaded on first use.
+let _servers = null;
+const serversMod = () => _servers ??= require('./servers');
 const { terminalEnv } = require('./terminal-env');
 const { prepareShellStartup } = require('./shell-startup');
 const { listShellsFresh, findShell, sshLaunch, sshHostList, saveSshHost, removeSshHost, testSshHost, resolveExecutable } = require('./shells');
@@ -750,16 +751,16 @@ ipcMain.handle('shell:open-in-vscode', async (_e, target) => {
 });
 
 // ── IPC: clipboard (terminal text; navigator.clipboard also works) ──
-ipcMain.handle('servers:list', () => listRunningServers(process.pid));
-ipcMain.handle('servers:kill', (_e, { pid, port } = {}) => killServer(pid, port));
-const taskRoots = () => [...ptys].map(([id, t]) => ({ id, pid: t.pid })).concat(require('./chat-sdk').sessionRoots());
+ipcMain.handle('servers:list', () => serversMod().listRunningServers(process.pid));
+ipcMain.handle('servers:kill', (_e, { pid, port } = {}) => serversMod().killServer(pid, port));
+const taskRoots = () => [...ptys].map(([id, t]) => ({ id, pid: t.pid })).concat(chatSdk?.sessionRoots() ?? []);
 ipcMain.handle('tasks:list', async () => {
   const tasksMod = require('./tasks');
   return { tasks: await tasksMod.listTasks(taskRoots()), system: tasksMod.systemStats() };
 });
 ipcMain.handle('tasks:end', (_e, pid) => require('./tasks').endTask(pid, taskRoots()));
 // Processes a chat's agent left running (agent-procs.js): its live agent and the tab's terminal are skipped.
-const chatRoots = id => [require('./chat-sdk').sessionPid(id), ptys.get(id)?.pid || null];
+const chatRoots = id => [chatSdk?.sessionPid(id) || null, ptys.get(id)?.pid || null];
 ipcMain.handle('chat:bg-procs', async (_e, id, working) => {
   if (typeof id !== 'string') return [];
   let listeners = [];
@@ -975,7 +976,7 @@ function buildStateFromYaml(opts) {
   let text;
   if (opts.file === '-') text = fs.readFileSync(0, 'utf-8');
   else text = fs.readFileSync(opts.file, 'utf-8');
-  const data = yaml.load(text);
+  const data = require('js-yaml').load(text); // lazy: only CLI `create -f` needs the parser
   const list = (data && Array.isArray(data.workspaces)) ? data.workspaces : (Array.isArray(data) ? data : []);
   const workspaces = [];
   const sideOrder = [];
@@ -1500,7 +1501,12 @@ ipcMain.handle('git:branch', async (_e, cwd) => {
     if (path.dirname(dir) === dir) return null;
   }
 });
-const { runGit, gitHostPath, wslHome } = require('./git-command');
+// Git runs only for chat/project actions: loaded on first use.
+let _gitCommand = null;
+const gitCommand = () => _gitCommand ??= require('./git-command');
+const runGit = (...args) => gitCommand().runGit(...args);
+const gitHostPath = (...args) => gitCommand().gitHostPath(...args);
+const wslHome = (...args) => gitCommand().wslHome(...args);
 
 // A chat turn's changes, whatever made them (edit tools, sed, scripts, formatters): the folder's working
 // tree is snapshotted as a git tree when the turn starts and diffed against its state when it ends.
@@ -1956,7 +1962,7 @@ ipcMain.on('terminal:write', (_e, { id, data }) => {
 ipcMain.on('terminal:ack', (_e, { id, n }) => ptyFlow.get(id)?.ack(n));
 ipcMain.on('terminal:close', (_e, id) => {
   secretStore.revokePane(id);
-  require('./chat-sdk').stop(id); // a Chat tab's agent session goes with its tab
+  chatSdk?.stop(id); // a Chat tab's agent session goes with its tab (no-op until chat is first used)
   notifyBusy.delete(id); ptyIO.delete(id);
   const t = ptys.get(id);
   if (t) { try { t.kill(); } catch {} ptys.delete(id); }
@@ -1984,11 +1990,26 @@ ipcMain.handle('terminal:hasRunningProcess', (_e, id, fresh) => {
   return t ? (fresh ? runningProcessInfoFresh(t.pid) : runningProcessInfo(t.pid)) : { running: false, name: null };
 });
 // Chat tabs' Claude Code / Codex sessions, driven through their structured protocols (chat-sdk.js).
-require('./chat-sdk').register(ipcMain, {
-  send: sendToRenderer, version: app.getVersion(), dataDir: CONFIG_DIR,
-  env: (key, harness) => { const env = providers.envFor(harness, terminalEnv()); return { ...env, ...paneEnv(key, env) }; },
-  args: harness => providers.argsFor(harness),
-});
+// chat-sdk (+ delegate-mcp/openui-prompt it pulls) loads on first chat use only: thin handlers for
+// its channels are registered at startup and delegate to the real ones, which register() captures
+// into a shim map on load, so no channel is ever registered twice. Until then chatSdk is null and
+// the session lookups/stops above are no-ops (a chat that never started has no session anyway).
+let chatSdk = null;
+const chatHandlers = new Map();
+function loadChatSdk() {
+  if (!chatSdk) {
+    chatSdk = require('./chat-sdk');
+    chatSdk.register({ handle: (channel, fn) => chatHandlers.set(channel, fn) }, {
+      send: sendToRenderer, version: app.getVersion(), dataDir: CONFIG_DIR,
+      env: (key, harness) => { const env = providers.envFor(harness, terminalEnv()); return { ...env, ...paneEnv(key, env) }; },
+      args: harness => providers.argsFor(harness),
+    });
+  }
+  return chatSdk;
+}
+for (const channel of ['chat-sdk:models', 'chat-sdk:skills', 'chat-sdk:start', 'chat-sdk:send', 'chat-sdk:interrupt', 'chat-sdk:stop-task', 'chat-sdk:respond', 'chat-sdk:set-access', 'chat-sdk:stop', 'chat-sdk:status']) {
+  ipcMain.handle(channel, (e, ...args) => { loadChatSdk(); return chatHandlers.get(channel)(e, ...args); });
+}
 // Settings > Providers (providers.js).
 ipcMain.handle('providers:status', (_e, names) => providers.status(names, terminalEnv()));
 ipcMain.handle('providers:check-updates', () => providers.checkUpdates(terminalEnv()));
@@ -1999,7 +2020,7 @@ ipcMain.handle('providers:save', (_e, config) => providers.save(config));
 ipcMain.on('terminal:kill-all', () => {
   clearPendingSecrets();
   secretStore.clear();
-  require('./chat-sdk').stopAll();
+  chatSdk?.stopAll();
   notifyBusy.clear(); ptyIO.clear();
   // A flow-paused PTY stops draining ConPTY output, and closing a pseudo-console whose output isn't drained can block.
   for (const t of ptys.values()) { try { t.resume(); } catch {} try { t.kill(); } catch {} }
@@ -2315,19 +2336,27 @@ app.whenReady().then(async () => {
   // new / create / no-subcommand → open the GUI (new/create pre-build state)
   if (cliArgs.cmd === 'new' || cliArgs.cmd === 'create') setupCliLaunch(cliArgs);
   createWindow();
-  // Preload thread reader module while the renderer parses HTML so the first chat history IPC has no require() lag.
-  setImmediate(() => { try { require('./threads'); } catch {} });
   startAgentControl({ directory: path.join(CONFIG_DIR, 'control'), dispatch: dispatchAgentRequest })
     .then(ctl => { agentControl = ctl; })
     .catch(err => console.error('[agent-control]', err));
   // Phone companion app (TerminalVibe-mobile): LAN API over the renderer's threads. Off with "enabled": false in mobile.json.
-  const mobile = require('./mobile-server');
-  let mobileServer = null;
-  try { mobileServer = mobile.start({ getWindow: () => mainWindow, configDir: CONFIG_DIR }); } catch (err) { console.error('[mobile]', err.message); }
-  ipcMain.handle('mobile:pairing', () => mobileServer?.pairing() || null);
-  ipcMain.handle('mobile:new-token', () => mobileServer?.newToken() || null);
-  ipcMain.handle('mobile:firewall', () => mobileServer ? mobile.firewallStatus(mobileServer.pairing().port) : null);
-  ipcMain.handle('mobile:allow-firewall', () => mobileServer ? mobile.allowFirewall(mobileServer.pairing().port) : null);
+  // Loaded only when enabled (checked by reading the config file, no module load); the pairing handlers
+  // load/start it on first use if it was off at boot.
+  let mobileMod = null, mobileServer = null, mobileTried = false;
+  const loadMobile = () => {
+    if (!mobileTried) {
+      mobileTried = true;
+      mobileMod = require('./mobile-server');
+      try { mobileServer = mobileMod.start({ getWindow: () => mainWindow, configDir: CONFIG_DIR }); } catch (err) { console.error('[mobile]', err.message); }
+    }
+    return mobileServer;
+  };
+  try { if (JSON.parse(fs.readFileSync(path.join(CONFIG_DIR, 'mobile.json'), 'utf8')).enabled !== false) loadMobile(); }
+  catch { loadMobile(); } // no/invalid config: start() defaults to enabled and creates it
+  ipcMain.handle('mobile:pairing', () => loadMobile()?.pairing() || null);
+  ipcMain.handle('mobile:new-token', () => loadMobile()?.newToken() || null);
+  ipcMain.handle('mobile:firewall', () => { const server = loadMobile(); return server ? mobileMod.firewallStatus(server.pairing().port) : null; });
+  ipcMain.handle('mobile:allow-firewall', () => { const server = loadMobile(); return server ? mobileMod.allowFirewall(server.pairing().port) : null; });
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
   });
