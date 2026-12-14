@@ -14132,7 +14132,7 @@
   // colored by the app's highlight.js): sticky file headers, old/new line numbers.
   function openChatDiffPanel(owner, files, cwd, key) {
     // git-diff-view + highlight.js are lazy: pull them in, then build the panel.
-    if (!window.GitDiffViewCore || !window.hljs) {
+    if (!window.GitDiffViewCore || (!window.hljs && !owner?._diffLibRetried)) { // hljs optional once tried
       Promise.all([
         window.GitDiffViewCore ? null : loadVendorScript('vendor/git-diff-view-core.min.js'),
         ensureHljs(),
