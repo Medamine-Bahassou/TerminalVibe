@@ -1,12 +1,7 @@
 const { app, BaseWindow, BrowserWindow, WebContentsView, ipcMain, shell, clipboard, screen, dialog, Menu, webContents } = require('electron');
-// GPU-process tile rasterization is the app's biggest memory item: settled,
-// the GPU process holds ~130 MB private of tile textures with it enabled vs
-// ~85 MB without (measured), while WebGL contexts (xterm), video decode and
-// all other hardware acceleration are unaffected by turning it off — only
-// the compositor's tile rasterization moves to the CPU. Set before 'ready' so
-// the GPU process is spawned with it. (No self-relaunch: exiting the first
-// process broke `npm run electron:dev` and orphaned the real app.)
-app?.commandLine?.appendSwitch('disable-gpu-rasterization');
+// No --disable-gpu-rasterization: it saved ~10 MB in the GPU process but moved
+// tile rasterization into the renderer, which then often settled ~90 MB higher
+// (measured: renderer 204-229 MB in most runs with it, 110-114 MB without).
 const fs = require('fs');
 const path = require('path');
 // node-pty forks a helper (conpty_console_list_agent) on every terminal kill without windowsHide: on Windows a
