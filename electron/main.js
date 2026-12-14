@@ -135,7 +135,7 @@ async function dispatchAgentRequest(request) {
 // ── Helpers ──
 
 const isDev = !app.isPackaged;
-const devPort = 7769; // dev-mode app server port
+const devPort = parseInt(process.env.TV_DEV_PORT || '7769', 10); // dev-mode app server port (lets parallel dev builds run)
 
 // ── Config directory (~/.terminalvibe/) ──
 const CONFIG_DIR = path.join(require('os').homedir(), '.terminalvibe');
