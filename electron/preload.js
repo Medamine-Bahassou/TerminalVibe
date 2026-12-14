@@ -150,6 +150,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   githubLoginOpen: () => ipcRenderer.invoke('github:login-open'),
   gitSnapshot: (cwd) => ipcRenderer.invoke('git:snapshot', cwd),
   gitTurnDiff: (cwd, from, to) => ipcRenderer.invoke('git:turn-diff', cwd, from, to),
+  gitUndoTurn: (cwd, from, to, paths) => ipcRenderer.invoke('git:undo-turn', cwd, from, to, paths),
   gitCheckout: (cwd, branch) => ipcRenderer.invoke('git:checkout', cwd, branch),
   attachSessionContext: (id, sessionId) => ipcRenderer.invoke('terminal:session-context', id, sessionId),
   attachWorkspaceContext: (id, context) => ipcRenderer.invoke('terminal:workspace-context', id, context),

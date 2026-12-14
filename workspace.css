@@ -6248,3 +6248,9 @@ body.thr-hide-mic .thr-composer .thr-mic { display:none !important; }
 /* Live stop: filled red square (the send button's stop, in --ui-error); the wave keeps the accent. */
 #sbr-thread .thr-mic[data-state="live"] > i { width:10px; height:10px; flex:none; background:var(--ui-error); border-radius:4px !important; font-size:0; }
 #sbr-thread .thr-mic[data-state="live"] > i::before { content:none; }
+
+/* Changes card: Undo beside Open diff (top right). Undo is destructive: gray at rest, red on hover. */
+#sbr-thread .thr-changes-actions { position:absolute; top:7px; right:8px; display:flex; gap:2px; }
+#sbr-thread .thr-changes-actions .thr-diff-btn { position:static; }
+#sbr-thread .thr-changes:has(.thr-undo-btn) .thr-changes-head { padding-right:176px; }
+#sbr-thread .thr-undo-btn:hover { color:var(--ui-error); background:color-mix(in srgb,var(--ui-error) 10%,transparent); }

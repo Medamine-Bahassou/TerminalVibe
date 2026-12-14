@@ -1,10 +1,15 @@
 const assert = require('node:assert/strict');
 const net = require('net');
 const { once } = require('events');
-const { parseSs, parseLsof, normalize, listRunningServers, killServer } = require('../electron/servers');
+const { parseSs, parseLsof, parseParents, normalize, listRunningServers, killServer } = require('../electron/servers');
 const { spawn } = require('child_process');
 
 async function main() {
+  // Windows: wininit (856) keeps its dead parent's PID 1464, now recycled by a younger process.
+  const parents = parseParents('856 1464 100\n1464 2 900\n2000 1464 950\n10 0\n11 10');
+  assert.equal(parents.has(856), false, 'A recycled parent PID is not treated as an ancestor');
+  assert.equal(parents.get(2000), 1464);
+  assert.equal(parents.get(11), 10, 'Lines without start times (ps) keep their parent');
   const parsed = normalize(parseSs([
     'LISTEN 0 511 127.0.0.1:3000 0.0.0.0:* users:(("node",pid=123,fd=9))',
     'LISTEN 0 511 [::]:8443 [::]:* users:(("python",pid=456,fd=9))',

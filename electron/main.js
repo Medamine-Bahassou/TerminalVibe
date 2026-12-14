@@ -1540,6 +1540,27 @@ ipcMain.handle('git:turn-diff', async (_e, cwd, from, to) => {
   }
   return files;
 });
+// Undo a turn: reverse-apply its from..to diff (limited to the card's files) to the working tree.
+// git apply is all-or-nothing, so a file edited since the turn makes the whole undo fail instead of half-applying.
+ipcMain.handle('git:undo-turn', async (_e, cwd, from, to, paths) => {
+  const isTree = s => typeof s === 'string' && /^[0-9a-f]{40,64}$/.test(s);
+  if (!isTree(from) || !isTree(to) || !Array.isArray(paths) || !paths.length) return { error: 'Nothing to undo.' };
+  const r = await runGit(cwd, ['rev-parse', '--path-format=absolute', '--show-toplevel', '--git-path', 'terminalvibe-undo.patch']);
+  if (!r.ok) return { error: r.error };
+  const [root, patch] = r.out.trimEnd().split(/\r?\n/);
+  const hostRoot = gitHostPath(cwd, root);
+  const specs = paths.map(p => ':(top,literal)' + path.relative(hostRoot, String(p)).split(path.sep).join('/'));
+  if (specs.some(s => s.includes(':(top,literal)..'))) return { error: 'A file is outside the repository.' };
+  const d = await runGit(hostRoot, ['diff', '--binary', '--no-color', '--no-ext-diff', '--no-renames', from, to, '--', ...specs]);
+  if (!d.ok) return { error: d.error };
+  if (!d.out.trim()) return { error: 'Nothing to undo.' };
+  const hostPatch = gitHostPath(cwd, patch);
+  try {
+    await fs.promises.writeFile(hostPatch, d.out);
+    const a = await runGit(hostRoot, ['apply', '-R', patch]);
+    return a.ok ? { ok: true } : { error: a.error };
+  } finally { fs.promises.rm(hostPatch, { force: true }).catch(() => {}); }
+});
 async function turnDiff(cwd, from, to) {
   const r = await runGit(cwd, ['rev-parse', '--show-toplevel']);
   if (!r.ok) return null;

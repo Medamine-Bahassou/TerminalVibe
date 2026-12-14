@@ -67,19 +67,29 @@ async function allServers() {
   try { return await pending; } finally { pending = null; }
 }
 
-// pid -> parent pid for every process on the machine.
+// pid -> parent pid from "pid ppid [startTicks]" lines. Windows never clears a
+// dead parent's PID, so once it is recycled (e.g. by TerminalVibe itself) every
+// orphan would look like its child: drop links to a parent younger than its child.
+function parseParents(output) {
+  const rows = new Map();
+  for (const line of output.split(/\r?\n/)) {
+    const [pid, ppid, start] = line.trim().split(/\s+/).map(Number);
+    if (pid) rows.set(pid, { ppid, start: start || 0 });
+  }
+  const parents = new Map();
+  for (const [pid, { ppid, start }] of rows) {
+    if (!(rows.get(ppid)?.start > start)) parents.set(pid, ppid);
+  }
+  return parents;
+}
+
 async function processParents() {
   const options = { timeout: TIMEOUT, maxBuffer: 8 * 1024 * 1024, windowsHide: true };
   const { stdout } = process.platform === 'win32'
     ? await execute('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
-      'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId) $($_.ParentProcessId)" }'], options)
+      'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId) $($_.ParentProcessId) $($_.CreationDate.Ticks)" }'], options)
     : await execute('ps', ['-A', '-o', 'pid=,ppid='], options);
-  const parents = new Map();
-  for (const line of stdout.split(/\r?\n/)) {
-    const [pid, ppid] = line.trim().split(/\s+/).map(Number);
-    if (pid) parents.set(pid, ppid);
-  }
-  return parents;
+  return parseParents(stdout);
 }
 
 // Listening servers. With `root`, only servers started from inside it (its
@@ -107,4 +117,4 @@ async function killServer(pid, port, self = process.pid) {
   process.kill(pid, 'SIGTERM');
 }
 
-module.exports = { listRunningServers, killServer, allServers, parseSs, parseLsof, normalize };
+module.exports = { listRunningServers, killServer, allServers, parseSs, parseLsof, parseParents, normalize };

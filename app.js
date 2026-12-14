@@ -9696,6 +9696,8 @@
     const logo = () => `<span class="thr-handoff-logo" data-tip="${escHtml(meta ? `${name} · ${meta}` : name)}"${agent?.color ? ` style="--agent-color:${agent.color}"` : ''}>${procIconHtml(agent?.bin || '', 'ph-robot')}</span>`;
     return { head, chip, logo, html: (cls = '') => `<div class="thr-seg${cls}" data-head="${escHtml(head)}"${agent?.color ? ` style="--agent-color:${agent.color}"` : ''}>${procIconHtml(agent?.bin || '', 'ph-robot')}<span class="thr-seg-name">${escHtml(name)}</span>${meta ? `<span class="thr-seg-meta">${escHtml(meta)}</span>` : ''}<span class="thr-seg-time">${clockTime(time)}</span></div>` };
   };
+  // "from, from → to · time" in the agent header's place: earlier agents handed their history to a new session.
+  const handoffHtml = (from, to, time, cls = '') => `<div class="thr-seg thr-handoff${cls}" data-head="${escHtml(to.head)}" aria-label="Context handed off"><span class="thr-handoff-from">${from.length > 1 ? from.map(x => x.logo()).join('') : from[0].chip()}</span><i class="ph ph-arrow-right" aria-hidden="true"></i>${to.chip()}<span class="thr-seg-time">${clockTime(time)}</span></div>`;
   // Sent messages not in the transcript yet, each with its agent header when that differs from the last one shown
   // (lastHead), so the header is there at once instead of when the transcript catches up.
   // ctx (contextLines): its lines from before each pending message go ahead of it, in time order.
@@ -9704,7 +9706,13 @@
     if (p.options && !p.steer && !p.resume) {
       const harness = p.options.harness || ws._usedModel?.harness;
       const h = agentHead(p.options, harness, new Date(p.at).toISOString(), harness === ws._usedModel?.harness ? ws._usedModel.model : null);
-      if (h.head !== lastHead) { lastHead = h.head; head = h.html(' thr-pending'); }
+      if (h.head !== lastHead) {
+        lastHead = h.head;
+        // Another agent than the one that spoke last starts a new session with the history (startChatAgent):
+        // show the handoff line now, as the transcript will.
+        const from = ws._handoffFrom || [];
+        head = from.length && (harness !== ws._handoffFromHarness || ws._handoffNext) ? handoffHtml(from, h, p.at, ' thr-pending') : h.html(' thr-pending');
+      }
     }
     return head + pendingMessageHtml(p);
   }).join('');
@@ -13669,8 +13677,13 @@
         if (curChat() !== tab) throw Object.assign(new Error(), { quiet: true });
         const rec = new model.KaldiRecognizer(ctx.sampleRate); // Vosk resamples to the model's 16 kHz
         const node = ctx.createScriptProcessor(4096, 1, 1);
+        // The worker answers every chunk once (partial, result or error), then once more for retrieveFinalResult.
+        // It decodes near realtime on slower CPUs, so at stop it can still owe several chunks: only the
+        // reply after all of them is the final one, or the last words are cut off.
+        let sent = 0, replies = 0;
+        const isFinalReply = () => ++replies > sent;
         node.onaudioprocess = e => {
-          rec.acceptWaveform(e.inputBuffer);
+          rec.acceptWaveform(e.inputBuffer); sent++;
           if (run) run.level = measureLevel(e.inputBuffer.getChannelData(0));
         };
         ctx.createMediaStreamSource(stream).connect(node);
@@ -13678,13 +13691,15 @@
         editor?._recordDraftUndo?.(); // one undo removes the whole dictation
         const v = thrInput.value;
         run = { tab, stream, ctx, node, rec, done: '', before: v.slice(0, thrInput.selectionStart), after: v.slice(thrInput.selectionEnd), level: 0 };
-        rec.on('partialresult', m => { if (run?.rec === rec && !run.stopping) write(m.result.partial); });
+        rec.on('partialresult', m => { isFinalReply(); if (run?.rec === rec && !run.stopping) write(m.result.partial); });
         rec.on('result', m => {
+          const final = isFinalReply();
           if (run?.rec !== rec) return;
           if (m.result.text) run.done = [run.done, m.result.text].filter(Boolean).join(' ');
           write();
-          if (run?.stopping) finish();
+          if (final && run?.stopping) finish();
         });
+        rec.on('error', () => { if (isFinalReply() && run?.rec === rec && run.stopping) finish(); });
         setMic('live');
         startWave();
         thrInput.focus({ preventScroll: true });
@@ -13728,8 +13743,8 @@
         run.timer = setTimeout(finish, 60000);
         return;
       }
-      run.rec.retrieveFinalResult(); // its result event calls finish()
-      run.timer = setTimeout(finish, 1500);
+      run.rec.retrieveFinalResult(); // its result event calls finish() once the worker has caught up
+      run.timer = setTimeout(finish, 30000); // safety net only: a long dictation can leave seconds of backlog
     }
     stopDictation = stop;
     function finish() {
@@ -15885,7 +15900,8 @@
       return null;
     }
     const key = s.from + '..' + to, hit = _turnDiffs.get(key);
-    if (hit) return hit === 'pending' ? null : hit;
+    if (hit === 'pending') return null;
+    if (hit) { hit.range ||= { cwd: s.cwd, from: s.from, to }; return hit; } // the changes card's Undo reverses this range
     _turnDiffs.set(key, 'pending');
     ws._diffPending = (ws._diffPending || 0) + 1;
     window.electronAPI.gitTurnDiff(s.cwd, s.from, to).then(files => {
@@ -15951,6 +15967,7 @@
         const html = pendingHtml(ws, [...flow.querySelectorAll(':scope > .thr-seg')].at(-1)?.dataset.head || '');
         if (queueBox) queueBox.insertAdjacentHTML('beforebegin', html);
         else flow.insertAdjacentHTML('beforeend', html);
+        flow._loosePending = true; // outside the rendered chunks: the next render must clear it (updateThreadHistory)
         flow.querySelectorAll('.thr-pending img.thr-img').forEach(bindThreadImage);
         flow.querySelectorAll('.thr-pending .thr-oui-answer').forEach(fillOpenuiAnswer);
         lockPassedOpenui(flow);
@@ -18007,6 +18024,12 @@
     const scrollTop = flow.scrollTop;
     const distanceFromBottom = replacingPreview ? flow.scrollHeight - flow.clientHeight - scrollTop : 0;
     ws._usedModel = { harness: segs.at(-1)?.harness, model: hist[segs.length - 1]?.usedModel || null }; // for pendingHtml's headers
+    // For pendingHtml's handoff line: every agent that said something, the last one's harness, and whether a new
+    // session that got the history has started but not spoken yet.
+    const said = segs.filter((s, k) => hist[k]?.items.length);
+    ws._handoffFrom = [...new Map(said.map(s => agentHead(s, s.harness, s.since, hist[segs.indexOf(s)].usedModel)).map(x => [x.head, x])).values()];
+    ws._handoffFromHarness = said.at(-1)?.harness;
+    ws._handoffNext = !!segs.at(-1)?.handoff && !hist[segs.length - 1]?.items.length;
     const open = new Set([...flow.querySelectorAll('[data-key].open, details[data-key][open]')].map(el => el.dataset.key));
     const folded = new Set([...flow.querySelectorAll('.thr-turn-live:not([open])')].map(el => el.dataset.key));
     const mountedTools = new Set(Array.from(flow.querySelectorAll('.thr-tools:has(> .thr-tool-list)'), el => el.dataset.key));
@@ -18104,7 +18127,7 @@
       if (from.length) {
         const to = agentHead(segOpts, seg.harness, segTime, used(segOpts));
         lastHead = to.head;
-        html += `<div class="thr-seg thr-handoff" data-head="${escHtml(to.head)}" aria-label="Context handed off"><span class="thr-handoff-from">${from.length > 1 ? from.map(x => x.logo()).join('') : from[0].chip()}</span><i class="ph ph-arrow-right" aria-hidden="true"></i>${to.chip()}<span class="thr-seg-time">${clockTime(segTime)}</span></div>`;
+        html += handoffHtml(from, to, segTime);
       } else addAgentHeader(segOpts, seg.harness, segTime, used(segOpts));
       // data-from: where the shown part starts (renderChatResume leaves out stops from the hidden part).
       if (res.trimmed) html += `<div class="thr-note" data-from="${Date.parse(res.items[0]?.ts) || 0}">${res.trimmed} earlier items not shown</div>`;
@@ -18231,7 +18254,7 @@
       // The files a turn changed (from its edit tools' diffs): a card with +/- counts; each file,
       // or "Open diff" for all of them, opens to its diff.
       // In a git repo the turn's real changes (turnGitFiles) win, so shell edits show too.
-      const changesHtml = (changedFiles, key) => {
+      const changesHtml = (changedFiles, key, range) => {
         const files = new Map();
         for (const f of changedFiles) {
           const cur = files.get(f.path) || { path: f.path, add: 0, del: 0, patches: [] };
@@ -18241,14 +18264,17 @@
         const all = [...files.values()];
         const rel = p => seg.cwd && p.startsWith(seg.cwd.replace(/[\\/]$/, '') + '/') ? p.slice(seg.cwd.replace(/[\\/]$/, '').length + 1) : p;
         const sum = k => all.reduce((s, f) => s + f[k], 0);
-        _chatDiffs.set(ws.id + '|' + key, { files: all, cwd: seg.cwd }); // "Open diff" reads them (markup may be cached)
+        _chatDiffs.set(ws.id + '|' + key, { files: all, cwd: seg.cwd, range }); // "Open diff" and "Undo" read them (markup may be cached)
+        // Undo only for a turn with git snapshots (exact reverse patch) that hasn't been undone yet.
+        const undo = range && window.electronAPI?.gitUndoTurn && !ws.chat?.undone?.includes(range.from + '..' + range.to)
+          ? '<button type="button" class="thr-diff-btn thr-undo-btn"><i class="ph ph-arrow-u-up-left" aria-hidden="true"></i>Undo</button>' : '';
         return `<div class="thr-changes" data-diff-key="${escHtml(ws.id + '|' + key)}"><details class="thr-changes-list" data-key="${key}"><summary class="thr-changes-head">`
           + `<i class="ph ph-caret-right thr-changes-caret" aria-hidden="true"></i><span class="thr-changes-count">${all.length} changed file${all.length > 1 ? 's' : ''}</span>`
           + `<span class="thr-add">+${sum('add')}</span><span class="thr-del">-${sum('del')}</span></summary>`
           + all.map((f, n) => `<details class="thr-change" data-key="${key}:${n}"><summary><i class="ph ${linkFileIcon(f.path)}" aria-hidden="true"></i>`
             + `<span class="thr-change-path" title="${escHtml(f.path)}">${escHtml(rel(f.path))}</span><span class="thr-add">+${f.add}</span><span class="thr-del">-${f.del}</span></summary>`
             + lazyBody(`${key}:${n}`, () => `<pre class="thr-diff"><span class="thr-diff-lines">${f.patches.map(p => p.split('\n').map(l => hlDiffLine(l, f.path)).join('')).join('<span class="dl sep"></span>')}</span></pre>`) + '</details>').join('')
-          + '</details><button type="button" class="thr-diff-btn"><i class="ph ph-file-text" aria-hidden="true"></i>Open diff</button></div>';
+          + `</details><div class="thr-changes-actions">${undo}<button type="button" class="thr-diff-btn"><i class="ph ph-file-text" aria-hidden="true"></i>Open diff</button></div></div>`;
       };
       // T3-style turns: the prompt; for a finished turn a collapsible "Worked for 16s" holding its
       // steps, then the final reply and the files it changed. The turn in progress shows its steps live.
@@ -18300,7 +18326,7 @@
             // A chunk a steered prompt followed is over: its tools stop shimmering (a subagent it started may still run).
             + lazyBody(tk, () => `<div class="thr-turn-steps">${stepsHtml(steps, stepPrefix, completed, changedFiles, undefined, subsDone)}</div>`) + '</details>';
         } else if (took) html += `<div class="thr-worked">${took}</div>`;
-        const changes = changesHtml(changedFiles, 'chg:' + i + ':' + prompt.j);
+        const changes = changesHtml(changedFiles, 'chg:' + i + ':' + prompt.j, git?.range);
         html += fin >= 0 ? msgHtml(rest[fin].m, i + ':' + rest[fin].j, true, changes) : changes;        // A turn the user stopped ends with a status line (Claude Code's "[Request interrupted by user]").
         const stopped = !live && (prompt.m.interrupted || rest.find(x => x.m.interrupted)?.m.interrupted);
         if (stopped && !preview && i === segs.length - 1 && e === list.length) {
@@ -18695,6 +18721,21 @@
       const subBtn = target.closest?.('.thr-sub[data-sub-call]');
       if (subBtn && flow.contains(subBtn)) {
         if (flow._ownerTab) openSubagentThread(flow._ownerTab, subBtn.dataset);
+        return;
+      }
+      const undoBtn = target.closest?.('.thr-undo-btn');
+      if (undoBtn && flow.contains(undoBtn)) {
+        const ws = flow._ownerTab, d = _chatDiffs.get(undoBtn.closest('.thr-changes')?.dataset.diffKey), r = d?.range;
+        if (!ws || !r) return;
+        const n = d.files.length;
+        showConfirm(`Undo this turn's changes to ${n} file${n > 1 ? 's' : ''}?`, async () => {
+          const res = await window.electronAPI.gitUndoTurn(r.cwd, r.from, r.to, d.files.map(f => f.path));
+          if (!res?.ok) return zoomBadge.error(`Couldn't undo: ${res?.error || 'unknown error'}`);
+          ((ws.chat ||= {}).undone ||= []).push(r.from + '..' + r.to);
+          saveState();
+          zoomBadge.success(`Undid changes to ${n} file${n > 1 ? 's' : ''}`);
+          _flowSig = ''; if (curChat() === ws) refreshThreadFlow(ws);
+        }, null, { okLabel: 'Undo', danger: true });
         return;
       }
       const diffBtn = target.closest?.('.thr-diff-btn');
@@ -19195,9 +19236,13 @@
   };
   function updateThreadHistory(flow, chunks) {
     const previous = flow._historyChunks || [];
+    // A just-sent message drawn outside the chunks (deliverChatMessage) is cleared only by the rebuild below,
+    // which drops everything after the last unchanged chunk; patching in place left it as a duplicate at the end.
+    const loose = flow._loosePending;
+    flow._loosePending = false;
     // Same chunk count (e.g. an earlier turn's git diff card resolved): patch only the changed chunk(s) in place
     // so unchanged turns keep their DOM, images, and scroll position without collapsing scrollHeight.
-    if (previous.length === chunks.length && previous.length > 0
+    if (!loose && previous.length === chunks.length && previous.length > 0
       && previous.every(c => c.nodes.every(node => node.parentNode === flow))) {
       const edits = [], kept = previous.slice(), batch = document.createDocumentFragment();
       const template = document.createElement('template');
@@ -19223,7 +19268,7 @@
     }
     // Prepend path (e.g. full history replacing a tail preview): keep matching trailing chunks in place
     // so visible recent messages and images never tear down or re-decode.
-    if (previous.length > 0 && previous.length < chunks.length && previous[0]?.html !== chunks[0]
+    if (!loose && previous.length > 0 && previous.length < chunks.length && previous[0]?.html !== chunks[0]
       && previous.every(c => c.nodes.every(node => node.parentNode === flow))) {
       let tail = 0;
       while (tail < previous.length && previous[previous.length - 1 - tail].html === chunks[chunks.length - 1 - tail]) tail++;
