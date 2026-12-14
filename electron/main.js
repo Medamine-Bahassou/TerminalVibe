@@ -2,6 +2,18 @@ const { app, BaseWindow, BrowserWindow, WebContentsView, ipcMain, shell, clipboa
 // No --disable-gpu-rasterization: it saved ~10 MB in the GPU process but moved
 // tile rasterization into the renderer, which then often settled ~90 MB higher
 // (measured: renderer 204-229 MB in most runs with it, 110-114 MB without).
+// Collapse Chromium processes on Linux (verified on Electron 43): running the GPU
+// and network services inside the browser process removes the gpu-process and the
+// utility (network.mojom.NetworkService) processes. Measured saving is modest
+// (the browser process absorbs most of their private memory) and a GPU/network
+// crash now takes down the whole app instead of restarting in isolation.
+// NetworkServiceInProcess is a no-op on this Chromium; NetworkServiceInProcess2
+// is the effective feature name (both listed so older/newer Chromium builds keep
+// working). Not enabled on Windows/macOS: untested there.
+if (process.platform === 'linux') {
+  app.commandLine.appendSwitch('in-process-gpu');
+  app.commandLine.appendSwitch('enable-features', 'NetworkServiceInProcess,NetworkServiceInProcess2');
+}
 const fs = require('fs');
 const path = require('path');
 // node-pty forks a helper (conpty_console_list_agent) on every terminal kill without windowsHide: on Windows a
