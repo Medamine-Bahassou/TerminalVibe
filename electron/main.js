@@ -12,7 +12,9 @@ if (process.platform === 'win32') {
     ? fork(modulePath, args || [], { windowsHide: true, ...options })
     : fork(modulePath, { windowsHide: true, ...args });
 }
-const pty = require('node-pty');
+// node-pty (native addon + its JS) costs a few MB of RSS in main and is only needed once a terminal
+// exists: load it on the first spawn instead of at boot.
+let pty = null;
 const { hasRunningProcess, runningProcessInfo, runningProcessInfoFresh, processWorkingDirectory } = require('./proc');
 const { createPtyFlow } = require('./pty-flow');
 const { startAgentControl, validateLaunch, dispatchWithCapabilities, canReplaceSession } = require('./agent-control');
@@ -1855,6 +1857,7 @@ function createTerminal(_e, { id, cols, rows, cwd, argv, executable, replaceIdle
     if (agent === 'opencode' && openCodeV2) ({ argv, config: env.OPENCODE_CONFIG_CONTENT } = require('./opencode-v2').tuiLaunch(argv, env.OPENCODE_CONFIG_CONTENT));
     startup = executable || argv?.length || ssh ? { args: [], env: {}, tmpDir: null } : prepareShellStartup(shell, env);
     const shellArgs = ssh ? ssh.args : [...(profile?.args || []), ...(!cwdRequested && profile?.homeArgs || []), ...startup.args];
+    pty ??= require('node-pty');
     const t = pty.spawn(resolveExecutable(executable || shell), argv && argv.length ? argv : shellArgs, {
       name: 'xterm-256color',
       cols: cols || 80,

@@ -81,7 +81,12 @@ function detect(names, env, { includeDisabled = false } = {}) {
 
 // An agent binary's `--version` ("2.4.2"), or null.
 const agentVersion = (bin, env) => new Promise(resolve => {
-  const launch = require('./chat-sdk').resolveLaunch(bin, ['--version']);
+  // resolveLaunch() is the identity off Windows (and for anything but a .cmd/.bat shim), so requiring
+  // chat-sdk.js — the largest module in main — just for a version probe costs ~1 MB of private memory
+  // on every boot.
+  const launch = process.platform === 'win32' && /\.(cmd|bat)$/i.test(bin)
+    ? require('./chat-sdk').resolveLaunch(bin, ['--version'])
+    : { file: bin, args: ['--version'] };
   if (!launch) { resolve(null); return; }
   const p = execFile(launch.file, launch.args, { env, timeout: 8000, windowsHide: true, maxBuffer: 1 << 20 },
     (err, out) => resolve(err ? null : String(out).match(/\d+\.\d+[\w.+-]*/)?.[0] || null));
