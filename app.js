@@ -7006,7 +7006,10 @@
         if (isAct && slot.id === focusedSlotId) slot.classList.add('focused');
         else slot.classList.remove('focused');
         body.appendChild(slot);
-        if (isAct && t.type !== 'browser') ensureTerminal(t); // first show creates the xterm
+        if (isAct && t.type !== 'browser') {
+          ensureTerminal(t); // first show creates the xterm
+          _syncWebgl(t, true); // the slot is shown: attach WebGL (mirrors addTerminal)
+        }
       });
       syncGroupChatButton(groupEl, node.terminals.find(t => t.id === node.activeTermId));
 
