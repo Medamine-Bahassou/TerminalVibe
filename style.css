@@ -1574,7 +1574,7 @@ display: none;
 position: absolute;
 top: -6px; right: -6px;
 width: 15px; height: 15px;
-border-radius: 50%;
+border-radius: 50%; corner-shape:round;
 background: var(--bg);
 border: 1px solid var(--border);
 align-items: center; justify-content: center;
@@ -1607,7 +1607,7 @@ z-index: 1;
 .prompt-colors-label { color: var(--muted-text); font-size: 11px; margin-bottom: 8px; }
 .prompt-colors-row { display: flex; gap: 6px; margin-bottom: 4px; }
 .prompt-swatch {
-  width: 22px; height: 22px; border-radius: 50%;
+  width: 22px; height: 22px; border-radius: 50%; corner-shape:round;
   border: 2px solid transparent; cursor: pointer;
   background: rgba(255,255,255,0.08); display: flex; align-items: center; justify-content: center;
   transition: border-color 0.15s;
@@ -1668,7 +1668,7 @@ box-shadow: 0 16px 48px rgba(0,0,0,0.6);
   justify-content: center;
   width: 40px;
   height: 40px;
-  border-radius: 50%;
+  border-radius: 50%; corner-shape:round;
   background: rgba(243,139,168,0.15);
   color: #f38ba8;
   font-size: 20px;
@@ -1776,12 +1776,12 @@ body.settings-only #settings-overlay {
   border-radius: 2px; outline: none; cursor: pointer;
 }
 .slider::-webkit-slider-thumb {
-  -webkit-appearance: none; width: 16px; height: 16px; border-radius: 50%;
+  -webkit-appearance: none; width: 16px; height: 16px; border-radius: 50%; corner-shape:round;
   background: var(--accent); cursor: pointer;
   border: 2px solid var(--bg);
 }
 .slider::-moz-range-thumb {
-  width: 16px; height: 16px; border-radius: 50%;
+  width: 16px; height: 16px; border-radius: 50%; corner-shape:round;
   background: var(--accent); cursor: pointer;
   border: 2px solid var(--bg);
 }
@@ -1830,7 +1830,7 @@ body.settings-only #settings-overlay {
 .custom-dropdown-option.selected { color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, transparent 90%); }
 .custom-dropdown-option .theme-swatch { display: flex; gap: 2px; }
 .custom-dropdown-option .theme-swatch span {
-  width: 8px; height: 8px; border-radius: 50%; display: inline-block;
+  width: 8px; height: 8px; border-radius: 50%; corner-shape:round; display: inline-block;
 }
 .custom-dropdown-btn .dropdown-icon,
 .custom-dropdown-option .dropdown-icon {
@@ -1987,7 +1987,7 @@ body.settings-only #settings-overlay {
   right: 6px;
   width: 20px;
   height: 20px;
-  border-radius: 50%;
+  border-radius: 50%; corner-shape:round;
   background: rgba(0,0,0,0.5);
   color: #fff;
   font-size: 12px;
@@ -2419,7 +2419,7 @@ body.roundless .slider::-moz-range-thumb {
 .pp-box.current { border-color: var(--accent); }
 .pp-box.sel { outline: 2px solid var(--accent); outline-offset: 2px; }
 .pp-box img, .pp-avatar-ph {
-  width: 72px; height: 72px; object-fit: cover; border-radius: 50%;
+  width: 72px; height: 72px; object-fit: cover; border-radius: 50%; corner-shape:round;
   background: rgba(255,255,255,0.06);
 }
 .pp-avatar-ph { display: flex; align-items: center; justify-content: center; font-size: 34px; color: var(--muted-text); }

@@ -45,6 +45,8 @@ for (const f of fs.readdirSync(path.join(root, 'node_modules', 'katex', 'dist', 
   ensureVendorFile(path.join('katex', 'fonts', f), path.join('node_modules', 'katex', 'dist', 'fonts', f));
 ensureVendorFile('highlight.min.js', path.join('node_modules', '@highlightjs', 'cdn-assets', 'highlight.min.js'));
 ensureVendorFile('qrcode.js', path.join('node_modules', 'qrcode-generator', 'dist', 'qrcode.js'));
+// Vosk speech recognition (WASM) for composer dictation; loaded on demand by app.js.
+ensureVendorFile('vosk.js', path.join('node_modules', 'vosk-browser', 'dist', 'vosk.js'));
 // @git-diff-view/core parses the chat's diff panel; it ships ESM only, so it is bundled into a global (GitDiffViewCore).
 // Its lowlight highlighter (~1MB with highlight.js) is stubbed out: the app colors lines with the hljs above.
 if (!fs.existsSync(path.join(vendorDir, 'git-diff-view-core.min.js'))) {

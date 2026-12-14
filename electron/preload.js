@@ -123,6 +123,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
   onProviderUpdateProgress: cb => { ipcRenderer.on('providers:update-progress', (_event, progress) => cb(progress)); },
   providersSave: (config) => ipcRenderer.invoke('providers:save', config),
   chatModels: () => ipcRenderer.invoke('chat:models'),
+  sttModel: (name) => ipcRenderer.invoke('stt:model', name),
+  sttList: () => ipcRenderer.invoke('stt:list'),
+  onSttProgress: (cb) => { const h = (_event, p) => cb(p); ipcRenderer.on('stt:progress', h); return () => ipcRenderer.removeListener('stt:progress', h); },
   saveThreadAttachment: (id, name, bytes) => ipcRenderer.invoke('threads:save-attachment', id, name, bytes),
   threadHistory: (query) => ipcRenderer.invoke('threads:history', query),
   threadHistorySince: (query, rev) => ipcRenderer.invoke('threads:history-since', query, rev),
@@ -221,6 +224,12 @@ contextBridge.exposeInMainWorld('electronAPI', {
     const l = (_e, id) => cb(id);
     ipcRenderer.on('browser:find', l);
     return () => ipcRenderer.removeListener('browser:find', l);
+  },
+  // A browser tab's page zoomed (Ctrl+wheel, Ctrl+= / - / 0): (page's webContents id, zoom level).
+  onBrowserZoom: (cb) => {
+    const l = (_e, id, level) => cb(id, level);
+    ipcRenderer.on('browser:zoomed', l);
+    return () => ipcRenderer.removeListener('browser:zoomed', l);
   },
   // A browser tab's page got Ctrl+H (its history drawer): the page's webContents id.
   onBrowserHistory: (cb) => {

@@ -50,7 +50,7 @@ const PH_TO_LUCIDE = {
   'list-checks': 'list-checks', 'lock': 'lock', 'lock-simple': 'lock', 'lock-simple-open': 'lock-open',
   'magic-wand': 'wand-sparkles', 'magnifying-glass': 'search', 'magnifying-glass-minus': 'zoom-out',
   'magnifying-glass-plus': 'zoom-in', 'minus-circle': 'circle-minus', 'note-pencil': 'square-pen',
-  'open-ai-logo': 'bot', 'paperclip': 'paperclip', 'pause': 'pause', 'pencil-simple': 'pencil',
+  'open-ai-logo': 'bot', 'paperclip': 'paperclip', 'microphone': 'mic', 'pause': 'pause', 'pencil-simple': 'pencil',
   'pencil-simple-line': 'pen-line', 'play': 'play', 'plus': 'plus', 'push-pin': 'pin', 'push-pin-simple': 'pin',
   'push-pin-slash': 'pin-off', 'puzzle-piece': 'puzzle', 'quotes': 'quote', 'robot': 'bot', 'rows': 'rows-2',
   'selection': 'square-dashed', 'selection-all': 'square-dashed-mouse-pointer', 'server': 'server', 'shield': 'shield',

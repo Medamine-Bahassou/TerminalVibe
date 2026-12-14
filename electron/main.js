@@ -135,6 +135,8 @@ const devPort = 7769; // dev-mode app server port
 
 // ── Config directory (~/.terminalvibe/) ──
 const CONFIG_DIR = path.join(require('os').homedir(), '.terminalvibe');
+const sttModels = require('./stt-models');
+sttModels.registerSttScheme(require('electron').protocol); // must run before 'ready'
 const providers = require('./providers');
 providers.load(); // sets CLAUDE_CONFIG_DIR / CODEX_HOME before anything reads transcripts
 const CONFIG_THEMES_DIR = path.join(CONFIG_DIR, 'themes');
@@ -806,6 +808,8 @@ const IMAGE_SNIFF = [
   ['image/webp', b => b.toString('latin1', 0, 4) === 'RIFF' && b.toString('latin1', 8, 12) === 'WEBP'],
   ['image/bmp', b => b.toString('latin1', 0, 2) === 'BM'],
 ];
+const MEDIA_TYPES = { wav: 'audio/wav', mp3: 'audio/mpeg', ogg: 'audio/ogg', oga: 'audio/ogg', opus: 'audio/ogg', flac: 'audio/flac',
+  m4a: 'audio/mp4', aac: 'audio/aac', mp4: 'video/mp4', m4v: 'video/mp4', webm: 'video/webm', mov: 'video/quicktime' };
 ipcMain.handle('fs:attachment-preview', (_e, file) => require('./attachment-preview').readAttachmentPreview(typeof file === 'string' ? expandHome(file) : file)); // ~/ links too
 ipcMain.handle('fs:attachment-info', async (_e, p) => {
   if (typeof p !== 'string' || p.length > 4096) return null;
@@ -821,7 +825,9 @@ ipcMain.handle('fs:read-image', async (_e, p, opts) => {
   const fp = expandHome(p);
   // SVG only for callers that ask (OpenUI images): it's shown through <img>, which never runs its scripts or loads its resources.
   const svg = !!opts?.svg && /\.svg$/i.test(fp);
-  if (!path.isAbsolute(fp) || !(svg || /\.(png|jpe?g|gif|webp|bmp)$/i.test(fp))) return { error: 'invalid' };
+  // Audio/video only for callers that ask (the file tab's player); typed by extension, played by <audio>/<video>.
+  const media = opts?.media && MEDIA_TYPES[path.extname(fp).slice(1).toLowerCase()];
+  if (!path.isAbsolute(fp) || !(svg || media || /\.(png|jpe?g|gif|webp|bmp)$/i.test(fp))) return { error: 'invalid' };
   try {
     const real = await fs.promises.realpath(fp); // a symlink is judged by its target
     const st = await fs.promises.stat(real);
@@ -829,7 +835,7 @@ ipcMain.handle('fs:read-image', async (_e, p, opts) => {
     if (opts?.probe) return { ok: true }; // existence check for links, no read
     if (st.size > 20 * 1024 * 1024) return { error: 'too-large', size: st.size };
     const buf = await fs.promises.readFile(real);
-    const type = svg ? /^﻿?\s*(<\?xml[^>]*>\s*)?(<!--[\s\S]*?-->\s*)*(<!DOCTYPE[^>]*>\s*)?<svg[\s>]/i.test(buf.subarray(0, 4096).toString('utf8')) && 'image/svg+xml'
+    const type = media || svg ? media || /^﻿?\s*(<\?xml[^>]*>\s*)?(<!--[\s\S]*?-->\s*)*(<!DOCTYPE[^>]*>\s*)?<svg[\s>]/i.test(buf.subarray(0, 4096).toString('utf8')) && 'image/svg+xml'
       : buf.length >= 12 && IMAGE_SNIFF.find(([, ok]) => ok(buf))?.[0];
     return type ? { mediaType: type, data: buf.toString('base64'), size: st.size } : { error: 'not-image' };
   } catch (err) { return { error: ['EACCES', 'EPERM'].includes(err.code) ? 'denied' : 'missing' }; }
@@ -2251,6 +2257,8 @@ app.on('web-contents-created', (_event, contents) => {
 app.whenReady().then(async () => {
   if (cliArgs.cmd === 'help') { console.log(CLI_USAGE); app.quit(); return; }
   ensureConfigDir();
+  const { protocol, net } = require('electron');
+  sttModels.setupSttModels({ protocol, ipcMain, net, dir: path.join(CONFIG_DIR, 'models') });
   initActiveProfile();
   if (cliArgs.cmd === 'list') {
     try { headlessList(cliArgs); } catch (err) { console.error('[cli] list:', err.message); }
@@ -2300,7 +2308,13 @@ app.whenReady().then(async () => {
     if (wc.getType() === 'webview') {
       browserContextMenu(wc);
       // Page zoom, as in Chrome: Ctrl+wheel and Ctrl+= / Ctrl+- / Ctrl+0 (level steps of 0.5, factor 1.2^level).
-      const zoomBy = d => wc.setZoomLevel(d ? Math.max(-5, Math.min(5, wc.getZoomLevel() + d)) : 0);
+      // The tab's toolbar shows the level (its zoom indicator), so it hears about each change.
+      const zoomBy = d => {
+        const level = d ? Math.max(-5, Math.min(5, wc.getZoomLevel() + d)) : 0;
+        wc.setZoomLevel(level);
+        const host = wc.hostWebContents;
+        if (host && !host.isDestroyed()) host.send('browser:zoomed', wc.id, level);
+      };
       wc.on('zoom-changed', (_e, dir) => zoomBy(dir === 'in' ? 0.5 : -0.5));
       wc.on('before-input-event', (event, input) => {
         const zoomKey = input.type === 'keyDown' && (input.control || input.meta) && !input.alt

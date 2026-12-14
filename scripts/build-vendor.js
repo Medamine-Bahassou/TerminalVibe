@@ -40,6 +40,10 @@ cp(path.join(root, 'node_modules/@highlightjs/cdn-assets/highlight.min.js'), pat
 // qrcode-generator for Settings → Advanced → Phone app pairing QR
 cp(path.join(root, 'node_modules/qrcode-generator/dist/qrcode.js'), path.join(vendor, 'qrcode.js'));
 
+// vosk-browser (WASM speech recognition) for composer dictation; app.js loads it on first use
+cp(path.join(root, 'node_modules/vosk-browser/dist/vosk.js'), path.join(vendor, 'vosk.js'));
+
+
 // Lucide icon font + ph-* aliases
 require('./build-icons.js');
 

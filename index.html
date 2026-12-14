@@ -188,6 +188,7 @@
           <textarea id="sbr-thread-input" rows="2" aria-hidden="true" tabindex="-1" placeholder="Ask anything. @ files, $ skills, / commands" spellcheck="false"></textarea>
           <div class="thr-input-links" id="sbr-thread-input-links" contenteditable="true" role="textbox" aria-multiline="true" aria-label="Message the agent" spellcheck="true" data-placeholder="Ask anything. @ files, $ skills, / commands"></div>
         </div>
+        <div class="thr-mic-strip" id="sbr-thread-mic-strip" aria-hidden="true" hidden></div>
         <div class="thr-composer-bar">
           <button type="button" class="thr-attach" id="sbr-thread-attach" title="Attach files (or drop / paste them)" aria-label="Attach files"><i class="ph ph-paperclip"></i></button>
           <input type="file" id="sbr-thread-file" multiple hidden>
@@ -195,6 +196,7 @@
           <button type="button" class="thr-genui-toggle" id="sbr-thread-genui" aria-haspopup="menu" data-tip="Interactive UI" aria-label="Interactive UI"><i class="ph ph-squares-four" aria-hidden="true"></i></button>
           <button type="button" class="thr-mode-chip" id="sbr-thread-mode" aria-haspopup="menu" title="Permission mode"></button>
           <button type="button" class="thr-model-chip" id="sbr-thread-model" aria-haspopup="dialog" aria-expanded="false" title="Agent, model and reasoning"></button>
+          <button type="button" class="thr-mic" id="sbr-thread-mic" title="Dictate" aria-label="Dictate" aria-pressed="false" hidden><i class="ph ph-microphone" aria-hidden="true"></i></button>
           <button type="submit" class="thr-send" id="sbr-thread-send" title="Send (Enter)" aria-label="Send" disabled><span class="thr-send-icon" aria-hidden="true"><i class="ph ph-arrow-up"></i></span></button>
         </div>
       </form>
@@ -223,6 +225,15 @@
     <p class="agent-update-status" role="status" hidden><i class="ph" aria-hidden="true"></i><span></span></p>
     <ul class="agent-update-list"></ul>
     <footer><span class="agent-update-count"></span><button type="button" id="btn-update-all-agents" hidden>Update all</button></footer>
+  </dialog>
+  <dialog id="stt-models" aria-labelledby="stt-models-title" closedby="any">
+    <header>
+      <h2 id="stt-models-title" tabindex="-1" autofocus>Dictation models</h2>
+      <form method="dialog"><button type="submit" aria-label="Close dictation models"><i class="ph ph-x" aria-hidden="true"></i></button></form>
+    </header>
+    <p class="stt-model-status" role="status" hidden><i class="ph ph-warning-circle" aria-hidden="true"></i><span></span></p>
+    <ul class="stt-model-list"></ul>
+    <footer><span class="stt-model-count"></span></footer>
   </dialog>
   <dialog id="chat-schedule" aria-labelledby="chat-schedule-title">
     <form>
@@ -1019,6 +1030,16 @@ The quick brown fox jumps over the lazy dog
                     <option value="off">Plain text</option>
                   </select>
                   <div class="custom-dropdown" data-for="set-thread-markdown"></div>
+                </div>
+              </div>
+              <div data-setting class="settings-row flex items-center justify-between px-3 py-2.5 gap-4 hover:bg-white/[0.01]">
+                <div class="flex flex-col gap-1">
+                  <span class="settings-row-title text-[12.5px] font-medium text-[var(--fg)]" id="set-thread-dictation-label">Dictation language</span>
+                  <span class="settings-row-desc text-[11px] text-[var(--muted-text)] leading-tight">Offline speech-to-text for the composer's mic. Models download once, on this device</span>
+                </div>
+                <div class="flex items-center justify-end gap-3 shrink-0">
+                  <span class="text-[12.5px] text-[var(--muted-text)]" id="set-thread-dictation-current">English (US)</span>
+                  <button type="button" id="set-thread-dictation-manage" class="theme-action-btn" aria-haspopup="dialog" aria-controls="stt-models">Manage models</button>
                 </div>
               </div>
               <div data-setting class="settings-row flex items-center justify-between px-3 py-2.5 gap-4 hover:bg-white/[0.01]">

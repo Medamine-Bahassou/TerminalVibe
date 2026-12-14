@@ -1046,7 +1046,7 @@
   const THREAD_SHELVES = [['drafts', 'Drafts', 'ph-note-pencil'], ['pinned', 'Pinned', 'ph-push-pin'], ['working', 'Working', 'ph-circle-notch'],
     ['active', 'Threads', 'ph-chats-circle'], ['settled', 'Settled', 'ph-check-circle']];
   // sideModel ("harness|model") and sideEffort: a new side chat's picks; '' = the same as its thread.
-  let threadSettings = { harness: '', folder: 'scratch', titles: 'agent', usageDisplay: 'consumed', markdown: 'on', usernames: 'show', sideModel: '', sideEffort: '' };
+  let threadSettings = { harness: '', folder: 'scratch', titles: 'agent', usageDisplay: 'consumed', markdown: 'on', usernames: 'show', sideModel: '', sideEffort: '', dictation: 'vosk-model-small-en-us-0.15' };
   const _workUsernameRecords = new Map(), _workUsernameMarkup = new WeakMap();
   const loadThreadSettings = s => {
     if (s && typeof s === 'object') threadSettings = { ...threadSettings, ...s };
@@ -1125,7 +1125,7 @@
     saveState();
   }
   // Composer controls the user hid from its right-click menu (attach, interactive UI, mode, ctx).
-  const COMPOSER_PARTS = [['attach', 'File upload', 'ph-paperclip'], ['genui', 'Interactive UI', 'ph-squares-four'], ['mode', 'Access mode', 'ph-shield'], ['ctx', 'Context and plan usage', 'ph-circle-half']];
+  const COMPOSER_PARTS = [['attach', 'File upload', 'ph-paperclip'], ['genui', 'Interactive UI', 'ph-squares-four'], ['mode', 'Access mode', 'ph-shield'], ['ctx', 'Context and plan usage', 'ph-circle-half'], ['mic', 'Dictation', 'ph-microphone']];
   function applyComposerParts() {
     // 'a2ui': the interactive UI part's key before OpenUI replaced A2UI.
     if (threadSettings.composerHidden?.includes('a2ui')) threadSettings = { ...threadSettings, composerHidden: threadSettings.composerHidden.map(k => k === 'a2ui' ? 'genui' : k) };
@@ -1305,6 +1305,7 @@
     window.electronAPI.onBrowserDevToolsToggle?.(id => browserTabOfPage(id)?._toggleDevTools?.());
     window.electronAPI.onBrowserFind?.(id => { const t = browserTabOfPage(id); if (t) openBrowserFind(t); });
     window.electronAPI.onBrowserHistory?.(id => browserTabOfPage(id)?._toggleHistory?.());
+    window.electronAPI.onBrowserZoom?.(id => browserTabOfPage(id)?._syncZoom?.());
     // "Open link/image in new tab" (the page's right-click menu): a browser tab next to it, in the same pane.
     window.electronAPI.onBrowserOpenTab?.(({ id, url } = {}) => {
       const t = browserTabOfPage(id), ws = t && findTermById(t.id)?.ws;
@@ -2395,6 +2396,7 @@
           const o = { id: t.id, label: t.label };
           if (t.color) o.color = t.color;
           if (t.tabGroupId) o.tabGroupId = t.tabGroupId;
+          if (t.float) o.float = t.float;
           if (t.type === 'browser') { o.type = 'browser'; o.url = t.url; }
           else if (t.cwd) o.cwd = t.cwd;
           if (t.bgImage) o.bgImage = t.bgImage;
@@ -2450,6 +2452,7 @@
         }
         if (tData.color) entry.color = tData.color;
         if (tData.tabGroupId) entry.tabGroupId = tData.tabGroupId;
+        if (tData.float) entry.float = tData.float;
         if (tData.cwd) entry.cwd = tData.cwd;
         if (tData.argv) entry.argv = tData.argv;
         if (typeof tData.shell === 'string') entry.shell = tData.shell;
@@ -3525,6 +3528,7 @@
         const rootDom = buildNodeDom(wsp.layout, wsp);
         if (rootDom) container.appendChild(rootDom);
       }
+      for (const t of getWorkspaceTerminals(wsp)) if (t.float) container.appendChild(tabFloatWindow(t, wsp));
       area.appendChild(container);
     }
 
@@ -5211,8 +5215,12 @@
     const target = getWorkspaceTerminals(wsp).find(t => t.id === termId);
     if (target?._closePending) return;
     const hasBrowserOverlay = getWorkspaceTerminals(wsp).some(x => x.type === 'browser' && x.browserContainer);
+    // Recently used tabs across the workspace (newest last): closing a floating tab goes back to the one used before it.
+    const prev = wsp.activeTermId;
+    if (prev && prev !== termId) wsp._recent = [...(wsp._recent || []).filter(id => id !== prev && id !== termId), prev].slice(-20);
     wsp.activeTermId = termId;
-    const group = findGroupContainingTerm(wsp.layout, termId);
+    // A floating tab is always shown: activating it leaves its group's tab bar as it is.
+    const group = target?.float ? null : findGroupContainingTerm(wsp.layout, termId);
     if (group) {
       // Track activation history (stack) for LIFO tab switching
       if (!group._history) group._history = [];
@@ -5252,7 +5260,7 @@
           }
           // Toggle slot visibility + suspend/resume browser tabs
           group.terminals.forEach(t => {
-            const slot = document.getElementById('slot-' + t.id);
+            const slot = !t.float && document.getElementById('slot-' + t.id);
             if (!slot) return;
             const isActive = t.id === termId;
             const showAs = t.type === 'browser' ? 'flex' : 'block';
@@ -5603,6 +5611,7 @@
       if (_warmChatSlot === entry.el) _warmChatSlot = null;
       entry.el.remove();
     }
+    if (entry.float) document.querySelector(`.tab-float[data-termid="${termId}"]`)?.remove(); // its window goes with it
 
     group.terminals.splice(idx, 1);
 
@@ -5612,21 +5621,25 @@
       if (group._history) {
         while (group._history.length) {
           const candidate = group._history.pop();
-          if (candidate !== termId && group.terminals.some(t => t.id === candidate)) {
+          if (candidate !== termId && group.terminals.some(t => t.id === candidate && !t.float)) {
             nextId = candidate;
             break;
           }
         }
       }
       if (!nextId) {
-        const nextTerm = group.terminals.slice(idx).concat(group.terminals.slice(0, idx)).find(t => t.type !== 'browser');
-        nextId = nextTerm ? nextTerm.id : (group.terminals.length ? group.terminals[Math.min(idx, group.terminals.length - 1)].id : null);
+        const docked = group.terminals.filter(t => !t.float), at = Math.min(idx, docked.length);
+        const nextTerm = docked.slice(at).concat(docked.slice(0, at)).find(t => t.type !== 'browser');
+        nextId = nextTerm ? nextTerm.id : (docked.length ? docked[Math.min(at, docked.length - 1)].id : null);
       }
       group.activeTermId = nextId;
     }
 
+    // A floating tab closed: back to the tab used before it (in any tab bar or window), not its bar's selection.
+    const back = entry.float && wsp.activeTermId === termId
+      ? wsp._recent?.findLast(id => getWorkspaceTerminals(wsp).some(t => t.id === id)) : null;
     if (wsp.activeTermId === termId) {
-      wsp.activeTermId = group.activeTermId || null;
+      wsp.activeTermId = back || group.activeTermId || null;
     }
 
     const groupCountBefore = countGroups(wsp.layout);
@@ -5634,7 +5647,9 @@
     // No tab left: re-render so the empty page (or a thread's agent picker) shows.
     // Closing a tab group's last tab also drops its lane chip, which only a full render removes.
     const emptiedTabGroup = entry.tabGroupId && !group.terminals.some(t => t.tabGroupId === entry.tabGroupId);
-    const structureChanged = countGroups(wsp.layout) !== groupCountBefore || !getWorkspaceTerminals(wsp).length || emptiedTabGroup;
+    // The tab bar's last docked tab closed while some of its tabs float: they dock back (buildNodeDom), on a full render.
+    const onlyFloating = group.terminals.length && group.terminals.every(t => t.float);
+    const structureChanged = countGroups(wsp.layout) !== groupCountBefore || !getWorkspaceTerminals(wsp).length || emptiedTabGroup || onlyFloating;
 
     // Fallback: if the split was destroyed, pass focus to the next available terminal
     const remainingTerms = getWorkspaceTerminals(wsp);
@@ -5669,7 +5684,7 @@
           if (body) {
             clearSlotFocus();
             group.terminals.forEach(t => {
-              const slot = document.getElementById('slot-' + t.id);
+              const slot = !t.float && document.getElementById('slot-' + t.id);
               if (!slot) return;
               const isActive = t.id === group.activeTermId;
               slot.style.display = isActive ? (t.type === 'browser' ? 'flex' : 'block') : 'none';
@@ -5698,6 +5713,7 @@
           }
         }
       }
+      if (back) activateTerminal(wsId, back); // shows it too when it's no longer its bar's selected tab
     }
     // If this was the last terminal (PTY-preserving move), remove the now-empty workspace —
     // unless it is the last workspace, which must always be kept.
@@ -6501,8 +6517,12 @@
       });
 
       normalizeTabGroups(node);
+      // Floating tabs (tabFloatWindow) have no tab or slot here. With none left docked, they all dock back.
+      if (!node.terminals.some(t => !t.float)) node.terminals.forEach(t => delete t.float);
+      if (node.terminals.find(t => t.id === node.activeTermId)?.float) node.activeTermId = lastDockedTab(node).id;
       let lane = null;
       node.terminals.forEach(t => {
+        if (t.float) return;
         const tab = document.createElement('div');
         const isActive = t.id === node.activeTermId;
         tab.className = 'tg-tab' + (isActive ? ' active' : '') + (t.dead ? ' dead' : '') + (t._closePending ? ' tab-close-pending' : '');
@@ -6849,6 +6869,7 @@
       body.appendChild(chatFloat);
 
       node.terminals.forEach(t => {
+        if (t.float) return;
         const isAct = t.id === node.activeTermId;
         const slot = getOrCreateSlot(t, wsp, body);
         const showAs = t.type === 'browser' ? 'flex' : 'block';
@@ -6972,6 +6993,12 @@
         urlInput.placeholder = 'Search or enter URL…';
         urlInput.setAttribute('aria-label', 'Address');
 
+        // Page zoom, as Chrome's address bar shows it: only when it isn't 100%. A click resets it.
+        const btnZoom = document.createElement('button');
+        btnZoom.type = 'button';
+        btnZoom.className = 'browser-btn browser-zoom';
+        btnZoom.hidden = true;
+
         const loadingBar = document.createElement('div');
         loadingBar.className = 'browser-loading-bar';
 
@@ -6979,6 +7006,7 @@
         toolbar.appendChild(btnFwd);
         toolbar.appendChild(btnReload);
         toolbar.appendChild(urlInput);
+        toolbar.appendChild(btnZoom);
         toolbar.appendChild(btnOpenExt);
         // DevTools are desktop only: browser mode's iframe has none,
         // so there History stays a plain button instead of the ⋮ menu.
@@ -7104,6 +7132,17 @@
         document.getElementById('pane-area').appendChild(bc);
         entry.browserContainer = bc;
         entry._pageView = pageView;
+        // Desktop only: browser mode's iframe has no zoom level, so the indicator stays hidden there.
+        const zoomedPage = () => contentWrap.querySelector('webview.browser-surface');
+        entry._syncZoom = () => {
+          let level = 0; try { level = zoomedPage()?.getZoomLevel() || 0; } catch {}
+          const pct = `${Math.round(1.2 ** level * 100)}%`;
+          btnZoom.hidden = !level;
+          btnZoom.textContent = pct;
+          btnZoom.title = `Zoom ${pct} · Click to reset (Ctrl+0)`;
+          btnZoom.setAttribute('aria-label', `Zoom ${pct}, reset to 100%`);
+        };
+        btnZoom.addEventListener('click', () => { try { zoomedPage()?.setZoomLevel(0); } catch {} entry._syncZoom(); });
 
         let loading = false;
         function showLoading(on) {
@@ -7217,7 +7256,8 @@
                 resumeBrowserTab(entry);
               });
               // The main frame committed: the site answered, so the load timeout can't call it unreachable.
-              surface.addEventListener('did-navigate', e => { clearTimeout(entry._loadTimer); setBrowserTabFavicon(entry, []); syncUrl(e.url); });
+              // Chromium keeps zoom per site, so another site can bring its own level: the indicator follows.
+              surface.addEventListener('did-navigate', e => { clearTimeout(entry._loadTimer); setBrowserTabFavicon(entry, []); syncUrl(e.url); entry._syncZoom?.(); });
               surface.addEventListener('did-navigate-in-page', e => syncUrl(e.url));
               surface.addEventListener('page-favicon-updated', e => setBrowserTabFavicon(entry, e.favicons));
               surface.addEventListener('page-title-updated', e => setBrowserHistoryTitle(entry.url, e.title));
@@ -9147,15 +9187,16 @@
     const refs = [...threads, ...[...String(text).matchAll(/<terminalvibe_context thread="([^"]*)">“([^”]*)”/g)].map(m => ({ path: m[1], title: m[2] }))];
     text = String(text).replace(/\s*<terminalvibe_context\b[\s\S]*?<\/terminalvibe_context>\s*$/, '');
     // Leading "> " blocks are citations (quoted from the chat): inline chips that start the prompt's first line.
-    const lines = String(text).split('\n'), quotes = [];
+    const lines = String(text).split('\n'), quotes = [], replies = new Set();
     while (lines.length && lines[0].startsWith('>')) {
       const block = [];
+      if (lines[0] === '>') { lines.shift(); replies.add(quotes.length); } // Reply marker (chatMessageText)
       while (lines.length && lines[0].startsWith('>')) block.push(lines.shift().replace(/^> ?/, ''));
       quotes.push(block.join('\n'));
       while (lines.length && !lines[0].trim()) lines.shift();
     }
     const citeHtml = q => `<a href="#" class="thr-cite" title="${escHtml(q)}"><i class="ph ph-quotes" aria-hidden="true"></i><span>${escHtml(q.replace(/\s+/g, ' '))}</span></a>`;
-    // A leading quote (a Reply, or a Cite without an inline spot) shows as the composer's reply card atop the bubble.
+    // A Reply (whole message) shows as the composer's reply card atop the bubble; a Cite keeps the link chip.
     const replyHtml = q => `<a href="#" class="thr-cite thr-cite-reply" title="${escHtml(q)}"><span class="thr-cite-reply-head"><i class="ph ph-reply" aria-hidden="true"></i>Reply</span>`
       + `<span class="thr-cite-reply-text">${escHtml(q.replace(/\s+/g, ' '))}</span></a>`;
     // A citation placed mid-message is sent as "\n> …\n" at its spot: show it inline there, not as a blockquote.
@@ -9187,7 +9228,7 @@
       return `<a href="#" class="thr-thread-mention" data-thread-key="${escHtml(key)}" title="Thread: ${escHtml(r.title)}"><i class="ph ph-chats-circle" aria-hidden="true"></i><span>${escHtml(r.title)}</span></a>`;
     }).replace(/\u0000I(\d+)\u0000/g, (_, n) => {
       return `<span class="thr-inline-ref">${chatImageReferenceHtml({ path: attachments[n] })}</span>`;
-    }).replace(/\u0000C(\d+)\u0000/g, (_, n) => (n < quotes.length ? replyHtml : citeHtml)(inlineCites[n])).trim()
+    }).replace(/\u0000C(\d+)\u0000/g, (_, n) => (replies.has(+n) ? replyHtml : citeHtml)(inlineCites[n])).trim()
       // A leading /command and $skill words show as chips, like in the composer; tags and code are left alone.
       // ponytail: any lowercase $word counts (catalogs load late); "$HOME"-style env vars stay text.
       .split(/(<(?:pre|code)\b[\s\S]*?<\/(?:pre|code)>|<[^>]+>)/).map((part, n) => n % 2 ? part
@@ -9649,7 +9690,11 @@
     const defEffort = (!opts.effort || opts.effort === 'default') && CHAT_AGENTS[id] && (chatModels(id).find(x => x.id === opts.model) || {}).defaultEffort;
     const meta = [opts.model, defEffort || opts.effort].filter(value => value && value !== 'default').join(' · ');
     const head = name + '|' + meta;
-    return { head, html: (cls = '') => `<div class="thr-seg${cls}" data-head="${escHtml(head)}"${agent?.color ? ` style="--agent-color:${agent.color}"` : ''}>${procIconHtml(agent?.bin || '', 'ph-robot')}<span class="thr-seg-name">${escHtml(name)}</span>${meta ? `<span class="thr-seg-meta">${escHtml(meta)}</span>` : ''}<span class="thr-seg-time">${clockTime(time)}</span></div>` };
+    // logo + name + model · effort, for the handoff line (from → to).
+    const chip = () => `<span class="thr-handoff-agent"${agent?.color ? ` style="--agent-color:${agent.color}"` : ''}>${procIconHtml(agent?.bin || '', 'ph-robot')}<span class="thr-seg-name">${escHtml(name)}</span>${meta ? `<span class="thr-seg-meta">${escHtml(meta)}</span>` : ''}</span>`;
+    // Logo only, named in its tooltip: an earlier agent when several handed off.
+    const logo = () => `<span class="thr-handoff-logo" data-tip="${escHtml(meta ? `${name} · ${meta}` : name)}"${agent?.color ? ` style="--agent-color:${agent.color}"` : ''}>${procIconHtml(agent?.bin || '', 'ph-robot')}</span>`;
+    return { head, chip, logo, html: (cls = '') => `<div class="thr-seg${cls}" data-head="${escHtml(head)}"${agent?.color ? ` style="--agent-color:${agent.color}"` : ''}>${procIconHtml(agent?.bin || '', 'ph-robot')}<span class="thr-seg-name">${escHtml(name)}</span>${meta ? `<span class="thr-seg-meta">${escHtml(meta)}</span>` : ''}<span class="thr-seg-time">${clockTime(time)}</span></div>` };
   };
   // Sent messages not in the transcript yet, each with its agent header when that differs from the last one shown
   // (lastHead), so the header is there at once instead of when the transcript catches up.
@@ -10314,7 +10359,7 @@
     if (e.target.closest('.thr-context-discard')) { const c = curChat(); if (c) settleBringBack(c, 'discarded'); }
   });
   let observeThreadPage = () => {};
-  let _curChat = null, _preferChat = null, _warmChatSlot = null;
+  let _curChat = null, _preferChat = null, _warmChatSlot = null, stopDictation = () => {}, syncDictationLabel = () => {};
   // Safety net (startup restores and starts tabs in an order that can miss the move): a Chat tab in view
   // that doesn't hold the page gets it. The common, consistent case is checked with cheap state only;
   // reading offsetParent on every chat twice a second forced a layout between switches and caused jank.
@@ -10374,6 +10419,7 @@
     }
     page._threadRefreshToken = refreshToken;
     if (!tab) {
+      stopDictation(false);
       _curChat = null;
       syncThreadSelection();
       page.style.display = 'none';
@@ -10383,6 +10429,7 @@
     if (page.parentElement !== tab.el) tab.el.appendChild(page);
     // Each chat keeps its own unsent draft and attachments.
     if (prev !== tab) {
+      stopDictation(false);
       thrInput.value = (tab._draft ?? tab.chat?.draft) || ''; _chatFiles = tab._files || tab.chat?.draftFiles || [];
     }
     _curChat = tab;
@@ -11228,10 +11275,12 @@
   async function openChatFileLink(owner, path, line, attachment = false) {
     const r = await window.electronAPI?.readAttachmentPreview?.(path).catch(() => null);
     // Not text: an image (sniffed by content) shows as itself in the tab.
-    const img = r?.text == null && r?.error !== 'Not a file' ? await window.electronAPI?.readImageFile?.(path).catch(() => null) : null;
+    // Audio/video (by extension) plays in the tab with the native controls.
+    const img = r?.text == null && r?.error !== 'Not a file' ? await window.electronAPI?.readImageFile?.(path, { media: true }).catch(() => null) : null;
     if (img?.data) {
+      const src = `data:${escHtml(img.mediaType)};base64,${img.data}`, tag = img.mediaType.split('/')[0];
       openChatPanel(owner, { title: path.split(/[\\/]/).pop(), path, sub: path.split(/[\\/]/).slice(-2).join('/'), icon: linkFileIcon(path),
-        rows: `<div class="cfp-image"><img src="data:${escHtml(img.mediaType)};base64,${img.data}" alt="${escHtml(path.split(/[\\/]/).pop())}"></div>` });
+        rows: `<div class="cfp-image">${tag === 'image' ? `<img src="${src}" alt="${escHtml(path.split(/[\\/]/).pop())}">` : `<${tag} class="cfp-media" src="${src}" controls preload="metadata"></${tag}>`}</div>` });
       return;
     }
     if (r?.text == null && (!attachment || r?.error === 'Not a file')) { window.electronAPI?.showInFolder?.(path); return; }
@@ -12872,7 +12921,8 @@
         continue;
       }
       if (file.cite) {
-        const quote = file.cite.split('\n').map(line => '> ' + line).join('\n');
+        // A Reply leads with a bare ">" line so the sent bubble shows the reply card; a Cite stays a link chip.
+        const quote = (file.reply ? '>\n' : '') + file.cite.split('\n').map(line => '> ' + line).join('\n');
         if (file.mention && body.includes(file.mention)) body = body.split(file.mention).join('\n' + quote + '\n');
         else quoted.push(quote);
       } else if (file.path) {
@@ -13226,7 +13276,8 @@
             return;
           }
         }
-        if (!(e.key === 'Enter' && !e.shiftKey) && !((e.key === 'ArrowUp' || e.key === 'ArrowDown') && !e.shiftKey) || e.isComposing) return;
+        if (!(e.key === 'Enter' && !e.shiftKey) && !((e.key === 'ArrowUp' || e.key === 'ArrowDown') && !e.shiftKey)
+          && !(e.key.toLowerCase() === 's' && (e.ctrlKey || e.metaKey)) || e.isComposing) return; // Ctrl+S: the prompt stash
         const forwarded = new KeyboardEvent('keydown', { key: e.key, ctrlKey: e.ctrlKey, metaKey: e.metaKey, altKey: e.altKey, cancelable: true });
         thrInput.dispatchEvent(forwarded);
         if (forwarded.defaultPrevented) { e.preventDefault(); e.stopPropagation(); }
@@ -13265,6 +13316,457 @@
           updateChatComplete();
         }
       });
+    }
+  }
+  // ── Dictation: offline speech-to-text into the draft. Per-language Vosk models (WASM in a worker,
+  // words live; vendor/vosk.js loads on first use) or Auto: one multilingual Whisper model that detects
+  // the language itself (segments split on pauses, transcribed in a worker). threadSettings.dictation
+  // names the model; a missing one opens the #stt-models picker, which downloads it in the open (Vosk
+  // into ~/.terminalvibe/models as tvmodel://, Whisper via transformers.js into the browser cache).
+  {
+    const mic = thrChip('mic'), editor = threadPart(thrPage, 'input-links');
+    let voskLib = null, loaded = null, run = null, idle = 0;
+    if (mic && window.electronAPI?.sttModel) mic.hidden = false;
+    if (!window.electronAPI?.sttModel) document.getElementById('set-thread-dictation-manage')?.closest('.settings-row')?.remove(); // dictation is desktop-only
+    const setMic = state => {
+      mic.dataset.state = state;
+      mic.setAttribute('aria-pressed', String(state === 'live'));
+      mic.title = state === 'live' ? 'Stop dictation' : state === 'loading' ? 'Loading speech model…' : 'Dictate';
+      mic.setAttribute('aria-label', mic.title);
+      const micIcon = mic.querySelector(':scope > i');
+      if (micIcon) micIcon.className = 'ph ' + (state === 'live' ? 'ph-stop' : state === 'loading' ? 'ph-circle-notch' : 'ph-microphone');
+      const strip = document.getElementById('sbr-thread-mic-strip');
+      if (strip) strip.hidden = state !== 'live';
+      mic.closest('.thr-composer')?.classList.toggle('recording', state === 'live'); // the strip replaces the text area while live
+    };
+    const loadVosk = () => voskLib ||= new Promise((resolve, reject) => {
+      const s = Object.assign(document.createElement('script'), { src: 'vendor/vosk.js' });
+      s.onload = () => resolve(window.Vosk);
+      s.onerror = () => { voskLib = null; reject(new Error('The speech engine failed to load.')); };
+      document.head.appendChild(s);
+    });
+    // Ends the model's worker, which frees its memory (~100–300 MB).
+    const dropModel = () => { loaded?.model.worker?.terminate(); loaded = null; };
+    // Ends the Whisper worker, which frees its memory; the downloaded model stays in the browser cache.
+    function dropWhisper() {
+      whisperWorker?.terminate(); whisperWorker = null; whisperReady = false;
+      for (const p of whisperPending.values()) p.reject(new Error('Whisper stopped'));
+      whisperPending.clear();
+    }
+    const measureRms = d => { let s = 0; for (let i = 0; i < d.length; i++) s += d[i] * d[i]; return Math.sqrt(s / d.length); };
+    const measureLevel = d => Math.min(1, measureRms(d) * 3.2);
+    // ── Auto path: Whisper tiny (multilingual, q8) via transformers.js, loaded on demand from the CDN and
+    // cached by the browser after the first download. One thread: no cross-origin isolation to lean on.
+    const WHISPER_MODEL = 'whisper-tiny-multilingual', WHISPER_ID = 'onnx-community/whisper-tiny';
+    const isWhisper = name => name === WHISPER_MODEL;
+    // Inference runs in a Web Worker: on the main thread it froze the UI for seconds after every stop.
+    // The worker is a blob module that imports transformers.js from the CDN; audio goes over transferable.
+    const WHISPER_WORKER_SRC = `
+      import { pipeline, env } from 'https://cdn.jsdelivr.net/npm/@huggingface/transformers';
+      env.allowLocalModels = false; env.allowRemoteModels = true;
+      env.backends.onnx.wasm.numThreads = 1; // no cross-origin isolation to lean on
+      let transcriber = null, loading = null;
+      const load = () => transcriber ??= loading ??= pipeline('automatic-speech-recognition', '${WHISPER_ID}', {
+        dtype: 'q8', device: 'wasm',
+        progress_callback: p => { if (p.status === 'progress' && p.total) postMessage({ type: 'progress', received: p.loaded || 0, total: p.total }); },
+      }).then(m => { transcriber = m; return m; }).catch(err => { loading = null; throw err; });
+      onmessage = async e => {
+        const { id, action, samples } = e.data;
+        try {
+          const model = await load();
+          if (action === 'load') { postMessage({ id, ok: true }); return; }
+          const out = await model(samples, { chunk_length_s: 30 });
+          postMessage({ id, ok: true, text: (out?.text || '').trim() });
+        } catch (err) { postMessage({ id, ok: false, error: String(err?.message || err) }); }
+      };`;
+    let whisperWorker = null, whisperReady = false, whisperSeq = 0;
+    const whisperPending = new Map();
+    function whisperCall(action, samples) {
+      if (!whisperWorker) {
+        whisperWorker = new Worker(URL.createObjectURL(new Blob([WHISPER_WORKER_SRC], { type: 'text/javascript' })), { type: 'module' });
+        whisperWorker.onmessage = e => {
+          const { id, ok, text, error, type, received, total } = e.data;
+          if (type === 'progress') { if (downloading === WHISPER_MODEL) noteProgress({ received, total }); return; }
+          const pending = whisperPending.get(id);
+          if (pending) { whisperPending.delete(id); ok ? pending.resolve(text) : pending.reject(new Error(error || 'Whisper failed')); }
+        };
+        whisperWorker.onerror = err => {
+          whisperWorker?.terminate(); whisperWorker = null; whisperReady = false;
+          for (const pending of whisperPending.values()) pending.reject(new Error(err.message || 'Whisper worker failed'));
+          whisperPending.clear();
+        };
+      }
+      const id = ++whisperSeq;
+      return new Promise((resolve, reject) => {
+        whisperPending.set(id, { resolve, reject });
+        whisperWorker.postMessage({ id, action, samples }, samples ? [samples.buffer] : []);
+      });
+    }
+    async function loadWhisper() {
+      if (whisperReady) return;
+      await whisperCall('load');
+      whisperReady = true;
+      localStorage.setItem('tv-whisper-downloaded', WHISPER_ID);
+    }
+    // Whisper wants 16 kHz mono; the mic context runs at the device rate, so resample chunk by chunk.
+    function resample16k(samples, fromRate) {
+      if (fromRate === 16000) return samples;
+      const ratio = fromRate / 16000, out = new Float32Array(Math.round(samples.length / ratio));
+      for (let i = 0; i < out.length; i++) {
+        const p = i * ratio, j = Math.floor(p), f = p - j;
+        out[i] = samples[j] * (1 - f) + (samples[Math.min(j + 1, samples.length - 1)] || 0) * f;
+      }
+      return out;
+    }
+    // Transcribe the buffered segment (queued, so segments land in order) and write it into the draft.
+    function flushWhisperSegment() {
+      const r = run, w = r?.whisper;
+      if (!w || !w.segLen) return Promise.resolve();
+      const samples = new Float32Array(w.segLen);
+      let off = 0;
+      for (const c of w.samples) { samples.set(c, off); off += c.length; }
+      w.samples = []; w.segLen = 0; w.silenceMs = 0;
+      if (samples.length < 6400) return Promise.resolve(); // under 0.4s: a click, not words (and Whisper hallucinates on those)
+      w.queue = w.queue.then(async () => {
+        if (run !== r) return;
+        try {
+          const text = await whisperCall('transcribe', samples);
+          if (text && run === r) { r.done = [r.done, text].filter(Boolean).join(' '); write(); }
+        } catch {}
+        if (run === r && r.stopping) finish();
+      });
+      return w.queue;
+    }
+    // Composer wave while live: a scrolling history of the measured level (set in onaudioprocess), eased
+    // per frame, taking the text area's place. Hidden in every other state.
+    const micStrip = document.getElementById('sbr-thread-mic-strip');
+    let waveBars = [], waveHist = [], waveRaf = 0;
+    function renderWave() {
+      waveBars.forEach((bar, i) => {
+        const v = waveHist[i] ?? 0;
+        bar.style.height = `${Math.max(3, Math.min(32, 3 + v * 29))}px`;
+      });
+    }
+    function cancelWave() { cancelAnimationFrame(waveRaf); waveRaf = 0; }
+    function startWave() {
+      cancelWave();
+      if (!micStrip) return;
+      micStrip.hidden = false;
+      const count = Math.max(8, Math.floor((micStrip.clientWidth - 12) / 5));
+      micStrip.replaceChildren(...Array.from({ length: count }, () => document.createElement('i')));
+      waveBars = [...micStrip.children];
+      waveHist = [];
+      if (matchMedia('(prefers-reduced-motion: reduce)').matches) { // still, not streaming
+        waveHist = waveBars.map((_, i) => 0.55 * (0.7 + 0.3 * Math.sin(i / 2.3)));
+        renderWave();
+        return;
+      }
+      let shown = 0;
+      const tick = () => {
+        if (!run) return;
+        shown += ((run.level || 0) - shown) * 0.25;
+        waveHist.push(shown);
+        if (waveHist.length > waveBars.length) waveHist.splice(0, waveHist.length - waveBars.length);
+        renderWave();
+        waveRaf = requestAnimationFrame(tick);
+      };
+      waveRaf = requestAnimationFrame(tick);
+    }
+    // ── Model picker (#stt-models, Agent updates shape): models are downloaded here, on their own
+    // row, never silently. Picking a downloaded row sets the dictation model; after a download
+    // opened from the mic, dictation starts straight away.
+    const DICTATION_MODELS = [
+      [WHISPER_MODEL, 'Auto · Whisper (99 languages)', 42],
+      ['vosk-model-small-en-us-0.15', 'English (US)', 40], ['vosk-model-small-en-in-0.4', 'English (India)', 36],
+      ['vosk-model-small-ar-0.3', 'Arabic', 100], ['vosk-model-small-ar-tn-0.1-linto', 'Arabic (Tunisian)', 158],
+      ['vosk-model-small-fr-0.22', 'French', 40], ['vosk-model-small-es-0.42', 'Spanish', 38],
+      ['vosk-model-small-de-0.15', 'German', 44], ['vosk-model-small-it-0.22', 'Italian', 47],
+      ['vosk-model-small-pt-0.3', 'Portuguese', 31], ['vosk-model-small-nl-0.22', 'Dutch', 39],
+      ['vosk-model-small-ru-0.22', 'Russian', 44], ['vosk-model-small-uk-v3-small', 'Ukrainian', 137],
+      ['vosk-model-small-pl-0.22', 'Polish', 51], ['vosk-model-small-tr-0.3', 'Turkish', 35],
+      ['vosk-model-small-fa-0.42', 'Persian', 51], ['vosk-model-small-hi-0.22', 'Hindi', 42],
+      ['vosk-model-small-cn-0.22', 'Chinese', 42], ['vosk-model-small-ja-0.22', 'Japanese', 47],
+      ['vosk-model-small-ko-0.22', 'Korean', 83], ['vosk-model-small-vn-0.4', 'Vietnamese', 32],
+    ].map(([name, label, size]) => ({ name, label, size }));
+    const DEF_MODEL = 'vosk-model-small-en-us-0.15';
+    const modelLabel = name => DICTATION_MODELS.find(m => m.name === name)?.label || name;
+    const sttDialog = document.getElementById('stt-models');
+    const modelList = sttDialog?.querySelector('.stt-model-list');
+    const modelStatus = sttDialog?.querySelector('.stt-model-status');
+    const modelCount = sttDialog?.querySelector('.stt-model-count');
+    let downloaded = new Set(), downloading = '', dlProgress = null, dlSpeed = 0, dlPrev = null, dlStartedAt = 0;
+    let pickerMode = '', pickerResolve = null, pickerResult = null, modelNotice = '';
+    async function refreshDownloaded() {
+      try { downloaded = new Set(await window.electronAPI.sttList()); } catch {}
+      if (localStorage.getItem('tv-whisper-downloaded')) downloaded.add(WHISPER_MODEL); // Whisper lives in the browser cache, not ~/.terminalvibe/models
+    }
+    // The downloading row carries its own state: amount, speed and elapsed, like Agent updates.
+    function dlStateText() {
+      const seconds = Math.floor((Date.now() - dlStartedAt) / 1000);
+      const mb = v => `${(v / 1048576).toFixed(v < 10485760 ? 1 : 0)} MB`;
+      const speed = dlSpeed >= 1048576 ? `${mb(dlSpeed)}/s` : `${Math.round(dlSpeed / 1024)} KB/s`;
+      return ['Downloading', dlProgress?.total && `${Math.round(dlProgress.received / dlProgress.total * 100)}%`,
+        dlProgress?.received && speed,
+        `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`].filter(Boolean).join(' · ');
+    }
+    const renderDlState = () => { const s = modelList?.querySelector('.stt-model-state'); if (s) s.textContent = dlStateText(); };
+    function noteProgress(p) {
+      const now = Date.now();
+      if (dlPrev && now > dlPrev.at) { const inst = (p.received - dlPrev.received) / ((now - dlPrev.at) / 1000); if (inst > 0) dlSpeed = dlSpeed ? dlSpeed * .7 + inst * .3 : inst; }
+      dlPrev = { received: p.received, at: now }; dlProgress = p; renderDlState();
+    }
+    window.electronAPI?.onSttProgress?.(p => { if (p.name === downloading) noteProgress(p); });
+    function renderModels() {
+      if (!modelList) return;
+      const current = threadSettings.dictation || DEF_MODEL;
+      modelCount.textContent = `${downloaded.size} downloaded`;
+      modelStatus.hidden = !modelNotice;
+      modelStatus.querySelector('span').textContent = modelNotice;
+      modelList.innerHTML = DICTATION_MODELS.map(m => {
+        const dl = downloaded.has(m.name), cur = m.name === current, busy = downloading === m.name;
+        const act = busy
+          ? `<button type="button" class="stt-model-act" disabled title="Downloading ${escHtml(m.label)}…" aria-label="Downloading ${escHtml(m.label)}"><i class="ph ph-circle-notch" aria-hidden="true"></i></button>`
+          : cur && dl
+            ? `<button type="button" class="stt-model-act current" disabled title="${escHtml(m.label)} is the dictation language" aria-label="${escHtml(m.label)} is the dictation language"><i class="ph ph-check-circle" aria-hidden="true"></i></button>`
+            : dl
+              ? `<button type="button" class="stt-model-act" data-stt-use="${escHtml(m.name)}" title="Use ${escHtml(m.label)}" aria-label="Use ${escHtml(m.label)}"><i class="ph ph-check" aria-hidden="true"></i></button>`
+              : `<button type="button" class="stt-model-act" data-stt-download="${escHtml(m.name)}" title="Download ${escHtml(m.label)}" aria-label="Download ${escHtml(m.label)}"${downloading ? ' disabled' : ''}><i class="ph ph-download-simple" aria-hidden="true"></i></button>`;
+        return `<li class="stt-model-row"><strong class="stt-model-name">${escHtml(m.label)}</strong>${
+          busy ? `<span class="stt-model-state">${escHtml(dlStateText())}</span>` : `<span class="stt-model-meta">${m.size} MB${cur && dl ? ' · Current' : dl ? ' · Downloaded' : ''}</span>`}${act}</li>`;
+      }).join('');
+    }
+    function selectModel(name) {
+      if (loaded && loaded.name !== name) dropModel();
+      threadSettings = { ...threadSettings, dictation: name };
+      saveState();
+      syncDictationLabel();
+    }
+    async function downloadModel(name) {
+      if (downloading) return;
+      downloading = name; dlProgress = null; dlSpeed = 0; dlPrev = null; dlStartedAt = Date.now(); modelNotice = '';
+      renderModels();
+      const tick = setInterval(renderDlState, 1000);
+      let ok = false;
+      try {
+        if (isWhisper(name)) await loadWhisper();
+        else {
+          const got = await window.electronAPI.sttModel(name);
+          if (got.error) throw new Error(got.error);
+        }
+        downloaded.add(name); ok = true;
+      } catch (err) { modelNotice = `Could not download the ${modelLabel(name)} model. ${err.message}`; }
+      finally { clearInterval(tick); downloading = ''; renderModels(); }
+      if (ok && pickerMode === 'dictate') { selectModel(name); closeModelDialog(name); }
+    }
+    function closeModelDialog(result) { pickerResult = result || null; if (sttDialog?.open) sttDialog.close(); }
+    async function openModelDialog(mode) {
+      if (!sttDialog) return null;
+      pickerMode = mode; modelNotice = '';
+      await refreshDownloaded();
+      renderModels();
+      if (!sttDialog.open) { sttDialog.showModal(); syncBrowserSlots(); }
+      return mode === 'dictate' ? new Promise(resolve => { pickerResolve = resolve; }) : null;
+    }
+    sttDialog?.addEventListener('close', () => {
+      syncBrowserSlots();
+      pickerResolve?.(pickerResult); pickerResolve = null; pickerResult = null; pickerMode = '';
+    });
+    modelList?.addEventListener('click', e => {
+      const use = e.target.closest('[data-stt-use]');
+      if (use) { selectModel(use.dataset.sttUse); closeModelDialog(use.dataset.sttUse); return; }
+      const dlBtn = e.target.closest('[data-stt-download]');
+      if (dlBtn) void downloadModel(dlBtn.dataset.sttDownload);
+    });
+    document.getElementById('set-thread-dictation-manage')?.addEventListener('click', () => void openModelDialog('manage'));
+    syncDictationLabel = () => {
+      const el = document.getElementById('set-thread-dictation-current');
+      if (el) el.textContent = modelLabel(threadSettings.dictation || DEF_MODEL);
+    };
+    syncDictationLabel();
+    async function modelFor(name) {
+      if (loaded?.name === name) return loaded.model;
+      dropModel();
+      downloaded.add(name);
+      const label = modelLabel(name);
+      const got = await window.electronAPI.sttModel(name); // on disk already (the picker downloaded it); back at once
+      if (got.error) throw new Error(got.error);
+      const Vosk = await loadVosk();
+      // Vosk reads every cached model into memory at load, so IndexedDB keeps only the language in use.
+      if (localStorage.getItem('tv-stt-cached') !== name) {
+        await new Promise(done => {
+          const timer = setTimeout(done, 2000), end = () => { clearTimeout(timer); done(); };
+          const q = indexedDB.deleteDatabase('/vosk');
+          q.onsuccess = q.onerror = end;
+        });
+      }
+      // Vosk.createModel never settles on a failed load (its worker posts 'error', not 'load'), so listen for both.
+      const model = await new Promise((resolve, reject) => {
+        const m = new Vosk.Model(got.url), fail = msg => { m.worker?.terminate(); reject(new Error(msg || `The ${label} speech model failed to load.`)); };
+        m.on('load', msg => msg.result ? resolve(m) : fail());
+        m.on('error', msg => fail(msg.error));
+        m.worker?.addEventListener('error', e => fail(e.message));
+      });
+      localStorage.setItem('tv-stt-cached', name);
+      loaded = { name, model };
+      return model;
+    }
+    // Writes the words heard so far in place of the text dictated since start (at the caret where it began).
+    function write(partial = '') {
+      if (curChat() !== run.tab) { stop(false); return; }
+      let text = [run.done, partial].filter(Boolean).join(' ');
+      if (/(^|[.!?\n]\s*)$/.test(run.before)) text = text.charAt(0).toUpperCase() + text.slice(1);
+      const lead = run.before && text && !/\s$/.test(run.before) ? ' ' : '';
+      const trail = run.after && text && !/^\s/.test(run.after) ? ' ' : '';
+      const head = run.before + lead + text;
+      thrInput.value = head + trail + run.after;
+      thrInput.setSelectionRange(head.length, head.length);
+      if (editor) { editor._draftValue = null; syncChatInputLinks(); }
+      thrInput.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+    async function start() {
+      const tab = curChat();
+      if (!tab) return;
+      clearTimeout(idle);
+      setMic('loading');
+      let stream, ctx;
+      try {
+        // Nothing downloads silently: a missing model opens the picker, and dictation follows the pick.
+        await refreshDownloaded();
+        let name = threadSettings.dictation || DEF_MODEL;
+        if (!downloaded.has(name)) {
+          const picked = await openModelDialog('dictate');
+          if (!picked || curChat() !== tab) throw Object.assign(new Error(), { quiet: true });
+          name = picked;
+        }
+        // The mic next: a refusal shouldn't wait on loading the (already downloaded) model.
+        stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
+        ctx = new AudioContext();
+        if (isWhisper(name)) { // Auto: no partials — segments split on pauses are transcribed as they end
+          await loadWhisper();
+          if (curChat() !== tab) throw Object.assign(new Error(), { quiet: true });
+          const node = ctx.createScriptProcessor(4096, 1, 1);
+          node.onaudioprocess = e => {
+            const d = e.inputBuffer.getChannelData(0);
+            if (run) run.level = measureLevel(d);
+            const w = run?.whisper;
+            if (!w) return;
+            const chunk = resample16k(d.slice(), ctx.sampleRate);
+            w.samples.push(chunk); w.segLen += chunk.length;
+            w.silenceMs = measureRms(d) > 0.015 ? 0 : w.silenceMs + chunk.length / 16;
+            if ((w.silenceMs >= 700 && w.segLen >= 16000) || w.segLen >= 15 * 16000) void flushWhisperSegment();
+          };
+          ctx.createMediaStreamSource(stream).connect(node);
+          node.connect(ctx.destination); // a ScriptProcessor only runs while connected; it outputs silence
+          editor?._recordDraftUndo?.(); // one undo removes the whole dictation
+          const v = thrInput.value;
+          run = { tab, stream, ctx, node, whisper: { queue: Promise.resolve(), samples: [], segLen: 0, silenceMs: 0 }, done: '', before: v.slice(0, thrInput.selectionStart), after: v.slice(thrInput.selectionEnd), level: 0 };
+          setMic('live');
+          startWave();
+          thrInput.focus({ preventScroll: true });
+          return;
+        }
+        const model = await modelFor(name);
+        if (curChat() !== tab) throw Object.assign(new Error(), { quiet: true });
+        const rec = new model.KaldiRecognizer(ctx.sampleRate); // Vosk resamples to the model's 16 kHz
+        const node = ctx.createScriptProcessor(4096, 1, 1);
+        node.onaudioprocess = e => {
+          rec.acceptWaveform(e.inputBuffer);
+          if (run) run.level = measureLevel(e.inputBuffer.getChannelData(0));
+        };
+        ctx.createMediaStreamSource(stream).connect(node);
+        node.connect(ctx.destination);
+        editor?._recordDraftUndo?.(); // one undo removes the whole dictation
+        const v = thrInput.value;
+        run = { tab, stream, ctx, node, rec, done: '', before: v.slice(0, thrInput.selectionStart), after: v.slice(thrInput.selectionEnd), level: 0 };
+        rec.on('partialresult', m => { if (run?.rec === rec && !run.stopping) write(m.result.partial); });
+        rec.on('result', m => {
+          if (run?.rec !== rec) return;
+          if (m.result.text) run.done = [run.done, m.result.text].filter(Boolean).join(' ');
+          write();
+          if (run?.stopping) finish();
+        });
+        setMic('live');
+        startWave();
+        thrInput.focus({ preventScroll: true });
+      } catch (err) {
+        stream?.getTracks().forEach(t => t.stop()); ctx?.close();
+        setMic('');
+        if (err.quiet) return;
+        const denied = err.name === 'NotAllowedError' || err.name === 'NotFoundError';
+        zoomBadge.error(denied ? 'No microphone available' : 'Dictation failed', { description: denied ? 'Allow microphone access, or connect one, to dictate.' : err.message });
+      }
+    }
+    // While the final segment transcribes the composer is inert (input and bar buttons disabled, dimmed);
+    // finish() re-enables exactly the buttons that were enabled before.
+    const composerForm = thrPage.querySelector('#sbr-thread-composer');
+    function setComposerTranscribing(on) {
+      composerForm?.classList.toggle('transcribing', on);
+      composerForm?.setAttribute('aria-busy', String(on));
+      if (editor) editor.contentEditable = on ? 'false' : 'true';
+      thrInput.disabled = on;
+      composerForm?.querySelectorAll('.thr-composer-bar button').forEach(b => {
+        if (on && !b.disabled) { b.disabled = true; b.dataset.wasEnabled = '1'; }
+        else if (!on && b.dataset.wasEnabled) { b.disabled = false; delete b.dataset.wasEnabled; }
+      });
+    }
+    // keepTail: wait for the last segment's transcription. Typing or sending stops at once, so nothing lands after.
+    function stop(keepTail = true) {
+      if (!run || run.stopping) return;
+      const sameChat = curChat() === run.tab;
+      run.stopping = true;
+      cancelWave();
+      run.node.onaudioprocess = null;
+      run.node.disconnect();
+      run.stream.getTracks().forEach(t => t.stop());
+      run.ctx.close();
+      setMic('');
+      if (sameChat) thrInput.focus({ preventScroll: true }); // the text area is back; give it the caret again
+      if (!keepTail) { finish(); return; }
+      setComposerTranscribing(true);
+      if (run.whisper) { // the final segment calls finish() when transcribed
+        void flushWhisperSegment().then(() => finish());
+        run.timer = setTimeout(finish, 60000);
+        return;
+      }
+      run.rec.retrieveFinalResult(); // its result event calls finish()
+      run.timer = setTimeout(finish, 1500);
+    }
+    stopDictation = stop;
+    function finish() {
+      if (!run) return;
+      cancelWave();
+      clearTimeout(run.timer);
+      const sameChat = curChat() === run.tab;
+      run.rec?.remove();
+      run = null;
+      setComposerTranscribing(false);
+      if (sameChat) thrInput.focus({ preventScroll: true });
+      idle = setTimeout(() => { dropModel(); dropWhisper(); }, 5 * 60000); // unused for 5 minutes: give their memory back
+    }
+    if (mic) {
+      mic.addEventListener('mousedown', e => e.preventDefault()); // keep the caret in the draft
+      mic.addEventListener('click', () => { if (run) stop(); else if (mic.dataset.state !== 'loading') void start(); });
+      // Right-click: switch between downloaded models here, or open the picker to download another.
+      mic.addEventListener('contextmenu', async e => {
+        e.preventDefault(); e.stopPropagation(); // not the composer-parts menu
+        await refreshDownloaded();
+        const current = threadSettings.dictation || DEF_MODEL;
+        const r = mic.getBoundingClientRect();
+        showCtxMenu({ pageX: r.right, pageY: r.top - 6, above: true, alignRight: true }, 'mic-model', {
+          models: DICTATION_MODELS.filter(m => downloaded.has(m.name)),
+          current,
+          pick: name => { if (run && name !== current) stop(false); selectModel(name); },
+          download: () => void openModelDialog('manage'),
+        });
+      });
+      editor?.addEventListener('keydown', e => {
+        if (!run || ['Shift', 'Control', 'Alt', 'Meta'].includes(e.key)) return;
+        if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); stop(); return; }
+        stop(false);
+      }, true);
+      thrPage.querySelector('#sbr-thread-composer')?.addEventListener('submit', () => stop(false), true);
+      // While live the text area is hidden, so Escape arrives at the document instead of the editor.
+      document.addEventListener('keydown', e => { if (run && !run.stopping && e.key === 'Escape') { e.preventDefault(); stop(); } }, true);
     }
   }
   // ── Suggestions while typing: "@" lists files and folders, "/" at the draft's start lists commands.
@@ -13417,19 +13919,30 @@
   }
   function renderChatComplete() {
     const c = _complete;
-    thrComplete.innerHTML = c.items.map((it, i) => {
+    // Every list has the same shape: a title with its count, then rows that each start with their icon.
+    const title = { stash: 'Stash', slash: 'Commands', skill: 'Skills', at: 'Files' }[c.kind];
+    thrComplete.innerHTML = `<div class="thr-complete-head" role="presentation"><span>${title}</span>`
+      + (c.items.length ? `<span class="thr-complete-count">${c.items.length}</span>` : '')
+      + (c.kind === 'stash' ? '<kbd class="thr-complete-kbd">Ctrl S</kbd>' : '') + '</div>'
+      // The rows scroll in their own box under the title, so the scrollbar stays inside the tray's rounded frame.
+      + '<div class="thr-complete-list">' + (c.kind === 'stash' // the prompt stash (Ctrl+S on an empty composer)
+      ? c.items.map((s, i) => `<div class="thr-complete-item" role="option" id="thr-complete-${i}" data-i="${i}" aria-selected="${i === c.index}">`
+          + `<i class="ph ph-clock-counter-clockwise" aria-hidden="true"></i><span class="thr-stash-text">${escHtml(s.text.trim().split('\n')[0].slice(0, 160) || s.files.map(f => f.name).join(', '))}</span>`
+          + (s.files.length ? `<span class="thr-stash-files" data-tip="${s.files.length} file${s.files.length > 1 ? 's' : ''}"><i class="ph ph-paperclip" aria-hidden="true"></i>${s.files.length}</span>` : '')
+          + `<span class="thr-stash-time">${escHtml(ago(s.at))}</span></div>`).join('')
+    : c.items.map((it, i) => {
       const icon = c.kind === 'skill' ? 'ph-lightning' : c.kind === 'slash' ? (it.custom || it.skill ? 'ph-lightning' : 'ph-terminal') : it.dir ? 'ph-folder ft-folder' : linkFileIcon(it.rel);
       const name = c.kind === 'at' ? it.rel.slice(it.rel.lastIndexOf('/') + 1) : (c.kind === 'skill' ? '$' : '/') + it.name;
       const meta = c.kind === 'at' ? it.rel.slice(0, Math.max(0, it.rel.lastIndexOf('/'))) : it.description || '';
       const isSkill = c.kind === 'skill' || it.skill;
-      const [sourceIcon, sourceLabel] = SKILL_SOURCES[it.source] || (isSkill ? ['ph-lightning', harnessOf(c.harness)?.name] : []);
+      const sourceLabel = (SKILL_SOURCES[it.source] || (isSkill ? ['', harnessOf(c.harness)?.name] : []))[1];
       const tip = meta && isSkill ? ` data-tip="${escHtml(meta)}" data-tip-wrap` : '';
       return `<div class="thr-complete-item"${tip} role="option" id="thr-complete-${i}" data-i="${i}" aria-selected="${i === c.index}">`
         + `<i class="ph ${icon}" aria-hidden="true"></i><span class="thr-complete-name">${escHtml(name)}</span>`
         + (meta ? `<span class="thr-complete-meta">${escHtml(meta)}</span>` : '')
-        + (sourceLabel ? `<span class="thr-complete-source"><i class="ph ${sourceIcon}" aria-hidden="true"></i>${escHtml(sourceLabel)}</span>` : '') + '</div>';
-    }).join('') + (c.status && (!c.items.length || c.loading)
-      ? `<div class="thr-complete-status" role="status">${c.loading ? '<span class="tv-loading-spinner" aria-hidden="true"></span>' : ''}${escHtml(c.status)}</div>` : '');
+        + (sourceLabel ? `<span class="thr-complete-source">${escHtml(sourceLabel)}</span>` : '') + '</div>';
+    }).join('')) + (c.status && (!c.items.length || c.loading)
+      ? `<div class="thr-complete-status" role="status">${c.loading ? '<span class="tv-loading-spinner" aria-hidden="true"></span>' : ''}${escHtml(c.status)}</div>` : '') + '</div>';
     thrComplete.hidden = false;
     // 50vh in CSS ignores short panels; cap to the room between the composer and the chat's top.
     const room = (thrComplete.offsetParent?.getBoundingClientRect().top ?? 0) - thrPage.getBoundingClientRect().top - 8;
@@ -13996,16 +14509,18 @@
     if (ws && owner._panelGuest) { owner._panelGuest = null; activateTerminal(ws.id, owner.id); }
     else if (ws) syncChatPanels(ws);
   }
-  function bindChatBrowserFloat(win) {
+  // Also drives floating tabs (their own box, saved when a move ends).
+  function bindChatBrowserFloat(win, b = _cfpFloatBox, place = placeChatBrowserFloat, done = null, onStart = null) {
     win.addEventListener('pointerdown', e => {
       const el = e.target, dir = el.classList.contains('cfp-float-grip') && el.dataset.dir; // n s e w ne nw se sw, or a move
       if (e.button !== 0 || !(dir || (el.closest('.cfp-float-handle, .cfp-web-bar') && !el.closest('button, input')))) return;
-      const slot = win.parentElement.getBoundingClientRect(), b = _cfpFloatBox, start = { ...b }, x0 = e.clientX, y0 = e.clientY;
+      const slot = win.parentElement.getBoundingClientRect(), start = { ...b }, x0 = e.clientX, y0 = e.clientY;
       const pct = (px, size) => px * 100 / size, clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
       const minW = pct(240, slot.width), minH = pct(160, slot.height);
       e.preventDefault();
       el.setPointerCapture(e.pointerId);
       document.body.classList.add('cfp-float-dragging'); // webviews stop taking the pointer
+      onStart?.();
       const move = ev => {
         const dx = pct(ev.clientX - x0, slot.width), dy = pct(ev.clientY - y0, slot.height);
         if (dir) { // the edges the handle names follow the pointer; the opposite edges stay put
@@ -14017,11 +14532,76 @@
           b.left = clamp(start.left + dx, 0, 100 - b.width);
           b.top = clamp(start.top + dy, 0, 100 - b.height);
         }
-        placeChatBrowserFloat(win);
+        place(win, b);
       };
       el.addEventListener('pointermove', move);
-      el.addEventListener('lostpointercapture', () => { el.removeEventListener('pointermove', move); document.body.classList.remove('cfp-float-dragging'); }, { once: true });
+      el.addEventListener('lostpointercapture', () => { el.removeEventListener('pointermove', move); document.body.classList.remove('cfp-float-dragging'); done?.(); }, { once: true });
     });
+  }
+  // ── Floating tabs: a terminal or chat tab lifted out of its tab bar into a window over the workspace, like the
+  // floating browser (same grip strip with Dock and Close, moves and resizes the same way). The tab stays in its
+  // group's terminals, so its PTY, lookups and saving don't change; t.float is its box in % of the pane area.
+  // Function declarations (hoisted): a saved floating tab can render at startup, before this part of the file runs.
+  // A tab bar's most recently used docked tab (its activation history, newest last), else its first docked one.
+  function lastDockedTab(group) {
+    return (group._history || []).map(id => group.terminals.find(t => t.id === id && !t.float)).findLast(Boolean)
+      || group.terminals.find(t => !t.float);
+  }
+  function placeTabFloat(win, b) { for (const k in b) win.style[k] = b[k] + '%'; }
+  function canFloatTab(wsp, termId) {
+    const group = wsp && findGroupContainingTerm(wsp.layout, termId), t = group?.terminals.find(x => x.id === termId);
+    // ponytail: browser tabs stay docked: their overlay sits above the pane area (z 50), so a floating window would cover it or be covered.
+    return !!t && !t.float && t.type !== 'browser' && group.terminals.some(x => x !== t && !x.float);
+  }
+  function floatTab(wsId, termId) {
+    const wsp = findWs(wsId);
+    if (!canFloatTab(wsp, termId)) return;
+    const group = findGroupContainingTerm(wsp.layout, termId), t = group.terminals.find(x => x.id === termId);
+    const n = getWorkspaceTerminals(wsp).filter(x => x.float).length; // each new one a little lower and to the left
+    t.float = { left: Math.max(0, 50 - n * 3), top: Math.min(30, 8 + n * 3), width: 45, height: 60 };
+    if (group.activeTermId === termId) group.activeTermId = lastDockedTab(group).id;
+    renderPaneArea();
+    activateTerminal(wsId, termId);
+    saveState();
+  }
+  function dockTab(wsId, termId) {
+    const wsp = findWs(wsId), group = wsp && findGroupContainingTerm(wsp.layout, termId), t = group?.terminals.find(x => x.id === termId);
+    if (!t) return;
+    delete t.float;
+    group.activeTermId = termId;
+    renderPaneArea();
+    activateTerminal(wsId, termId);
+    saveState();
+  }
+  function tabFloatWindow(t, wsp) {
+    const win = document.createElement('section');
+    win.className = 'tab-float';
+    win.dataset.termid = t.id;
+    win.setAttribute('aria-label', 'Floating tab');
+    const ctl = (cls, icon, tip) => `<button type="button" class="cfp-float-btn ${cls}" aria-label="${tip}" data-tip="${tip}"><i class="ph ${icon}" aria-hidden="true"></i></button>`;
+    win.innerHTML = `<div class="cfp-float-handle"><span class="tab-float-title">${escHtml(terminalTabLabel(t))}</span><i class="ph ph-dots-six" aria-hidden="true"></i>`
+      + `<span class="cfp-float-ctl">${ctl('cfp-float-dock', 'ph-arrow-square-in', 'Dock')}${ctl('cfp-float-close', 'ph-x', 'Close')}</span></div>`
+      + ['n', 's', 'e', 'w', 'ne', 'nw', 'se', 'sw'].map(d => `<div class="cfp-float-grip" data-dir="${d}" aria-hidden="true"></div>`).join('');
+    placeTabFloat(win, t.float);
+    const front = () => { win.style.zIndex = tabFloatWindow.z = (tabFloatWindow.z || 20) + 1; };
+    front();
+    const slot = getOrCreateSlot(t, wsp, win);
+    slot.style.display = 'block';
+    win.append(slot);
+    win.addEventListener('mousedown', () => {
+      front(); // the one clicked comes to the front
+      if (wsp.activeTermId !== t.id) activateTerminal(wsp.id, t.id);
+    });
+    win.addEventListener('click', e => {
+      if (e.target.closest('.cfp-float-dock')) dockTab(wsp.id, t.id);
+      else if (e.target.closest('.cfp-float-close')) removeTerminal(wsp.id, t.id);
+    });
+    // While it moves or resizes, the terminal keeps its grid (refitting on every pointer move flickered); it fits
+    // once on release, like a split sash drag.
+    bindChatBrowserFloat(win, t.float, placeTabFloat,
+      () => { _suppressResize = false; stopResizing(); if (t.term && !t.dead && (!t.threadHistory || t._cliView)) fitTerm(t); saveState(); },
+      () => { _suppressResize = true; startResizing(); });
+    return win;
   }
   function createChatPanel(owner) {
     const panel = document.createElement('section');
@@ -14192,6 +14772,7 @@
   function acceptChatComplete(i = _complete?.index) {
     const c = _complete, it = c?.items[i];
     if (!it) return;
+    if (c.kind === 'stash') { closeChatComplete(); restoreStashed(it.at); return; }
     const ws = curChat();
     if (ws !== c.tab || chatCwd(ws) !== c.cwd || chatCompleteHarness(ws) !== c.harness
       || !sameChatCompleteTrigger(c, chatCompleteTrigger())) { closeChatComplete(); return; }
@@ -15078,6 +15659,41 @@
     renderChatFiles(); // the chips, and their image previews once loaded
     thrInput.dispatchEvent(new Event('input', { bubbles: true }));
   });
+  // Prompt stash: Ctrl+S puts the draft (text and chips) aside and empties the box; Ctrl+S on an empty box lists the
+  // stashed drafts, newest first, and a pick restores one (taking it out of the stash). Kept across restarts, at most 100.
+  const STASH_KEY = 'tv-prompt-stash';
+  const readStash = () => { try { return JSON.parse(localStorage.getItem(STASH_KEY)) || []; } catch { return []; } };
+  const writeStash = list => { try { localStorage.setItem(STASH_KEY, JSON.stringify(list.slice(0, 100))); } catch {} };
+  function setComposerDraft(text, files) {
+    const c = curChat();
+    thrInput.value = text; _chatFiles = files;
+    if (c) { c._files = files; if (c.chat) c.chat.draftFiles = files; }
+    thrInput.setSelectionRange(text.length, text.length);
+    renderChatFiles(); // the chips, and their image previews once loaded
+    thrInput.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+  thrInput?.addEventListener('keydown', e => {
+    if (e.key.toLowerCase() !== 's' || !(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey || e.isComposing || curChat()?._editingQueued) return;
+    e.preventDefault();
+    const stash = readStash();
+    if (thrInput.value.trim() || _chatFiles.length) {
+      // Previews are dropped (as in saved drafts): they reload from the file's path.
+      writeStash([{ text: thrInput.value, files: _chatFiles.map(({ preview, ...file }) => file), at: Date.now() }, ...stash]);
+      setComposerDraft('', []);
+      zoomBadge('Prompt stashed', { description: 'Press Ctrl+S in an empty composer to restore it' });
+    } else if (stash.length) {
+      // The composer's suggestion list (like / commands and $ skills): arrows, Enter/Tab, Escape; typing closes it.
+      _complete = { kind: 'stash', items: stash, index: 0, tab: curChat() };
+      renderChatComplete();
+    } else zoomBadge('No stashed prompts', { description: 'Ctrl+S stashes the current draft' });
+  });
+  function restoreStashed(at) {
+    const list = readStash(), pick = list.find(s => s.at === at);
+    if (!pick) return;
+    writeStash(list.filter(s => s !== pick));
+    setComposerDraft(pick.text, pick.files.map(file => ({ ...file })));
+    thrInput.focus({ preventScroll: true });
+  }
   thrInput?.addEventListener('keydown', e => {
     if (e.key !== 'Enter' || e.shiftKey || e.isComposing) return;
     e.preventDefault(); e.stopPropagation();
@@ -17480,8 +18096,16 @@
       const firstOptions = first?.role === 'user' && ws.chat?.turnOptions?.[first.ts];
       // No model picked (a subagent, the agent's default): the one its transcript says it ran on.
       const used = (o = {}) => (o.harness || seg.harness) === seg.harness ? res.usedModel : null;
-      addAgentHeader(firstOptions || seg, seg.harness, firstOptions ? first.ts : seg.since, used(firstOptions || seg));
-      if (seg.handoff) html += `<div class="thr-note"><i class="ph ph-arrows-left-right" aria-hidden="true"></i>Started with the full history of the ${i} earlier session${i > 1 ? 's' : ''}</div>`;
+      const segOpts = firstOptions || seg, segTime = firstOptions ? first.ts : seg.since;
+      // A handoff replaces the agent header with "from, from → to · time": every earlier session that said
+      // something handed its history to this one (each agent/model once).
+      const from = seg.handoff ? [...new Map(segs.slice(0, i).flatMap((s, k) => hist[k]?.items.length ? [agentHead(s, s.harness, s.since, hist[k].usedModel)] : [])
+        .map(x => [x.head, x])).values()] : [];
+      if (from.length) {
+        const to = agentHead(segOpts, seg.harness, segTime, used(segOpts));
+        lastHead = to.head;
+        html += `<div class="thr-seg thr-handoff" data-head="${escHtml(to.head)}" aria-label="Context handed off"><span class="thr-handoff-from">${from.length > 1 ? from.map(x => x.logo()).join('') : from[0].chip()}</span><i class="ph ph-arrow-right" aria-hidden="true"></i>${to.chip()}<span class="thr-seg-time">${clockTime(segTime)}</span></div>`;
+      } else addAgentHeader(segOpts, seg.harness, segTime, used(segOpts));
       // data-from: where the shown part starts (renderChatResume leaves out stops from the hidden part).
       if (res.trimmed) html += `<div class="thr-note" data-from="${Date.parse(res.items[0]?.ts) || 0}">${res.trimmed} earlier items not shown</div>`;
       // A run of tool calls opens to every call and its full command or arguments.
@@ -19045,6 +19669,7 @@
       item('<i class="ph ph-stop-circle"></i>', 'End process', 'Del', data.end, true);
     } else if (type === 'composer') {
       for (const [k, label, icon] of COMPOSER_PARTS) {
+        if (k === 'mic' && !window.electronAPI?.sttModel) continue; // dictation is desktop-only
         const shown = () => !(threadSettings.composerHidden || []).includes(k);
         const el = item(`<i class="ph ${icon}" aria-hidden="true"></i>`, label, '<i class="ph ph-check" aria-hidden="true"></i>', () => {
           const hidden = new Set(threadSettings.composerHidden || []);
@@ -19057,6 +19682,18 @@
         el.dataset.composerPart = k;
         el.setAttribute('aria-checked', String(shown()));
       }
+    } else if (type === 'mic-model') {
+      // Mic button: pick a downloaded dictation model, or open the picker to download another.
+      const list = document.createElement('div');
+      list.className = 'ctx-list';
+      ctxEl.appendChild(list);
+      if (data.models.length) for (const m of data.models) {
+        const el = item('<i class="ph ph-microphone" aria-hidden="true"></i>', escHtml(m.label), m.name === data.current ? '<i class="ph ph-check" aria-hidden="true"></i>' : '', () => data.pick(m.name), false, list);
+        el.setAttribute('role', 'menuitemradio');
+        el.setAttribute('aria-checked', String(m.name === data.current));
+      } else item('<i class="ph ph-microphone" aria-hidden="true"></i>', 'No models downloaded', '', () => {}, false, list);
+      sep();
+      item('<i class="ph ph-download-simple" aria-hidden="true"></i>', 'Download a model…', '', data.download);
     } else if (type === 'workspace') {
       const wsId = data;
       const wsPinned = findWs(wsId)?.pinned;
@@ -19527,6 +20164,8 @@
           const locked = !!termEntry.locked;
           item(`<i class="ph ph-lock${locked ? '-simple-open' : '-simple'}"></i>`, locked ? 'Unlock terminal' : 'Lock terminal', '', () => toggleTermLock(termEntry));
         }
+        if (termEntry?.float) item('<i class="ph ph-arrow-square-in"></i>', 'Dock', '', () => dockTab(wsId, termId));
+        else if (canFloatTab(wsp, termId)) item('<i class="ph ph-picture-in-picture"></i>', 'Float', '', () => floatTab(wsId, termId));
       }
       if (backgroundMode === 'per-tab') {
         const termEntry = getWorkspaceTerminals(wsp).find(t => t.id === termId);
@@ -20287,6 +20926,7 @@
   function isTermOnScreen(ws, termId) {
     if (ws.id !== activeWsId) return false;
     const group = findGroupContainingTerm(ws.layout, termId);
+    if (group?.terminals.find(t => t.id === termId)?.float) return true;
     return !!group && group.activeTermId === termId && (!ws._maximizedGroupId || ws._maximizedGroupId === group.id);
   }
   window.addEventListener('focus', syncThreadSelection);
@@ -22332,6 +22972,7 @@
       const dd = document.querySelector(`.custom-dropdown[data-for="${id}"]`);
       if (dd) initCustomDropdown(dd);
     }
+    syncDictationLabel();
 
     // Search engine
     const searchSelect = document.getElementById('set-search-engine');

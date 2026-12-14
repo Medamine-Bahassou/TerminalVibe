@@ -50,7 +50,7 @@ The look is a quiet, premium dark UI in the spirit of Linear, Warp and Cursor. K
 | `--accent` / `--accent-dim` | Focus, primary action, active indicators. Use sparingly. |
 | `--ui-success` `--ui-error` | Status (running, destructive) |
 | `--ui-font` / `--mono-font` | Geist Sans for UI, Geist Mono for paths, keys, ports, code |
-| `--ui-radius` | 6px control radius |
+| `--ui-radius` | 10px popover/menu radius (squircle) |
 
 Themes override `--bg/--fg/--accent/--border/...`, so derive new colors with `color-mix(in srgb, …)` from tokens.
 
@@ -59,11 +59,15 @@ Themes override `--bg/--fg/--accent/--border/...`, so derive new colors with `co
 `body.roundless` is always on. `style.css` sets `border-radius: 0 !important` on everything. The "Corner style" setting was removed. Components that should be rounded opt back in with `!important`:
 
 ```css
-body #sidebar.expanded .ws-btn { border-radius:6px !important; }
+body #sidebar.expanded .ws-btn { border-radius:10px !important; }
 ```
 
-- Popovers / menus / dropdowns: `var(--ui-radius)` (cards 10px, modals 12px)
-- Bordered controls (inputs, dropdown triggers, pickers, toolbar buttons, search boxes, segmented groups): `--control-radius` (10px). Items inside menus, small buttons and short inline fields: 6px. Keycaps/badges: 4px. Switches, avatars, status icons: `50%` / `9999px`
+**Hard rule: every rounded corner is a squircle.** A global `:where(*, *::before, *::after) { corner-shape:squircle; }` at the end of `workspace.css` does this. Never set `corner-shape:round` (or any other shape) on a rounded rectangle, and never add a rounded surface that opts out. Squircles read flatter than round corners, so radii sit on a ×1.6 scale. Use only these values:
+
+- Popovers / menus / dropdowns: `var(--ui-radius)` (10px). Cards and chip popovers 16px, modals 19px, the chat composer and message bubble 26px. Code blocks and diffs 13px.
+- Bordered controls (inputs, dropdown triggers, pickers, toolbar buttons, search boxes, segmented groups): `--control-radius` (16px). Items inside menus, small buttons and short inline fields: 10px. Keycaps/badges: 6px. Thin bars ≤ 2px stay as they are.
+- Switches are squircle pills (`9999px` track, `50%` knob, both squircle).
+- The only exception: true circles and pills (avatars, radios, spinners, status icons, `50%` / `9999px`) add `corner-shape:round` next to their radius so they stay round.
 - The **collapsed** sidebar stays square on purpose. Scope rounding to `#sidebar.expanded`.
 
 ### Typography
@@ -80,9 +84,9 @@ body #sidebar.expanded .ws-btn { border-radius:6px !important; }
 
 ### Component patterns (copy these)
 
-- **Popover / menu / dropdown**: `background:var(--bg); border:1px solid var(--border); border-radius:var(--ui-radius) !important; padding:4px; box-shadow:0 8px 24px #0005;` Items are rounded 6px. Hover/selected use `var(--ui-hover)`, with no accent tint and no checkmark. Open it detached, 6–8px below the trigger and left-aligned.
-- **Input**: use the `--input-*` tokens (end of `workspace.css`) and add the field to the global input selector list, or to the wrapper list when an icon + bare input sit in a box (`:focus-within`). At rest: a faint fill (`--input-bg`), a soft edge (`--input-border`) and `--input-radius` (10px). Focus: an `--accent` edge plus a 3px accent tint *inside* the field (`--input-ring`, inset). Never use an outer glow ring, and never stack an outline on a border. Dropdown triggers (`.custom-dropdown-btn`) look the same and don't change on hover or while open.
-- **Modal**: `--bg` background, an edge of `color-mix(in srgb,var(--bg) 86%,var(--fg))`, a layered shadow (`0 1px 2px #0006, 0 8px 24px #0006, 0 32px 80px #0008`), 12px corners and a `--ui-surface` footer strip. Prompts, lists and confirms are palette-style (see `.claude/rules/ui-style.md`, "Prompt modal", "List modals", "Danger confirms").
+- **Popover / menu / dropdown**: `background:var(--bg); border:1px solid var(--border); border-radius:var(--ui-radius) !important; padding:4px; box-shadow:0 8px 24px #0005;` Items are rounded 10px. Hover/selected use `var(--ui-hover)`, with no accent tint and no checkmark. Open it detached, 6–8px below the trigger and left-aligned.
+- **Input**: use the `--input-*` tokens (end of `workspace.css`) and add the field to the global input selector list, or to the wrapper list when an icon + bare input sit in a box (`:focus-within`). At rest: a faint fill (`--input-bg`), a soft edge (`--input-border`) and `--input-radius` (16px). Focus: an `--accent` edge plus a 3px accent tint *inside* the field (`--input-ring`, inset). Never use an outer glow ring, and never stack an outline on a border. Dropdown triggers (`.custom-dropdown-btn`) look the same and don't change on hover or while open.
+- **Modal**: `--bg` background, an edge of `color-mix(in srgb,var(--bg) 86%,var(--fg))`, a layered shadow (`0 1px 2px #0006, 0 8px 24px #0006, 0 32px 80px #0008`), 19px corners and a `--ui-surface` footer strip. Prompts, lists and confirms are palette-style (see `.claude/rules/ui-style.md`, "Prompt modal", "List modals", "Danger confirms").
 - **Search field**: wrapper with a 14px `ph-magnifying-glass` icon at left 10–12px, a padded input, and an optional `kbd` hint in mono 10.5px.
 - **Buttons**: secondary is transparent + `--border` with `--ui-hover` on hover. Primary is `--accent` fill, text `#0d1017`, hover `color-mix(in srgb,var(--accent) 85%,#fff)`. Destructive uses `--ui-error`.
 - **Focus ring (buttons/checkboxes)**: `box-shadow:0 0 0 2px <surface>, 0 0 0 4px color-mix(in srgb,var(--accent) 60%,transparent)`.
@@ -90,7 +94,7 @@ body #sidebar.expanded .ws-btn { border-radius:6px !important; }
 - **Badges / counts**: quiet. Use transparent or `--ui-hover` with `--dim-text`, and tabular numbers.
 - **Icons**: Lucide icon font, vendored. Markup keeps the legacy `<i class="ph ph-…">` names; each is aliased to a Lucide glyph in `scripts/build-icons.js` (add a mapping there for a new icon, or it renders blank). Size 14–16px in 14–16px in `--muted-text`, brightening to `--fg` on hover. Process/server logos come from `procIconHtml(name, fallback)` in `app.js`. **Agent harness logos are always transparent PNG files (no background tile) in `icons/harness/<bin>.png`** (downloaded, mapped in `PROC_ICON_IMAGES` at the end of `proc-icons.js`), never inline SVG.
 - **Status**: show state with a real icon (`ph-check-circle`, `ph-warning-circle`, a spinning `ph-circle-notch`) tinted `--ui-success` or `--ui-error`. **Never** use colored dots or glow rings, and avoid labelled pills as state badges. A maximized pane is shown with an accent frame around the pane.
-- **Checkbox**: custom `appearance:none` 16px box with 4px radius (see `.cc-dont-again input`).
+- **Checkbox**: custom `appearance:none` 16px box with 6px radius (see `.cc-dont-again input`).
 - **Motion**: transitions 120–180ms on `background-color, color, border-color, box-shadow` only. Respect `prefers-reduced-motion`. No animations on terminal paths.
 
 ### Where to put styles
