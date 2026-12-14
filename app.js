@@ -3870,16 +3870,166 @@
   });
 
   function _loadTerminalImages(term) {
-    // Install before processing PTY output so capability probes advertise SIXEL
-    // and Yazi can select native previews. The addon also enables pixel reports.
-    const addon = new ImageAddon.ImageAddon({
-      sixelSupport: true,
-      iipSupport: true,
-      enableSizeReports: true,
-      storageLimit: 32,
-    });
-    term.loadAddon(addon);
-    term._imageAddon = addon;
+    // Lazy ImageAddon: install a shim before processing PTY output so capability
+    // probes still advertise SIXEL (DA1), graphics attributes and pixel-size
+    // reports exactly like the addon, but the addon's per-terminal WASM sixel
+    // decoder (~0.5 MB ArrayBuffer each) is only created on the first sixel/IIP
+    // image. The shim buffers that first image, loads the real addon, delegates
+    // the buffered payload to its handlers (the parser pauses for the async
+    // load/decode, so the image still lands at the right cursor), then
+    // unregisters itself and the real addon owns the terminal from then on.
+    let real = null, loadPromise = null, disposed = false, epoch = 0;
+    let paletteLimit = 256, sixelScrolling = true;
+    const disposables = [];
+    const shimReset = () => { epoch++; paletteLimit = 256; sixelScrolling = true; };
+    const report = s => { try { term._core?.coreService?.triggerDataEvent?.(s); } catch { } };
+    const toBytes = str => {
+      const b = new Uint8Array(str.length);
+      for (let i = 0; i < str.length; i++) b[i] = str.charCodeAt(i) & 0xff;
+      return b;
+    };
+    function disposeShim() {
+      for (const d of disposables.splice(0)) { try { d.dispose(); } catch { } }
+    }
+    function ensureLoaded() {
+      if (real) return Promise.resolve(real);
+      if (!loadPromise) {
+        loadPromise = (async () => {
+          if (typeof ImageAddon === 'undefined') {
+            await new Promise((resolve, reject) => {
+              const s = document.createElement('script');
+              s.src = 'vendor/xterm/xterm-addon-image.js';
+              s.onload = resolve;
+              s.onerror = () => reject(new Error('image addon script failed'));
+              document.head.append(s);
+            });
+          }
+          const addon = new ImageAddon.ImageAddon({
+            sixelSupport: true,
+            iipSupport: true,
+            enableSizeReports: true,
+            storageLimit: 32,
+          });
+          // Carry the pre-image state the shim already answered probes with.
+          if (addon._opts) { addon._opts.sixelPaletteLimit = paletteLimit; addon._opts.sixelScrolling = sixelScrolling; }
+          term.loadAddon(addon);
+          real = addon;
+          term._imageAddon = addon;
+          return addon;
+        })().catch(err => { loadPromise = null; throw err; });
+      }
+      return loadPromise;
+    }
+    async function delegateSixel(data, params) {
+      const myEpoch = epoch;
+      let addon;
+      try { addon = await ensureLoaded(); } catch { return false; }
+      const handler = addon._handlers?.get?.('sixel');
+      if (!handler) {
+        // Addon internals changed shape: replay the sequence for the real handler.
+        disposeShim();
+        if (!disposed && epoch === myEpoch) {
+          const ps = (params || []).map(p => Array.isArray(p) ? p.join(':') : p).join(';');
+          try { term.write('\x1bP' + ps + 'q' + data + '\x1b\\'); } catch { }
+        }
+        return true;
+      }
+      const bytes = toBytes(data);
+      const pv = i => Array.isArray(params?.[i]) ? params[i][0] : (params?.[i] || 0);
+      const fake = { params: Int32Array.from([pv(0) | 0, pv(1) | 0]) };
+      // The WASM decoder instantiates async; the parser stays paused meanwhile.
+      for (let i = 0; i < 200 && !disposed && !handler._dec; i++) await new Promise(r => setTimeout(r, 10));
+      if (disposed || epoch !== myEpoch) { disposeShim(); return true; }
+      try { handler.hook(fake); handler.put(bytes, 0, bytes.length); handler.unhook(true); } catch { }
+      disposeShim();
+      return true;
+    }
+    async function delegateIip(data) {
+      const myEpoch = epoch;
+      let addon;
+      try { addon = await ensureLoaded(); } catch { return false; }
+      const handler = addon._handlers?.get?.('iip');
+      if (!handler || typeof handler.start !== 'function' || typeof handler.put !== 'function' || typeof handler.end !== 'function') {
+        disposeShim();
+        if (!disposed && epoch === myEpoch) { try { term.write('\x1b]1337;' + data + '\x07'); } catch { } }
+        return true;
+      }
+      if (disposed || epoch !== myEpoch) { disposeShim(); return true; }
+      let result;
+      try {
+        const bytes = toBytes(data);
+        handler.start(); handler.put(bytes, 0, bytes.length);
+        result = handler.end(true);
+      } catch { result = true; }
+      const done = await result;
+      disposeShim();
+      return done;
+    }
+    const shim = {
+      activate(t) {
+        if (t.options) {
+          const wo = t.options.windowOptions || {};
+          wo.getWinSizePixels = true; wo.getCellSizePixels = true; wo.getWinSizeChars = true;
+          t.options.windowOptions = wo;
+        }
+        const reg = d => { if (d?.dispose) disposables.push(d); };
+        reg(t.parser.registerCsiHandler({ final: 'c' }, params => {
+          if (params[0]) return true;
+          report('\x1b[?62;4;9;22c');
+          return true;
+        }));
+        reg(t.parser.registerCsiHandler({ prefix: '?', final: 'h' }, params => {
+          for (const p of params) if (p === 80) sixelScrolling = false;
+          return false;
+        }));
+        reg(t.parser.registerCsiHandler({ prefix: '?', final: 'l' }, params => {
+          for (const p of params) if (p === 80) sixelScrolling = true;
+          return false;
+        }));
+        reg(t.parser.registerCsiHandler({ prefix: '?', final: 'S' }, params => {
+          if (params.length < 2) return true;
+          const [a, b] = params;
+          if (a === 1) {
+            if (b === 1) report(`\x1b[?1;0;${paletteLimit}S`);
+            else if (b === 2) { paletteLimit = 256; report('\x1b[?1;0;256S'); }
+            else if (b === 3) {
+              if (params.length > 2 && !(params[2] instanceof Array) && params[2] <= 4096) { paletteLimit = params[2]; report(`\x1b[?1;0;${paletteLimit}S`); }
+              else report('\x1b[?1;2S');
+            }
+            else if (b === 4) report('\x1b[?1;0;4096S');
+            else report('\x1b[?1;2S');
+            return true;
+          }
+          if (a === 2) {
+            if (b === 1) {
+              const screen = t.element?.querySelector?.('.xterm-screen');
+              const w = screen?.clientWidth || (t.cols || 80) * 7, h = screen?.clientHeight || (t.rows || 24) * 14;
+              if (w * h < 16777216) report(`\x1b[?2;0;${w.toFixed(0)};${h.toFixed(0)}S`);
+              else report('\x1b[?2;0;4096;4096S');
+            }
+            else if (b === 4) report('\x1b[?2;0;4096;4096S');
+            else report('\x1b[?2;2S');
+            return true;
+          }
+          report(`\x1b[?${a};1S`);
+          return true;
+        }));
+        reg(t.parser.registerCsiHandler({ intermediates: '!', final: 'p' }, () => { shimReset(); return false; }));
+        reg(t.parser.registerEscHandler({ final: 'c' }, () => { shimReset(); return false; }));
+        try {
+          const d = t._core?._inputHandler?.onRequestReset?.(() => shimReset());
+          if (d?.dispose) disposables.push(d);
+        } catch { }
+        reg(t.parser.registerDcsHandler({ final: 'q' }, (data, params) => delegateSixel(data, params)));
+        reg(t.parser.registerOscHandler(1337, data => delegateIip(data)));
+      },
+      dispose() {
+        disposed = true;
+        disposeShim();
+      },
+    };
+    term.loadAddon(shim);
+    term._imageAddon = shim;
   }
 
   function setAutomaticTerminalTitle(entry, title) {
