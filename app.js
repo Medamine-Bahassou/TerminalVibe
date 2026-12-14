@@ -804,7 +804,9 @@
   }
 
   async function dropFilesIntoTerminal(entry, files) {
-    if (!entry?.term || entry.type === 'browser' || entry.locked || entry.dead || !files.length) return;
+    if (!entry || entry.type === 'browser' || entry.locked || entry.dead || !files.length) return;
+    if (typeof ensureTerminal === 'function') ensureTerminal(entry);
+    if (!entry.term) return;
     const target=entry.term;
     const available=()=>!entry.locked && !entry.dead && entry.term===target && findTermById(entry.id)?.term===entry;
     const notice = document.createElement('div');
@@ -876,7 +878,9 @@
   // Clipboard images take priority over accompanying alt text/URLs. Claude
   // handles its own image shortcut so attachments become native image chips.
   async function doPaste(entry, clipboardData = null) {
-    if (!entry?.term || entry.type === 'browser' || entry.locked || entry.dead) return;
+    if (!entry || entry.type === 'browser' || entry.locked || entry.dead) return;
+    if (typeof ensureTerminal === 'function') ensureTerminal(entry);
+    if (!entry.term) return;
     const target = entry.term;
     const available = () => !entry.locked && !entry.dead && entry.term === target && findTermById(entry.id)?.term === entry;
     const pasteText = text => { if (text && available()) target.paste(text); };
@@ -1583,7 +1587,7 @@
           const oscCwd = _extractOSC7Cwd(data);
           if (oscCwd) result.term.cwd = oscCwd;
           result.term._lastOut = Date.now(); // same as writePtyData (Electron)
-          result.term.term.write(data);
+          writeEntryOutput(result.term, data);
           phoneTermTap(sid, data);
         }
       } else {
@@ -1804,9 +1808,32 @@
     if (cwd) learnTerminalUsernames(cwd);
     if (_termUsers.size !== learned) refreshTerminalTabLabels();
   }
+  // Lazy terminals (restored tabs hidden at startup): the PTY runs but no xterm
+  // exists yet (see ensureTerminal). Output is buffered bounded and replayed
+  // into the terminal when it is created; Electron chunks are acked as soon as
+  // they are buffered (below), so main never stalls a hidden shell.
+  const LAZY_BUF_MAX = 512 * 1024;
+  function bufferLazyOutput(entry, data) {
+    const text = typeof data === 'string' ? data : (entry._lazyDec ||= new TextDecoder()).decode(data, { stream: true });
+    if (!text) return;
+    learnTerminalOutputUsernames(text);
+    entry._lazyBuf = (entry._lazyBuf || '') + text;
+    if (entry._lazyBuf.length > LAZY_BUF_MAX) entry._lazyBuf = entry._lazyBuf.slice(entry._lazyBuf.length - LAZY_BUF_MAX);
+  }
+  // Write into an entry's terminal, buffering instead while it does not exist yet.
+  function writeEntryOutput(entry, data) {
+    if (!entry || entry.type === 'browser') return;
+    if (entry.term) entry.term.write(data);
+    else bufferLazyOutput(entry, data);
+  }
   function writePtyData(result, id, data, flush) {
     const entry = result?.term;
     if (entry) entry._lastOut = Date.now(); // lets a thread wait for an agent to settle
+    if (entry && entry.type !== 'browser' && !entry.term) {
+      if (data) bufferLazyOutput(entry, data);
+      window.electronAPI.terminalAck?.(id, data.length); // ack when buffered, not when written
+      return;
+    }
     const xterm = entry?.type !== 'browser' && entry?.term;
     if (xterm) {
       data = (entry._held || '') + data;
@@ -2123,7 +2150,7 @@
       for (const t of terms) {
         if (t.type !== 'browser') {
           t._bgTransparent = termHasBgImage(t);
-          t.term.options.theme = makeXtermTheme(theme, t._bgTransparent);
+          if (t.term) t.term.options.theme = makeXtermTheme(theme, t._bgTransparent);
         }
       }
     }
@@ -2256,11 +2283,11 @@
     slot.style.setProperty('--tv-bg-image-opacity', usePerTab ? String(bgImageAlpha(wsp)) : '0');
 
     // Let the panel's layers show through the cell grid when an image is up.
-    if (entry.type !== 'browser' && entry.term) {
+    if (entry.type !== 'browser') {
       const wantTransparent = termHasBgImage(entry);
       if (entry._bgTransparent !== wantTransparent) {
         entry._bgTransparent = wantTransparent;
-        entry.term.options.theme = makeXtermTheme(currentTheme, wantTransparent);
+        if (entry.term) entry.term.options.theme = makeXtermTheme(currentTheme, wantTransparent);
       }
     }
 
@@ -3533,6 +3560,11 @@
     }
 
     container.style.display = 'block';
+    // First show of this workspace (or of its on-screen tabs in a cached
+    // container): create their xterms now, before any pending PTY spawn.
+    for (const entry of getWorkspaceTerminals(wsp)) {
+      if (entry.type !== 'browser' && isTermOnScreen(wsp, entry.id)) ensureTerminal(entry);
+    }
     if (nativePtyReady) {
       for (const entry of getWorkspaceTerminals(wsp)) {
         if (entry.pending && isTermOnScreen(wsp, entry.id)) restorePendingTerminal(entry);
@@ -3567,7 +3599,7 @@
       const active = all.find(x => x.id === wsp.activeTermId);
       if (active && active.el) {
         focusSlot(active);
-        if (active.type !== 'browser') active.term.focus();
+        if (active.type !== 'browser') active.term?.focus();
       }
       updateFocusedGroup();
       syncBrowserSlots();
@@ -4575,10 +4607,47 @@
   }
 
   function _createTermEntry(wsp, id, label) {
+    // Lazy: a restored tab gets no xterm until it is first shown (or explicitly
+    // read). ensureTerminal() below is the single entry point that creates it.
+    return { id, label, term: null, fit: null, search: null, el: null, opened: false, locked: false, _bgTransparent: false };
+  }
+
+  function _openTermIfSlot(entry) {
+    if (entry._termOpened || !entry.term) return;
+    const wrap = entry.el?.querySelector(':scope > .term-wrap');
+    if (!wrap) return; // no slot yet (or a chat bottom panel, opened by its caller)
+    entry.term.open(wrap);
+    entry._termOpened = true;
+    setupTerminalWheel(entry);
+    try { _termFitObserver.observe(entry.el); } catch { }
+    applyTermBgImage(entry);
+    updateTermLockBadge(entry);
+    _syncWebgl(entry, entry.el.offsetParent !== null && entry.el.style.display !== 'none');
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        if (entry.term && !entry.dead && entry.el && entry.el.offsetParent !== null) {
+          const rect = entry.el.getBoundingClientRect();
+          if (rect.width >= 20 && rect.height >= 20) fitTerm(entry);
+        }
+      });
+    });
+  }
+  function _flushLazyOutput(entry) {
+    if (!entry._lazyBuf || !entry.term) return;
+    const buf = entry._lazyBuf; entry._lazyBuf = '';
+    entry.term.write(buf);
+  }
+  // The one lazy getter: create the xterm (and addons) on first use, open it
+  // into its slot when it has one, and replay buffered PTY output. Safe to
+  // call repeatedly; returns null for browser tabs.
+  function ensureTerminal(entry) {
+    if (!entry || entry.type === 'browser') return null;
+    if (entry.term) { _openTermIfSlot(entry); _flushLazyOutput(entry); return entry.term; }
+    const id = entry.id;
     const term = new Terminal({
-      theme: makeXtermTheme(currentTheme),
+      theme: makeXtermTheme(currentTheme, entry._bgTransparent),
       fontFamily: terminalFontFamily(currentFontFamily),
-      fontSize: currentFontSize,
+      fontSize: entry._customFontSize || currentFontSize,
       lineHeight: currentLineHeight,
       cursorBlink: currentCursorBlink,
       cursorStyle: currentCursorStyle,
@@ -4622,7 +4691,7 @@
       }
     });
 
-    const entry = { id, label, term, fit: fitAddon, search: searchAddon, el: null, opened: false, locked: false, _bgTransparent: false };
+    entry.term = term; entry.fit = fitAddon; entry.search = searchAddon;
     setupTerminalTitles(entry);
     setupClaudeImageLinks(entry);
     term.buffer.onBufferChange(buffer => {
@@ -4670,7 +4739,19 @@
     };
     term.onWriteParsed(() => { if (!edgeTimer) edgeTimer = setTimeout(syncEdgeBg, 150); });
     blurTermEmails(term);
-    return entry;
+    if (entry.dead || entry._stdinDisabled) term.options.disableStdin = true;
+    // A Chat tab's shell focus goes to the chat's message box (see syncThreadPanel).
+    if (entry.threadHistory && !term._chatFocus) {
+      term._chatFocus = true;
+      term.focus = () => {
+        if (entry._cliView) return Object.getPrototypeOf(term).focus.call(term);
+        if (_curChat !== entry) { _preferChat = entry; syncThreadPanel(); }
+        if (!thrPage.contains(document.activeElement)) thrInput.focus({ preventScroll: true });
+      };
+    }
+    _openTermIfSlot(entry);
+    _flushLazyOutput(entry);
+    return term;
   }
 
   // Email addresses have a clickable blur overlay; each occurrence toggles independently.
@@ -5021,6 +5102,7 @@
             });
             slot.style.display = entry.type === 'browser' ? 'flex' : 'block';
             body.appendChild(slot);
+            if (entry.type !== 'browser') ensureTerminal(entry);
             if (entry.type !== 'browser') _syncWebgl(entry, true);
             focusSlot(entry);
             // Double RAF ensures DOM has rendered and canvas is ready
@@ -5324,6 +5406,7 @@
       }
       const t = target;
       if (activeGroupEl) syncGroupChatButton(activeGroupEl, t);
+      if (t && t.type !== 'browser') ensureTerminal(t); // first show creates the xterm
       if (nativePtyReady) restorePendingTerminal(t);
       // syncThreadPanel repositions chat surfaces (and pairs side panels) itself; doing it here
       // as well walked every group twice on each tab click.
@@ -5743,6 +5826,7 @@
         if (newEntry && newEntry.el) {
           focusSlot(newEntry);
 
+          if (newEntry.type !== 'browser') ensureTerminal(newEntry);
           if (newEntry.type !== 'browser' && newEntry.term) {
             setTimeout(() => {
               newEntry.term.focus();
@@ -5935,8 +6019,10 @@
     if (t._chatOwner) { closeChatBottomTerm(t._chatOwner, t); return; }
     // Other agent panes returned to a shell when the agent ended, so this exit is the user's: close like any tab.
     if (t.agentManaged && t.keepOnExit) {
-      t.term.write(`\r\n[Agent process exited: ${code}]\r\n`);
-      t.term.options.disableStdin = true;
+      if (typeof writeEntryOutput === 'function') writeEntryOutput(t, `\r\n[Agent process exited: ${code}]\r\n`);
+      else t.term?.write(`\r\n[Agent process exited: ${code}]\r\n`);
+      t._stdinDisabled = true;
+      if (t.term) t.term.options.disableStdin = true;
       renderPaneArea();
       saveState();
       return;
@@ -5957,8 +6043,10 @@
   function handleError(id, msg) {
     const result = findTermById(id);
     if (result) {
-      result.term.term.write(`\r\n\x1b[31m[Error: ${msg}]\x1b[0m\r\n`);
-      result.term.term.options.disableStdin = true;
+      if (typeof writeEntryOutput === 'function') writeEntryOutput(result.term, `\r\n\x1b[31m[Error: ${msg}]\x1b[0m\r\n`);
+      else result.term.term?.write(`\r\n\x1b[31m[Error: ${msg}]\x1b[0m\r\n`);
+      result.term._stdinDisabled = true;
+      if (result.term.term) result.term.term.options.disableStdin = true;
       result.term.dead = true;
     }
   }
@@ -5966,7 +6054,7 @@
   function syncTerminalSize(entry) {
     if (entry._resizeTimeout) clearTimeout(entry._resizeTimeout);
     entry._resizeTimeout = null;
-    if (entry.dead || findTermById(entry.id)?.term !== entry) return;
+    if (!entry.term || entry.dead || findTermById(entry.id)?.term !== entry) return;
     const { cols, rows } = entry.term;
     if (cols > 0 && rows > 0) {
       entry._resizedAt = Date.now(); // writePtyData holds the redraw that follows
@@ -5983,7 +6071,7 @@
     entry._phoneTimer = setTimeout(() => fitTerm(entry, true), PHONE_HOLD_MS + 50);
   }
   function fitTerm(entry, immediate = false) {
-    if (!entry || !entry.el || entry.type === 'browser') return;
+    if (!entry || !entry.el || entry.type === 'browser' || !entry.term || !entry.fit) return;
     if (entry.dead || entry._draggingBottomTerminal) return;
     // A phone is showing it: it stays at the phone's size until the phone lets go (termRelease) or stops checking in.
     if (Date.now() - (entry._phoneAt || 0) < PHONE_HOLD_MS) return;
@@ -6232,7 +6320,7 @@
     const active = all.find(x => x.id === wsp.activeTermId);
     if (active && active.el) {
       focusSlot(active);
-      if (active.type !== 'browser') active.term.focus();
+      if (active.type !== 'browser') active.term?.focus();
     }
     updateFocusedGroup();
 
@@ -6915,6 +7003,7 @@
         if (isAct && slot.id === focusedSlotId) slot.classList.add('focused');
         else slot.classList.remove('focused');
         body.appendChild(slot);
+        if (isAct && t.type !== 'browser') ensureTerminal(t); // first show creates the xterm
       });
       syncGroupChatButton(groupEl, node.terminals.find(t => t.id === node.activeTermId));
 
@@ -6946,8 +7035,8 @@
           syncThreadSelection();
           if (activeEntry.type === 'browser') {
             if (activeEntry.browserContainer) activeEntry.browserContainer.classList.add('focused');
-          } else if (activeEntry.term) {
-            setTimeout(() => activeEntry.term.focus(), 20);
+          } else if (activeEntry.type !== 'browser') {
+            setTimeout(() => ensureTerminal(activeEntry)?.focus(), 20);
           }
         }
       });
@@ -7532,26 +7621,14 @@
     slot.appendChild(wrap);
 
     entry.el = slot;
-    entry.term.open(wrap);
-    setupTerminalWheel(entry);
+    // No xterm yet: it is created and opened by ensureTerminal() when this tab
+    // is first shown (buildNodeDom for the active tab, activateTerminal,
+    // switchWorkspacePane). Until then the slot is an empty shell.
     entry.opened = true;
     if (entry.threadHistory) queueMicrotask(() => syncThreadPanel()); // the history page moves into its tab
     try { _termFitObserver.observe(slot); } catch { }
-    // Attach WebGL only if the slot is actually on screen (renderPaneArea opens
-    // hidden terminals too; their contexts get attached later on activate).
-    _syncWebgl(entry, slot.offsetParent !== null && slot.style.display !== 'none');
     applyTermBgImage(entry);
     updateTermLockBadge(entry);
-    // Initial fit: ensure terminal fills its slot immediately on first open.
-    // Use RAF to let flex layout settle, then fit if slot has non-zero size.
-    requestAnimationFrame(() => {
-      requestAnimationFrame(() => {
-        if (entry.term && !entry.dead && entry.el && entry.el.offsetParent !== null) {
-          const rect = entry.el.getBoundingClientRect();
-          if (rect.width >= 20 && rect.height >= 20) fitTerm(entry);
-        }
-      });
-    });
 
     // Ctrl+Alt+LeftClick toggles multi-select (skip browser tabs). Capture
     // phase: xterm must never see this click, or a TUI with mouse tracking
@@ -7564,7 +7641,7 @@
     }, true);
     slot.addEventListener('mousedown', () => {
       focusSlot(entry);
-      entry.term.focus(); // a Chat tab routes this to its message box
+      ensureTerminal(entry)?.focus(); // a Chat tab routes this to its message box
     });
 
     // Right-click on terminal body area
@@ -7804,7 +7881,7 @@
       return !window.draggedTermId && !t.includes('Files') && !t.includes('application/x-terminalvibe-tab')
         && (t.includes('text/plain') || t.includes('text/uri-list'));
     };
-    const textTarget = () => { const t = dropTarget(); return t?.term && t.type !== 'browser' && !t.locked && !t.dead ? t : null; };
+    const textTarget = () => { const t = dropTarget(); if (!t || t.type === 'browser' || t.locked || t.dead) return null; if (typeof ensureTerminal === 'function') ensureTerminal(t); return t.term ? t : null; };
     bodyEl.addEventListener('dragenter', e => {
       if (isFileDrag(e)) { e.preventDefault(); return; }
       if (isTextDrag(e)) { if (textTarget()) e.preventDefault(); return; }
@@ -9351,7 +9428,8 @@
       requestAnimationFrame(() => {
         if (!tab._cliView || !tab.el?.offsetParent || tab.el.style.display === 'none') return;
         _syncWebgl(tab, true);
-        fitTerm(tab); tab.term.refresh(0, tab.term.rows - 1); tab.term.focus();
+        const term = typeof ensureTerminal === 'function' ? ensureTerminal(tab) : tab.term;
+        if (term) { fitTerm(tab); term.refresh(0, term.rows - 1); term.focus(); }
       });
       void ensureChatTerminalSession(tab);
     }
@@ -9521,7 +9599,7 @@
     if (!owner?.threadHistory || owner._cliView || !wsReady) return;
     const entry = owner._bottomTerminal;
     if (!entry) { newChatBottomTerm(owner, runCmd); return; }
-    if (!entry.el.hidden) { entry._finishBottomResize(false); entry.el.hidden = true; owner.el.classList.remove('chat-bottom-open'); owner.term.focus(); return; }
+    if (!entry.el.hidden) { entry._finishBottomResize(false); entry.el.hidden = true; owner.el.classList.remove('chat-bottom-open'); owner.term?.focus(); return; }
     showChatBottomTerm(owner, entry);
   }
   // A new shell tab in the chat's bottom panel, in the chat's folder.
@@ -9551,7 +9629,9 @@
     owner.el.append(panel);
     entry.el = panel;
     bindChatBottomResize(owner, entry);
+    if (typeof ensureTerminal === 'function') ensureTerminal(entry);
     entry.term.open(panel.querySelector('.chat-bottom-screen'));
+    entry._termOpened = true;
     setupTerminalWheel(entry);
     entry.opened = true;
     // Keep the chat as the active tab when its shell receives focus.
@@ -10434,6 +10514,7 @@
       t.el.classList.add('chat-tab');
       // Every "focus this tab" path (tab clicks, pane clicks, activation) lands on its chat's message
       // box (bringing the page over), never on the shell underneath; in terminal view, on the terminal.
+      if (!t.term) continue; // lazy shell not created yet; ensureTerminal installs this
       if (t.term._chatFocus) continue;
       t.term._chatFocus = true;
       t.term.focus = () => {
@@ -10772,7 +10853,7 @@
       const inHistory = !!action?.closest('.thr-flow') && !action.closest('.thr-queue');
       rememberThreadScroll(owner, snap);
       focusSlot(owner);
-      owner.term.focus();
+      owner.term?.focus();
       const run = () => {
         if (!action || curChat() !== owner || thrPage.parentElement !== owner.el) return;
         let target = action;
@@ -12118,8 +12199,9 @@
     return sendToTerminalAgent(t, text, steer, pending);
   }
   function sendToTerminalAgent(t, text, steer, pending) {
+    if (typeof ensureTerminal === 'function') ensureTerminal(t);
     const enc = str => new TextEncoder().encode(str), body = text.replace(/\r?\n/g, '\r');
-    sendStdin(t.id, enc(t.term.modes?.bracketedPasteMode ? `\x1b[200~${body}\x1b[201~` : body));
+    sendStdin(t.id, enc(t.term?.modes?.bracketedPasteMode ? `\x1b[200~${body}\x1b[201~` : body));
     t._chatSent = true;
     if (t._chatSeg) t._chatSeg.used = true;
     const turn = _turns.get(t.id);
@@ -12168,6 +12250,7 @@
   // What the agent shows right now: the visible screen only, not the scrollback
   // (a background tab's buffer fills without a renderer).
   function screenText(entry) {
+    if (!entry?.term) return ''; // lazy shell: no screen to read (callers that need one ensure first)
     const b = entry.term.buffer.active, out = [];
     for (let i = b.baseY; i < b.baseY + entry.term.rows; i++) out.push(b.getLine(i)?.translateToString(true) || '');
     return out.join('\n');
@@ -12471,7 +12554,8 @@
   // The terminal view hides the chat (and its error line): say why the agent didn't start where the user is looking.
   function noteInTerminal(tab, message) {
     if (!tab._cliView || findTermById(tab.id)?.term !== tab) return;
-    tab.term.write(`\r\n\x1b[33m[TerminalVibe] ${String(message).replace(/[\x00-\x1f]/g, ' ')}\x1b[0m\r\n`);
+    const term = typeof ensureTerminal === 'function' ? ensureTerminal(tab) : tab.term;
+    term?.write(`\r\n\x1b[33m[TerminalVibe] ${String(message).replace(/[\x00-\x1f]/g, ' ')}\x1b[0m\r\n`);
   }
   // A fresh shell runs short-lived prompt helpers (git, oh-my-posh…) that look like a busy terminal for a moment:
   // read it fresh a few times before calling it busy. Returns the running process name, or null when idle.
@@ -12584,6 +12668,7 @@
         entry._sdk = { alive: true, harness: o.harness, busy: false, ask: null, sessionId: r.sessionId || sid };
       } else {
         if (entry._sdk?.alive) { entry._sdk.alive = false; await window.electronAPI.chatSdkStop(entry.id); }
+        if (typeof ensureTerminal === 'function') ensureTerminal(entry);
         entry.term.reset(); // the agent draws on a clean screen (and readiness never reads the old one)
         const started = await createAgentTerminal({ id: entry.id, ...getSlotDimensions(entry), cwd, executable: found[h.bin], provider: o.harness,
           argv: CHAT_AGENTS[o.harness].argv(o, sid, !!resumeSid, forkSid, threadsDir), returnToShell: true, replaceIdle: true });
@@ -14652,6 +14737,7 @@
     const slot = getOrCreateSlot(t, wsp, win);
     slot.style.display = 'block';
     win.append(slot);
+    if (t.type !== 'browser') ensureTerminal(t); // a floating tab is always shown
     win.addEventListener('mousedown', () => {
       front(); // the one clicked comes to the front
       if (wsp.activeTermId !== t.id) activateTerminal(wsp.id, t.id);
@@ -19157,12 +19243,14 @@
     workspaces() { return workspaces.map(w => ({ id: w.id, label: w.label || '' })); },
     termScreen(id) {
       const r = findTermById(id); if (!r) throw new Error('Terminal not found');
+      ensureTerminal(r.term);
       return { ...serializeTermBuffer(r.term.term, 400), seq: phoneTermState(id).seq };
     },
     // Full scrollback (up to 3000 lines) for the phone to write straight into its xterm when it opens the
     // terminal: the buffer as-is, colors included, no stream replay needed.
     termHistory(id) {
       const r = findTermById(id); if (!r) throw new Error('Terminal not found');
+      ensureTerminal(r.term);
       return { ...serializeTermBuffer(r.term.term, 3000), seq: phoneTermState(id).seq };
     },
     async termStream(id, since) {
@@ -19193,6 +19281,7 @@
       cols = Math.max(10, Math.min(400, Number(cols) || 80)); rows = Math.max(5, Math.min(200, Number(rows) || 24));
       holdForPhone(r.term); // the phone's size wins until it lets go (fitTerm)
       if (r.term._resizeTimeout) { clearTimeout(r.term._resizeTimeout); r.term._resizeTimeout = null; }
+      ensureTerminal(r.term);
       r.term.term.resize(cols, rows);
       sendControl({ type: 'resize', id, cols, rows });
       return true;
@@ -20361,13 +20450,13 @@
       if (data._fromBody) {
         item('<i class="ph ph-copy"></i>', 'Copy', 'Ctrl+Shift+C', () => {
           const t = findTermById(termId);
-          if (t && t.term.type !== 'browser' && t.term.term.hasSelection()) {
+          if (t && t.term.type !== 'browser' && t.term.term?.hasSelection()) {
             void copyPrivateTerminal(t.term.term).catch(() => {});
           }
         });
         item('<i class="ph ph-clipboard-text"></i>', 'Paste', 'Ctrl+Shift+V', () => {
           const t = findTermById(termId)?.term;
-          if (t && t.type !== 'browser') { doPaste(t); t.term.focus(); }
+          if (t && t.type !== 'browser') { doPaste(t); t.term?.focus(); }
         });
       }
       if (!data._fromBody) {
@@ -21392,7 +21481,9 @@
 
     // Zoom the hovered terminal, including TUIs that consume wheel events.
     // Browser tabs and the session drawer retain their own scrolling behavior.
-    if (!active?.term || active.type === 'browser') return;
+    if (!active || active.type === 'browser') return;
+    ensureTerminal(active);
+    if (!active.term) return;
 
     // Stop the wheel scroll from bubbling and zooming the actual browser window
     e.preventDefault();
@@ -21433,18 +21524,20 @@
   function closeSearch() {
     searchbar.classList.remove('open');
     const t = activeTerminal();
-    if (t && t.type !== 'browser') t.term.focus();
+    if (t && t.type !== 'browser') ensureTerminal(t)?.focus();
   }
 
   searchInput.addEventListener('input', () => {
     const t = activeTerminal();
-    if (t && t.search && searchInput.value) t.search.findNext(searchInput.value, { incremental: true });
+    if (t && t.type !== 'browser') ensureTerminal(t);
+    if (t?.search && searchInput.value) t.search.findNext(searchInput.value, { incremental: true });
   });
   searchInput.addEventListener('keydown', e => {
     if (e.key === 'Escape') closeSearch();
     if (e.key === 'Enter') {
       const t = activeTerminal();
-      if (t && t.search) {
+      if (t && t.type !== 'browser') ensureTerminal(t);
+      if (t?.search) {
         if (e.shiftKey) t.search.findPrevious(searchInput.value);
         else t.search.findNext(searchInput.value);
       }
@@ -21453,11 +21546,13 @@
   });
   document.getElementById('search-prev').addEventListener('click', () => {
     const t = activeTerminal();
-    if (t && searchInput.value) t.search.findPrevious(searchInput.value);
+    if (t && t.type !== 'browser') ensureTerminal(t);
+    if (t?.search && searchInput.value) t.search.findPrevious(searchInput.value);
   });
   document.getElementById('search-next').addEventListener('click', () => {
     const t = activeTerminal();
-    if (t && searchInput.value) t.search.findNext(searchInput.value);
+    if (t && t.type !== 'browser') ensureTerminal(t);
+    if (t?.search && searchInput.value) t.search.findNext(searchInput.value);
   });
 
   /* ═══════════════════════════════════════════════════════════════
@@ -21708,7 +21803,9 @@
       label: sn.name, meta: sn.cmd, icon: 'ph-lightning',
       run: e => {
         const t = activeTerminal();
-        if (!t || t.type === 'browser' || !t.term) return;
+        if (!t || t.type === 'browser') return;
+        ensureTerminal(t);
+        if (!t.term) return;
         t.term.paste(sn.cmd);
         if (e && e.ctrlKey) sendStdin(t.id, new TextEncoder().encode('\r'));
       },
@@ -23898,12 +23995,14 @@
     for (const t of terms) {
       if (t.type === 'browser') continue;
       t._customFontSize = currentFontSize; // Reset temporary zoom on global change
-      t.term.options.fontSize = currentFontSize;
-      t.term.options.fontFamily = terminalFontFamily(currentFontFamily);
-      t.term.options.lineHeight = currentLineHeight;
-      t.term.options.cursorStyle = currentCursorStyle;
-      t.term.options.cursorBlink = currentCursorBlink;
-      t.term.options.scrollback = currentScrollback;
+      if (t.term) {
+        t.term.options.fontSize = currentFontSize;
+        t.term.options.fontFamily = terminalFontFamily(currentFontFamily);
+        t.term.options.lineHeight = currentLineHeight;
+        t.term.options.cursorStyle = currentCursorStyle;
+        t.term.options.cursorBlink = currentCursorBlink;
+        t.term.options.scrollback = currentScrollback;
+      }
       fitTerm(t);
     }
     saveState();
@@ -24022,7 +24121,7 @@
       // Text selected outside the terminal (a chat message) beats a leftover terminal selection.
       const page = getSelection();
       const elsewhere = page && !page.isCollapsed && !t?.term?.element?.contains(page.anchorNode);
-      if (t && t.type !== 'browser' && t.term.hasSelection() && !elsewhere) {
+      if (t && t.type !== 'browser' && t.term?.hasSelection() && !elsewhere) {
         e.preventDefault(); e.stopPropagation();
         void copyPrivateTerminal(t.term).catch(() => {});
       }
@@ -24843,6 +24942,7 @@
         } catch (error) { parts.push(`Browser content unavailable: ${clean(error.message)}`); }
         continue;
       }
+      if (typeof ensureTerminal === 'function') ensureTerminal(t); // the user asked for this workspace's buffers
       const buffers = t.term?.buffer;
       if (!buffers) { parts.push('Terminal buffer unavailable.'); continue; }
       const seen = new Set();
@@ -25015,8 +25115,11 @@
         const started = await createAgentTerminal({ id: t.id, ...slot, cwd: spec.cwd, executable: spec.argv[0], argv: spec.argv.slice(1), returnToShell: spec.returnToShell !== false, ...(spec.secretGrant ? { secretGrant: spec.secretGrant } : {}) });
         if (!started) {
           t.dead = true;
-          t.term.write('\r\n[Could not launch agent. Check executable and cwd.]\r\n');
-          t.term.options.disableStdin = true;
+          // typeof guard: agent-control tests extract this handler with stubbed entries
+          if (typeof writeEntryOutput === 'function') writeEntryOutput(t, '\r\n[Could not launch agent. Check executable and cwd.]\r\n');
+          else t.term?.write('\r\n[Could not launch agent. Check executable and cwd.]\r\n');
+          t._stdinDisabled = true;
+          if (t.term) t.term.options.disableStdin = true;
         }
         launches.push({ id: t.id, name: t.label, started });
       }
@@ -25144,6 +25247,7 @@
     if (method === 'read') {
       const lines = p.lines === undefined ? 100 : p.lines;
       if (!Number.isInteger(lines) || lines < 1 || lines > 2000) throw new Error('lines must be 1–2000');
+      if (typeof ensureTerminal === 'function') ensureTerminal(t); // an explicit read creates the xterm and replays its buffered output
       const buffer = t.term.buffer.active, output = [];
       for (let i = Math.max(0, buffer.length - lines); i < buffer.length; i++) output.push(buffer.getLine(i)?.translateToString(true) || '');
       return { paneId: t.id, dead: !!t.dead, text: output.join('\n') };
