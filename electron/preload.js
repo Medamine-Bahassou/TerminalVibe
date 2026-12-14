@@ -286,6 +286,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   profilesSwitchInPlace: (id) => ipcRenderer.invoke('profiles:switchInPlace', id),
   configReadState: () => ipcRenderer.invoke('config:readState'),
   configWriteState: (state) => ipcRenderer.invoke('config:writeState', state),
+  getLowMemory: () => ipcRenderer.invoke('app:getLowMemory'),
+  setLowMemory: (on) => ipcRenderer.invoke('app:setLowMemory', !!on),
   configReadCustomThemes: () => ipcRenderer.invoke('config:readCustomThemes'),
   configWriteCustomThemes: (themes) => ipcRenderer.invoke('config:writeCustomThemes', themes),
   configReadThemeFile: (name) => ipcRenderer.invoke('config:readThemeFile', name),
