@@ -109,6 +109,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   claudeImage: (query) => ipcRenderer.invoke('history:claude-image', query),
   claudePaste: (query) => ipcRenderer.invoke('history:claude-paste', query),
   readAttachmentPreview: file => ipcRenderer.invoke('fs:attachment-preview', file),
+  readOfficePreview: file => ipcRenderer.invoke('fs:office-preview', file),
+  openDocument: file => ipcRenderer.invoke('shell:open-document', file),
   readImageFile: (file, opts) => ipcRenderer.invoke('fs:read-image', file, opts),
   pagePreviewImage: url => ipcRenderer.invoke('page:preview-image', url),
   searchImage: query => ipcRenderer.invoke('image:search', query),

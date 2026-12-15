@@ -1260,16 +1260,17 @@ body:not(.link-mod-held) .xterm .xterm-cursor-pointer { cursor:inherit; }
 @property --thr-tool-fade-top { syntax:"<length>"; inherits:false; initial-value:0px; }
 @property --thr-tool-fade-bottom { syntax:"<length>"; inherits:false; initial-value:0px; }
 @supports (animation-timeline: scroll(self)) {
+  /* 48px deep and eased (still 25% at its middle), so the edge reads clearly as "more beyond" (user asked for a longer, stronger fade). */
   #sbr-thread .thr-tool-list {
-    mask-image:linear-gradient(to bottom, transparent, black var(--thr-tool-fade-top),
-      black calc(100% - var(--thr-tool-fade-bottom)), transparent);
+    mask-image:linear-gradient(to bottom, transparent, rgb(0 0 0 / .25) calc(var(--thr-tool-fade-top) / 2), black var(--thr-tool-fade-top),
+      black calc(100% - var(--thr-tool-fade-bottom)), rgb(0 0 0 / .25) calc(100% - var(--thr-tool-fade-bottom) / 2), transparent);
     animation:thr-tool-scroll-fade auto linear both !important;
     animation-timeline:scroll(self) !important;
   }
   @keyframes thr-tool-scroll-fade {
-    0% { --thr-tool-fade-top:0px; --thr-tool-fade-bottom:16px; }
-    5%, 95% { --thr-tool-fade-top:16px; --thr-tool-fade-bottom:16px; }
-    100% { --thr-tool-fade-top:16px; --thr-tool-fade-bottom:0px; }
+    0% { --thr-tool-fade-top:0px; --thr-tool-fade-bottom:48px; }
+    5%, 95% { --thr-tool-fade-top:48px; --thr-tool-fade-bottom:48px; }
+    100% { --thr-tool-fade-top:48px; --thr-tool-fade-bottom:0px; }
   }
 }
 #sbr-thread .thr-tool-list > .thr-tool { flex-shrink:0; }
@@ -1817,7 +1818,7 @@ body.ui-animations .tv-model-picker.closing { animation:tv-model-picker-out 120m
 #sbr-thread .thr-inline-ref a:hover > span:not(.thr-inline-image-icon) { text-decoration:underline; text-underline-offset:3px; }
 #sbr-thread .thr-cite-ref > span { max-width:min(320px, 44vw); overflow:hidden; text-overflow:ellipsis; vertical-align:bottom; }
 #sbr-thread .thr-cite-ref > i { font-size:13px; }
-#sbr-thread .thr-inline-image-icon { display:inline-flex; align-self:center; width:14px; height:14px; overflow:hidden; background:var(--bg); border-radius:6px !important; }
+#sbr-thread .thr-inline-image-icon { display:inline-flex; align-self:center; width:14px; height:14px; overflow:hidden; background:transparent; border-radius:6px !important; } /* no tile: the file icon sits on the chip (user asked) */
 #sbr-thread .thr-inline-image-icon img { width:100%; height:100%; object-fit:cover; }
 #sbr-thread .thr-image-ref small { font:400 11px/1.4 var(--ui-font); }
 #sbr-thread .thr-image-ref > span:not(.thr-inline-image-icon) { max-width:min(240px,44vw); overflow:hidden; text-overflow:ellipsis; }
@@ -5459,8 +5460,8 @@ body #settings-modal .bg-upload-area.compact:focus-visible {
   #threads-sidebar .ts-list,
   .tv-model-picker .mp-list,
   .tv-settings-model-picker .smp-list {
-    mask-image:linear-gradient(to bottom, transparent, black var(--thr-tool-fade-top),
-      black calc(100% - var(--thr-tool-fade-bottom)), transparent);
+    mask-image:linear-gradient(to bottom, transparent, rgb(0 0 0 / .25) calc(var(--thr-tool-fade-top) / 2), black var(--thr-tool-fade-top),
+      black calc(100% - var(--thr-tool-fade-bottom)), rgb(0 0 0 / .25) calc(100% - var(--thr-tool-fade-bottom) / 2), transparent);
     animation:thr-tool-scroll-fade auto linear both !important;
     animation-timeline:scroll(self) !important;
   }
@@ -6369,3 +6370,56 @@ dialog.thr-html-dlg::backdrop { background:rgba(0,0,0,0.5); backdrop-filter:blur
 #sbr-thread .thr-tool-list > .thr-tool { --tree-line:color-mix(in srgb,var(--bg) 78%,var(--fg)); position:relative; padding-left:24px; }
 #sbr-thread .thr-tool-list > .thr-tool::before { content:""; position:absolute; left:7px; top:-2px; width:12px; height:15px; box-sizing:border-box; border:solid var(--tree-line); border-width:0 0 1px 1px; border-bottom-left-radius:10px !important; pointer-events:none; }
 #sbr-thread .thr-tool-list > .thr-tool:not(:last-child)::after { content:""; position:absolute; left:7px; top:-2px; bottom:0; width:1px; background:var(--tree-line); pointer-events:none; }
+
+/* Low-CPU machines (body.low-cpu, ≤4 threads): modal backdrops dim without the blur, which is redrawn over the whole
+   window every frame. Only modal backdrops: the terminal's email/username redaction keeps its blur. */
+body.low-cpu :is(#prompt-overlay, #settings-overlay, #tab-search, #usage-overlay, #pulls-overlay, #pick-overlay, #task-manager),
+body.low-cpu :is(#close-confirm-overlay, #chat-schedule, #agent-updates, #prov-add-dialog, #secret-request-overlay, #stt-models, dialog.gh-login, dialog.thr-sources-dlg, dialog.thr-html-dlg)::backdrop {
+  backdrop-filter:none !important; -webkit-backdrop-filter:none !important;
+}
+
+/* Turn steps ("Worked for …" / "Working"): the scrollbar shows only while scrolling (.scrolling, set for 2s
+   after each scroll event in app.js). The thin track stays reserved, so nothing shifts when it appears. */
+/* Only the thumb goes transparent: setting scrollbar-color would swap in Chromium's wider native bar while
+   hidden (15px vs the 6px webkit bar), so the content reflowed each time the bar appeared. */
+#sbr-thread :is(.thr-turn:not(.thr-turn-live) > .thr-turn-steps, .thr-turn-live > .thr-turn-scroll):not(.scrolling)::-webkit-scrollbar-thumb,
+.chat-file-panel :is(.cfp-body, .cfp-table-scroll):not(.scrolling)::-webkit-scrollbar-thumb {
+  background-color:transparent !important;
+}
+
+/* "Working …" / "Worked for …": the hairline runs below the label (full width), not beside it (user's pick). */
+#sbr-thread .thr-turn > summary { flex-wrap:wrap; row-gap:4px; }
+#sbr-thread .thr-turn > summary::after { flex:0 0 100%; }
+
+/* File panel: PDF (Chromium's viewer fills the page) and Excel sheets. Word/slides aren't previewed: the empty
+   state offers Open in default app + Show in folder side by side. */
+.chat-file-panel .cfp-page:has(.cfp-pdf) .cfp-body { padding:0; overflow:hidden; }
+.chat-file-panel .cfp-page:has(.cfp-pdf) .cfp-code { height:100%; }
+.chat-file-panel .cfp-pdf { display:block; width:100%; height:100%; border:0; background:var(--bg); }
+.chat-file-panel .cfp-office { font:400 13px/1.6 var(--ui-font); color:var(--fg); padding:8px 20px; cursor:auto; }
+.chat-file-panel .cfp-empty-actions { display:flex; flex-wrap:wrap; justify-content:center; gap:8px; }
+.chat-file-panel .cfp-office .cfp-table-scroll { overflow:auto; margin:0 0 12px; border:1px solid var(--ui-line); border-radius:13px !important; }
+.chat-file-panel .cfp-office table { border-collapse:collapse; font-size:12.5px; font-variant-numeric:tabular-nums; }
+.chat-file-panel .cfp-office :is(td, th) { border:1px solid var(--ui-line); padding:4px 8px; vertical-align:top; text-align:left; white-space:pre-wrap; }
+.chat-file-panel .cfp-office tr:first-child > * { border-top:0; } .chat-file-panel .cfp-office tr:last-child > * { border-bottom:0; }
+.chat-file-panel .cfp-office tr > :first-child { border-left:0; } .chat-file-panel .cfp-office tr > :last-child { border-right:0; }
+.chat-file-panel .cfp-office td p { margin:0; }
+.chat-file-panel .cfp-sheet table td { white-space:nowrap; max-width:320px; overflow:hidden; text-overflow:ellipsis; }
+.chat-file-panel .cfp-sheet td.num { text-align:right; }
+.chat-file-panel .cfp-sheet th { background:var(--ui-surface); color:var(--dim-text); font:500 11px var(--mono-font); text-align:center; }
+.chat-file-panel .cfp-sheet thead th { position:sticky; top:0; z-index:1; }
+.chat-file-panel .cfp-sheet tbody th { position:sticky; left:0; }
+.chat-file-panel .cfp-sheet-name { font-weight:500; margin:8px 0; }
+.chat-file-panel .cfp-sheet-empty { color:var(--muted-text); font-size:12px; margin-bottom:12px; }
+/* A workbook fills the panel edge to edge, like a spreadsheet: no padding or frame, each sheet's grid scrolls
+   inside it (headers stay pinned). Several sheets share the height, each at least 240px (the body scrolls past that). */
+.chat-file-panel .cfp-page:has(.cfp-sheet) .cfp-body { padding:0; }
+.chat-file-panel .cfp-page:has(.cfp-sheet) .cfp-code { height:100%; }
+.chat-file-panel .cfp-office:has(> .cfp-sheet) { height:100%; padding:0; display:flex; flex-direction:column; }
+.chat-file-panel .cfp-sheet { flex:1 1 0; min-height:240px; display:flex; flex-direction:column; }
+.chat-file-panel .cfp-sheet + .cfp-sheet { border-top:1px solid var(--ui-line); }
+.chat-file-panel .cfp-sheet-name { margin:0; padding:6px 12px; border-bottom:1px solid var(--ui-line); }
+.chat-file-panel .cfp-sheet-empty { margin:0; padding:8px 12px; }
+.chat-file-panel .cfp-sheet .cfp-table-scroll { flex:1; min-height:0; margin:0; border:0; border-radius:0 !important; }
+.chat-file-panel .cfp-sheet table { min-width:100%; }
+.chat-file-panel .cfp-sheet td { height:29px; } /* empty filler rows keep a data row's height */

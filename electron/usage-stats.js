@@ -342,9 +342,36 @@ async function usageStats(view = {}, { distros = [], fresh = false, pricesFile =
   return { envs: lastScan.envs, pricing: pricing.live ? { source: 'LiteLLM', at: pricing.at } : { source: 'built-in', at: 0 }, ...summarize(lastScan.records, view) };
 }
 
-module.exports = { usageStats, summarize, parseClaude, parseCodex, parseAgy, priceOf, costOf, normModel, loadPrices, fromLiteLLM };
+module.exports = { usageStats, summarize, parseClaude, parseCodex, parseAgy, priceOf, costOf, normModel, loadPrices, fromLiteLLM, usageStatsInWorker };
 
-if (require.main === module) {
+// The first scan parses every transcript of the last 90 days (seconds, hundreds of MB): run off the main process,
+// or its event loop stalls PTYs and IPC while the Usage modal opens. One long-lived worker keeps the parsed cache.
+let worker = null, workerSeq = 0;
+const workerCalls = new Map();
+function usageStatsInWorker(view, opts) {
+  const { Worker } = require('worker_threads');
+  if (!worker) {
+    worker = new Worker(__filename, { workerData: 'usage-stats' });
+    worker.on('message', ({ id, res, error }) => {
+      const call = workerCalls.get(id); workerCalls.delete(id);
+      if (error) call?.reject(new Error(error)); else call?.resolve(res);
+    });
+    const fail = e => { worker = null; for (const c of workerCalls.values()) c.reject(e); workerCalls.clear(); };
+    worker.on('error', fail);
+    worker.on('exit', code => fail(new Error(`usage worker exited (${code})`)));
+    worker.unref(); // after the listeners: adding a 'message' listener refs it again
+  }
+  const id = ++workerSeq;
+  return new Promise((resolve, reject) => { workerCalls.set(id, { resolve, reject }); worker.postMessage({ id, view, opts }); });
+}
+const wt = require('worker_threads');
+if (!wt.isMainThread && wt.workerData === 'usage-stats') {
+  wt.parentPort.on('message', ({ id, view, opts }) => usageStats(view, opts).then(
+    res => wt.parentPort.postMessage({ id, res }),
+    e => wt.parentPort.postMessage({ id, error: String(e?.message || e) })));
+}
+
+if (require.main === module && wt.isMainThread) {
   const assert = require('assert');
   // Claude: one response written per content block counts once; 1-hour cache writes cost 2x input.
   const cl = (id, usage) => JSON.stringify({ type: 'assistant', sessionId: 's1', requestId: 'r' + id, timestamp: '2026-12-10T10:00:00Z',

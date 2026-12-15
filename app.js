@@ -386,8 +386,8 @@
   const THEMES = {
     'carbon': {
       label: 'Carbon',
-      bg: '#050505', fg: '#eeeeee', cursor: '#eeeeee', selection: '#303030',
-      swatches: ['#050505', '#eeeeee', '#70a9ed'],
+      bg: '#000000', fg: '#eeeeee', cursor: '#eeeeee', selection: '#303030', // pure black chat and terminal (user asked)
+      swatches: ['#000000', '#eeeeee', '#70a9ed'],
       palette: [
         '#161616', '#e76975', '#72bc98', '#d5b477',
         '#70a9ed', '#b59adb', '#79b9c1', '#c9c9c9',
@@ -2082,6 +2082,9 @@
    ═══════════════════════════════════════════════════════════════ */
   function applyCornerStyle() {
     document.body.classList.add('roundless'); // sharp base; the design rounds selected components
+    // A full-window backdrop blur is redrawn every frame anything moves (on a 4-thread laptop: ~15 fps while a modal
+    // is open). Low-CPU machines get the plain dim. ponytail: core count only; measure frame time if it misjudges.
+    document.body.classList.toggle('low-cpu', (navigator.hardwareConcurrency || 8) <= 4);
   }
 
   function applySidebarMode() {
@@ -10389,10 +10392,13 @@
     if (!ws) return;
     host._sideOpen?.delete(id);
     if (host._panelGuest !== id) { syncChatPanels(ws); return; }
-    // The side chat on show closed: the pane stays, on its other tabs or else the New tab page.
+    // The side chat on show closed: the pane stays on its file tabs, else its next side chat; with no tabs left
+    // it collapses.
     host._panelGuest = null; host._rightHidden = false;
+    const group = findGroupContainingTerm(ws.layout, host.id), next = !host._filePanel?.isConnected && group && chatPanelSides(host, group)[0];
+    if (next) { showSideChatTab(host, next.id); return; }
     activateTerminal(ws.id, host.id);
-    if (!host._filePanel?.isConnected) openChatPanelStart(host);
+    syncChatPanels(ws);
   }
   function showSideChatTab(host, id) {
     const ws = host && wsOf(host);
@@ -10677,7 +10683,7 @@
     if (e.target.closest('.thr-context-discard')) { const c = curChat(); if (c) settleBringBack(c, 'discarded'); }
   });
   let observeThreadPage = () => {};
-  let _curChat = null, _preferChat = null, _warmChatSlot = null, stopDictation = () => {}, syncDictationLabel = () => {};
+  let _curChat = null, _preferChat = null, _warmChatSlot = null, stopDictation = () => {}, syncDictationLabel = () => {}, syncDictationLock = () => {};
   // Safety net (startup restores and starts tabs in an order that can miss the move): a Chat tab in view
   // that doesn't hold the page gets it. The common, consistent case is checked with cheap state only;
   // reading offsetParent on every chat twice a second forced a layout between switches and caused jank.
@@ -10748,10 +10754,11 @@
     if (page.parentElement !== tab.el) tab.el.appendChild(page);
     // Each chat keeps its own unsent draft and attachments.
     if (prev !== tab) {
-      stopDictation(false);
+      stopDictation(); // a live dictation finishes in the background; its text lands in the chat it was for
       thrInput.value = (tab._draft ?? tab.chat?.draft) || ''; _chatFiles = tab._files || tab.chat?.draftFiles || [];
     }
     _curChat = tab;
+    syncDictationLock(); // the shared composer is locked only while showing the dictating chat
     if (prev !== tab) {
       if (!threadPart(page, 'input-links')) autosizeThreadInput();
       renderChatFiles();
@@ -11592,24 +11599,91 @@
   // A linked file: shown read-only beside the chat when it reads as text (at its #L line), else in the file manager.
   // attachment: a file that can't be shown as text gets a tab saying why (with Show in folder) instead.
   async function openChatFileLink(owner, path, line, attachment = false) {
-    const r = await window.electronAPI?.readAttachmentPreview?.(path).catch(() => null);
+    let r = await window.electronAPI?.readAttachmentPreview?.(path).catch(() => null);
+    const panelOf = rows => openChatPanel(owner, { title: path.split(/[\\/]/).pop(), path, sub: path.split(/[\\/]/).slice(-2).join('/'), icon: linkFileIcon(path), rows });
+    // Excel: its sheets as grids, read from the file's XML. Word and slide files aren't previewed here (a text
+    // approximation was rejected): the tab says so and offers to open them in their own app.
+    const office = /\.(xlsx|docx?|odt|rtf|pptx?|odp)$/i.test(path); // .rtf reads as text, but its markup isn't the document
+    if (/\.xlsx$/i.test(path)) {
+      const o = await window.electronAPI?.readOfficePreview?.(path).catch(() => null);
+      if (o?.parts) { panelOf(`<div class="cfp-office">${officePreviewHtml(o)}</div>`); return; }
+      r = o?.error ? o : null;
+    } else if (office) r = { error: `.${path.split('.').pop().toLowerCase()} files can’t be previewed here`, external: true };
     // Not text: an image (sniffed by content) shows as itself in the tab.
-    // Audio/video (by extension) plays in the tab with the native controls.
-    const img = r?.text == null && r?.error !== 'Not a file' ? await window.electronAPI?.readImageFile?.(path, { media: true }).catch(() => null) : null;
-    if (img?.data) {
-      const src = `data:${escHtml(img.mediaType)};base64,${img.data}`, tag = img.mediaType.split('/')[0];
-      openChatPanel(owner, { title: path.split(/[\\/]/).pop(), path, sub: path.split(/[\\/]/).slice(-2).join('/'), icon: linkFileIcon(path),
-        rows: `<div class="cfp-image">${tag === 'image' ? `<img src="${src}" alt="${escHtml(path.split(/[\\/]/).pop())}">` : `<${tag} class="cfp-media" src="${src}" controls preload="metadata"></${tag}>`}</div>` });
+    // Audio/video (by extension) plays in the tab with the native controls, a PDF in Chromium's viewer.
+    const img = !office && r?.text == null && r?.error !== 'Not a file' ? await window.electronAPI?.readImageFile?.(path, { media: true }).catch(() => null) : null;
+    if (img?.mediaType === 'application/pdf') {
+      // ponytail: the blob URL lives until reload; revoke on tab close if many big PDFs get opened.
+      const url = URL.createObjectURL(new Blob([Uint8Array.fromBase64(img.data)], { type: img.mediaType }));
+      panelOf(`<iframe class="cfp-pdf" src="${url}" title="${escHtml(path.split(/[\\/]/).pop())}"></iframe>`);
       return;
     }
-    if (r?.text == null && (!attachment || r?.error === 'Not a file')) { window.electronAPI?.showInFolder?.(path); return; }
+    if (img?.data) {
+      const src = `data:${escHtml(img.mediaType)};base64,${img.data}`, tag = img.mediaType.split('/')[0];
+      panelOf(`<div class="cfp-image">${tag === 'image' ? `<img src="${src}" alt="${escHtml(path.split(/[\\/]/).pop())}">` : `<${tag} class="cfp-media" src="${src}" controls preload="metadata"></${tag}>`}</div>`);
+      return;
+    }
+    if (r?.text == null && !office && (!attachment || r?.error === 'Not a file')) { window.electronAPI?.showInFolder?.(path); return; }
     if (r?.text == null) {
+      // A document that can't be shown here opens in its own app (documents only, see shell:open-document).
+      const open = r?.external && window.electronAPI?.openDocument ? '<button type="button" class="cfp-empty-btn" data-act="open-external">Open in default app</button>' : '';
       const reveal = window.electronAPI?.showInFolder ? '<button type="button" class="cfp-empty-btn" data-act="reveal">Show in folder</button>' : '';
-      openChatPanel(owner, { title: path.split(/[\\/]/).pop(), path, sub: path.split(/[\\/]/).slice(-2).join('/'), icon: linkFileIcon(path),
-        rows: `<div class="cfp-empty"><i class="ph ph-warning-circle" aria-hidden="true"></i><span>${escHtml(r?.error || 'Couldn’t read this file')}</span>${reveal}</div>` });
+      panelOf(`<div class="cfp-empty"><i class="ph ph-warning-circle" aria-hidden="true"></i><span>${escHtml(r?.error || 'Couldn’t read this file')}</span>`
+        + (open || reveal ? `<div class="cfp-empty-actions">${open}${reveal}</div>` : '') + '</div>');
       return;
     }
     openChatFilePanel(owner, path, path.split(/[\\/]/).pop(), r.text, Number(line) || 0);
+  }
+  // A .xlsx as one grid per sheet (A, B, … across, row numbers down).
+  // ponytail: text only. No images or number formats; dates show as YYYY-MM-DD (HH:MM), not in the cell's own format.
+  function officePreviewHtml({ parts }) {
+    const xml = s => new DOMParser().parseFromString(s || '<x/>', 'application/xml');
+    const kids = (el, name) => [...el.children].filter(c => c.localName === name);
+    const MAX_ROWS = 2000, MAX_COLS = 100;
+    const colName = i => { let s = ''; for (i++; i; i = (i - 1) / 26 | 0) s = String.fromCharCode(65 + (i - 1) % 26) + s; return s; };
+    const shared = [...xml(parts['xl/sharedStrings.xml']).querySelectorAll('sst > si')].map(si => [...si.querySelectorAll(':scope > t, :scope > r > t')].map(t => t.textContent).join(''));
+    // Dates are numbers (days since 1899-12-30) in a cell whose style has a date format: built-in ids or a code with d/m/y/h/s.
+    const styles = xml(parts['xl/styles.xml']);
+    const fmts = Object.fromEntries([...styles.querySelectorAll('numFmts > numFmt')].map(f => [f.getAttribute('numFmtId'), f.getAttribute('formatCode') || '']));
+    const dateKind = id => {
+      const code = (fmts[id] || '').replace(/"[^"]*"|\[[^\]]*\]|\\./g, '');
+      const day = (id >= 14 && id <= 17) || id === 22 || /[dy]/i.test(code), time = (id >= 18 && id <= 22) || (id >= 45 && id <= 47) || /[hs]/i.test(code);
+      return day || time ? { day, time } : null;
+    };
+    const xfDates = [...styles.querySelectorAll('cellXfs > xf')].map(xf => dateKind(+xf.getAttribute('numFmtId')));
+    const fmtDate = (v, k) => {
+      const iso = new Date(Math.round((+v - 25569) * 86400) * 1000).toISOString(); // Excel truncates the date part, so round to the second
+      return !k.time ? iso.slice(0, 10) : !k.day ? iso.slice(11, 16) : iso.slice(0, 16).replace('T', ' ');
+    };
+    const rels = Object.fromEntries([...xml(parts['xl/_rels/workbook.xml.rels']).querySelectorAll('Relationship')].map(e => [e.getAttribute('Id'), e.getAttribute('Target')]));
+    return [...xml(parts['xl/workbook.xml']).querySelectorAll('sheets > sheet')].map(sheet => {
+      const target = (rels[sheet.getAttribute('r:id')] || '').replace(/^\/?(xl\/)?/, 'xl/');
+      const rows = [...xml(parts[target]).querySelectorAll('sheetData > row')].slice(0, MAX_ROWS);
+      let width = 0, rowNo = 0;
+      const grid = rows.map(row => {
+        rowNo = +row.getAttribute('r') || rowNo + 1;
+        const cells = [];
+        let col = -1;
+        for (const c of kids(row, 'c')) {
+          const ref = /^([A-Z]+)/.exec(c.getAttribute('r') || '')?.[1];
+          col = ref ? [...ref].reduce((n, ch) => n * 26 + ch.charCodeAt(0) - 64, 0) - 1 : col + 1;
+          if (col >= MAX_COLS) break;
+          const t = c.getAttribute('t'), v = c.querySelector(':scope > v')?.textContent ?? '';
+          const date = (!t || t === 'n') && v !== '' && isFinite(v) && xfDates[+c.getAttribute('s') || 0];
+          const text = t === 's' ? shared[+v] ?? '' : t === 'inlineStr' ? c.querySelector(':scope > is')?.textContent ?? '' : t === 'b' ? (v === '1' ? 'TRUE' : 'FALSE') : date ? fmtDate(v, date) : v;
+          cells[col] = { text, num: (!t || t === 'n') && v !== '' };
+          width = Math.max(width, col + 1);
+        }
+        return { rowNo, cells };
+      }).filter(r => r.cells.some(c => c?.text));
+      const used = grid.length;
+      // Empty rows after the data, like a spreadsheet, so the grid runs to the bottom of the panel.
+      for (let n = (grid.at(-1)?.rowNo || 0) + 1; used && grid.length < 60; n++) grid.push({ rowNo: n, cells: [] });
+      const head =`<tr><th></th>${Array.from({ length: width }, (_, i) => `<th>${colName(i)}</th>`).join('')}</tr>`;
+      const body = grid.map(r => `<tr><th>${r.rowNo}</th>${Array.from({ length: width }, (_, i) => `<td${r.cells[i]?.num ? ' class="num"' : ''}>${escHtml(r.cells[i]?.text || '')}</td>`).join('')}</tr>`).join('');
+      return `<section class="cfp-sheet"><div class="cfp-sheet-name">${escHtml(sheet.getAttribute('name') || 'Sheet')}</div>`
+        + (used ? `<div class="cfp-table-scroll"><table><thead>${head}</thead><tbody>${body}</tbody></table></div>` : '<div class="cfp-sheet-empty">Empty sheet</div>') + '</section>';
+    }).join('');
   }
   // Right-click in the chat: a link, an image, or a message (its text).
   onThreadPage('contextmenu', e => {
@@ -13663,6 +13737,7 @@
       const strip = document.getElementById('sbr-thread-mic-strip');
       if (strip) strip.hidden = state !== 'live';
       mic.closest('.thr-composer')?.classList.toggle('recording', state === 'live'); // the strip replaces the text area while live
+      syncSendBtn(); // Send is disabled while dictating
     };
     const loadVosk = () => voskLib ||= new Promise((resolve, reject) => {
       const s = Object.assign(document.createElement('script'), { src: 'vendor/vosk.js' });
@@ -13809,7 +13884,7 @@
       ['vosk-model-small-fa-0.42', 'Persian', 51], ['vosk-model-small-hi-0.22', 'Hindi', 42],
       ['vosk-model-small-cn-0.22', 'Chinese', 42], ['vosk-model-small-ja-0.22', 'Japanese', 47],
       ['vosk-model-small-ko-0.22', 'Korean', 83], ['vosk-model-small-vn-0.4', 'Vietnamese', 32],
-    ].map(([name, label, size]) => ({ name, label, size }));
+    ].map(([name, label, size]) => ({ name, label, size, title: name === WHISPER_MODEL ? WHISPER_ID : name })); // title: the model's exact name
     const DEF_MODEL = 'vosk-model-small-en-us-0.15';
     const CLAUDE_VOICE = { name: 'claude-voice', label: 'Claude Code voice' };
     const inClaudeChat = () => !!window.electronAPI?.claudeVoiceStart && !!curChat() && chatOpts(curChat()).harness === 'claude';
@@ -13858,7 +13933,7 @@
             : dl
               ? `<button type="button" class="stt-model-act" data-stt-use="${escHtml(m.name)}" title="Use ${escHtml(m.label)}" aria-label="Use ${escHtml(m.label)}"><i class="ph ph-check" aria-hidden="true"></i></button>`
               : `<button type="button" class="stt-model-act" data-stt-download="${escHtml(m.name)}" title="Download ${escHtml(m.label)}" aria-label="Download ${escHtml(m.label)}"${downloading ? ' disabled' : ''}><i class="ph ph-download-simple" aria-hidden="true"></i></button>`;
-        return `<li class="stt-model-row"><strong class="stt-model-name">${escHtml(m.label)}</strong>${
+        return `<li class="stt-model-row"><strong class="stt-model-name"${m.title ? ` title="${escHtml(m.label)}"` : ''}>${escHtml(m.title || m.label)}</strong>${
           busy ? `<span class="stt-model-state">${escHtml(dlStateText())}</span>` : `<span class="stt-model-meta">${m.size ? `${m.size} MB` : 'Sends audio to Anthropic'}${cur && dl ? ' · Current' : dl && m.size ? ' · Downloaded' : ''}</span>`}${act}</li>`;
       }).join('');
     }
@@ -13940,12 +14015,20 @@
     }
     // Writes the words heard so far in place of the text dictated since start (at the caret where it began).
     function write(partial = '') {
-      if (curChat() !== run.tab) { stop(false); return; }
+      const here = curChat() === run.tab;
+      if (!here && !run.stopping) { stop(false); return; }
       let text = [run.done, partial].filter(Boolean).join(' ');
       if (/(^|[.!?\n]\s*)$/.test(run.before)) text = text.charAt(0).toUpperCase() + text.slice(1);
       const lead = run.before && text && !/\s$/.test(run.before) ? ' ' : '';
       const trail = run.after && text && !/^\s/.test(run.after) ? ' ' : '';
       const head = run.before + lead + text;
+      if (!here) { // the transcript came back after you switched chats: it goes into that chat's own draft
+        const tab = run.tab;
+        tab._draft = head + trail + run.after;
+        if (tab.chat && !tab._editingQueued) tab.chat.draft = tab._draft;
+        saveState();
+        return;
+      }
       thrInput.value = head + trail + run.after;
       thrInput.setSelectionRange(head.length, head.length);
       if (editor) { editor._draftValue = null; syncChatInputLinks(); }
@@ -13984,7 +14067,7 @@
           await startClaudeVoice();
           if (curChat() !== tab) { void window.electronAPI.claudeVoiceStop(false); throw Object.assign(new Error(), { quiet: true }); }
           const node = ctx.createScriptProcessor(4096, 1, 1);
-          node.onaudioprocess = e => { if (run) run.level = measureLevel(e.inputBuffer.getChannelData(0)); };
+          node.onaudioprocess = e => { if (run) { run.level = measureLevel(e.inputBuffer.getChannelData(0)); run.peak = Math.max(run.peak || 0, run.level); } };
           ctx.createMediaStreamSource(stream).connect(node);
           node.connect(ctx.destination);
           editor?._recordDraftUndo?.(); // one undo removes the whole dictation
@@ -14059,8 +14142,11 @@
     }
     // While the final segment transcribes the composer is inert (input and bar buttons disabled, dimmed);
     // finish() re-enables exactly the buttons that were enabled before.
+    // The composer is shared by every chat: only the dictating chat's view is locked (syncDictationLock re-applies it
+    // when you switch chats), so other threads stay usable while a transcript is on its way.
     const composerForm = thrPage.querySelector('#sbr-thread-composer');
     function setComposerTranscribing(on) {
+      on = on && !!run && curChat() === run.tab;
       composerForm?.classList.toggle('transcribing', on);
       composerForm?.setAttribute('aria-busy', String(on));
       if (editor) editor.contentEditable = on ? 'false' : 'true';
@@ -14069,7 +14155,9 @@
         if (on && !b.disabled) { b.disabled = true; b.dataset.wasEnabled = '1'; }
         else if (!on && b.dataset.wasEnabled) { b.disabled = false; delete b.dataset.wasEnabled; }
       });
+      syncSendBtn(); // Send's own rule: disabled while transcribing, then from the text that landed
     }
+    syncDictationLock = () => setComposerTranscribing(!!run?.stopping);
     // keepTail: wait for the last segment's transcription. Typing or sending stops at once, so nothing lands after.
     function stop(keepTail = true) {
       if (!run || run.stopping) return;
@@ -14088,9 +14176,13 @@
         const r = run;
         void window.electronAPI.claudeVoiceStop(true).then(res => {
           if (run !== r) return;
-          if (res.error) zoomBadge.error('Dictation failed', { description: res.error });
-          else if (res.text) { r.done = res.text; write(); }
-          else zoomBadge.error('No speech heard', { description: 'Claude Code heard no words. Check which microphone Windows uses, and its volume.' });
+          // Nothing said (the mic stayed quiet): end quietly. Claude Code returns no transcript then, which isn't a failure.
+          // ponytail: a level threshold; a loud room can pass it, and then the error shows as before.
+          const spoke = (r.peak || 0) >= 0.1;
+          if (res.text) { r.done = res.text; write(); }
+          else if (!spoke) { /* silence: no text, no error */ }
+          else if (res.error) zoomBadge.error('Dictation failed', { description: res.error });
+          else zoomBadge.error('No speech heard', { description: 'Claude Code heard no words. Check which microphone your system uses, and its volume.' });
           finish();
         });
         return;
@@ -15021,6 +15113,7 @@
       const act = e.target.closest('.cfp-icon, .cfp-empty-btn')?.dataset.act, tab = e.target.closest('.cfp-tab');
       if (act === 'hide') toggleChatRightPanel(owner);
       else if (act === 'reveal') window.electronAPI.showInFolder(e.target.closest('.cfp-page').dataset.path);
+      else if (act === 'open-external') window.electronAPI.openDocument(e.target.closest('.cfp-page').dataset.path);
       else if (tab?.dataset.side && e.target.closest('.cfp-tab-x')) closeSideChatTab(owner, tab.dataset.side);
       else if (tab?.dataset.side) showSideChatTab(owner, tab.dataset.side);
       else if (tab && e.target.closest('.cfp-tab-x')) closeChatPanelTab(owner, tab._page);
@@ -15122,10 +15215,11 @@
     owner = panel._owner || owner;
     const all = [...panel.querySelectorAll(':scope > .cfp-page')];
     if (all.length < 2) {
-      // The last tab: the pane stays, on the New tab page (closing that one, or the ✕ / Esc, closes the pane).
-      if (page.dataset.key === 'start') { closeChatFilePanel(owner); return; }
-      openChatPanelStart(owner);
-      page._tab.remove(); page.remove(); refreshChatPanelStrips(owner);
+      // The last file tab: the pane shows the strip's next side chat, or with none left it collapses.
+      closeChatFilePanel(owner);
+      const ws = wsOf(owner), group = ws && findGroupContainingTerm(ws.layout, owner.id);
+      const next = group && !owner._panelGuest && chatPanelSides(owner, group)[0];
+      if (next) showSideChatTab(owner, next.id);
       return;
     }
     const i = all.indexOf(page);
@@ -15911,8 +16005,22 @@
   };
   window.addEventListener('keydown', syncChatModifier, true);
   window.addEventListener('keyup', syncChatModifier, true);
+  // Turn steps and the file panel show their scrollbar only while scrolled or moused over, then 2s more
+  // (workspace.css hides it otherwise).
+  const AUTOHIDE_SCROLLERS = '.thr-turn:not(.thr-turn-live) > .thr-turn-steps, .thr-turn-live > .thr-turn-scroll, .chat-file-panel .cfp-body, .chat-file-panel .cfp-table-scroll';
+  const showScrollbar = el => {
+    if (!el) return;
+    el.classList.add('scrolling');
+    clearTimeout(el._scrollHide);
+    el._scrollHide = setTimeout(() => el.classList.remove('scrolling'), 2000);
+  };
+  document.addEventListener('scroll', e => { if (e.target.matches?.(AUTOHIDE_SCROLLERS)) showScrollbar(e.target); }, { capture: true, passive: true });
+  document.addEventListener('pointermove', e => {
+    if (!e.target.closest?.('.chat-file-panel, .thr-turn')) return; // cheap bail-out for the rest of the app
+    for (let el = e.target.closest(AUTOHIDE_SCROLLERS); el; el = el.parentElement?.closest(AUTOHIDE_SCROLLERS)) showScrollbar(el);
+  }, { capture: true, passive: true });
   window.addEventListener('blur', () => { _chatCtrl = _chatAlt = false; syncSendBtn(); });
-  // Enter steers an active turn; Ctrl+Enter queues for the next turn. Holding Ctrl while it runs leaves the button as it is.
+  // Enter steers an active turn; Ctrl+Enter queues for the next turn, and holding Ctrl shows the queue icon.
   function syncSendBtn() {
     const c = curChat(), typed = !!(thrInput.value.trim() || _chatFiles.length);
     const editing = !!c?._editingQueued;
@@ -15921,10 +16029,12 @@
     const answering = typed && !!chatWorking(c)?.ask?.options.some(o => o.input);
     const working = !!c && !answering && (!!chatWorking(c) || _chatStarting.has(c.id));
     const scheduling = !editing && typed && !answering && (_chatAlt || scheduleDialog?.open);
-    const queue = !scheduling && !editing && typed && ((working && _chatStarting.has(c.id)) || (!working && _chatCtrl && !!c?.chat?.queuedMessages?.length)), stop = !editing && working && !typed && !queue;
+    const queue = !scheduling && !editing && typed && ((working && (_chatCtrl || _chatStarting.has(c.id))) || (!working && _chatCtrl && !!c?.chat?.queuedMessages?.length)), stop = !editing && working && !typed && !queue;
     thrSend.classList.toggle('stop', stop);
     const resume = !editing && !working && !typed && !!c?.chat?.interruptedAt && !c._resuming && !_chatSending.has(c.id);
-    thrSend.disabled = (!!c?._elsewhere && !stop) || (!stop && !typed && !resume);
+    // Dictating (live or transcribing its last segment): Send waits for the text; Stop still works.
+    const dictating = !stop && !!thrSend.closest('.thr-composer')?.matches('.recording, .transcribing');
+    thrSend.disabled = (!!c?._elsewhere && !stop) || (!stop && !typed && !resume) || dictating;
     const scheduled = !editing && !typed && !working && !resume && c?.chat?.queuedMessages?.some(message => message.sendAt);
     const label = scheduling ? 'Schedule message' : scheduled ? 'Message scheduled' : editing ? 'Save queued message' : queue ? 'Queue message' : stop ? 'Stop' : working ? 'Steer' : resume ? 'Continue' : 'Send';
     const sameTab = thrSend._tab === c;
@@ -15933,10 +16043,8 @@
       thrSend.dataset.mode = label;
       setSendIcon(queue ? queueIcon : `<i class="ph ${scheduling || scheduled ? 'ph-clock' : editing ? 'ph-check' : stop ? 'ph-stop' : working ? 'ph-arrow-elbow-up-right' : resume ? 'ph-play' : 'ph-arrow-up'}" aria-hidden="true"></i>`, sameTab);
       thrSend.setAttribute('aria-label', label);
-      thrSend.dataset.tip = scheduling ? 'Schedule message (Alt+Enter)' : scheduled ? 'Message scheduled' : editing ? 'Save queued message (Enter)' : queue ? 'Queue for next turn (Ctrl+Enter)' : stop ? 'Stop (Esc in the agent)' : working ? 'Steer (Enter) · Queue (Ctrl+Enter) · Schedule (Alt+Enter)' : resume ? 'Continue (Enter)' : answering ? 'Send (Enter)' : 'Send (Enter) · Schedule (Alt+Enter)';
+      thrSend.dataset.tip = scheduling ? 'Schedule message (Alt+Enter)' : scheduled ? 'Message scheduled' : editing ? 'Save queued message (Enter)' : queue ? 'Queue for next turn (Ctrl+Enter)' : stop ? 'Stop (Esc in the agent)' : working ? 'Steer (Enter) · Queue (Ctrl+Enter) · Schedule (Alt+Enter)' : resume ? 'Continue (Enter)' : 'Send (Enter)';
     }
-    // Same label (Send) before and after a question appears: the tip still has to follow.
-    if (label === 'Send' && thrSend.dataset.tip !== (answering ? 'Send (Enter)' : 'Send (Enter) · Schedule (Alt+Enter)')) thrSend.dataset.tip = answering ? 'Send (Enter)' : 'Send (Enter) · Schedule (Alt+Enter)';
   }
   function setSendIcon(html, animateChange = true) {
     const next = document.createElement('span'); next.className = 'thr-send-icon'; next.setAttribute('aria-hidden', 'true'); next.innerHTML = html;
@@ -16218,14 +16326,22 @@
     const snaps = ws?.chat?.snaps;
     if (!snaps?.length || !window.electronAPI?.gitTurnDiff) return null;
     const jobs = [];
-    for (let k = 0; k < snaps.length; k++) {
+    // Newest first: the latest turn (the one with Undo) shouldn't queue behind old turns' git diffs.
+    for (let k = snaps.length - 1; k >= 0; k--) {
       const s = snaps[k], to = s.to || snaps[k + 1]?.from;
       if (!s.from || !to) continue;
       const key = s.from + '..' + to;
       if (_turnDiffs.has(key)) continue;
       _turnDiffs.set(key, 'pending');
       jobs.push(window.electronAPI.gitTurnDiff(s.cwd, s.from, to).then(
-        files => _turnDiffs.set(key, files || []),
+        files => {
+          _turnDiffs.set(key, files || []);
+          // A render that found this diff still loading drew the card without it: draw it again now.
+          if (files?.length && ws._diffWaiting) {
+            clearTimeout(ws._diffRerender);
+            ws._diffRerender = setTimeout(() => { ws._diffWaiting = false; _flowSig = ''; if (curChat() === ws) refreshThreadFlow(ws); }, 20);
+          }
+        },
         () => _turnDiffs.set(key, [])
       ));
     }
@@ -16270,7 +16386,7 @@
       return null;
     }
     const key = s.from + '..' + to, hit = _turnDiffs.get(key);
-    if (hit === 'pending') return null;
+    if (hit === 'pending') { ws._diffWaiting = true; return null; } // prefetchTurnDiffs re-renders when it lands
     if (hit) { hit.range ||= { cwd: s.cwd, from: s.from, to }; return hit; } // the changes card's Undo reverses this range
     _turnDiffs.set(key, 'pending');
     ws._diffPending = (ws._diffPending || 0) + 1;
@@ -17192,7 +17308,7 @@
   }
   // A file link's type icon, from its extension.
   const FILE_ICONS = { js: 'js', mjs: 'js', cjs: 'js', jsx: 'jsx', ts: 'ts', mts: 'ts', cts: 'ts', tsx: 'tsx', html: 'html', htm: 'html', css: 'css', scss: 'css',
-    py: 'py', rs: 'rs', c: 'c', h: 'c', cpp: 'cpp', cc: 'cpp', hpp: 'cpp', md: 'md', csv: 'csv', sql: 'sql', svg: 'svg', vue: 'vue', pdf: 'pdf', txt: 'txt',
+    py: 'py', rs: 'rs', c: 'c', h: 'c', cpp: 'cpp', cc: 'cpp', hpp: 'cpp', md: 'md', csv: 'csv', sql: 'sql', svg: 'svg', vue: 'vue', pdf: 'pdf', txt: 'txt', xlsx: 'csv', xls: 'csv', docx: 'txt', doc: 'txt',
     ini: 'ini', toml: 'ini', yml: 'ini', yaml: 'ini', png: 'png', jpg: 'jpg', jpeg: 'jpg', gif: 'image', webp: 'image', bmp: 'image', zip: 'archive', gz: 'archive', tar: 'archive' };
   // Its color group (an ft-* class, colored in workspace.css); any other file gets ft-other.
   const FILE_COLORS = Object.fromEntries(Object.entries({
@@ -19081,7 +19197,9 @@
             // A chunk a steered prompt followed is over: its tools stop shimmering (a subagent it started may still run).
             + lazyBody(tk, () => `<div class="thr-turn-steps">${stepsHtml(steps, stepPrefix, completed, changedFiles, undefined, subsDone)}</div>`) + '</details>';
         } else if (took) html += `<div class="thr-worked">${took}</div>`;
-        const changes = changesHtml(changedFiles, 'chg:' + i + ':' + prompt.j, git?.range);
+        // Undo only on the latest finished turn: once another response starts, older turns lose it.
+        const latest = !working && !pendingMessages(ws).length && i === segs.length - 1 && e === list.length;
+        const changes = changesHtml(changedFiles, 'chg:' + i + ':' + prompt.j, latest ? git?.range : null);
         html += fin >= 0 ? msgHtml(rest[fin].m, i + ':' + rest[fin].j, true, changes) : changes;        // A turn the user stopped ends with a status line (Claude Code's "[Request interrupted by user]").
         const stopped = !live && (prompt.m.interrupted || rest.find(x => x.m.interrupted)?.m.interrupted);
         if (stopped && !preview && i === segs.length - 1 && e === list.length) {

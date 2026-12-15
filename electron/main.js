@@ -829,8 +829,14 @@ const IMAGE_SNIFF = [
   ['image/bmp', b => b.toString('latin1', 0, 2) === 'BM'],
 ];
 const MEDIA_TYPES = { wav: 'audio/wav', mp3: 'audio/mpeg', ogg: 'audio/ogg', oga: 'audio/ogg', opus: 'audio/ogg', flac: 'audio/flac',
-  m4a: 'audio/mp4', aac: 'audio/aac', mp4: 'video/mp4', m4v: 'video/mp4', webm: 'video/webm', mov: 'video/quicktime' };
+  m4a: 'audio/mp4', aac: 'audio/aac', mp4: 'video/mp4', m4v: 'video/mp4', webm: 'video/webm', mov: 'video/quicktime', pdf: 'application/pdf' };
 ipcMain.handle('fs:attachment-preview', (_e, file) => require('./attachment-preview').readAttachmentPreview(typeof file === 'string' ? expandHome(file) : file)); // ~/ links too
+ipcMain.handle('fs:office-preview', (_e, file) => require('./attachment-preview').readOfficePreview(typeof file === 'string' ? expandHome(file) : file));
+ipcMain.handle('shell:open-document', async (_e, file) => {
+  if (typeof file === 'string') file = expandHome(file);
+  if (!require('./attachment-preview').canOpenDocument(file)) return false;
+  return (await shell.openPath(path.normalize(file))) === ''; // '' = opened
+});
 ipcMain.handle('fs:attachment-info', async (_e, p) => {
   if (typeof p !== 'string' || p.length > 4096) return null;
   const fp = expandHome(p);
@@ -1304,7 +1310,7 @@ ipcMain.handle('usage:limits', (_e, fresh) => {
 // Usage modal Cost/Tokens tabs: token use from the agents' transcripts here and in each WSL distro, priced live.
 ipcMain.handle('usage:stats', async (_e, view, fresh) => {
   const distros = (await listShellsFresh()).filter(s => s.id.startsWith('wsl:')).map(s => s.id.slice(4));
-  return require('./usage-stats').usageStats(view || {}, { distros, fresh: fresh === true, pricesFile: path.join(CONFIG_DIR, 'model-prices.json') });
+  return require('./usage-stats').usageStatsInWorker(view || {}, { distros, fresh: fresh === true, pricesFile: path.join(CONFIG_DIR, 'model-prices.json') });
 });
 ipcMain.handle('threads:save-attachment', (_e, id, name, bytes) => require('./threads').saveThreadAttachment(id, name, bytes));
 ipcMain.handle('threads:history', (_e, query) => require('./threads').threadHistory(query));
