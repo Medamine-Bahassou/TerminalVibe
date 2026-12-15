@@ -1227,7 +1227,7 @@ body:not(.link-mod-held) .xterm .xterm-cursor-pointer { cursor:inherit; }
 /* Agent reply: plain text on the panel. */
 #sbr-thread .thr-msg-text { font-size:13px; line-height:1.6; color:var(--fg); white-space:pre-wrap; overflow-wrap:anywhere; }
 #sbr-thread .thr-msg-text strong { font-weight:600; }
-#sbr-thread .thr-msg-text code { font:12px var(--mono-font); padding:1px 5px; background:color-mix(in srgb,var(--fg) 9%,transparent); border-radius:6px !important; }
+#sbr-thread .thr-msg-text :is(code, samp) { font:12px var(--mono-font); padding:1px 5px; background:color-mix(in srgb,var(--fg) 9%,transparent); border-radius:6px !important; }
 #sbr-thread .thr-code { margin:6px 0; padding:10px 12px; overflow:auto; white-space:pre; background:color-mix(in srgb,var(--fg) 5%,var(--bg)); border:1px solid var(--ui-line); border-radius:13px !important; }
 #sbr-thread .thr-code code { padding:0; background:none; font-size:12px; line-height:1.5; }
 /* Tool calls: one muted line (icon, what ran, time, caret); expands to every call. */
@@ -3314,7 +3314,7 @@ body #sidebar :is(.ws-add, .ws-folder-add-btn) .ph { font-size:16px; }
 #sbr-thread .oui-callout-desc { color:var(--muted-text); }
 #sbr-thread .oui-tags { display:flex; flex-wrap:wrap; gap:6px; }
 #sbr-thread .oui-tag { padding:1px 6px; font-size:11.5px; color:var(--dim-text); background:var(--ui-hover); border-radius:6px !important; }
-#sbr-thread .oui-code { margin:0; padding:10px 12px; overflow:auto; font:400 12px/1.5 var(--mono-font); background:var(--ui-sidebar); border-radius:13px !important; white-space:pre; }
+#sbr-thread .oui-block .thr-code-wrap { margin:0; } /* CodeBlock: the chat's code block; the card's gap spaces it */
 #sbr-thread .oui-sources { display:flex; flex-wrap:wrap; align-items:baseline; gap:4px 12px; font-size:12px; }
 #sbr-thread .oui-sources-label { color:var(--dim-text); }
 #sbr-thread .oui-link { color:var(--muted-text); text-decoration:underline dotted color-mix(in srgb,var(--fg) 35%,transparent); text-underline-offset:3px; transition:color 140ms; }
@@ -3416,13 +3416,15 @@ body #sidebar :is(.ws-add, .ws-folder-add-btn) .ph { font-size:16px; }
 #sbr-thread .oui-tab[aria-selected="true"] { color:var(--fg); border-bottom-color:var(--accent); }
 #sbr-thread .oui-tabpane { display:flex; flex-direction:column; gap:12px; }
 #sbr-thread .oui-accordion { display:flex; flex-direction:column; }
-#sbr-thread .oui-acc + .oui-acc { border-top:1px solid var(--ui-line); }
-#sbr-thread .oui-acc-head { display:flex; align-items:center; justify-content:space-between; gap:8px; min-height:36px; font-weight:500; cursor:pointer;
+/* The caret leads the title and turns down when open; the body lines up with the title. */
+#sbr-thread .oui-acc-head { display:flex; align-items:center; gap:6px; width:fit-content; max-width:100%; min-height:28px; padding-right:8px; font-weight:500; line-height:20px; cursor:pointer;
   list-style:none; border-radius:10px !important; }
 #sbr-thread .oui-acc-head::-webkit-details-marker { display:none; }
-#sbr-thread .oui-acc-head > i { font-size:14px; color:var(--muted-text); }
-#sbr-thread .oui-acc[open] > .oui-acc-head > i { transform:rotate(180deg); }
-#sbr-thread .oui-acc-body { display:flex; flex-direction:column; gap:12px; padding:0 0 12px; }
+#sbr-thread .oui-acc-head > i { flex:none; width:14px; font-size:14px; line-height:1; color:var(--muted-text); }
+#sbr-thread .oui-acc-head > span { min-width:0; overflow-wrap:anywhere; }
+#sbr-thread .oui-acc-head:hover > i { color:var(--fg); }
+#sbr-thread .oui-acc[open] > .oui-acc-head > i { transform:rotate(90deg); }
+#sbr-thread .oui-acc-body { display:flex; flex-direction:column; gap:12px; padding:4px 0 12px 20px; }
 
 /* Chart (openui.js): recessive hairline grid and ticks in text tokens; series hues live only on the marks and keys.
    The surface ring around end dots matches what the chart sits on (the reply). */
@@ -5001,7 +5003,7 @@ body .skill-pop.uc-pop { width:auto; max-width:calc(100vw - 16px); padding:0; ov
 .uc-pop .uc-win.warm .uc-cells > i.on { background:color-mix(in srgb,var(--ui-error) calc(var(--heat, 0) * 100%),var(--ui-warning)); }
 /* Where an even burn would be now: a thin --fg tick over the cells. */
 .uc-pop .uc-pace { position:absolute; top:-3px; bottom:-3px; width:2px; margin-left:-1px; background:var(--fg); border-radius:1px !important; }
-.uc-pop .uc-rows { margin-top:10px; }
+.uc-pop .uc-rows { margin-top:10px; color:var(--muted-text); }
 .uc-pop .uc-meta { padding-top:8px; border-top:1px solid var(--ui-line); }
 .uc-pop .uc-row { display:flex; align-items:center; gap:8px; min-height:20px; color:var(--muted-text); }
 .uc-pop .uc-row > span:first-child { display:flex; align-items:center; gap:8px; min-width:0; }
@@ -5221,6 +5223,7 @@ body .pp-avatar-ph .pp-identicon { display:block; width:35px; height:35px; flex-
 #usage-modal .um-err { color:var(--ui-error); }
 .um-menu-logo { display:inline-grid; place-items:center; color:var(--c); }
 .um-menu-logo .ws-proc-icon { width:14px; height:14px; font-size:14px; fill:currentColor; }
+:is(#usage-modal .um-logo, .um-menu-logo) .ws-proc-mono { color:var(--fg); } /* black/white logos keep the text color, not the chart color */
 
 #usage-modal .um-stats { display:grid; gap:16px; max-width:1160px; margin:0 auto; font-size:13px; }
 #usage-modal .um-overview { display:grid; grid-template-columns:300px minmax(0,1fr); gap:16px; }
@@ -6277,3 +6280,57 @@ html body #chat-schedule .chat-schedule-tabs button { border-radius:calc(var(--c
 #chat-schedule .chat-schedule-tabs [aria-selected="true"] { font-weight:500; }
 #chat-schedule .chat-schedule-tabs button:focus-visible { outline:none; box-shadow:0 0 0 2px var(--bg), 0 0 0 4px color-mix(in srgb,var(--accent) 60%,transparent); }
 html body #chat-schedule :is(.chat-schedule-countdown, .chat-clock-readout) { background:var(--input-bg); border-color:var(--input-border); border-radius:var(--control-radius) !important; }
+
+/* ── Raw HTML in replies: every tag mdLite lets through, in the app's look. Raw elements carry data-md, plus the markdown
+   classes (.thr-h, .thr-list, .thr-table, .thr-quote, .thr-hr, .thr-link, .thr-code) and OpenUI's .oui-acc,
+   .oui-tag and .oui-btn: one component, one style. Inline styles
+   are redrawn by mdHtmlLook: layout inline, colors as data-md-* tones below (a tone wash, never a fill, gradient or strip). ── */
+/* Blocks */
+#sbr-thread :is(.thr-msg-text, .thr-thought-text) :where(p, dl, figure, address, section, article, aside, details[data-md]) { margin:8px 0; }
+#sbr-thread .thr-msg-text > :where(div[data-md]) { margin:8px 0; }
+#sbr-thread :is(.thr-msg-text, .thr-thought-text) :is([data-md], li) > :is(p, dl, figure, address, section, article, aside, details, .thr-h, .thr-list, .thr-quote, .thr-table-wrap, .thr-code, .thr-code-wrap):first-child { margin-top:0; }
+#sbr-thread :is(.thr-msg-text, .thr-thought-text) :is([data-md], li) > :is(p, dl, figure, address, section, article, aside, details, .thr-h, .thr-list, .thr-quote, .thr-table-wrap, .thr-code, .thr-code-wrap):last-child { margin-bottom:0; }
+#sbr-thread :is(.thr-msg-text, .thr-thought-text) address { font-style:normal; }
+#sbr-thread :is(.thr-msg-text, .thr-thought-text) dt { font-weight:500; }
+#sbr-thread :is(.thr-msg-text, .thr-thought-text) dd { margin:2px 0 0 16px; }
+#sbr-thread :is(.thr-msg-text, .thr-thought-text) dd + dt { margin-top:8px; }
+#sbr-thread :is(.thr-msg-text, .thr-thought-text) :is(figcaption, caption, small, .thr-quote footer) { font-size:12px; color:var(--muted-text); }
+#sbr-thread :is(.thr-msg-text, .thr-thought-text) figcaption { margin-top:4px; }
+#sbr-thread :is(.thr-msg-text, .thr-thought-text) .thr-quote footer { margin-top:4px; }
+#sbr-thread :is(.thr-msg-text, .thr-thought-text) caption { padding-bottom:4px; text-align:left; }
+#sbr-thread :is(.thr-msg-text, .thr-thought-text) tfoot :is(td, th) { font-weight:500; }
+/* Details: OpenUI's Accordion (.oui-acc), with running text as its body */
+#sbr-thread :is(.thr-msg-text, .thr-thought-text) details[data-md] + details[data-md] { margin-top:-8px; }
+#sbr-thread :is(.thr-msg-text, .thr-thought-text) details[data-md][open]::details-content { padding:4px 0 4px 20px; }
+#sbr-thread :is(.thr-msg-text, .thr-thought-text) .oui-acc-head > span :is(.thr-h, p, div) { display:inline; margin:0; font-size:13px; font-weight:500; line-height:inherit; }
+/* Inline text */
+#sbr-thread :is(.thr-msg-text, .thr-thought-text) :is(u, ins) { text-decoration:underline; text-decoration-color:color-mix(in srgb,var(--fg) 45%,transparent); text-underline-offset:3px; }
+#sbr-thread :is(.thr-msg-text, .thr-thought-text) :is(abbr, dfn)[title] { text-decoration:underline dotted color-mix(in srgb,var(--fg) 35%,transparent); text-underline-offset:3px; cursor:help; }
+#sbr-thread :is(.thr-msg-text, .thr-thought-text) dfn { font-style:normal; font-weight:500; }
+#sbr-thread :is(.thr-msg-text, .thr-thought-text) big { font-size:14px; }
+#sbr-thread :is(.thr-msg-text, .thr-thought-text) :is(sub, sup, rt) { font-size:10.5px; }
+#sbr-thread :is(.thr-msg-text, .thr-thought-text) rt { color:var(--muted-text); }
+#sbr-thread :is(.thr-msg-text, .thr-thought-text) time { font-variant-numeric:tabular-nums; }
+#sbr-thread :is(.thr-msg-text, .thr-thought-text) var { font:italic 12px var(--mono-font); }
+#sbr-thread :is(.thr-msg-text, .thr-thought-text) kbd { display:inline-block; min-width:20px; padding:0 5px; text-align:center; font:500 11px/16px var(--mono-font); color:var(--muted-text); background:var(--ui-hover); border:1px solid var(--border); border-radius:6px !important; }
+#sbr-thread :is(.thr-msg-text, .thr-thought-text) mark { padding:1px 3px; color:var(--fg); background:color-mix(in srgb,var(--accent) 32%,transparent); border-radius:6px !important; }
+#sbr-thread :is(.thr-msg-text, .thr-thought-text) .thr-html-svg { display:inline-block; vertical-align:middle; border:0; border-radius:0 !important; background:none; }
+/* Tones of inline colors */
+#sbr-thread :is(.thr-msg-text, .thr-thought-text) :is([data-md-bg], [data-md-mark]) { --md-tone:var(--border); }
+#sbr-thread :is(.thr-msg-text, .thr-thought-text) :is([data-md-bg="accent"], [data-md-mark="accent"]) { --md-tone:var(--accent); }
+#sbr-thread :is(.thr-msg-text, .thr-thought-text) :is([data-md-bg="success"], [data-md-mark="success"]) { --md-tone:var(--ui-success); }
+#sbr-thread :is(.thr-msg-text, .thr-thought-text) :is([data-md-bg="warning"], [data-md-mark="warning"]) { --md-tone:var(--ui-warning); }
+#sbr-thread :is(.thr-msg-text, .thr-thought-text) :is([data-md-bg="error"], [data-md-mark="error"]) { --md-tone:var(--ui-error); }
+#sbr-thread :is(.thr-msg-text, .thr-thought-text) [data-md-bg] { background:color-mix(in srgb,var(--md-tone) 9%,var(--bg)); }
+#sbr-thread :is(.thr-msg-text, .thr-thought-text) [data-md-bg="neutral"] { background:var(--ui-surface); }
+#sbr-thread :is(.thr-msg-text, .thr-thought-text) :is([data-md-bg="track"], [data-md-bg="neutral"] [data-md-bg="neutral"]) { background:var(--ui-hover); }
+#sbr-thread :is(.thr-msg-text, .thr-thought-text) [data-md-bg]:empty { background:var(--md-tone); } /* a bar's fill, a swatch */
+#sbr-thread :is(.thr-msg-text, .thr-thought-text) [data-md-mark] { padding:1px 3px; border-radius:6px !important; background:color-mix(in srgb,var(--md-tone) 20%,transparent); }
+#sbr-thread :is(.thr-msg-text, .thr-thought-text) [data-md-fg="muted"] { color:var(--muted-text); }
+#sbr-thread :is(.thr-msg-text, .thr-thought-text) [data-md-fg="accent"] { color:var(--accent); }
+#sbr-thread :is(.thr-msg-text, .thr-thought-text) [data-md-fg="success"] { color:var(--ui-success); }
+#sbr-thread :is(.thr-msg-text, .thr-thought-text) [data-md-fg="warning"] { color:var(--ui-warning); }
+#sbr-thread :is(.thr-msg-text, .thr-thought-text) [data-md-fg="error"] { color:var(--ui-error); }
+/* A link drawn as a button: OpenUI's secondary Button */
+#sbr-thread :is(.thr-msg-text, .thr-thought-text) .thr-link.oui-btn { text-decoration:none; }
+#sbr-thread :is(.thr-msg-text, .thr-thought-text) .thr-link.oui-btn > :is(i, .thr-favicon) { margin:0; }

@@ -1230,7 +1230,7 @@ async function deleteThread(id, home = os.homedir(), root = threadsRoot(home)) {
   return true;
 }
 
-module.exports = { detectAgents, saveThreadAttachment, syncThread, threadHistory, threadHistorySince, threadHistoryPreview, subagentStatus, writeHandoff, forkThread, deleteThread, toolSummary, toolOutput, parseClaude, parseCodex, parseAcp, acpFile, fileChange, openCodeFiles };
+module.exports = { detectAgents, saveThreadAttachment, syncThread, threadHistory, threadHistorySince, threadHistoryPreview, subagentStatus, writeHandoff, forkThread, deleteThread, toolSummary, toolOutput, parseClaude, parseCodex, parseAcp, acpFile, fileChange, openCodeFiles, openCodeDbPath };
 
 if (require.main === module) {
   const assert = require('assert');

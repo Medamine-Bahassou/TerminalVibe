@@ -1,8 +1,10 @@
 // Token use and API-price estimates from the agents' own transcripts (Usage modal: Cost and Tokens tabs).
 // Claude Code: ~/.claude/projects/**/*.jsonl, Codex: ~/.codex/{sessions,archived_sessions}/**/*.jsonl,
 // Antigravity CLI: ~/.gemini/antigravity-cli/brain/<conversation>/.system_generated/logs/transcript_full.jsonl.
+// OpenCode: ~/.local/share/opencode/opencode.db.
 // Every home it finds counts as an environment: this machine's, and on Windows each WSL distro's.
 const fs = require('fs'), path = require('path'), os = require('os');
+const { openCodeDbPath } = require('./threads');
 
 // Prices, $ per million tokens: { input, output, cacheRead, cw5, cw1, long: { at, ...same } | null }. cw5/cw1: cache
 // writes (Claude's 5-minute and 1-hour; Codex's count as cw5). `long`: the rates for a call whose prompt is over `at` tokens.
@@ -85,13 +87,18 @@ function priceOf(model) {
   const hit = live && (model.startsWith('gemini') ? live['gemini/' + model] || live[model] : live[model]);
   return hit || BUILT_IN.find(([re]) => re.test(model))?.[1] || null;
 }
-// One usage record's cost split by type (dollars).
+// One usage record's cost split by type (dollars). A cost the agent recorded itself (r.cost, OpenCode) is the total.
+// shortcut: for a model in no price list its split by type (and cache savings) assumes the usual 1 : 5 : 0.1 rates,
+// use OpenCode's own price list if that split must be exact.
 function costOf(r) {
-  const p = priceOf(r.model);
+  const p = priceOf(r.model) || (r.cost != null ? tier(1, 5, 0.1) : null);
   if (!p) return null;
   const t = p.long && r.input + r.cacheRead + r.cw5 + r.cw1 > p.long.at ? p.long : p;
-  return { input: r.input * t.input / M, cacheRead: r.cacheRead * t.cacheRead / M, cacheWrite: (r.cw5 * t.cw5 + r.cw1 * t.cw1) / M,
+  const c = { input: r.input * t.input / M, cacheRead: r.cacheRead * t.cacheRead / M, cacheWrite: (r.cw5 * t.cw5 + r.cw1 * t.cw1) / M,
     output: r.output * t.output / M, savings: r.cacheRead * (t.input - t.cacheRead) / M };
+  if (r.cost == null) return c;
+  const k = r.cost / (c.input + c.cacheRead + c.cacheWrite + c.output || 1);
+  return Object.fromEntries(Object.entries(c).map(([type, v]) => [type, v * k]));
 }
 
 // "claude-opus-5-5[1m]" / "claude-sonnet-4-5-20250929" / Antigravity's "gemini-4-neon-high" (effort suffix) → the priced id.
@@ -99,7 +106,7 @@ const normModel = m => String(m || 'unknown').replace(/\[.*\]$/, '').replace(/-\
 const num = v => Number.isFinite(v) && v > 0 ? v : 0;
 const tsOf = v => { const t = Date.parse(v); return Number.isFinite(t) ? t : null; };
 
-// Each parser: file text → records { key, ts, session, model, input, cacheRead, cw5, cw1, output }.
+// Each parser: file text → records { key, ts, session, model, input, cacheRead, cw5, cw1, output, cost? }.
 // key dedupes across files (a resumed/forked session copies earlier lines); the last copy wins.
 function parseClaude(text, file) {
   const out = [];
@@ -157,6 +164,43 @@ function parseAgy(text, file) {
   return out;
 }
 
+// OpenCode's database: 1.x keeps messages in `message`, 2.x in `session_message` (with copies of the 1.x ones).
+async function readOpenCode(file, since) {
+  let db, tmp;
+  try {
+    // SQLite can't lock a file on a WSL share: read a copy.
+    // shortcut: a checkpoint during the copy can spoil it, read again once the database changes.
+    if (file.startsWith('\\\\')) {
+      tmp = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'tv-opencode-'));
+      const copy = path.join(tmp, 'opencode.db');
+      await fs.promises.copyFile(file, copy);
+      await fs.promises.copyFile(file + '-wal', copy + '-wal').catch(e => { if (e.code !== 'ENOENT') throw e; });
+      file = copy;
+    }
+    db = new (require('node:sqlite').DatabaseSync)(file, { readOnly: !tmp });
+    const out = [];
+    for (const { name } of db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('message', 'session_message')").all()) {
+      for (const row of db.prepare(`SELECT session_id, json_extract(data, '$.tokens', '$.cost', '$.time.created', '$.model.id', '$.modelID', '$.model.providerID', '$.providerID') AS d
+        FROM ${name} WHERE time_created >= ?`).all(since)) {
+        const [t, cost, ts, id2, id1, provider2, provider1] = JSON.parse(row.d);
+        const input = num(t?.input), cacheRead = num(t?.cache?.read), cw5 = num(t?.cache?.write), output = num(t?.output) + num(t?.reasoning);
+        if (!ts || !(input + cacheRead + cw5 + output)) continue;
+        // Keyed by time and tokens, not id: a forked session copies messages under new ids.
+        // A cost of 0 is real for OpenCode's own (free) models; elsewhere it means a subscription or no known price.
+        out.push({ key: `o:${ts}:${input}:${cacheRead}:${output}`, ts, session: row.session_id, model: String(id2 || id1 || 'unknown'),
+          input, cacheRead, cw5, cw1: 0, output, ...(cost > 0 || (cost === 0 && (provider2 || provider1) === 'opencode') ? { cost } : {}) });
+      }
+    }
+    return out;
+  } catch (err) {
+    console.error('[usage] opencode', err.message);
+    return [];
+  } finally {
+    db?.close();
+    if (tmp) await fs.promises.rm(tmp, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
 async function listJsonl(dir, since, out = [], depth = 0) {
   let ents; try { ents = await fs.promises.readdir(dir, { withFileTypes: true }); } catch { return out; }
   await Promise.all(ents.map(async e => {
@@ -184,6 +228,15 @@ async function agyFiles(home, since) {
   return files.filter(Boolean);
 }
 
+async function openCodeFiles(home, since) {
+  const file = openCodeDbPath(home);
+  const [db, wal] = await Promise.all([file, file + '-wal'].map(f => fs.promises.stat(f).catch(() => null)));
+  if (!db) return [];
+  // New messages reach the -wal file first: both make the stamp.
+  const st = { mtimeMs: Math.max(db.mtimeMs, wal?.mtimeMs || 0), size: db.size + (wal?.size || 0) };
+  return st.mtimeMs >= since ? [{ file, st, since }] : [];
+}
+
 // Environments: this machine's home, and on Windows each WSL distro's users (\\wsl.localhost\<distro>\home\<user>, /root).
 async function environments(distros = []) {
   const local = { id: 'local', label: { win32: 'Windows', darwin: 'macOS' }[process.platform] || 'Linux', homes: [os.homedir()] };
@@ -200,8 +253,8 @@ const parsed = new Map(); // file → { mtimeMs, size, records } (a file is read
 async function recordsOf(entry, parse) {
   const hit = parsed.get(entry.file);
   if (hit && hit.mtimeMs === entry.st.mtimeMs && hit.size === entry.st.size) return hit.records;
-  const text = await fs.promises.readFile(entry.file, 'utf8').catch(() => '');
-  const records = parse(text, entry.file);
+  const records = parse === readOpenCode ? await readOpenCode(entry.file, entry.since)
+    : parse(await fs.promises.readFile(entry.file, 'utf8').catch(() => ''), entry.file);
   parsed.set(entry.file, { mtimeMs: entry.st.mtimeMs, size: entry.st.size, records });
   return records;
 }
@@ -217,6 +270,7 @@ async function collect(envs, now = Date.now(), days = 90) {
       ['claude', await listJsonl(path.join(claudeDir, 'projects'), since), parseClaude],
       ['codex', [...await listJsonl(path.join(codexDir, 'sessions'), since), ...await listJsonl(path.join(codexDir, 'archived_sessions'), since)], parseCodex],
       ['antigravity', await agyFiles(home, since), parseAgy],
+      ['opencode', await openCodeFiles(home, since), readOpenCode],
     ];
     for (const [provider, files, parse] of sources) {
       // A few files at a time: big transcripts, and a WSL share is slow to read.
@@ -317,6 +371,10 @@ if (require.main === module) {
   assert.strictEqual(normModel('claude-sonnet-4-5-20250929'), 'claude-sonnet-4-5');
   assert.strictEqual(normModel('claude-opus-5-5[1m]'), 'claude-opus-5-5');
   assert.strictEqual(priceOf('gpt-9-mystery'), null); // unknown models stay unpriced
+  // A recorded cost is the total, whatever the price list says; 0 is free, not unpriced.
+  const sum = r => { const x = costOf({ cacheRead: 500, cw5: 0, cw1: 0, input: 100, output: 10, ...r }); return x.input + x.cacheRead + x.cacheWrite + x.output; };
+  for (const model of ['claude-opus-5-5', 'kimi-mystery']) assert.ok(Math.abs(sum({ model, cost: 0.5 }) - 0.5) < 1e-12);
+  assert.strictEqual(sum({ model: 'gpt-5.6-luna-free', cost: 0 }), 0);
   // OpenAI long prompts (over 272K): 2x input and cache, 1.5x output; at the threshold itself, the normal rate.
   const sol = (cacheRead, output) => costOf({ model: 'gpt-6.1-sol', input: 1000, cacheRead, cw5: 0, cw1: 0, output });
   assert.ok(Math.abs(sol(271000, 100).cacheRead - 271000 * 0.1 / 1e6) < 1e-12);
@@ -362,6 +420,25 @@ if (require.main === module) {
     await again.loadPrices(file, offline, now + 9 * DAY);
     assert.strictEqual(again.priceOf('claude-opus-5-5').input, 3);
     assert.strictEqual(fromLiteLLM({ input_cost_per_image: 1 }), null);
+    // OpenCode: reasoning counts as output, the 2.x copy of a 1.x message and a fork's copy count once, empty steps don't.
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'tv-oc-')), dbFile = path.join(home, '.local', 'share', 'opencode', 'opencode.db');
+    fs.mkdirSync(path.dirname(dbFile), { recursive: true });
+    const db = new (require('node:sqlite').DatabaseSync)(dbFile);
+    db.exec('CREATE TABLE message (session_id, time_created, data); CREATE TABLE session_message (session_id, time_created, data)');
+    const add = (table, session, ts, data) => db.prepare(`INSERT INTO ${table} VALUES (?, ?, ?)`).run(session, ts, JSON.stringify({ time: { created: ts }, ...data }));
+    const tokens = { input: 100, output: 10, reasoning: 5, cache: { read: 1000, write: 20 } };
+    add('message', 'ses_1', now - 2000, { role: 'assistant', modelID: 'free-model', providerID: 'opencode', cost: 0, tokens: { total: 1135, ...tokens } });
+    add('session_message', 'ses_1', now - 2000, { model: { id: 'free-model', providerID: 'opencode' }, cost: 0, tokens });
+    add('session_message', 'ses_fork', now - 2000, { model: { id: 'free-model', providerID: 'opencode' }, cost: 0, tokens });
+    add('session_message', 'ses_1', now - 1000, { model: { id: 'kimi-mystery', providerID: 'openrouter' }, cost: 0.25, tokens });
+    add('session_message', 'ses_1', now - 900, { model: { id: 'local-model', providerID: 'ollama' }, cost: 0, tokens });
+    add('session_message', 'ses_1', now - 800, { model: { id: 'kimi-mystery', providerID: 'openrouter' } });
+    add('session_message', 'ses_1', now - 200 * DAY, { model: { id: 'kimi-mystery', providerID: 'openrouter' }, cost: 9, tokens });
+    db.close();
+    const oc = summarize(await collect([{ id: 'test', homes: [home] }], now), { range: 7, provider: 'opencode' }, now);
+    assert.deepStrictEqual([oc.totals.tokens, oc.totals.output, +oc.totals.cost.toFixed(9)], [3 * 1135, 45, 0.25]);
+    assert.deepStrictEqual(oc.unpriced, ['local-model']);
+    fs.rmSync(home, { recursive: true, force: true });
     console.log('usage-stats: ok');
   })().catch(e => { console.error(e); process.exit(1); });
 }

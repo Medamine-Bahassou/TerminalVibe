@@ -8985,7 +8985,8 @@
   let _usageModal = null, _usageReturnFocus = null, _usageLoading = false;
   const _usageEmailsShown = new Set(); // agent ids whose email is revealed; cleared on each open
   // Antigravity has no brand color of its own (its logo is an image): a lavender whose bar fill is #39334f.
-  const usageColor = id => harnessOf(id)?.color || (id === 'antigravity' ? '#9784db' : 'var(--fg)');
+  // OpenCode's logo is black/white like Codex's (both drawn in --fg): its chart line is grey so the two differ.
+  const usageColor = id => harnessOf(id)?.color || { antigravity: '#9784db', opencode: 'var(--dim-text)' }[id] || 'var(--fg)';
   function renderUsageModal() {
     const body = _usageModal?.querySelector('.um-body');
     if (!body) return;
@@ -9139,11 +9140,11 @@
     }
     const t = s.totals, total = cost ? t.cost : t.tokens, fmt = cost ? fmtUsd : fmtTok;
     if (!t.tokens) {
-      body.innerHTML = '<div class="um-empty"><i class="ph ph-chart-bar" aria-hidden="true"></i>No Claude Code, Codex or Antigravity CLI sessions in this range.</div>';
+      body.innerHTML = '<div class="um-empty"><i class="ph ph-chart-bar" aria-hidden="true"></i>No Claude Code, Codex, Antigravity CLI or OpenCode sessions in this range.</div>';
       return;
     }
     const pricedAt = s.pricing?.at ? `, updated ${usageDay(s.pricing.at)}` : '';
-    const estimate = `<span class="um-est" title="${escHtml(`What these tokens would cost at API prices (${s.pricing?.source === 'LiteLLM' ? `LiteLLM's price list${pricedAt}` : 'built-in prices: the live list could not be loaded'}). A subscription bills differently.`)}">API estimate</span>`;
+    const estimate = `<span class="um-est" title="${escHtml(`What these tokens would cost at API prices (${s.pricing?.source === 'LiteLLM' ? `LiteLLM's price list${pricedAt}` : 'built-in prices: the live list could not be loaded'}). OpenCode's own recorded cost is used when it has one. A subscription bills differently.`)}">API estimate</span>`;
     const providers = s.providers.map(p => {
       const h = harnessOf(p.id), share = total ? (cost ? p.cost : p.tokens) / total : 0;
       return `<div class="um-prov" style="--c:${usageColor(p.id)}"><span class="um-logo">${procIconHtml(h?.bin || p.id, 'ph-robot')}</span>
@@ -9238,7 +9239,7 @@
         usageMenu(btn, [['all', ['ph-stack', 'All environments']], ...(_usageStats?.envs || []).map(e => [e.id, [e.id === 'local' ? 'ph-desktop' : 'ph-terminal-window', e.label]])],
           _usageView.env, v => { _usageView.env = v; });
       } else if (act === 'provider') {
-        usageMenu(btn, [['all', ['ph-stack', 'All providers']], ...usageProviderIds.map(id => [id, [`<span class="um-menu-logo" style="--c:${usageColor(id)}">${procIconHtml(harnessOf(id)?.bin || id, 'ph-robot')}</span>`, harnessOf(id)?.name || id]])],
+        usageMenu(btn, [['all', ['ph-stack', 'All providers']], ...[...usageProviderIds, 'opencode'].map(id => [id, [`<span class="um-menu-logo" style="--c:${usageColor(id)}">${procIconHtml(harnessOf(id)?.bin || id, 'ph-robot')}</span>`, harnessOf(id)?.name || id]])],
           _usageView.provider, v => { _usageView.provider = v; });
       }
     });
@@ -9512,7 +9513,7 @@
     // Once any skill catalog has loaded, a $word that names no skill or command stays plain text.
     const loaded = [...chatCatalogs.values()].filter(c => Array.isArray(c.items));
     const known = loaded.some(c => c.items.length) ? new Set(loaded.flatMap(c => c.items.map(it => it.name))) : null;
-    const html = mdLite(body).replace(/\u0000T(\d+)\u0000/g, (_, n) => {
+    const html = mdLite(body, false).replace(/\u0000T(\d+)\u0000/g, (_, n) => {
       const r = refs[n], key = r.path.split(/[\\/]/).slice(-2, -1)[0] || '';
       return `<a href="#" class="thr-thread-mention" data-thread-key="${escHtml(key)}" title="Thread: ${escHtml(r.title)}"><i class="ph ph-chats-circle" aria-hidden="true"></i><span>${escHtml(r.title)}</span></a>`;
     }).replace(/\u0000I(\d+)\u0000/g, (_, n) => {
@@ -13637,6 +13638,7 @@
   // the language itself (segments split on pauses, transcribed in a worker). threadSettings.dictation
   // names the model; a missing one opens the #stt-models picker, which downloads it in the open (Vosk
   // into ~/.terminalvibe/models as tvmodel://, Whisper via transformers.js into the browser cache).
+  // Claude chats can use Claude Code's own /voice instead (threadSettings.claudeVoice, electron/claude-voice.js).
   {
     const mic = thrChip('mic'), editor = threadPart(thrPage, 'input-links');
     let voskLib = null, loaded = null, run = null, idle = 0;
@@ -13645,7 +13647,7 @@
     const setMic = state => {
       mic.dataset.state = state;
       mic.setAttribute('aria-pressed', String(state === 'live'));
-      mic.title = state === 'live' ? 'Stop dictation' : state === 'loading' ? 'Loading speech model…' : 'Dictate';
+      mic.title = state === 'live' ? 'Stop dictation' : state === 'loading' ? 'Starting dictation…' : 'Dictate';
       mic.setAttribute('aria-label', mic.title);
       const micIcon = mic.querySelector(':scope > i');
       if (micIcon) micIcon.className = 'ph ' + (state === 'live' ? 'ph-stop' : state === 'loading' ? 'ph-circle-notch' : 'ph-microphone');
@@ -13770,16 +13772,13 @@
       micStrip.replaceChildren(...Array.from({ length: count }, () => document.createElement('i')));
       waveBars = [...micStrip.children];
       waveHist = [];
-      if (matchMedia('(prefers-reduced-motion: reduce)').matches) { // still, not streaming
-        waveHist = waveBars.map((_, i) => 0.55 * (0.7 + 0.3 * Math.sin(i / 2.3)));
-        renderWave();
-        return;
-      }
+      const still = matchMedia('(prefers-reduced-motion: reduce)').matches; // no scrolling: a fixed shape that rises with the level
       let shown = 0;
       const tick = () => {
         if (!run) return;
         shown += ((run.level || 0) - shown) * 0.25;
-        waveHist.push(shown);
+        if (still) waveHist = waveBars.map((_, i) => shown * (0.7 + 0.3 * Math.sin(i / 2.3)));
+        else waveHist.push(shown);
         if (waveHist.length > waveBars.length) waveHist.splice(0, waveHist.length - waveBars.length);
         renderWave();
         waveRaf = requestAnimationFrame(tick);
@@ -13803,7 +13802,12 @@
       ['vosk-model-small-ko-0.22', 'Korean', 83], ['vosk-model-small-vn-0.4', 'Vietnamese', 32],
     ].map(([name, label, size]) => ({ name, label, size }));
     const DEF_MODEL = 'vosk-model-small-en-us-0.15';
-    const modelLabel = name => DICTATION_MODELS.find(m => m.name === name)?.label || name;
+    const CLAUDE_VOICE = { name: 'claude-voice', label: 'Claude Code voice' };
+    const inClaudeChat = () => !!window.electronAPI?.claudeVoiceStart && !!curChat() && chatOpts(curChat()).harness === 'claude';
+    const dictationChoices = () => inClaudeChat() ? [CLAUDE_VOICE, ...DICTATION_MODELS] : DICTATION_MODELS;
+    const currentModel = () => inClaudeChat() && threadSettings.claudeVoice ? CLAUDE_VOICE.name : threadSettings.dictation || DEF_MODEL;
+    const isReady = name => name === CLAUDE_VOICE.name || downloaded.has(name);
+    const modelLabel = name => [CLAUDE_VOICE, ...DICTATION_MODELS].find(m => m.name === name)?.label || name;
     const sttDialog = document.getElementById('stt-models');
     const modelList = sttDialog?.querySelector('.stt-model-list');
     const modelStatus = sttDialog?.querySelector('.stt-model-status');
@@ -13832,12 +13836,12 @@
     window.electronAPI?.onSttProgress?.(p => { if (p.name === downloading) noteProgress(p); });
     function renderModels() {
       if (!modelList) return;
-      const current = threadSettings.dictation || DEF_MODEL;
+      const current = currentModel();
       modelCount.textContent = `${downloaded.size} downloaded`;
       modelStatus.hidden = !modelNotice;
       modelStatus.querySelector('span').textContent = modelNotice;
-      modelList.innerHTML = DICTATION_MODELS.map(m => {
-        const dl = downloaded.has(m.name), cur = m.name === current, busy = downloading === m.name;
+      modelList.innerHTML = dictationChoices().map(m => {
+        const dl = isReady(m.name), cur = m.name === current, busy = downloading === m.name;
         const act = busy
           ? `<button type="button" class="stt-model-act" disabled title="Downloading ${escHtml(m.label)}…" aria-label="Downloading ${escHtml(m.label)}"><i class="ph ph-circle-notch" aria-hidden="true"></i></button>`
           : cur && dl
@@ -13846,12 +13850,13 @@
               ? `<button type="button" class="stt-model-act" data-stt-use="${escHtml(m.name)}" title="Use ${escHtml(m.label)}" aria-label="Use ${escHtml(m.label)}"><i class="ph ph-check" aria-hidden="true"></i></button>`
               : `<button type="button" class="stt-model-act" data-stt-download="${escHtml(m.name)}" title="Download ${escHtml(m.label)}" aria-label="Download ${escHtml(m.label)}"${downloading ? ' disabled' : ''}><i class="ph ph-download-simple" aria-hidden="true"></i></button>`;
         return `<li class="stt-model-row"><strong class="stt-model-name">${escHtml(m.label)}</strong>${
-          busy ? `<span class="stt-model-state">${escHtml(dlStateText())}</span>` : `<span class="stt-model-meta">${m.size} MB${cur && dl ? ' · Current' : dl ? ' · Downloaded' : ''}</span>`}${act}</li>`;
+          busy ? `<span class="stt-model-state">${escHtml(dlStateText())}</span>` : `<span class="stt-model-meta">${m.size ? `${m.size} MB` : 'Sends audio to Anthropic'}${cur && dl ? ' · Current' : dl && m.size ? ' · Downloaded' : ''}</span>`}${act}</li>`;
       }).join('');
     }
     function selectModel(name) {
       if (loaded && loaded.name !== name) dropModel();
-      threadSettings = { ...threadSettings, dictation: name };
+      threadSettings = name === CLAUDE_VOICE.name ? { ...threadSettings, claudeVoice: true }
+        : { ...threadSettings, dictation: name, ...(inClaudeChat() ? { claudeVoice: false } : {}) }; // other agents' pick leaves Claude's alone
       saveState();
       syncDictationLabel();
     }
@@ -13894,7 +13899,7 @@
     document.getElementById('set-thread-dictation-manage')?.addEventListener('click', () => void openModelDialog('manage'));
     syncDictationLabel = () => {
       const el = document.getElementById('set-thread-dictation-current');
-      if (el) el.textContent = modelLabel(threadSettings.dictation || DEF_MODEL);
+      if (el) el.textContent = modelLabel(currentModel());
     };
     syncDictationLabel();
     async function modelFor(name) {
@@ -13937,6 +13942,17 @@
       if (editor) { editor._draftValue = null; syncChatInputLinks(); }
       thrInput.dispatchEvent(new Event('input', { bubbles: true }));
     }
+    // Claude Code asks once whether to trust the (empty) folder its hidden session runs in: the user answers it here.
+    async function startClaudeVoice() {
+      const bin = (await loadChatAgents()).found?.claude;
+      let r = await window.electronAPI.claudeVoiceStart(bin, false);
+      if (r.trust) {
+        const ok = await new Promise(resolve => showConfirm(`Claude Code asks if you trust ${r.dir}, the empty folder TerminalVibe runs its voice dictation in.`, () => resolve(true), () => resolve(false), { okLabel: 'Trust folder' }));
+        if (!ok) throw Object.assign(new Error(), { quiet: true });
+        r = await window.electronAPI.claudeVoiceStart(bin, true);
+      }
+      if (!r.ok) throw new Error(r.error || 'Claude Code did not start recording.');
+    }
     async function start() {
       const tab = curChat();
       if (!tab) return;
@@ -13946,8 +13962,8 @@
       try {
         // Nothing downloads silently: a missing model opens the picker, and dictation follows the pick.
         await refreshDownloaded();
-        let name = threadSettings.dictation || DEF_MODEL;
-        if (!downloaded.has(name)) {
+        let name = currentModel();
+        if (!isReady(name)) {
           const picked = await openModelDialog('dictate');
           if (!picked || curChat() !== tab) throw Object.assign(new Error(), { quiet: true });
           name = picked;
@@ -13955,6 +13971,21 @@
         // The mic next: a refusal shouldn't wait on loading the (already downloaded) model.
         stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
         ctx = new AudioContext();
+        if (name === CLAUDE_VOICE.name) { // Claude Code records by itself; this stream only draws the wave
+          await startClaudeVoice();
+          if (curChat() !== tab) { void window.electronAPI.claudeVoiceStop(false); throw Object.assign(new Error(), { quiet: true }); }
+          const node = ctx.createScriptProcessor(4096, 1, 1);
+          node.onaudioprocess = e => { if (run) run.level = measureLevel(e.inputBuffer.getChannelData(0)); };
+          ctx.createMediaStreamSource(stream).connect(node);
+          node.connect(ctx.destination);
+          editor?._recordDraftUndo?.(); // one undo removes the whole dictation
+          const v = thrInput.value;
+          run = { tab, stream, ctx, node, claude: true, done: '', before: v.slice(0, thrInput.selectionStart), after: v.slice(thrInput.selectionEnd), level: 0 };
+          setMic('live');
+          startWave();
+          thrInput.focus({ preventScroll: true });
+          return;
+        }
         if (isWhisper(name)) { // Auto: no partials — segments split on pauses are transcribed as they end
           await loadWhisper();
           if (curChat() !== tab) throw Object.assign(new Error(), { quiet: true });
@@ -14042,8 +14073,19 @@
       run.ctx.close();
       setMic('');
       if (sameChat) thrInput.focus({ preventScroll: true }); // the text area is back; give it the caret again
-      if (!keepTail) { finish(); return; }
+      if (!keepTail) { if (run.claude) void window.electronAPI.claudeVoiceStop(false); finish(); return; }
       setComposerTranscribing(true);
+      if (run.claude) {
+        const r = run;
+        void window.electronAPI.claudeVoiceStop(true).then(res => {
+          if (run !== r) return;
+          if (res.error) zoomBadge.error('Dictation failed', { description: res.error });
+          else if (res.text) { r.done = res.text; write(); }
+          else zoomBadge.error('No speech heard', { description: 'Claude Code heard no words. Check which microphone Windows uses, and its volume.' });
+          finish();
+        });
+        return;
+      }
       if (run.whisper) { // the final segment calls finish() when transcribed
         void flushWhisperSegment().then(() => finish());
         run.timer = setTimeout(finish, 60000);
@@ -14053,6 +14095,7 @@
       run.timer = setTimeout(finish, 30000); // safety net only: a long dictation can leave seconds of backlog
     }
     stopDictation = stop;
+    window.electronAPI?.onClaudeVoiceEnded?.(() => { if (run?.claude) stop(); }); // it stops itself after a minute of silence
     function finish() {
       if (!run) return;
       cancelWave();
@@ -14071,10 +14114,10 @@
       mic.addEventListener('contextmenu', async e => {
         e.preventDefault(); e.stopPropagation(); // not the composer-parts menu
         await refreshDownloaded();
-        const current = threadSettings.dictation || DEF_MODEL;
+        const current = currentModel();
         const r = mic.getBoundingClientRect();
         showCtxMenu({ pageX: r.right, pageY: r.top - 6, above: true, alignRight: true }, 'mic-model', {
-          models: DICTATION_MODELS.filter(m => downloaded.has(m.name)),
+          models: dictationChoices().filter(m => isReady(m.name)),
           current,
           pick: name => { if (run && name !== current) stop(false); selectModel(name); },
           download: () => void openModelDialog('manage'),
@@ -17039,6 +17082,14 @@
   function _onVendorWarm() {
     try { _hlFenceCache.clear(); } catch {}
     try { _mdLiteCache.clear(); } catch {}
+    // Already drawn code gets its colors in place: a step opened later or an OpenUI block isn't part of the flow's render below.
+    if (window.hljs) for (const code of document.querySelectorAll('.thr-code[data-lang] > code.hljs')) code.innerHTML = hlFence(code.textContent, code.parentElement.dataset.lang);
+    // The messages are the same, so without dropping the signatures renderThreadFlow would skip this redraw.
+    _flowSig = '';
+    for (const flow of document.querySelectorAll('.thr-snapshot .thr-flow')) {
+      delete flow.dataset.signature;
+      if (flow._ownerTab) refreshThreadFlow(flow._ownerTab, flow.closest('.thr-snapshot'));
+    }
     const cw = curChat?.();
     if (cw) refreshThreadFlow(cw);
   }
@@ -17302,6 +17353,7 @@
     }
     if (el.matches('.thr-h')) return block('#'.repeat(+el.getAttribute('aria-level') || 1) + ' ' + kids(el));
     if (tag === 'HR') return block('---');
+    if (el.matches(':is(div, details, summary, section, article, figure, figcaption, dt, dd)[data-md]')) return block(kids(el).trim()); // raw HTML
     if (tag === 'BLOCKQUOTE') return block(kids(el).trim().split('\n').map(l => '> ' + l).join('\n'));
     if (tag === 'UL' || tag === 'OL') {
       const list = (l, depth) => [...l.children].filter(li => li.nodeName === 'LI').map((li, i) => {
@@ -17416,13 +17468,141 @@
     if (!/^(<\?xml[^>]*>\s*)?<svg[\s>]/i.test(svg) || !/<\/svg>\s*$/i.test(svg)) return '';
     return `<div class="thr-svg-preview"><img class="thr-rimg" src="data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}" alt="SVG preview"></div>`;
   }
+  // The chat's one code block, for markdown fences, HTML <pre> and OpenUI's CodeBlock: language label, colors, Copy, Run (shell),
+  // and for a picture (preview: its html) the picture / code toggle.
+  function codeBlockHtml(code, tag = '', preview = '') {
+    const label = tag.split(/[\s{]/)[0];
+    return `<div class="thr-code-wrap${preview ? ' thr-svg-wrap' : ''}"${preview ? ' data-view="preview"' : ''}>${preview}<pre class="thr-code" data-lang="${escHtml(tag)}" data-label="${escHtml(label.toLowerCase())}"><code class="hljs">${hlFence(code.replace(/\n$/, ''), tag)}</code></pre>`
+      + '<button type="button" class="thr-code-copy" title="Copy code" aria-label="Copy code"><i class="ph ph-copy" aria-hidden="true"></i></button>'
+      + (SHELL_FENCE.test(label) && code.trim() ? '<button type="button" class="thr-code-run" title="Run in terminal" aria-label="Run in terminal"><i class="ph ph-play" aria-hidden="true"></i></button>' : '')
+      + (preview ? '<button type="button" class="thr-svg-toggle" title="Show code" aria-label="Show code"><i class="ph ph-code" aria-hidden="true"></i></button>' : '') + '</div>';
+  }
   // Escape first, then the markdown agents use: fences (highlighted by their language tag), `code`, **bold**,
   // *italic*, ~~strike~~, links, headings, lists, > quotes, tables and --- rules.
   const _mdLiteCache = new Map();
-  function mdLite(text) {
+  // Raw HTML in replies: these tags render; any other (<script>, <form>, <your-name>) stays text, as does JSX (lowercase only).
+  const MD_HTML_BLOCK = 'address|article|aside|blockquote|caption|center|col|colgroup|dd|details|div|dl|dt|figcaption|figure|footer|h[1-6]|header|hr|li|main|nav|ol|p|section|summary|table|tbody|td|tfoot|th|thead|tr|ul';
+  const MD_HTML_INLINE = 'a|abbr|b|big|br|cite|code|del|dfn|em|font|i|img|ins|kbd|mark|q|rp|rt|ruby|s|samp|small|span|strike|strong|sub|sup|time|tt|u|var|wbr';
+  // `code` and $math$ (kept as they are), comments, whole <pre> / <svg> elements, then single tags.
+  const MD_HTML_RE = new RegExp('`[^`\\n]+(?:`|$)|\\\\\\(.+?\\\\\\)|(?<![\\\\$\\w])\\$(?=[^\\s$])[^$\\n]*?[^\\s$\\\\]\\$(?![\\w$])'
+    + '|<!--[\\s\\S]*?-->|<pre(?:\\s[^<>]*)?>[\\s\\S]*?</pre>|<svg[\\s>][\\s\\S]*?</svg>'
+    + `|(?<!\\\\)</?(?:${MD_HTML_BLOCK}|${MD_HTML_INLINE})(?=[\\s/>])(?:"[^"]*"|'[^']*'|[^"'<>])*>`, 'g');
+  const MD_HTML_ATTR = /^(title|align|valign|width|height|colspan|rowspan|open|start|value|reversed|dir|lang|datetime)$/;
+  // Inline styles: layout is kept as written; type, color, spacing, borders and corners are redrawn in the app's design system
+  // (mdHtmlLook). The rest is dropped: shadows, gradients, position, transform, z-index (HTML can't be drawn over the app).
+  const MD_HTML_LAYOUT = /^(display|order|opacity|float|clear|((min|max)-)?(width|height)|aspect-ratio|box-sizing|object-fit|table-layout|vertical-align|white-space(-collapse)?|text-wrap(-mode)?|text-align|text-decoration-line|font-style|list-style-type|column-count|(flex|grid|align|justify|place|overflow|word)(-.+)?)$/;
+  // A CSS color as the tone it stands for: error / warning / success / accent by hue, muted for a mid gray, neutral for any other gray, '' for none.
+  function mdTone(value) {
+    const token = value.match(/--(?:ui-)?(error|warning|success|accent)\b/)?.[1];
+    if (token) return token;
+    let ctx = mdTone.ctx;
+    if (!ctx) {
+      ctx = mdTone.ctx = Object.assign(document.createElement('canvas'), { width: 1, height: 1 }).getContext('2d', { willReadFrequently: true });
+    }
+    ctx.clearRect(0, 0, 1, 1);
+    ctx.fillStyle = 'transparent'; ctx.fillStyle = value; // an invalid value leaves it transparent
+    ctx.fillRect(0, 0, 1, 1);
+    const [r, g, b, a] = ctx.getImageData(0, 0, 1, 1).data;
+    if (a < 8) return '';
+    const max = Math.max(r, g, b), c = max - Math.min(r, g, b), sum = 2 * max - c, light = sum / 510;
+    const saturation = c / (Math.min(sum, 510 - sum) || 1);
+    if (c < 8 || (saturation < 0.5 && c < 45)) return light > 0.3 && light < 0.8 ? 'muted' : 'neutral'; // slate grays count as gray
+    const hue = ((max === r ? (g - b) / c : max === g ? 2 + (b - r) / c : 4 + (r - g) / c) * 60 + 360) % 360;
+    return hue < 20 || hue >= 340 ? 'error' : hue < 70 ? 'warning' : hue < 175 ? 'success' : 'accent';
+  }
+  // An element's inline style (and color / bgcolor) as attributes in the app's look: data-md-fg / -bg / -mark are drawn by workspace.css.
+  function mdHtmlLook(name, el) {
+    const st = el.style, css = [];
+    const put = (p, v) => css.push(`${p}:${v} !important`); // !important: the app's own resets (square corners) use it too
+    const px = v => { const m = /^([\d.]+)(px|rem|em|pt|%)?$/.exec(v); return m ? m[1] * ({ rem: 16, em: 13, pt: 4 / 3, '%': 0.13 }[m[2]] || 1) : 0; };
+    const nearest = (n, scale) => scale.reduce((a, b) => Math.abs(b - n) < Math.abs(a - n) ? b : a);
+    const table = /^(table|caption|col|colgroup|t[dhr]|thead|tbody|tfoot)$/.test(name);
+    const fixed = /^(h[1-6]|code|tt|kbd|samp|mark|summary|hr|img)$/.test(name); // the app's own box and type
+    const isInline = st.display ? st.display.startsWith('inline') : !new RegExp(`^(${MD_HTML_BLOCK})$`).test(name);
+    const has = side => { // a var() in the shorthand leaves the longhands empty
+      const line = st[`border${side}Style`];
+      return line ? !/none|hidden|initial/.test(line) && st[`border${side}Width`] !== '0px' : /solid|dashed|dotted|double/.test(st.border + st[`border${side}`]);
+    };
+    let sides = ['Top', 'Right', 'Bottom', 'Left'].filter(has);
+    let bg = /text/.test(st.backgroundClip + st.webkitBackgroundClip) ? '' : mdTone(st.backgroundColor) || mdTone(el.getAttribute('bgcolor') || '')
+      || mdTone(st.backgroundImage.match(/rgba?\([^)]*\)|#[\da-f]{3,8}/i)?.[0] || '') || mdTone(st.background.includes('var(') ? st.background : '');
+    if (name === 'a' && (bg || sides.length === 4)) return ' data-md-btn';
+    // A colored side strip is the app's tone wash instead.
+    if (sides.length === 1 && /Left|Right/.test(sides[0])) {
+      const tone = mdTone(st[`border${sides[0]}Color`]);
+      if (!bg && !/^(|muted|neutral)$/.test(tone)) bg = tone;
+      if (bg) sides = [];
+    }
+    if (bg === 'muted') bg = 'neutral';
+    if (fixed || (table && bg === 'neutral')) bg = '';
+    const fg = fixed || name === 'a' ? '' : mdTone(st.color) || mdTone(el.getAttribute('color') || '');
+    const attrs = fg && fg !== 'neutral' ? ` data-md-fg="${fg}"` : '';
+    const box = !table && !fixed && (bg || sides.length === 4) && (px(st.paddingLeft) > 0 || px(st.paddingTop) > 0); // a card
+    if (bg && isInline && !table && px(st.paddingLeft) > 0 && px(st.paddingTop) <= 8) return `${attrs} class="oui-tag${bg === 'neutral' ? '' : ` oui-tone-${{ accent: 'info', error: 'danger' }[bg] || bg}`}"`; // a badge: OpenUI's Tag
+
+    for (const p of st) {
+      const v = st.getPropertyValue(p);
+      if (!v || !MD_HTML_LAYOUT.test(p) || /url|image|src|\dv(h|w|min|max)\b/i.test(v)) continue;
+      // Equal grid columns: at most as many as written, fewer when the chat is narrow.
+      const columns = p === 'grid-template-columns' && (/^repeat\((\d+), ?1fr\)$/.exec(v)?.[1] || (/^1fr( 1fr)+$/.test(v) && v.split(' ').length));
+      put(p, columns ? `repeat(auto-fit, minmax(max(min(140px, 100%), 100% / ${+columns + 1}), 1fr))` : v);
+    }
+    if (st.width && !st.maxWidth) put('max-width', '100%');
+    if (!table && !fixed) {
+      for (const [prop, max] of [['padding', 20], ['margin', 24]]) for (const side of ['top', 'right', 'bottom', 'left']) {
+        const v = st.getPropertyValue(`${prop}-${side}`), n = px(v);
+        if (v === 'auto') put(`${prop}-${side}`, v);
+        else if (/^[\d.]+(px|rem|em|pt)?$/.test(v)) put(`${prop}-${side}`, `${n <= 2 ? n : Math.min(max, Math.max(4, Math.round(n / 4) * 4))}px`);
+      }
+      for (const p of ['row-gap', 'column-gap']) { const n = px(st.getPropertyValue(p)); if (n) put(p, `${Math.min(16, Math.max(4, Math.round(n / 4) * 4))}px`); }
+      if (sides.length === 4) { if (!bg || bg === 'neutral') put('border', '1px solid var(--border)'); }
+      else for (const side of sides) put(`border-${side.toLowerCase()}`, /Left|Right/.test(side) && sides.length === 1 ? '2px solid var(--border)' : '1px solid var(--ui-line)');
+      const corners = ['TopLeft', 'TopRight', 'BottomRight', 'BottomLeft'].map(c => st[`border${c}Radius`].split(' ')[0]);
+      const radius = Math.max(...corners.map(c => c.endsWith('%') ? parseFloat(c) >= 40 ? 999 : 8 : px(c)));
+      if (radius >= 99) { put('border-radius', corners[0].endsWith('%') ? '50%' : '9999px'); put('corner-shape', 'round'); }
+      else if (radius) put('border-radius', `${nearest(radius * 1.6, [6, 10, 13, 16])}px`);
+      else if (box) put('border-radius', '13px');
+      const mono = /mono|consolas|courier|menlo/i.test(st.fontFamily), size = st.fontSize;
+      if (mono) put('font-family', 'var(--mono-font)');
+      if (size || mono) put('font-size', `${/large/.test(size) ? 15 : !size || /small/.test(size) ? 12 : nearest(px(size) || 13, [11.5, 12, 13, 14, 15, 18])}px`);
+    }
+    if (st.fontWeight && !fixed) put('font-weight', /bold/.test(st.fontWeight) || st.fontWeight >= 600 ? 600 : +st.fontWeight === 500 ? 500 : 400);
+    if (bg && isInline && !css.length) return `${attrs} data-md-mark="${bg}"`; // highlighted text
+    return `${attrs}${bg ? ` data-md-bg="${bg}"` : ''}${box ? ' data-md-box' : ''}${css.length ? ` style="${escHtml(css.join(';'))}"` : ''}`;
+  }
+  // One piece of raw HTML -> [kind, safe html]. Kinds: B block tag, A link, R line break, H any other. Parsed in a <template>,
+  // where nothing loads or runs, and rebuilt from the allowed attributes only.
+  function mdHtmlTag(raw, imageHtml) {
+    if (raw.startsWith('<!--')) return ['H', ''];
+    const name = raw.match(/^<\/?([a-z]+[1-6]?)/)[1], tag = { b: 'strong', i: 'em', s: 'del', strike: 'del', tt: 'code' }[name] || name;
+    const kind = name === 'a' ? 'A' : name === 'br' ? 'R' : new RegExp(`^(pre|${MD_HTML_BLOCK})$`).test(name) ? 'B' : 'H';
+    if (raw[1] === '/') return [kind, `</${tag}>`];
+    const tpl = document.createElement('template');
+    tpl.innerHTML = raw;
+    const el = tpl.content.firstElementChild;
+    if (name === 'pre') return [kind, codeBlockHtml(el.textContent, raw.match(/\blang(?:uage)?-([\w+#-]+)/)?.[1])];
+    if (name === 'svg') { // as an <img>, like an SVG code block: its scripts and links never run
+      if (!el.hasAttribute('color')) el.setAttribute('color', getComputedStyle(document.body).color); // currentColor
+      return [kind, `<img class="thr-rimg thr-html-svg" src="data:image/svg+xml;charset=utf-8,${encodeURIComponent(new XMLSerializer().serializeToString(el))}" alt="SVG image">`];
+    }
+    let attrs = [...el.attributes].filter(a => MD_HTML_ATTR.test(a.name)).map(a => ` ${a.name}="${escHtml(a.value)}"`).join('');
+    if (/^t[dh]$/.test(name) && el.align) el.style.textAlign ||= el.align;
+    attrs += mdHtmlLook(name, el);
+    if (name === 'img') {
+      const alt = escHtml(el.getAttribute('alt') || '');
+      return [kind, imageHtml(escHtml((el.getAttribute('src') || '').trim()), alt, attrs) || alt];
+    }
+    const href = name === 'a' && (el.getAttribute('href') || '').trim();
+    if (href && href[0] !== '#') return [kind, `<a href="#" class="thr-link${attrs.includes(' data-md-btn') ? ' oui-btn' : ''}" draggable="false" data-href="${escHtml(href)}"${el.title ? '' : ` title="${escHtml(href)}"`}${attrs}>${linkIconHtml(escHtml(href))}`];
+    const level = name.match(/^h([1-6])$/)?.[1];
+    const cls = level ? `thr-h thr-h${Math.min(level, 3)}` : { ul: 'thr-list', ol: 'thr-list', table: 'thr-table', blockquote: 'thr-quote', hr: 'thr-hr' }[name];
+    return [kind, `<${tag}${cls ? ` class="${cls}"` : ''}${level ? ` aria-level="${level}"` : ''}${attrs} data-md>`];
+  }
+  // html false: tags stay as typed (the user's own messages).
+  function mdLite(text, html = true) {
     text = String(text);
     const cacheable = text.length <= 40000;
-    const cacheKey = cacheable ? `${_faviconRev}\u0000${chatCwd(curChat()) || ''}\u0000${text}` : '';
+    const cacheKey = cacheable ? `${html}${_faviconRev}\u0000${chatCwd(curChat()) || ''}\u0000${text}` : '';
     if (cacheable && _mdLiteCache.has(cacheKey)) {
       const hit = _mdLiteCache.get(cacheKey);
       _mdLiteCache.delete(cacheKey);
@@ -17452,8 +17632,20 @@
     // Math becomes a \u0000M<n>\u0000 placeholder (so _ and * inside TeX never turn into emphasis), drawn by renderMathBlocks.
     // $…$ needs no space inside its edges and no digit/word after it, so "$5 and $10" stays text.
     const maths = [];
+    // Raw HTML tags become \u0000<kind><n>\u0001 placeholders, put back as safe tags at the very end. Never inside an attribute
+    // or code: rawTags gives back what was written.
+    const tags = [];
+    const rawTags = t => t.replace(/\u0000[A-Z](\d+)\u0001/g, (_, i) => tags[i].raw);
+    // A web or data: image, or a local one (shown with the viewer); '' for anything else. href and alt are escaped.
+    const imageHtml = (href, alt, attrs = '') => {
+      const raw = href.replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+      if (/^https?:\/\//i.test(raw) || /^data:image\/(png|jpe?g|gif|webp);base64,/i.test(raw))
+        return `<span class="thr-rimg-wrap"><img class="thr-rimg" src="${href}" alt="${alt}"${attrs} loading="lazy" decoding="async" referrerpolicy="no-referrer" onerror="this.classList.add('failed')"><span class="thr-rimg-alt">${alt || 'image'}</span></span>`;
+      if (/^[a-z]+:/i.test(raw) || !/\.(png|jpe?g|gif|webp|bmp)$/i.test(raw.replace(/[?#].*$/, ''))) return '';
+      return `<span class="thr-img-wrap thr-md-img"><img class="thr-img" data-path="${escHtml(chatLinkPath(raw).path)}" alt="${alt}"${attrs}></span>`;
+    };
     const mathHtml = i => {
-      const { tex, display } = maths[i], tag = display ? 'div' : 'span';
+      const { display } = maths[i], tex = rawTags(maths[i].tex), tag = display ? 'div' : 'span';
       return `<${tag} class="thr-math${display ? ' thr-math-display' : ''}" data-tex="${escHtml(tex)}">${escHtml(tex)}</${tag}>`;
     };
     const inlineMd = t => {
@@ -17461,6 +17653,7 @@
       return escHtml(t.replace(/`([^`\n]+)`/g, (_, c) => `\u0000${codes.push(c) - 1}\u0000`)
         .replace(/\\\((.+?)\\\)|(?<![\\$\w])\$(?=[^\s$])([^$\n]*?[^\s$\\])\$(?![\w$])/g,
           (_, a, b) => `\u0000M${maths.push({ tex: a ?? b, display: false }) - 1}\u0000`))
+        .replace(/&amp;(#\d{1,7}|#x[\da-f]{1,6}|[a-z][a-z\d]{1,31});/gi, (all, name) => html ? `&${name};` : all) // &nbsp; &copy; …
         .replace(/(\]\()&lt;((?:(?!&[lg]t;)[^\n\u0000])+)&gt;(?=\))/g,
           (_, start, href) => start + '\u0000L' + (destinations.push(href) - 1) + '\u0000')
         .replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')
@@ -17470,20 +17663,17 @@
         // [label](target): web links open in the browser, images in the viewer, and text files beside the chat.
         // A bare http(s) URL is a link too (labelled with itself); one pass, so a [label](url)'s URL isn't linked twice.
         // A link to a local image (or ![alt](path)) also shows a clickable image preview below.
-        .replace(/(!?)\[([^\]\n]*)\]\((?:\u0000L(\d+)\u0000|([^()\s\u0000]+))\)|(?<![="'\w/])(https?:\/\/[^\s<>"'`)\]\u0000]*[^\s<>"'`)\].,;:!?\u0000])/g, (_, bang, label, destination, href, bare) => {
+        .replace(/(!?)\[([^\]\n]*)\]\((?:\u0000L(\d+)\u0000|([^()\s\u0000]+))\)|(?<![="'\w/]|\u0000A\d+\u0001)(https?:\/\/[^\s<>"'`)\]\u0000]*[^\s<>"'`)\].,;:!?\u0000])/g, (_, bang, label, destination, href, bare) => {
           if (destination !== undefined) href = destinations[Number(destination)];
           if (bare) { href = label = bare; }
           const tip = /^https?:/i.test(href) ? href : href.split(/[\\/]/).filter(Boolean).at(-1) || href;
           const link = label ? `<a href="#" class="thr-link" draggable="false" data-href="${href}" title="${tip}">${linkLeadHtml(linkIconHtml(href), label)}</a>` : '';
-          const raw = href.replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
           // ![alt](https://…) and ![alt](data:image/…) are shown inline, never fetched until the markdown says so; a failed load falls back to the alt text.
-          if (bang && !bare && (/^https?:\/\//i.test(raw) || /^data:image\/(png|jpe?g|gif|webp);base64,/i.test(raw)))
-            return `<span class="thr-rimg-wrap"><img class="thr-rimg" src="${href}" alt="${label}" loading="lazy" decoding="async" referrerpolicy="no-referrer" onerror="this.classList.add('failed')"><span class="thr-rimg-alt">${label || 'image'}</span></span>`;
-          if (bare || /^[a-z]+:/i.test(raw) || !/\.(png|jpe?g|gif|webp|bmp)$/i.test(raw.replace(/[?#].*$/, ''))) return link || href;
-          const img = `<span class="thr-img-wrap thr-md-img"><img class="thr-img" data-path="${escHtml(chatLinkPath(raw).path)}" alt="${label}"></span>`;
+          const img = !bare && (bang || !/^[a-z]+:/i.test(href)) && imageHtml(href, label.replace(/\u0000[A-Z]\d+[\u0000\u0001]/g, ''));
+          if (!img) return link || href;
           return (bang ? '' : link) + img;
         })
-        .replace(/\u0000(\d+)\u0000/g, (_, i) => `<code>${escHtml(codes[i])}</code>`)
+        .replace(/\u0000(\d+)\u0000/g, (_, i) => `<code>${escHtml(rawTags(codes[i]))}</code>`)
         .replace(/\u0000M(\d+)\u0000/g, (_, i) => mathHtml(i));
     };
     const LIST = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/;
@@ -17507,19 +17697,27 @@
     const inline = t => {
       // $$…$$ and \[…\] (may span lines) become a display-math line of their own.
       t = t.replace(/\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\]/g, (_, a, b) => `\n\u0000M${maths.push({ tex: (a ?? b).trim(), display: true }) - 1}\u0000\n`);
+      if (html) t = t.replace(MD_HTML_RE, raw => {
+        if (raw[0] !== '<') return raw;
+        const [kind, out] = mdHtmlTag(raw, imageHtml);
+        return `\u0000${kind}${tags.push({ raw, out }) - 1}\u0001`;
+      });
       const lines = t.split('\n'), segs = [];
+      let inHtml = false; // from a line that starts with a block tag to the next blank line, line breaks are just spaces
       const isRow = l => /^\s*\|.*\|\s*$/.test(l);
       const cells = l => l.trim().replace(/^\||\|$/g, '').split('|').map(c => c.trim());
       for (let i = 0; i < lines.length; i++) {
         const l = lines[i];
         let m;
+        if (!l.trim()) inHtml = false;
+        else if (/^\s*\u0000B/.test(l)) inHtml = true;
         if (isRow(l) && /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(lines[i + 1] || '')) {
           const start = i, align = cells(lines[i + 1]).map(c => c.endsWith(':') ? (c.startsWith(':') ? 'center' : 'right') : '');
           const cell = (tag, c, k) => `<${tag}${align[k] ? ` style="text-align:${align[k]}"` : ''}>${inlineMd(c)}</${tag}>`;
           let html = `<table class="thr-table"><thead><tr>${cells(l).map((c, k) => cell('th', c, k)).join('')}</tr></thead><tbody>`;
           for (i += 2; i < lines.length && isRow(lines[i]); i++) html += `<tr>${cells(lines[i]).map((c, k) => cell('td', c, k)).join('')}</tr>`;
           html = `<div class="thr-table-wrap"><div class="thr-table-scroll">${html}</tbody></table></div>`
-            + `<button type="button" class="thr-table-copy" data-md="${escHtml(lines.slice(start, i).join('\n'))}" aria-label="Copy table as markdown"><i class="ph ph-copy" aria-hidden="true"></i></button></div>`;
+            + `<button type="button" class="thr-table-copy" data-md="${escHtml(rawTags(lines.slice(start, i).join('\n')))}" aria-label="Copy table as markdown"><i class="ph ph-copy" aria-hidden="true"></i></button></div>`;
           i--; segs.push({ html, block: true });
         } else if ((m = l.match(/^(#{1,6}) (.+)$/))) {
           segs.push({ html: `<div class="thr-h thr-h${Math.min(m[1].length, 3)}" role="heading" aria-level="${m[1].length}">${inlineMd(m[2])}</div>`, block: true });
@@ -17537,7 +17735,7 @@
           i--; segs.push({ html: `<blockquote class="thr-quote">${q.map(inlineMd).join('\n')}</blockquote>`, block: true });
         } else if (/^\s*([-*_])\s*(\1\s*){2,}$/.test(l)) segs.push({ html: '<hr class="thr-hr">', block: true });
         else if ((m = l.match(/^\s*\u0000M(\d+)\u0000\s*$/)) && maths[m[1]].display) segs.push({ html: mathHtml(m[1]), block: true });
-        else segs.push({ html: inlineMd(l) });
+        else segs.push({ html: inlineMd(inHtml ? l.trim() : l), inHtml });
       }
       // Blank lines next to a block (or at a chunk's edges) would show as empty lines in pre-wrap text.
       const kept = [];
@@ -17547,7 +17745,7 @@
         kept.push(s);
       }
       while (kept.length && !kept.at(-1).block && !kept.at(-1).html) kept.pop();
-      return kept.reduce((out, s, k) => out + (k && !s.block && !kept[k - 1].block ? '\n' : '') + s.html, '');
+      return kept.reduce((out, s, k) => out + (k && !s.block && !kept[k - 1].block ? (s.inHtml && kept[k - 1].inHtml ? ' ' : '\n') : '') + s.html, '');
     };
     let out = '', last = 0;
     // Fences open at a line start (indented inside list items too) with 3+ backticks or tildes and close only on a
@@ -17572,13 +17770,46 @@
       }
       // A complete ```mermaid block shows its diagram first (renderMermaidBlocks draws it after render), like an SVG block.
       const svg = /^mermaid$/i.test(m[1].trim()) && closed && m[2].trim() ? `<div class="thr-svg-preview thr-mermaid" data-src="${escHtml(m[2])}"></div>` : svgPreviewHtml(m[1].trim(), m[2]);
-      out += inline(text.slice(last, m.index)) + `<div class="thr-code-wrap${svg ? ' thr-svg-wrap' : ''}"${svg ? ' data-view="preview"' : ''}>${svg}<pre class="thr-code" data-lang="${escHtml(m[1].trim())}" data-label="${escHtml(m[1].trim().split(/[\s{]/)[0].toLowerCase())}"><code class="hljs">${hlFence(m[2].replace(/\n$/, ''), m[1].trim())}</code></pre>`
-        + '<button type="button" class="thr-code-copy" title="Copy code" aria-label="Copy code"><i class="ph ph-copy" aria-hidden="true"></i></button>'
-        + (SHELL_FENCE.test(m[1].trim().split(/[\s{]/)[0]) && m[2].trim() ? '<button type="button" class="thr-code-run" title="Run in terminal" aria-label="Run in terminal"><i class="ph ph-play" aria-hidden="true"></i></button>' : '')
-        + (svg ? '<button type="button" class="thr-svg-toggle" title="Show code" aria-label="Show code"><i class="ph ph-code" aria-hidden="true"></i></button>' : '') + '</div>';
+      out += inline(text.slice(last, m.index)) + codeBlockHtml(m[2], m[1].trim(), svg);
       last = end;
     }
-    const rendered = out + inline(text.slice(last));
+    let rendered = out + inline(text.slice(last));
+    if (tags.length) {
+      // Replies are pre-wrap: drop the source's line breaks around block tags and after <br>. The round trip through a
+      // <template> closes or drops unbalanced tags, so none can reach the chat around the message.
+      const tpl = document.createElement('template');
+      tpl.innerHTML = rendered.replace(/\s*(\u0000B\d+\u0001)\s*/g, '$1').replace(/(\u0000R\d+\u0001)[ \t]*\n/g, '$1')
+        .replace(/\u0000[A-Z](\d+)\u0001/g, (_, i) => tags[i].out);
+      // An HTML table gets a markdown table's frame: sideways scrolling and the copy button.
+      for (const table of tpl.content.querySelectorAll('table:not(.thr-table-scroll > *, td *, th *)')) {
+        const wrap = document.createElement('div'), scroll = document.createElement('div');
+        wrap.className = 'thr-table-wrap'; scroll.className = 'thr-table-scroll';
+        wrap.innerHTML = '<button type="button" class="thr-table-copy" aria-label="Copy table as markdown"><i class="ph ph-copy" aria-hidden="true"></i></button>';
+        wrap.firstChild.dataset.md = mdFromDom(table).trim();
+        table.replaceWith(wrap); scroll.append(table); wrap.prepend(scroll);
+      }
+      // <details> is OpenUI's Accordion section: a caret, then the title.
+      for (const details of tpl.content.querySelectorAll('details')) {
+        const title = document.createElement('span');
+        let summary = details.querySelector(':scope > summary');
+        if (!summary) { details.prepend(summary = document.createElement('summary')); title.textContent = 'Details'; }
+        details.className = 'oui-acc'; summary.className = 'oui-acc-head';
+        title.append(...summary.childNodes); summary.append(title);
+        summary.insertAdjacentHTML('afterbegin', '<i class="ph ph-caret-right" aria-hidden="true"></i>');
+      }
+      // Cards in a row wrap in a narrow panel; a bar's fill marks its track. (Set here: :has() and [style*=] selectors make the chat slow to restyle.)
+      for (const card of tpl.content.querySelectorAll('[data-md-box]')) {
+        const row = card.parentElement;
+        if (row?.style.display !== 'flex') continue;
+        if (!row.style.flexWrap) row.style.setProperty('flex-wrap', 'wrap', 'important');
+        if (!card.style.minWidth) card.style.setProperty('min-width', 'min(140px, 100%)', 'important');
+      }
+      for (const fill of tpl.content.querySelectorAll('[data-md-bg="neutral"] > [data-md-bg]:only-child:empty')) fill.parentElement.dataset.mdBg = 'track';
+      // A block next to bare text is the first / last *element*, whose outer margin is reset: a <wbr> takes that place, so it keeps its air.
+      if (tpl.content.firstChild?.nodeType === Node.TEXT_NODE) tpl.content.prepend(document.createElement('wbr'));
+      if (tpl.content.lastChild?.nodeType === Node.TEXT_NODE) tpl.content.append(document.createElement('wbr'));
+      rendered = tpl.innerHTML;
+    }
     if (cacheable) {
       if (_mdLiteCache.size >= 400) _mdLiteCache.delete(_mdLiteCache.keys().next().value);
       _mdLiteCache.set(cacheKey, rendered);
@@ -17955,8 +18186,9 @@
     const index = Math.max(0, imgs.indexOf(img));
     openClaudeRefViewer(null, gallery[index].ref, '', gallery[index].src, { gallery, index });
   });
-  function syncContextRing(el, ctx) {
-    if (el) setUsageMeter(el, 'meterCtx', ctx?.max ? ctx : null);
+  // pending: no count yet (a new chat, or one from before counts were kept), but the next reply brings one: an empty row.
+  function syncContextRing(el, ctx, pending = false) {
+    if (el) setUsageMeter(el, 'meterCtx', ctx?.max ? ctx : pending ? { used: 0, max: 0 } : null);
   }
   // Both halves are kept on the button (data-meter-ctx / data-meter-plan) because each is synced from a different place.
   const fmtTokens = v => v >= 1e6 ? `${+(v / 1e6).toFixed(1)}M` : v >= 1e3 ? `${+(v / 1e3).toFixed(1)}k` : String(v);
@@ -17970,7 +18202,7 @@
     if (el.hidden) { if (_skillPop?.anchor === el) _skillPop.close(); return; }
     const pct = v => Math.min(100, Math.max(0, Math.round(v)));
     // The plan row shows the shortest window (the session limit); per-model quotas without a length show the fullest one.
-    const cp = ctx && pct(ctx.used / ctx.max * 100), top = plan?.windows.reduce((a, b) => (
+    const cp = ctx && pct(ctx.max ? ctx.used / ctx.max * 100 : 0), top = plan?.windows.reduce((a, b) => (
       a.mins && b.mins ? (b.mins < a.mins ? b : a) : a.mins ? a : b.mins ? b : b.used > a.used ? b : a));
     el.style.setProperty('--ctx-cells', ctx ? meterCells(cp, 8) : 0);
     el.style.setProperty('--plan-cells', top ? meterCells(usagePercent(top.used), 8) : 0);
@@ -17978,10 +18210,10 @@
     el.classList.toggle('no-plan', !top);
     el.classList.toggle('warm', top?.used >= 70);
     el.style.setProperty('--heat', top ? quotaHeat(top.used) : 0);
-    el.setAttribute('aria-label', [ctx && `Context: ${fmtTokens(ctx.used)} of ${fmtTokens(ctx.max)} tokens (${cp}%)`,
+    el.setAttribute('aria-label', [ctx && (ctx.max ? `Context: ${fmtTokens(ctx.used)} of ${fmtTokens(ctx.max)} tokens (${cp}%)` : 'Context: counted at the next reply'),
       top && `${plan.name} usage: ${top.label} ${pct(usagePercent(top.used))}% ${usageRemaining() ? 'left' : 'used'}`].filter(Boolean).join(', '));
     // Hover: the meter in brief, e.g. "Context 19% · Session 42% · Weekly 85%" (the card has the rest).
-    el.dataset.tip = [ctx && `Context ${cp}%`, ...(plan?.windows || []).map(w => `${w.label} ${pct(usagePercent(w.used))}%${usageRemaining() ? ' left' : ''}`)].filter(Boolean).join(' · ');
+    el.dataset.tip = [ctx && (ctx.max ? `Context ${cp}%` : 'Context: counted at the next reply'), ...(plan?.windows || []).map(w => `${w.label} ${pct(usagePercent(w.used))}%${usageRemaining() ? ' left' : ''}`)].filter(Boolean).join(' · ');
     el._cardHtml = usageCardHtml(ctx, cp, plan);
     // An open card follows the live data; rebuilt only when its content changed.
     const pop = _skillPop?.anchor === el && _skillPop.pop;
@@ -18016,7 +18248,8 @@
     const N = 24, cells = (kinds, extra = '') => `<div class="uc-cells">${kinds.map(k => `<i${k ? ` class="${k}"` : ''}></i>`).join('')}${extra}</div>`;
     const row = (k, v, cls = '') => `<div class="uc-row${cls}"><span>${k}</span><span class="uc-num">${v}</span></div>`;
     let left = '';
-    if (ctx) {
+    if (ctx && !ctx.max) left = `<section class="uc-col"><div class="uc-head"><span class="uc-title">Context window</span></div>${cells(Array(N).fill(''))}<div class="uc-rows">Counted at the agent's next reply</div></section>`;
+    else if (ctx) {
       const l = ctx.last, total = meterCells(cp, N);
       const parts = l ? [['new', l.input + l.cacheWrite], ['out', l.output]] : [];
       let rest = total;
@@ -18364,7 +18597,8 @@
     const t = ws.chat, replacingPreview = flow._showingHistoryPreview && !preview;
     flow._showingHistoryPreview = preview;
     if (!preview && segs[segs.length - 1]?.harness === 'codex' && hist[hist.length - 1]?.turnState) ws._chatTurnState = hist[hist.length - 1].turnState;
-    syncContextRing(threadPart(surface, 'ctx'), hist[hist.length - 1]?.ctx);
+    const lastSeg = hist[hist.length - 1];
+    syncContextRing(threadPart(surface, 'ctx'), lastSeg?.ctx, !!window.electronAPI?.threadHistory && !lastSeg?.unsupported);
     // A side chat's forked session starts with a copy of the thread's history: like T3 Code, it shows
     // only what was said in the side chat itself (the agent still has the rest).
     if (ws.chat?.side && ws.chat.createdAt) for (const h of hist) h.items = h.items.filter(m => !m.ts || Date.parse(m.ts) >= ws.chat.createdAt - 2000);
@@ -19266,7 +19500,7 @@
     if (el) claimed.add(el);
     if (!el) {
       el = window.OpenUIView.mount(src, {
-        highlight: (code, lang) => hlFence(code, lang),
+        codeBlock: codeBlockHtml,
         markdown: mdLite,
         icons: loadLucideNames, // OpenUI Icon(name): Lucide codepoints
         // The part of the history a chart tooltip may use: the composer floats over the flow's bottom padding.

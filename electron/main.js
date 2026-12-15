@@ -2336,6 +2336,7 @@ app.whenReady().then(async () => {
   ensureConfigDir();
   const { protocol, net } = require('electron');
   sttModels.setupSttModels({ protocol, ipcMain, net, dir: path.join(CONFIG_DIR, 'models') });
+  require('./claude-voice').setupClaudeVoice({ ipcMain, dir: path.join(CONFIG_DIR, 'voice'), env: () => providers.envFor('claude', terminalEnv()) });
   initActiveProfile();
   if (cliArgs.cmd === 'list') {
     try { headlessList(cliArgs); } catch (err) { console.error('[cli] list:', err.message); }

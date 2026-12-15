@@ -40,6 +40,14 @@ const a = el();
 context.syncContextRing(a, null);
 assert.equal(a.hidden, true);
 
+// No count yet (new chat): an empty context row, even without a plan (OpenCode).
+context.syncContextRing(a, null, true);
+assert.equal(a.hidden, false);
+assert.equal(a.props['--ctx-cells'], 0);
+assert.ok(a.classes.has('no-plan') && !a.classes.has('no-ctx'));
+assert.equal(a.dataset.tip, 'Context: counted at the next reply');
+assert.ok(a._cardHtml.includes('Context window') && !/NaN|0 \/ 0/.test(a._cardHtml + a.attrs['aria-label']));
+
 // Context only: one row (plan row hidden), card has only the context column.
 context.syncContextRing(a, ctx);
 assert.equal(a.hidden, false);

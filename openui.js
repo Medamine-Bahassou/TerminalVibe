@@ -125,9 +125,11 @@
       return el;
     },
     CodeBlock(p, ctx) {
-      const pre = h('pre', 'thr-code oui-code'), code = h('code', 'hljs');
-      pre.dataset.lang = str(p.language);
-      if (ctx.opts.highlight) code.innerHTML = ctx.opts.highlight(str(p.codeString), str(p.language)); else code.textContent = str(p.codeString);
+      // The chat's own code block (label, Copy, Run); the phone has no such buttons, only colors.
+      const el = h('div'), text = str(p.codeString), lang = str(p.language);
+      if (ctx.opts.codeBlock) { el.innerHTML = ctx.opts.codeBlock(text, lang); return el.firstChild; }
+      const pre = h('pre', 'thr-code'), code = h('code', 'hljs', text);
+      if (ctx.opts.highlight) code.innerHTML = ctx.opts.highlight(text, lang);
       pre.append(code);
       return pre;
     },
@@ -538,7 +540,7 @@
       const el = h('div', 'oui-accordion');
       el.append(...(p.items || []).filter(isEl).map((n, i) => {
         const d = h('details', 'oui-acc'), s = h('summary', 'oui-acc-head'), body = h('div', 'oui-acc-body');
-        s.append(h('span', '', n.props.trigger), icon('ph-caret-down'));
+        s.append(icon('ph-caret-right'), h('span', '', n.props.trigger));
         body.append(...kids(n.props.content, ctx));
         d.open = i === 0; d.append(s, body);
         return d;
@@ -553,7 +555,7 @@
         body.append(...kids(n.props.content, ctx));
         if (flat) { const s = h('section', 'oui-section'); s.append(h('div', 'oui-section-title', n.props.trigger), body); return s; }
         const d = h('details', 'oui-acc'), s = h('summary', 'oui-acc-head');
-        s.append(h('span', '', n.props.trigger), icon('ph-caret-down'));
+        s.append(icon('ph-caret-right'), h('span', '', n.props.trigger));
         d.open = i === 0; d.append(s, body);
         return d;
       }));

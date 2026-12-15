@@ -75,6 +75,10 @@ A subagent shows as a row in the turn: its harness's logo with a status icon (sp
 - **Any harness**: Claude Code, Codex, OpenCode and Antigravity chats get TerminalVibe's `delegate_task` tool (a small MCP server, `electron/delegate-mcp.js`), so you can ask any of them for a subagent on Codex, Claude Code or OpenCode, with a model ("a codex subagent", "an opencode hy4 subagent"). It runs headless in the chat's folder (`codex exec`, `claude -p`, `opencode run`) and returns its report. Each harness uses its own settings from Settings > Providers. Stop stops it too, and the same task can be delegated any number of times.
 - **Permissions**: a subagent can't ask, so it gets what the chat allows without asking, at the moment it starts (a change in the chat applies to the next subagent). Full access gives it full access; Plan or Read only makes it read only; Claude Code's other modes ask before the tool runs, then let it edit the workspace; Codex Workspace write and OpenCode or Antigravity Auto / Accept edits let it edit; Ask first in Codex, OpenCode or Antigravity makes it read only.
 
+## HTML in replies
+
+Replies are markdown, and raw HTML in them renders too: text tags (`<b>`, `<kbd>`, `<sub>`, `<br>`…), `<details>`, tables, lists, headings, images, inline `<svg>` and styled `<div>`s, with markdown allowed inside. Entities such as `&nbsp;` work as well. It always looks like the app: inline styles keep their layout, while `mdHtmlLook` turns colors into the theme's tones (error, warning, success, accent, muted), snaps type, spacing and corners to the app's scales, and drops shadows, gradients and fonts. HTML and OpenUI share the markdown components: one code block (`codeBlockHtml`, for fences, `<pre>` and `CodeBlock`), and `<details>`, badges and button links are OpenUI's Accordion, Tag and Button. `mdLite` in `app.js` rebuilds each tag from a list of allowed tags, attributes and CSS properties: scripts, event handlers, ids, classes, positioning and CSS `url()` are dropped, and a tag outside the list (`<script>`, `<form>`, `<your-name>`, JSX) shows as text. Your own messages show exactly as typed, and a fenced `html` block stays code. Test: `node scripts/test-chat-html.js` (pass a `.png` path to render `scripts/html-sample.md`, which uses every supported tag).
+
 ## Interactive UI (OpenUI)
 
 Agents can answer with live UI (forms, pickers, buttons, charts, tables, lists, tabs) written in [OpenUI Lang](https://github.com/thesysdev/openui), Thesys's open generative UI language. A fenced block tagged `openui` (or `openui-lang`) holding an OpenUI Lang program (`root = Card([...])`, one `name = Component(args)` per line) renders in place as part of the reply, not as a code block (until the block is complete, it streams in as code). OpenUI's own parser and runtime (`@openuidev/lang-core`, bundled into `vendor/openui.min.js`) parse and evaluate it and keep form state; `openui.js` draws the components in the app's design system instead of OpenUI's React kit. Each block is a standalone UI.
@@ -100,6 +104,16 @@ TerminalVibe keeps a copy of each workspace's chat in `~/.terminalvibe/threads/<
 Workspaces saved as threads by older versions load as plain workspaces with their chat.
 
 Tests: `node scripts/test-threads.js`, which is part of `npm test`.
+
+## Dictation
+
+The composer mic (desktop only) writes speech into the draft. Right-click it to switch engines. Local Vosk and Whisper models run offline for every agent.
+
+**Claude Code voice** is offered in Claude chats only. Claude Code has `/voice` only in its interactive UI, so `electron/claude-voice.js` runs a hidden one in tap mode (`--settings`, your own settings files are not changed), in `~/.terminalvibe/voice`. The mic button presses Space to start and stop. The transcript comes back through a `UserPromptSubmit` hook that blocks the prompt, so nothing is sent to a model, and the hidden session's transcript file is deleted. Claude Code sends the audio to Anthropic with its own sign-in (a Claude.ai account, no API key) and uses its `language` setting. The first use asks the user to trust the folder.
+
+Do not call Claude Code's speech service directly or send its `dictate` control request: the first needs the user's Claude.ai token, and the second is reserved for the VS Code extension.
+
+Tests: `node scripts/test-claude-voice.js`.
 
 ## Mobile app
 
