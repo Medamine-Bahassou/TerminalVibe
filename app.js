@@ -804,7 +804,9 @@
   }
 
   async function dropFilesIntoTerminal(entry, files) {
-    if (!entry?.term || entry.type === 'browser' || entry.locked || entry.dead || !files.length) return;
+    if (!entry || entry.type === 'browser' || entry.locked || entry.dead || !files.length) return;
+    if (typeof ensureTerminal === 'function') ensureTerminal(entry);
+    if (!entry.term) return;
     const target=entry.term;
     const available=()=>!entry.locked && !entry.dead && entry.term===target && findTermById(entry.id)?.term===entry;
     const notice = document.createElement('div');
@@ -876,7 +878,9 @@
   // Clipboard images take priority over accompanying alt text/URLs. Claude
   // handles its own image shortcut so attachments become native image chips.
   async function doPaste(entry, clipboardData = null) {
-    if (!entry?.term || entry.type === 'browser' || entry.locked || entry.dead) return;
+    if (!entry || entry.type === 'browser' || entry.locked || entry.dead) return;
+    if (typeof ensureTerminal === 'function') ensureTerminal(entry);
+    if (!entry.term) return;
     const target = entry.term;
     const available = () => !entry.locked && !entry.dead && entry.term === target && findTermById(entry.id)?.term === entry;
     const pasteText = text => { if (text && available()) target.paste(text); };
@@ -1583,7 +1587,7 @@
           const oscCwd = _extractOSC7Cwd(data);
           if (oscCwd) result.term.cwd = oscCwd;
           result.term._lastOut = Date.now(); // same as writePtyData (Electron)
-          result.term.term.write(data);
+          writeEntryOutput(result.term, data);
           phoneTermTap(sid, data);
         }
       } else {
@@ -1804,9 +1808,34 @@
     if (cwd) learnTerminalUsernames(cwd);
     if (_termUsers.size !== learned) refreshTerminalTabLabels();
   }
+  // Lazy terminals (restored tabs hidden at startup): the PTY runs but no xterm
+  // exists yet (see ensureTerminal). Output is buffered bounded and replayed
+  // into the terminal when it is created; Electron chunks are acked as soon as
+  // they are buffered (below), so main never stalls a hidden shell. A busy
+  // hidden tab that outgrows the buffer gets its terminal created instead of
+  // dropping output, so its scrollback trims exactly like a normal tab's.
+  const LAZY_BUF_MAX = 512 * 1024;
+  function bufferLazyOutput(entry, data) {
+    const text = typeof data === 'string' ? data : (entry._lazyDec ||= new TextDecoder()).decode(data, { stream: true });
+    if (!text) return;
+    learnTerminalOutputUsernames(text);
+    entry._lazyBuf = (entry._lazyBuf || '') + text;
+    if (entry._lazyBuf.length > LAZY_BUF_MAX) ensureTerminal(entry);
+  }
+  // Write into an entry's terminal, buffering instead while it does not exist yet.
+  function writeEntryOutput(entry, data) {
+    if (!entry || entry.type === 'browser') return;
+    if (entry.term) entry.term.write(data);
+    else bufferLazyOutput(entry, data);
+  }
   function writePtyData(result, id, data, flush) {
     const entry = result?.term;
     if (entry) entry._lastOut = Date.now(); // lets a thread wait for an agent to settle
+    if (entry && entry.type !== 'browser' && !entry.term) {
+      if (data) bufferLazyOutput(entry, data);
+      window.electronAPI.terminalAck?.(id, data.length); // ack when buffered, not when written
+      return;
+    }
     const xterm = entry?.type !== 'browser' && entry?.term;
     if (xterm) {
       data = (entry._held || '') + data;
@@ -2123,7 +2152,7 @@
       for (const t of terms) {
         if (t.type !== 'browser') {
           t._bgTransparent = termHasBgImage(t);
-          t.term.options.theme = makeXtermTheme(theme, t._bgTransparent);
+          if (t.term) t.term.options.theme = makeXtermTheme(theme, t._bgTransparent);
         }
       }
     }
@@ -2256,11 +2285,11 @@
     slot.style.setProperty('--tv-bg-image-opacity', usePerTab ? String(bgImageAlpha(wsp)) : '0');
 
     // Let the panel's layers show through the cell grid when an image is up.
-    if (entry.type !== 'browser' && entry.term) {
+    if (entry.type !== 'browser') {
       const wantTransparent = termHasBgImage(entry);
       if (entry._bgTransparent !== wantTransparent) {
         entry._bgTransparent = wantTransparent;
-        entry.term.options.theme = makeXtermTheme(currentTheme, wantTransparent);
+        if (entry.term) entry.term.options.theme = makeXtermTheme(currentTheme, wantTransparent);
       }
     }
 
@@ -3533,6 +3562,11 @@
     }
 
     container.style.display = 'block';
+    // First show of this workspace (or of its on-screen tabs in a cached
+    // container): create their xterms now, before any pending PTY spawn.
+    for (const entry of getWorkspaceTerminals(wsp)) {
+      if (entry.type !== 'browser' && isTermOnScreen(wsp, entry.id)) ensureTerminal(entry);
+    }
     if (nativePtyReady) {
       for (const entry of getWorkspaceTerminals(wsp)) {
         if (entry.pending && isTermOnScreen(wsp, entry.id)) restorePendingTerminal(entry);
@@ -3567,7 +3601,7 @@
       const active = all.find(x => x.id === wsp.activeTermId);
       if (active && active.el) {
         focusSlot(active);
-        if (active.type !== 'browser') active.term.focus();
+        if (active.type !== 'browser') active.term?.focus();
       }
       updateFocusedGroup();
       syncBrowserSlots();
@@ -3587,6 +3621,7 @@
       all.forEach(term => fitTerm(term));
       syncBrowserSlots();
     }, 350);
+    scheduleIdleWarmup(); // this workspace's hidden tabs/siblings, during idle
   }
 
   // Workspace ids in the sidebar's visual order: pinned items first (in their
@@ -3710,6 +3745,8 @@
   // Below Chromium's ~16 context cap; keeps WebGL available to the active and
   // recently-active terminals without ever exhausting the pool (blank canvas).
   const _WEBGL_MAX = 8;
+  // (Measured: WebGL contexts are cheap once GPU tile rasterization is off
+  // in main — the tile textures, not GL contexts, were the GPU memory.)
   // Keep an explicitly selected Courier font, but don't fall back to its thin,
   // serif glyphs just because the preferred coding font isn't installed.
   function terminalFontFamily(family) {
@@ -3749,22 +3786,63 @@
     term._canvasAddon?.dispose();
     term._canvasAddon = null;
   }
-  // Attach WebGL on first show and KEEP it while hidden (dispose+recreate on
-  // every tab switch paid a full context/shaders rebuild each time and stalled
-  // switching). Contexts are only released when the live count hits _WEBGL_MAX,
-  // evicting the least-recently-used terminal. Closing a terminal releases its
+  // Attach WebGL on first show. While hidden the renderer is kept for a short
+  // grace period (dispose+recreate on every tab switch paid a full
+  // context/shaders rebuild each time and stalled switching), then the
+  // terminal PARKS: WebGL and Canvas addons are disposed so their GPU
+  // textures and backing stores are freed, leaving xterm's DOM renderer
+  // behind the display:none slot. Output keeps flowing into the buffer;
+  // showing the terminal again re-attaches here. Visible contexts are still
+  // capped at _WEBGL_MAX with LRU eviction. Closing a terminal releases its
   // addon via xterm's dispose, so the count self-heals (we scan, not count).
-  function _syncWebgl(entry, visible) {
+  const _PARK_GRACE_MS = 8000;
+  function _parkTermRenderers(entry) {
+    const term = entry?.term;
+    entry._parkTimer = null;
+    if (!term || entry.dead) return;
+    // Shown again meanwhile (a show path that missed _syncWebgl): leave it.
+    const el = entry.el;
+    if (el && el.offsetParent !== null && el.style.display !== 'none') return;
+    try { term._webglAddon?.dispose(); } catch {}
+    term._webglAddon = null;
+    try { term._canvasAddon?.dispose(); } catch {}
+    term._canvasAddon = null;
+    entry._parked = true;
+  }
+  function _schedulePark(entry) {
+    if (!entry?.term || entry._parked || entry._parkTimer) return;
+    if (!entry.term._webglAddon && !entry.term._canvasAddon) return; // DOM renderer only: nothing to free
+    entry._parkTimer = setTimeout(() => _parkTermRenderers(entry), _PARK_GRACE_MS);
+  }
+  function _syncWebgl(entry, visible, defer = false) {
     if (!entry || entry.type === 'browser' || !entry.term) return;
     const term = entry.term;
     // The chat hides its shell. Promoting that shell to WebGL can block the
     // tab switch and evict a renderer that is in use by a visible terminal.
     visible = visible && (!entry.threadHistory || entry._cliView);
+    if (visible) { clearTimeout(entry._parkTimer); entry._parkTimer = null; entry._parked = false; }
     if (!visible || entry._webglUnavailable) {
-      if (!term._webglAddon) _useCanvas(entry);
+      if (!term._webglAddon && !entry._parked) _useCanvas(entry);
+      _schedulePark(entry);
       return;
     }
     if (term._webglAddon) { entry._webglLastUse = performance.now(); return; }
+    // Show paths (tab click, new tab, CLI view) pass defer: creating the GL
+    // context + shaders blocks the click handler for ~60ms (measured), while
+    // the DOM renderer paints the first frame fine. Attach in the next idle
+    // slice instead; a switch away meanwhile just leaves it parked/DOM.
+    if (defer && !entry._webglQueued) {
+      entry._webglQueued = true;
+      const attach = () => {
+        entry._webglQueued = false;
+        if (!entry.term || entry.dead || entry.threadHistory && !entry._cliView) return;
+        if (!entry.el || entry.el.offsetParent === null || entry.el.style.display === 'none') return;
+        _syncWebgl(entry, true);
+      };
+      if (window.requestIdleCallback) requestIdleCallback(attach, { timeout: 600 });
+      else requestAnimationFrame(() => setTimeout(attach, 0));
+      return;
+    }
     let live = 0, oldest = null, oldestT = Infinity;
     for (const wsp of workspaces) {
       for (const t of getWorkspaceTerminals(wsp)) {
@@ -3776,6 +3854,7 @@
     }
     if (live >= _WEBGL_MAX && oldest && oldest.term._webglAddon) {
       _releaseWebgl(oldest);
+      _schedulePark(oldest); // evicted + hidden: free its Canvas backing store too
     }
     try {
       if (term._canvasAddon) {
@@ -3796,18 +3875,178 @@
       console.warn('[terminal] WebGL unavailable; using Canvas', e);
     }
   }
+  // Minimizing/backgrounding the window hides every slot at once: schedule a
+  // park for each terminal instead of holding their GPU textures indefinitely.
+  // Coming back re-syncs from real slot visibility (visible ones unpark).
+  document.addEventListener('visibilitychange', () => {
+    if (!workspaces?.length) return;
+    for (const wsp of workspaces) for (const t of getWorkspaceTerminals(wsp)) {
+      if (t.type === 'browser' || !t.term) continue;
+      _syncWebgl(t, !document.hidden && !!t.el && t.el.offsetParent !== null && t.el.style.display !== 'none', true);
+    }
+  });
 
   function _loadTerminalImages(term) {
-    // Install before processing PTY output so capability probes advertise SIXEL
-    // and Yazi can select native previews. The addon also enables pixel reports.
-    const addon = new ImageAddon.ImageAddon({
-      sixelSupport: true,
-      iipSupport: true,
-      enableSizeReports: true,
-      storageLimit: 32,
-    });
-    term.loadAddon(addon);
-    term._imageAddon = addon;
+    // Lazy ImageAddon: install a shim before processing PTY output so capability
+    // probes still advertise SIXEL (DA1), graphics attributes and pixel-size
+    // reports exactly like the addon, but the addon's per-terminal WASM sixel
+    // decoder (~0.5 MB ArrayBuffer each) is only created on the first sixel/IIP
+    // image. The shim buffers that first image, loads the real addon, delegates
+    // the buffered payload to its handlers (the parser pauses for the async
+    // load/decode, so the image still lands at the right cursor), then
+    // unregisters itself and the real addon owns the terminal from then on.
+    let real = null, loadPromise = null, disposed = false, epoch = 0;
+    let paletteLimit = 256, sixelScrolling = true;
+    const disposables = [];
+    const shimReset = () => { epoch++; paletteLimit = 256; sixelScrolling = true; };
+    const report = s => { try { term._core?.coreService?.triggerDataEvent?.(s); } catch { } };
+    const toBytes = str => {
+      const b = new Uint8Array(str.length);
+      for (let i = 0; i < str.length; i++) b[i] = str.charCodeAt(i) & 0xff;
+      return b;
+    };
+    function disposeShim() {
+      for (const d of disposables.splice(0)) { try { d.dispose(); } catch { } }
+    }
+    function ensureLoaded() {
+      if (real) return Promise.resolve(real);
+      if (!loadPromise) {
+        loadPromise = (async () => {
+          if (typeof ImageAddon === 'undefined') {
+            await new Promise((resolve, reject) => {
+              const s = document.createElement('script');
+              s.src = 'vendor/xterm/xterm-addon-image.js';
+              s.onload = resolve;
+              s.onerror = () => reject(new Error('image addon script failed'));
+              document.head.append(s);
+            });
+          }
+          const addon = new ImageAddon.ImageAddon({
+            sixelSupport: true,
+            iipSupport: true,
+            enableSizeReports: true,
+            storageLimit: 32,
+          });
+          // Carry the pre-image state the shim already answered probes with.
+          if (addon._opts) { addon._opts.sixelPaletteLimit = paletteLimit; addon._opts.sixelScrolling = sixelScrolling; }
+          term.loadAddon(addon);
+          real = addon;
+          term._imageAddon = addon;
+          return addon;
+        })().catch(err => { loadPromise = null; throw err; });
+      }
+      return loadPromise;
+    }
+    async function delegateSixel(data, params) {
+      const myEpoch = epoch;
+      let addon;
+      try { addon = await ensureLoaded(); } catch { return false; }
+      const handler = addon._handlers?.get?.('sixel');
+      if (!handler) {
+        // Addon internals changed shape: replay the sequence for the real handler.
+        disposeShim();
+        if (!disposed && epoch === myEpoch) {
+          const ps = (params || []).map(p => Array.isArray(p) ? p.join(':') : p).join(';');
+          try { term.write('\x1bP' + ps + 'q' + data + '\x1b\\'); } catch { }
+        }
+        return true;
+      }
+      const bytes = toBytes(data);
+      const pv = i => Array.isArray(params?.[i]) ? params[i][0] : (params?.[i] || 0);
+      const fake = { params: Int32Array.from([pv(0) | 0, pv(1) | 0]) };
+      // The WASM decoder instantiates async; the parser stays paused meanwhile.
+      for (let i = 0; i < 200 && !disposed && !handler._dec; i++) await new Promise(r => setTimeout(r, 10));
+      if (disposed || epoch !== myEpoch) { disposeShim(); return true; }
+      try { handler.hook(fake); handler.put(bytes, 0, bytes.length); handler.unhook(true); } catch { }
+      disposeShim();
+      return true;
+    }
+    async function delegateIip(data) {
+      const myEpoch = epoch;
+      let addon;
+      try { addon = await ensureLoaded(); } catch { return false; }
+      const handler = addon._handlers?.get?.('iip');
+      if (!handler || typeof handler.start !== 'function' || typeof handler.put !== 'function' || typeof handler.end !== 'function') {
+        disposeShim();
+        if (!disposed && epoch === myEpoch) { try { term.write('\x1b]1337;' + data + '\x07'); } catch { } }
+        return true;
+      }
+      if (disposed || epoch !== myEpoch) { disposeShim(); return true; }
+      let result;
+      try {
+        const bytes = toBytes(data);
+        handler.start(); handler.put(bytes, 0, bytes.length);
+        result = handler.end(true);
+      } catch { result = true; }
+      const done = await result;
+      disposeShim();
+      return done;
+    }
+    const shim = {
+      activate(t) {
+        if (t.options) {
+          const wo = t.options.windowOptions || {};
+          wo.getWinSizePixels = true; wo.getCellSizePixels = true; wo.getWinSizeChars = true;
+          t.options.windowOptions = wo;
+        }
+        const reg = d => { if (d?.dispose) disposables.push(d); };
+        reg(t.parser.registerCsiHandler({ final: 'c' }, params => {
+          if (params[0]) return true;
+          report('\x1b[?62;4;9;22c');
+          return true;
+        }));
+        reg(t.parser.registerCsiHandler({ prefix: '?', final: 'h' }, params => {
+          for (const p of params) if (p === 80) sixelScrolling = false;
+          return false;
+        }));
+        reg(t.parser.registerCsiHandler({ prefix: '?', final: 'l' }, params => {
+          for (const p of params) if (p === 80) sixelScrolling = true;
+          return false;
+        }));
+        reg(t.parser.registerCsiHandler({ prefix: '?', final: 'S' }, params => {
+          if (params.length < 2) return true;
+          const [a, b] = params;
+          if (a === 1) {
+            if (b === 1) report(`\x1b[?1;0;${paletteLimit}S`);
+            else if (b === 2) { paletteLimit = 256; report('\x1b[?1;0;256S'); }
+            else if (b === 3) {
+              if (params.length > 2 && !(params[2] instanceof Array) && params[2] <= 4096) { paletteLimit = params[2]; report(`\x1b[?1;0;${paletteLimit}S`); }
+              else report('\x1b[?1;2S');
+            }
+            else if (b === 4) report('\x1b[?1;0;4096S');
+            else report('\x1b[?1;2S');
+            return true;
+          }
+          if (a === 2) {
+            if (b === 1) {
+              const screen = t.element?.querySelector?.('.xterm-screen');
+              const w = screen?.clientWidth || (t.cols || 80) * 7, h = screen?.clientHeight || (t.rows || 24) * 14;
+              if (w * h < 16777216) report(`\x1b[?2;0;${w.toFixed(0)};${h.toFixed(0)}S`);
+              else report('\x1b[?2;0;4096;4096S');
+            }
+            else if (b === 4) report('\x1b[?2;0;4096;4096S');
+            else report('\x1b[?2;2S');
+            return true;
+          }
+          report(`\x1b[?${a};1S`);
+          return true;
+        }));
+        reg(t.parser.registerCsiHandler({ intermediates: '!', final: 'p' }, () => { shimReset(); return false; }));
+        reg(t.parser.registerEscHandler({ final: 'c' }, () => { shimReset(); return false; }));
+        try {
+          const d = t._core?._inputHandler?.onRequestReset?.(() => shimReset());
+          if (d?.dispose) disposables.push(d);
+        } catch { }
+        reg(t.parser.registerDcsHandler({ final: 'q' }, (data, params) => delegateSixel(data, params)));
+        reg(t.parser.registerOscHandler(1337, data => delegateIip(data)));
+      },
+      dispose() {
+        disposed = true;
+        disposeShim();
+      },
+    };
+    term.loadAddon(shim);
+    term._imageAddon = shim;
   }
 
   function setAutomaticTerminalTitle(entry, title) {
@@ -4537,10 +4776,47 @@
   }
 
   function _createTermEntry(wsp, id, label) {
+    // Lazy: a restored tab gets no xterm until it is first shown (or explicitly
+    // read). ensureTerminal() below is the single entry point that creates it.
+    return { id, label, term: null, fit: null, search: null, el: null, opened: false, locked: false, _bgTransparent: false };
+  }
+
+  function _openTermIfSlot(entry) {
+    if (entry._termOpened || !entry.term) return;
+    const wrap = entry.el?.querySelector(':scope > .term-wrap');
+    if (!wrap) return; // no slot yet (or a chat bottom panel, opened by its caller)
+    entry.term.open(wrap);
+    entry._termOpened = true;
+    setupTerminalWheel(entry);
+    try { _termFitObserver.observe(entry.el); } catch { }
+    applyTermBgImage(entry);
+    updateTermLockBadge(entry);
+    _syncWebgl(entry, entry.el.offsetParent !== null && entry.el.style.display !== 'none', true);
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        if (entry.term && !entry.dead && entry.el && entry.el.offsetParent !== null) {
+          const rect = entry.el.getBoundingClientRect();
+          if (rect.width >= 20 && rect.height >= 20) fitTerm(entry);
+        }
+      });
+    });
+  }
+  function _flushLazyOutput(entry) {
+    if (!entry._lazyBuf || !entry.term) return;
+    const buf = entry._lazyBuf; entry._lazyBuf = '';
+    entry.term.write(buf);
+  }
+  // The one lazy getter: create the xterm (and addons) on first use, open it
+  // into its slot when it has one, and replay buffered PTY output. Safe to
+  // call repeatedly; returns null for browser tabs.
+  function ensureTerminal(entry) {
+    if (!entry || entry.type === 'browser') return null;
+    if (entry.term) { _openTermIfSlot(entry); _flushLazyOutput(entry); return entry.term; }
+    const id = entry.id;
     const term = new Terminal({
-      theme: makeXtermTheme(currentTheme),
+      theme: makeXtermTheme(currentTheme, entry._bgTransparent),
       fontFamily: terminalFontFamily(currentFontFamily),
-      fontSize: currentFontSize,
+      fontSize: entry._customFontSize || currentFontSize,
       lineHeight: currentLineHeight,
       cursorBlink: currentCursorBlink,
       cursorStyle: currentCursorStyle,
@@ -4584,7 +4860,7 @@
       }
     });
 
-    const entry = { id, label, term, fit: fitAddon, search: searchAddon, el: null, opened: false, locked: false, _bgTransparent: false };
+    entry.term = term; entry.fit = fitAddon; entry.search = searchAddon;
     setupTerminalTitles(entry);
     setupClaudeImageLinks(entry);
     term.buffer.onBufferChange(buffer => {
@@ -4632,7 +4908,19 @@
     };
     term.onWriteParsed(() => { if (!edgeTimer) edgeTimer = setTimeout(syncEdgeBg, 150); });
     blurTermEmails(term);
-    return entry;
+    if (entry.dead || entry._stdinDisabled) term.options.disableStdin = true;
+    // A Chat tab's shell focus goes to the chat's message box (see syncThreadPanel).
+    if (entry.threadHistory && !term._chatFocus) {
+      term._chatFocus = true;
+      term.focus = () => {
+        if (entry._cliView) return Object.getPrototypeOf(term).focus.call(term);
+        if (_curChat !== entry) { _preferChat = entry; syncThreadPanel(); }
+        if (!thrPage.contains(document.activeElement)) thrInput.focus({ preventScroll: true });
+      };
+    }
+    _openTermIfSlot(entry);
+    _flushLazyOutput(entry);
+    return term;
   }
 
   // Email addresses have a clickable blur overlay; each occurrence toggles independently.
@@ -4983,7 +5271,8 @@
             });
             slot.style.display = entry.type === 'browser' ? 'flex' : 'block';
             body.appendChild(slot);
-            if (entry.type !== 'browser') _syncWebgl(entry, true);
+            if (entry.type !== 'browser') ensureTerminal(entry);
+            if (entry.type !== 'browser') _syncWebgl(entry, true, true);
             focusSlot(entry);
             // Double RAF ensures DOM has rendered and canvas is ready
             requestAnimationFrame(() => {
@@ -5268,7 +5557,7 @@
             // Rewriting an identical display invalidates style for the slot (and its overlay),
             // so only touch the slots whose visibility actually changed.
             if (slot.style.display !== display) slot.style.display = display;
-            if (t.type !== 'browser') _syncWebgl(t, isActive);
+            if (t.type !== 'browser') _syncWebgl(t, isActive, true);
             if (t.type === 'browser') {
               if (isActive) resumeBrowserTab(t);
               else {
@@ -5286,6 +5575,7 @@
       }
       const t = target;
       if (activeGroupEl) syncGroupChatButton(activeGroupEl, t);
+      if (t && t.type !== 'browser') ensureTerminal(t); // first show creates the xterm
       if (nativePtyReady) restorePendingTerminal(t);
       // syncThreadPanel repositions chat surfaces (and pairs side panels) itself; doing it here
       // as well walked every group twice on each tab click.
@@ -5346,6 +5636,7 @@
       requestAnimationFrame(() => requestAnimationFrame(syncOverlay));
       setTimeout(syncOverlay, 100);
     }
+    scheduleIdleWarmup(); // MRU changed: warm the next likely tabs during idle
     scheduleNavigationSave();
   }
 
@@ -5593,6 +5884,7 @@
           try {
             if (entry.term) { _disposeTermRenderers(entry.term); entry.term.dispose(); }
           } catch { }
+          _phoneTerms.delete(termId); // release the phone-mirror ring (up to 512KB of decoded output) with the terminal
         });
       }
     } else {
@@ -5705,6 +5997,7 @@
         if (newEntry && newEntry.el) {
           focusSlot(newEntry);
 
+          if (newEntry.type !== 'browser') ensureTerminal(newEntry);
           if (newEntry.type !== 'browser' && newEntry.term) {
             setTimeout(() => {
               newEntry.term.focus();
@@ -5897,8 +6190,10 @@
     if (t._chatOwner) { closeChatBottomTerm(t._chatOwner, t); return; }
     // Other agent panes returned to a shell when the agent ended, so this exit is the user's: close like any tab.
     if (t.agentManaged && t.keepOnExit) {
-      t.term.write(`\r\n[Agent process exited: ${code}]\r\n`);
-      t.term.options.disableStdin = true;
+      if (typeof writeEntryOutput === 'function') writeEntryOutput(t, `\r\n[Agent process exited: ${code}]\r\n`);
+      else t.term?.write(`\r\n[Agent process exited: ${code}]\r\n`);
+      t._stdinDisabled = true;
+      if (t.term) t.term.options.disableStdin = true;
       renderPaneArea();
       saveState();
       return;
@@ -5919,8 +6214,10 @@
   function handleError(id, msg) {
     const result = findTermById(id);
     if (result) {
-      result.term.term.write(`\r\n\x1b[31m[Error: ${msg}]\x1b[0m\r\n`);
-      result.term.term.options.disableStdin = true;
+      if (typeof writeEntryOutput === 'function') writeEntryOutput(result.term, `\r\n\x1b[31m[Error: ${msg}]\x1b[0m\r\n`);
+      else result.term.term?.write(`\r\n\x1b[31m[Error: ${msg}]\x1b[0m\r\n`);
+      result.term._stdinDisabled = true;
+      if (result.term.term) result.term.term.options.disableStdin = true;
       result.term.dead = true;
     }
   }
@@ -5928,7 +6225,7 @@
   function syncTerminalSize(entry) {
     if (entry._resizeTimeout) clearTimeout(entry._resizeTimeout);
     entry._resizeTimeout = null;
-    if (entry.dead || findTermById(entry.id)?.term !== entry) return;
+    if (!entry.term || entry.dead || findTermById(entry.id)?.term !== entry) return;
     const { cols, rows } = entry.term;
     if (cols > 0 && rows > 0) {
       entry._resizedAt = Date.now(); // writePtyData holds the redraw that follows
@@ -5945,7 +6242,7 @@
     entry._phoneTimer = setTimeout(() => fitTerm(entry, true), PHONE_HOLD_MS + 50);
   }
   function fitTerm(entry, immediate = false) {
-    if (!entry || !entry.el || entry.type === 'browser') return;
+    if (!entry || !entry.el || entry.type === 'browser' || !entry.term || !entry.fit) return;
     if (entry.dead || entry._draggingBottomTerminal) return;
     // A phone is showing it: it stays at the phone's size until the phone lets go (termRelease) or stops checking in.
     if (Date.now() - (entry._phoneAt || 0) < PHONE_HOLD_MS) return;
@@ -6194,7 +6491,7 @@
     const active = all.find(x => x.id === wsp.activeTermId);
     if (active && active.el) {
       focusSlot(active);
-      if (active.type !== 'browser') active.term.focus();
+      if (active.type !== 'browser') active.term?.focus();
     }
     updateFocusedGroup();
 
@@ -6877,6 +7174,10 @@
         if (isAct && slot.id === focusedSlotId) slot.classList.add('focused');
         else slot.classList.remove('focused');
         body.appendChild(slot);
+        if (isAct && t.type !== 'browser') {
+          ensureTerminal(t); // first show creates the xterm
+          _syncWebgl(t, true, true); // the slot is shown: attach WebGL (deferred to idle, mirrors addTerminal)
+        }
       });
       syncGroupChatButton(groupEl, node.terminals.find(t => t.id === node.activeTermId));
 
@@ -6908,8 +7209,8 @@
           syncThreadSelection();
           if (activeEntry.type === 'browser') {
             if (activeEntry.browserContainer) activeEntry.browserContainer.classList.add('focused');
-          } else if (activeEntry.term) {
-            setTimeout(() => activeEntry.term.focus(), 20);
+          } else if (activeEntry.type !== 'browser') {
+            setTimeout(() => ensureTerminal(activeEntry)?.focus(), 20);
           }
         }
       });
@@ -7494,26 +7795,14 @@
     slot.appendChild(wrap);
 
     entry.el = slot;
-    entry.term.open(wrap);
-    setupTerminalWheel(entry);
+    // No xterm yet: it is created and opened by ensureTerminal() when this tab
+    // is first shown (buildNodeDom for the active tab, activateTerminal,
+    // switchWorkspacePane). Until then the slot is an empty shell.
     entry.opened = true;
     if (entry.threadHistory) queueMicrotask(() => syncThreadPanel()); // the history page moves into its tab
     try { _termFitObserver.observe(slot); } catch { }
-    // Attach WebGL only if the slot is actually on screen (renderPaneArea opens
-    // hidden terminals too; their contexts get attached later on activate).
-    _syncWebgl(entry, slot.offsetParent !== null && slot.style.display !== 'none');
     applyTermBgImage(entry);
     updateTermLockBadge(entry);
-    // Initial fit: ensure terminal fills its slot immediately on first open.
-    // Use RAF to let flex layout settle, then fit if slot has non-zero size.
-    requestAnimationFrame(() => {
-      requestAnimationFrame(() => {
-        if (entry.term && !entry.dead && entry.el && entry.el.offsetParent !== null) {
-          const rect = entry.el.getBoundingClientRect();
-          if (rect.width >= 20 && rect.height >= 20) fitTerm(entry);
-        }
-      });
-    });
 
     // Ctrl+Alt+LeftClick toggles multi-select (skip browser tabs). Capture
     // phase: xterm must never see this click, or a TUI with mouse tracking
@@ -7526,7 +7815,7 @@
     }, true);
     slot.addEventListener('mousedown', () => {
       focusSlot(entry);
-      entry.term.focus(); // a Chat tab routes this to its message box
+      ensureTerminal(entry)?.focus(); // a Chat tab routes this to its message box
     });
 
     // Right-click on terminal body area
@@ -7766,7 +8055,7 @@
       return !window.draggedTermId && !t.includes('Files') && !t.includes('application/x-terminalvibe-tab')
         && (t.includes('text/plain') || t.includes('text/uri-list'));
     };
-    const textTarget = () => { const t = dropTarget(); return t?.term && t.type !== 'browser' && !t.locked && !t.dead ? t : null; };
+    const textTarget = () => { const t = dropTarget(); if (!t || t.type === 'browser' || t.locked || t.dead) return null; if (typeof ensureTerminal === 'function') ensureTerminal(t); return t.term ? t : null; };
     bodyEl.addEventListener('dragenter', e => {
       if (isFileDrag(e)) { e.preventDefault(); return; }
       if (isTextDrag(e)) { if (textTarget()) e.preventDefault(); return; }
@@ -9312,8 +9601,9 @@
     if (cli) {
       requestAnimationFrame(() => {
         if (!tab._cliView || !tab.el?.offsetParent || tab.el.style.display === 'none') return;
-        _syncWebgl(tab, true);
-        fitTerm(tab); tab.term.refresh(0, tab.term.rows - 1); tab.term.focus();
+        _syncWebgl(tab, true, true);
+        const term = typeof ensureTerminal === 'function' ? ensureTerminal(tab) : tab.term;
+        if (term) { fitTerm(tab); term.refresh(0, term.rows - 1); term.focus(); }
       });
       void ensureChatTerminalSession(tab);
     }
@@ -9334,6 +9624,7 @@
     _termFitObserver.unobserve(entry.el);
     _disposeTermRenderers(entry.term);
     entry.term.dispose();
+    _phoneTerms.delete(entry.id); // as in removeTerminal: drop the phone-mirror ring with the terminal
     const shown = !entry.el.hidden;
     entry.el.remove();
     if (owner._bottomTerminal !== entry) { renderChatBottomTabs(owner); return; }
@@ -9483,7 +9774,7 @@
     if (!owner?.threadHistory || owner._cliView || !wsReady) return;
     const entry = owner._bottomTerminal;
     if (!entry) { newChatBottomTerm(owner, runCmd); return; }
-    if (!entry.el.hidden) { entry._finishBottomResize(false); entry.el.hidden = true; owner.el.classList.remove('chat-bottom-open'); owner.term.focus(); return; }
+    if (!entry.el.hidden) { entry._finishBottomResize(false); entry.el.hidden = true; owner.el.classList.remove('chat-bottom-open'); owner.term?.focus(); return; }
     showChatBottomTerm(owner, entry);
   }
   // A new shell tab in the chat's bottom panel, in the chat's folder.
@@ -9513,7 +9804,9 @@
     owner.el.append(panel);
     entry.el = panel;
     bindChatBottomResize(owner, entry);
+    if (typeof ensureTerminal === 'function') ensureTerminal(entry);
     entry.term.open(panel.querySelector('.chat-bottom-screen'));
+    entry._termOpened = true;
     setupTerminalWheel(entry);
     entry.opened = true;
     // Keep the chat as the active tab when its shell receives focus.
@@ -10219,13 +10512,21 @@
     if (!call || !sessionId) return;
     const open = allChatTabs().find(t => t.chat?.subagent?.call === call);
     if (open) { openChatTab(open); return; }
+    // The row's harness is an id (codex/claude/opencode); normalize spellings like "Claude Code" defensively.
+    const hk = String(harness || '').trim().toLowerCase().replace(/[\s_-]+/g, ' ');
+    harness = hk === 'codex' ? 'codex' : hk === 'opencode' || hk === 'open code' ? 'opencode' : 'claude';
     const ws = wsOf(parent) || activeWs();
     const tab = ws && newChatTab(ws, findGroupContainingTerm(ws.layout, parent.id)?.id, harness, chatCwd(parent) || undefined);
     if (!tab) return;
     Object.assign(tab.chat, { title: title || 'Subagent', subagent: { parentId: threadKey(parent), call,
       status: status === 'running' ? 'running' : null, since: Number(since) || Date.now() },
-      // since: when it started (Codex looks its session up by date)
-      segments: [{ harness, sessionId, ...(delegated ? {} : { subagent: call }), since: Number(since) || Date.now(), model: model || undefined }] });
+      // since: when it started (Codex looks its session up by date); used: this is the thread's own session, so
+      // it resumes (and its model applies) instead of starting a new one with the user's last picks.
+      segments: [{ harness, sessionId, ...(delegated ? {} : { subagent: call }), since: Number(since) || Date.now(), model: model || undefined, used: true }] });
+    // newChatTab seeded the tab's opts with the last model picks; continuing must keep the delegate's model.
+    // Claude's picker holds family aliases, so a full claude-* id maps to its family.
+    const optModel = harness === 'claude' && model ? (['opus', 'sonnet', 'haiku', 'fable'].find(a => String(model).toLowerCase().includes(a)) || model) : model;
+    if (optModel) setChatOpts(tab, { harness, model: optModel });
     setChatTabLabel(tab);
     saveState();
     _flowSig = '';
@@ -10396,6 +10697,7 @@
       t.el.classList.add('chat-tab');
       // Every "focus this tab" path (tab clicks, pane clicks, activation) lands on its chat's message
       // box (bringing the page over), never on the shell underneath; in terminal view, on the terminal.
+      if (!t.term) continue; // lazy shell not created yet; ensureTerminal installs this
       if (t.term._chatFocus) continue;
       t.term._chatFocus = true;
       t.term.focus = () => {
@@ -10610,10 +10912,10 @@
       previousQueue.dataset.thrId = 'sbr-thread-queue';
     }
     if (owner) {
-      // A hidden chat tab is already hidden by CSS (not focusable or clickable). Changing
-      // inert invalidates style for every descendant, on hiding and again on coming back.
+      // A hidden chat tab is clipped by CSS (not painted or clickable) but stays in the tab order, so its
+      // history loses focus too. Changing inert invalidates style for every descendant, on hiding and again on coming back.
       previous.inert = false;
-      if (!hidden) disableSnapshotHistoryFocus(previous);
+      disableSnapshotHistoryFocus(previous);
     }
     to.classList.remove('thr-snapshot');
     to.removeAttribute('aria-hidden');
@@ -10734,7 +11036,7 @@
       const inHistory = !!action?.closest('.thr-flow') && !action.closest('.thr-queue');
       rememberThreadScroll(owner, snap);
       focusSlot(owner);
-      owner.term.focus();
+      owner.term?.focus();
       const run = () => {
         if (!action || curChat() !== owner || thrPage.parentElement !== owner.el) return;
         let target = action;
@@ -12080,8 +12382,9 @@
     return sendToTerminalAgent(t, text, steer, pending);
   }
   function sendToTerminalAgent(t, text, steer, pending) {
+    if (typeof ensureTerminal === 'function') ensureTerminal(t);
     const enc = str => new TextEncoder().encode(str), body = text.replace(/\r?\n/g, '\r');
-    sendStdin(t.id, enc(t.term.modes?.bracketedPasteMode ? `\x1b[200~${body}\x1b[201~` : body));
+    sendStdin(t.id, enc(t.term?.modes?.bracketedPasteMode ? `\x1b[200~${body}\x1b[201~` : body));
     t._chatSent = true;
     if (t._chatSeg) t._chatSeg.used = true;
     const turn = _turns.get(t.id);
@@ -12130,6 +12433,7 @@
   // What the agent shows right now: the visible screen only, not the scrollback
   // (a background tab's buffer fills without a renderer).
   function screenText(entry) {
+    if (!entry?.term) return ''; // lazy shell: no screen to read (callers that need one ensure first)
     const b = entry.term.buffer.active, out = [];
     for (let i = b.baseY; i < b.baseY + entry.term.rows; i++) out.push(b.getLine(i)?.translateToString(true) || '');
     return out.join('\n');
@@ -12433,7 +12737,8 @@
   // The terminal view hides the chat (and its error line): say why the agent didn't start where the user is looking.
   function noteInTerminal(tab, message) {
     if (!tab._cliView || findTermById(tab.id)?.term !== tab) return;
-    tab.term.write(`\r\n\x1b[33m[TerminalVibe] ${String(message).replace(/[\x00-\x1f]/g, ' ')}\x1b[0m\r\n`);
+    const term = typeof ensureTerminal === 'function' ? ensureTerminal(tab) : tab.term;
+    term?.write(`\r\n\x1b[33m[TerminalVibe] ${String(message).replace(/[\x00-\x1f]/g, ' ')}\x1b[0m\r\n`);
   }
   // A fresh shell runs short-lived prompt helpers (git, oh-my-posh…) that look like a busy terminal for a moment:
   // read it fresh a few times before calling it busy. Returns the running process name, or null when idle.
@@ -12546,6 +12851,7 @@
         entry._sdk = { alive: true, harness: o.harness, busy: false, ask: null, sessionId: r.sessionId || sid };
       } else {
         if (entry._sdk?.alive) { entry._sdk.alive = false; await window.electronAPI.chatSdkStop(entry.id); }
+        if (typeof ensureTerminal === 'function') ensureTerminal(entry);
         entry.term.reset(); // the agent draws on a clean screen (and readiness never reads the old one)
         const started = await createAgentTerminal({ id: entry.id, ...getSlotDimensions(entry), cwd, executable: found[h.bin], provider: o.harness,
           argv: CHAT_AGENTS[o.harness].argv(o, sid, !!resumeSid, forkSid, threadsDir), returnToShell: true, replaceIdle: true });
@@ -14075,6 +14381,9 @@
     let last = maxLn > 1000 ? Math.min(maxLn, first + initialRows) : maxLn;
     const page = openChatPanel(owner, { title, path: file, sub: file.split(/[\\/]/).slice(-2).join('/'), icon: linkFileIcon(file),
       rows: renderRows(first, last), line: linked ? line - first : 0, maxLn });
+    // Highlight.js is lazy: if it lands after this plain render (and the panel
+    // is still open), swap the same-key page for the highlighted one.
+    if (!window.hljs && !plain) ensureHljs().then(() => { if (window.hljs && page?.isConnected) openChatFilePanel(owner, file, title, text, line); });
     if (!page || (first === 0 && last === maxLn)) return;
     const code = page.querySelector('.cfp-code');
     const fill = () => {
@@ -14090,6 +14399,14 @@
   // A turn's changed files as one read-only diff beside the chat, drawn from @git-diff-view/core (vendor/git-diff-view-core.min.js,
   // colored by the app's highlight.js): sticky file headers, old/new line numbers.
   function openChatDiffPanel(owner, files, cwd, key) {
+    // git-diff-view + highlight.js are lazy: pull them in, then build the panel.
+    if (!window.GitDiffViewCore || (!window.hljs && !owner?._diffLibRetried)) { // hljs optional once tried
+      Promise.all([
+        window.GitDiffViewCore ? null : loadVendorScript('vendor/git-diff-view-core.min.js'),
+        ensureHljs(),
+      ]).then(() => { if (window.GitDiffViewCore && owner && !owner._diffLibRetried) { owner._diffLibRetried = true; openChatDiffPanel(owner, files, cwd, key); } }).catch(() => {});
+      return;
+    }
     const add = files.reduce((s, f) => s + f.add, 0), del = files.reduce((s, f) => s + f.del, 0);
     const { texts, unnumbered, maxLn } = unifiedDiff(files, cwd);
     const panel = openChatPanel(owner, { key, title: `${files.length} changed file${files.length > 1 ? 's' : ''}`, sub: `+${add} -${del}`, icon: 'ph-file-diff', rows: '', diff: true, maxLn });
@@ -14603,6 +14920,7 @@
     const slot = getOrCreateSlot(t, wsp, win);
     slot.style.display = 'block';
     win.append(slot);
+    if (t.type !== 'browser') ensureTerminal(t); // a floating tab is always shown
     win.addEventListener('mousedown', () => {
       front(); // the one clicked comes to the front
       if (wsp.activeTermId !== t.id) activateTerminal(wsp.id, t.id);
@@ -14915,7 +15233,7 @@
     return parts;
   }
   function findCitationRange(citation, flow) {
-    return findCitationRangeIn(citation, flow) || (mountCitedDetails(citation, flow) ? findCitationRange(citation, flow) : null);
+    return findCitationRangeIn(citation, flow) || (mountCitedDetails(citation, flow) || showFullThreadHistory(flow) ? findCitationRange(citation, flow) : null);
   }
   // A collapsed work group keeps its messages in a <template> or lazy map (fillLazyDetails), out of the DOM the search walks:
   // mount the groups holding the cited message or text. → whether any was mounted.
@@ -16685,6 +17003,7 @@
   const _hlFenceCache = new Map();
   const HL_AUTO = ['javascript', 'typescript', 'json', 'bash', 'python', 'css', 'xml', 'diff', 'yaml', 'sql']; // auto-detect over all ~190 languages cost 300ms+ at startup
   function hlFence(code, tag) {
+    if (!window.hljs) ensureHljs(); // lazy: first fence pulls highlight.js in, then the flow re-renders colored
     const key = tag + '\u0000' + code;
     if (_hlFenceCache.has(key)) return _hlFenceCache.get(key);
     let html = escHtml(code);
@@ -16696,6 +17015,50 @@
     if (_hlFenceCache.size > 300) _hlFenceCache.clear(); // ponytail: wholesale clear, LRU if long chats thrash it
     _hlFenceCache.set(key, html);
     return html;
+  }
+  // ── Lazy vendor libraries ──
+  // highlight.js, the OpenUI runtime (+ openui.js glue), git-diff-view and
+  // qrcode only serve chat surfaces, so they load on first use (the mermaid /
+  // KaTeX / vosk pattern) instead of being parsed at boot for every session:
+  // tens of MB of renderer heap most sessions never touch. On first arrival
+  // the visible chat re-renders: fence caches (plain-escaped until now) are
+  // dropped and the flow rebuilt, so blocks end up highlighted/mounted.
+  const _vendorScripts = new Map();
+  function loadVendorScript(src) {
+    let p = _vendorScripts.get(src);
+    if (p) return p;
+    p = new Promise((resolve, reject) => {
+      const s = Object.assign(document.createElement('script'), { src });
+      s.onload = () => resolve();
+      s.onerror = () => { _vendorScripts.delete(src); reject(new Error('Failed to load ' + src)); };
+      document.head.appendChild(s);
+    });
+    _vendorScripts.set(src, p);
+    return p;
+  }
+  function _onVendorWarm() {
+    try { _hlFenceCache.clear(); } catch {}
+    try { _mdLiteCache.clear(); } catch {}
+    const cw = curChat?.();
+    if (cw) refreshThreadFlow(cw);
+  }
+  let _hljsWarm = false;
+  function ensureHljs() {
+    if (window.hljs) return Promise.resolve(window.hljs);
+    return loadVendorScript('vendor/highlight.min.js').then(() => {
+      if (window.hljs && !_hljsWarm) { _hljsWarm = true; _onVendorWarm(); }
+      return window.hljs || null;
+    }).catch(() => null);
+  }
+  let _openuiWarm = false;
+  function ensureOpenUI() {
+    if (window.OpenUIView) return Promise.resolve(window.OpenUIView);
+    return loadVendorScript('vendor/openui.min.js')
+      .then(() => loadVendorScript('openui.js')) // defines window.OpenUIView from window.OpenUI
+      .then(() => {
+        if (window.OpenUIView && !_openuiWarm) { _openuiWarm = true; _onVendorWarm(); }
+        return window.OpenUIView || null;
+      }).catch(() => null);
   }
   function hlJson(text) {
     const re = /("(?:\\.|[^"\\\n])*")(\s*:)?|\b(true|false|null)\b|(-?\b\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b)/g;
@@ -17014,7 +17377,7 @@
       const src = el.dataset.src;
       const show = svg => { el.innerHTML = `<img class="thr-rimg" src="data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}" alt="Mermaid diagram">`; };
       if (_mermaidSvg.has(src)) { show(_mermaidSvg.get(src)); continue; }
-      loadMermaid().then(m => m.render(`thr-mermaid-${++_mermaidSeq}`, src)).then(({ svg }) => { _mermaidSvg.set(src, svg); show(svg); })
+      loadMermaid().then(m => m.render(`thr-mermaid-${++_mermaidSeq}`, src)).then(({ svg }) => { _mermaidSvg.set(src, svg); if (_mermaidSvg.size > 50) _mermaidSvg.delete(_mermaidSvg.keys().next().value); show(svg); })
         .catch(() => { // invalid diagram: fall back to the code, with no toggle to a broken picture
           const wrap = el.closest('.thr-svg-wrap');
           if (wrap) { wrap.dataset.view = 'code'; wrap.querySelector('.thr-svg-toggle')?.remove(); }
@@ -17195,6 +17558,7 @@
       const m = Object.assign(['', f[4], body], { index: f.index + f[1].length }), end = f.index + f[0].length;
       // A complete ```openui block (OpenUI Lang) renders as part of the reply, not as code: an empty host that
       // mountOpenui fills after render. (An unfinished one, still streaming, shows as code until it closes.)
+      if (/^openui(-lang)?$/i.test(m[1].trim()) && closed && !window.OpenUIView) ensureOpenUI();
       if (/^openui(-lang)?$/i.test(m[1].trim()) && closed && window.OpenUIView?.isProgram(m[2])) {
         out += inline(text.slice(last, m.index)) + `<div class="thr-oui oui-host" data-src="${escHtml(m[2])}"></div>`;
         last = end;
@@ -17698,6 +18062,21 @@
     showCtxMenu(e, 'composer');
   });
   async function refreshThreadFlow(ws, surface = thrPage) {
+    // Lazy gate (the one entry every history load routes through): a chat that
+    // isn't actually shown — an inactive tab/workspace, a maximized-away pane,
+    // a chat in terminal (CLI) view — never fetches or renders its transcript.
+    // syncThreadPanel shows a chat (tab/workspace switch, sidebar open, split
+    // or side-panel pairing) and calls this once shown, so deferring here just
+    // makes the first refresh after showing do the load. Status for hidden
+    // chats (working/unread/sound) never goes through here: it reads chat
+    // metadata only. Mirrors loadThreadFlow's current() checks, but before
+    // any fetch instead of after it.
+    const shown = surface === thrPage
+      ? !ws?._cliView && curChat() === ws
+      : !!ws?.el && surface.isConnected && surface.parentElement === ws.el
+        && (ws.el.style.display !== 'none' || ws.el.classList.contains('chat-panel-on'))
+        && ws.el.closest('.ws-pane-container')?.style.display !== 'none';
+    if (!shown) return;
     const flow = surface.querySelector('.thr-flow');
     const storeId = ws.chat?.storeId;
     const pending = flow._historyLoad;
@@ -17763,6 +18142,99 @@
     } else {
       startFull(entry);
     }
+  }
+  // Idle warm-up for the lazy paths: histories are only fetched and xterms only
+  // created when a tab is first shown, which made the first click after boot pay
+  // the whole cost in the click handler (~70ms terminal create, ~1s chat fetch
+  // + transcript render, measured). Instead, once boot settles, spend idle
+  // slices creating a bounded number of hidden xterms (MRU first, parked so no
+  // Canvas/WebGL is attached while hidden) and prefetching/pre-rendering chat
+  // histories into snapshots, so syncThreadPanel's existing snapshot adoption
+  // finds them ready. Showing a tab meanwhile always wins: every step re-checks.
+  const _WARM_MAX_TERMS = 12, _WARM_MAX_PREFETCH = 8, _WARM_MAX_RENDERS = 4;
+  let _warmQueued = false, _warmQueue = [];
+  function scheduleIdleWarmup() {
+    if (_warmQueued || SETTINGS_ONLY) return;
+    _warmQueued = true;
+    const run = deadline => { _warmQueued = false; warmIdleSlice(deadline); };
+    if (window.requestIdleCallback) window.requestIdleCallback(run, { timeout: 3000 });
+    else setTimeout(() => run(null), 600);
+  }
+  function warmOrder() {
+    const out = [], seen = new Set();
+    const push = t => { if (t && !seen.has(t.id)) { seen.add(t.id); out.push(t); } };
+    const orderedWs = [...workspaces].sort((a, b) => (b.id === activeWsId ? 1 : 0) - (a.id === activeWsId ? 1 : 0));
+    for (const ws of orderedWs) {
+      const terms = getWorkspaceTerminals(ws);
+      const byId = id => terms.find(t => t.id === id);
+      push(byId(ws.activeTermId));
+      const walk = node => { if (!node) return; if (node.type === 'split') return node.children.forEach(walk); if (node.type === 'group') push(byId(node.activeTermId)); };
+      walk(ws.layout);
+      for (const id of [...(ws._recent || [])].reverse()) push(byId(id));
+      for (const t of terms) push(t);
+    }
+    return out;
+  }
+  function _buildWarmQueue() {
+    const q = [];
+    let terms = 0, prefetches = 0, renders = 0;
+    for (const t of warmOrder()) {
+      if (t.type !== 'browser' && !t.term && !t.dead && terms < _WARM_MAX_TERMS) {
+        terms++; const e = t; q.push({ run: () => warmTerminal(e) });
+      }
+      if (t.threadHistory && t.chat && threadSegments(t).length) {
+        if (prefetches < _WARM_MAX_PREFETCH) { prefetches++; const e = t; q.push({ run: () => prefetchThread(e, true) }); }
+        if (renders < _WARM_MAX_RENDERS && t.el?.isConnected && curChat() !== t && !t._cliView) {
+          renders++; const e = t; q.push({ render: true, run: () => { void warmChatRender(e); } });
+        }
+      }
+    }
+    return q;
+  }
+  function warmIdleSlice(deadline) {
+    if (!_warmQueue.length) _warmQueue = _buildWarmQueue();
+    let ran = 0, didRender = false;
+    while (_warmQueue.length) {
+      const task = _warmQueue[0];
+      if (ran && deadline && deadline.timeRemaining() < 10) break;
+      if (ran && task.render && didRender) break;
+      if (ran > 6 && !deadline) break;
+      _warmQueue.shift(); ran++;
+      try { task.run(); } catch { }
+      if (task.render) didRender = true;
+    }
+    if (_warmQueue.length) scheduleIdleWarmup();
+  }
+  function warmTerminal(entry) {
+    if (!entry || entry.term || entry.type === 'browser' || entry.dead) return;
+    const visible = entry.el && entry.el.offsetParent !== null && entry.el.style.display !== 'none';
+    if (!visible) entry._parked = true; // hidden: skip the Canvas attach _syncWebgl would do; the show path clears it
+    try { ensureTerminal(entry); } catch { }
+  }
+  async function warmChatRender(tab) {
+    try {
+      if (!tab?.el?.isConnected || curChat() === tab || tab._cliView || tab._closePending) return;
+      if (tab.el.querySelector(':scope > .thr-snapshot .thr-flow[data-seen]')) return;
+      prefetchThread(tab, true);
+      const pref = _threadPrefetch.get(tab.chat?.storeId || tab.id);
+      if (!pref?.full) return;
+      const r = await pref.full.catch(() => null);
+      if (!r?.ok || !r.res?.length) return;
+      // The transcript render is one long task: only spend it in an idle slice.
+      await new Promise(res => window.requestIdleCallback ? requestIdleCallback(res, { timeout: 2000 }) : setTimeout(res, 300));
+      if (!tab.el?.isConnected || curChat() === tab || tab._closePending || tab.el.querySelector(':scope > .thr-snapshot')) return;
+      const snap = createThreadSnapshot(tab);
+      const flow = snap.querySelector('.thr-flow');
+      threadPart(snap, 'input').value = (tab._draft ?? tab.chat?.draft) || '';
+      renderChatFiles(tab._files || tab.chat?.draftFiles || [], snap);
+      syncThreadComposer(tab, snap);
+      flow._historyRev = pref.rev || null;
+      flow._historyRevTab = tab;
+      flow._historyRevStore = tab.chat?.storeId;
+      flow._lastSegments = r.res;
+      flow._historyPreviewTried = true;
+      renderThreadFlow(tab, snap, flow, threadSegments(tab), r.res, '');
+    } catch { }
   }
   async function loadThreadFlow(ws, surface, flow, storeId) {
     const api = window.electronAPI;
@@ -18016,13 +18488,15 @@
     ws._lastUserTs = Math.max(ws._lastUserTs || 0, ...hist.flatMap(h => h.items).filter(m => m.role === 'user').map(m => Date.parse(m.ts) || 0));
     const awaitingTurnPrompt = !!_turns.get(ws.id)?.awaitingPrompt || remaining.some(p => !p.steer);
     const ctx = contextLines(ws);
-    const sigP = sig + '|r' + [...resumed].join(',') + '|p' + remaining.length + (working ? '|w' : '') + (awaitingTurnPrompt ? '|awaiting-prompt' : '') + '|c' + ctx.key;
+    const sigP = sig + '|r' + [...resumed].join(',') + '|p' + remaining.length + (working ? '|w' : '') + (awaitingTurnPrompt ? '|awaiting-prompt' : '') + '|c' + ctx.key + (flow._fullHistory ? '|all' : '');
     flow._lastPollLocalKey = `${segs.length}|${remaining.length}|${working ? 1 : 0}|${awaitingTurnPrompt ? 1 : 0}|${liveThreadAgent(ws) ? 1 : 0}|${ctx.key}|${t?.resumes?.length || 0}|${t?.stopped?.length || 0}`;
     if (sigP === (surface === thrPage ? _flowSig : flow.dataset.signature)) return;
     if (surface === thrPage) _flowSig = sigP; else flow.dataset.signature = sigP;
     const atBottom = !!ws._scrollState?.bottom || flow.scrollHeight - flow.scrollTop - flow.clientHeight <= 2;
     const scrollTop = flow.scrollTop;
-    const distanceFromBottom = replacingPreview ? flow.scrollHeight - flow.clientHeight - scrollTop : 0;
+    // Older turns of a long chat being added above (showFullThreadHistory) keep the reader's place, as a preview does.
+    const expanding = !!flow._expandingHistory; flow._expandingHistory = false;
+    const distanceFromBottom = replacingPreview || expanding ? flow.scrollHeight - flow.clientHeight - scrollTop : 0;
     ws._usedModel = { harness: segs.at(-1)?.harness, model: hist[segs.length - 1]?.usedModel || null }; // for pendingHtml's headers
     // For pendingHtml's handoff line: every agent that said something, the last one's harness, and whether a new
     // session that got the history has started but not spoken yet.
@@ -18220,7 +18694,7 @@
         for (const { m } of subs) { const s = subState(m.agent, done); counts[s] = (counts[s] || 0) + 1; }
         const label = { running: 'working', done: 'done', failed: 'failed', stopped: 'stopped' };
         const status = Object.keys(label).filter(s => counts[s]).map(s => `${counts[s]} ${label[s]}`).join(' · ');
-        return `<details class="thr-subs" data-key="${subs[0].key}:group"><summary>${subAvatar(counts.running ? 'running' : counts.failed ? 'failed' : counts.stopped ? 'stopped' : 'done', status)}`
+        return `<details class="thr-subs" data-key="${subs[0].key}:group"><summary>${subAvatar(counts.running ? 'running' : counts.failed ? 'failed' : counts.stopped ? 'stopped' : 'done', status, subs[0].m.agent.harness)}`
           + `<span class="thr-sub-main"><span class="thr-sub-title">${counts.running ? 'Running' : 'Ran'} ${subs.length} subagents</span><span class="thr-sub-detail">${status}</span></span>`
           + `<i class="ph ph-caret-right thr-sub-caret" aria-hidden="true"></i></summary><div class="thr-subs-list">${subs.map(({ m, key }) => subHtml(m, key, done)).join('')}</div></details>`;
       };
@@ -18348,7 +18822,20 @@
     // It's the user's own pending action, so it shows at once, even mid-response.
     html += forkNote + pendingHtml(ws, forkNote ? '' : lastHead, ctx) + (working ? '' : ctx.before(Infinity)) + ctx.waiting;
     finishChunk();
-    const content = updateThreadHistory(flow, chunks);
+    // A very long chat renders only its latest turns until the reader scrolls near the top (or searches / jumps
+    // back): a chat tab switch lays out every rendered row, so 600+ rows cost ~250ms per switch. The window's start
+    // stays put as turns arrive, so a new message adds one chunk instead of shifting (and re-rendering) them all.
+    if (flow._seenFor !== ws.id) { flow._fullHistory = false; flow._windowStart = undefined; }
+    if (surface === thrPage && thrFind.q) flow._fullHistory = true; // an open find searches the whole chat
+    // ponytail: over 300 chunks only the last 120 render, and the rest comes in at once; page it if one expand gets slow.
+    let start = 0;
+    if (!flow._fullHistory && chunks.length > 300) start = Math.min(flow._windowStart ??= chunks.length - 120, chunks.length - 1);
+    flow._hiddenHead = start;
+    if (start && !flow._windowScroll) {
+      flow._windowScroll = true;
+      flow.addEventListener('scroll', () => { if (flow._hiddenHead && flow.scrollTop < flow.clientHeight) showFullThreadHistory(flow); }, { passive: true });
+    }
+    const content = updateThreadHistory(flow, start ? chunks.slice(start) : chunks);
     // Fade in assistant replies the first time they appear (not on re-renders or when opening a thread).
     const firstPaint = flow._seenFor !== ws.id;
     if (firstPaint) { flow._seenFor = ws.id; flow._seenMsgs = new Set(); }
@@ -18398,15 +18885,23 @@
     if (!wasSeen && ws._scrollState && !ws._scrollState.bottom) { flow.scrollTop = ws._scrollState.top; flow.dataset.seen = '1'; } // back where it was
     else {
       const bottom = Math.max(0, flow.scrollHeight - flow.clientHeight);
-      const pinBottom = atBottom || !wasSeen || (replacingPreview && distanceFromBottom <= 2);
+      const pinBottom = atBottom || !wasSeen || ((replacingPreview || expanding) && distanceFromBottom <= 2);
       const restoredTop = pinBottom ? bottom
-        : replacingPreview ? Math.max(0, bottom - distanceFromBottom) : scrollTop;
+        : replacingPreview || expanding ? Math.max(0, bottom - distanceFromBottom) : scrollTop;
       // Assigning the current position cancels an in-flight smooth scroll.
       if (flow.scrollTop !== restoredTop) flow.scrollTop = restoredTop;
       flow.dataset.seen = '1';
       if (surface === thrPage) ws._scrollState = { top: flow.scrollTop, bottom: pinBottom };
     }
     if (surface === thrPage) syncScrollEnd();
+  }
+  // Renders a long chat's older turns now (renderThreadFlow's window): scrolling near the top, find, jumping back.
+  function showFullThreadHistory(flow) {
+    if (!flow?._hiddenHead || !flow._ownerTab || !flow._lastSegments) return false;
+    const ws = flow._ownerTab, surface = flow.closest('.sbr-page');
+    flow._fullHistory = true; flow._expandingHistory = true;
+    renderThreadFlow(ws, surface, flow, threadSegments(ws), flow._lastSegments, '');
+    return true;
   }
   async function hydrateThreadImage(element) {
     const p = element.dataset.path;
@@ -18757,7 +19252,7 @@
   const _oui = new Map();
   function mountOpenui(ws, host, claimed = new Set()) {
     const src = host.dataset.src || '';
-    if (!window.OpenUIView) return;
+    if (!window.OpenUIView) { ensureOpenUI(); return; }
     let blocks = _oui.get(ws.id);
     if (!blocks) _oui.set(ws.id, blocks = new Map());
     // Keyed by its source, not the message's key: that key can shift while a turn streams in (live items, then the
@@ -19062,12 +19557,14 @@
     workspaces() { return workspaces.map(w => ({ id: w.id, label: w.label || '' })); },
     termScreen(id) {
       const r = findTermById(id); if (!r) throw new Error('Terminal not found');
+      ensureTerminal(r.term);
       return { ...serializeTermBuffer(r.term.term, 400), seq: phoneTermState(id).seq };
     },
     // Full scrollback (up to 3000 lines) for the phone to write straight into its xterm when it opens the
     // terminal: the buffer as-is, colors included, no stream replay needed.
     termHistory(id) {
       const r = findTermById(id); if (!r) throw new Error('Terminal not found');
+      ensureTerminal(r.term);
       return { ...serializeTermBuffer(r.term.term, 3000), seq: phoneTermState(id).seq };
     },
     async termStream(id, since) {
@@ -19098,6 +19595,7 @@
       cols = Math.max(10, Math.min(400, Number(cols) || 80)); rows = Math.max(5, Math.min(200, Number(rows) || 24));
       holdForPhone(r.term); // the phone's size wins until it lets go (fitTerm)
       if (r.term._resizeTimeout) { clearTimeout(r.term._resizeTimeout); r.term._resizeTimeout = null; }
+      ensureTerminal(r.term);
       r.term.term.resize(cols, rows);
       sendControl({ type: 'resize', id, cols, rows });
       return true;
@@ -19322,6 +19820,7 @@
   const thrFindEl = id => thrPage.querySelector('#sbr-thread-find' + id);
   function thrFindRun(keepIndex) {
     const flow = thrPage.querySelector('#sbr-thread-flow'), q = thrFind.q.toLowerCase(), ranges = [];
+    if (q && showFullThreadHistory(flow)) return; // a long chat's older turns are searched too: that render runs the find
     if (q && flow) {
       const walker = document.createTreeWalker(flow, NodeFilter.SHOW_TEXT, { acceptNode: n =>
         n.parentElement?.closest('.thr-msg.user .thr-msg-text, .thr-msg.assistant .thr-msg-text')
@@ -19398,7 +19897,10 @@
      Show up to three processes and a count of any remaining processes.
      The tooltip lists all running processes (excluding idle shells). */
   const _wsProcsCache = new Map(); // wsId -> { processes: {id,name,label,cwd}[], termIds, ts }
-  const _WS_PROCS_TTL = 900;
+  // The poll runs every 1s; a 900ms TTL never hit, so every poll re-asked the
+  // backend for every live terminal. 3s keeps chips fresh (Enter/Ctrl+C/D still
+  // clear the cache for an immediate re-check) at a third of the IPC.
+  const _WS_PROCS_TTL = 3000;
   // Idle shells and unidentified sessions are never shown in the workspace
   // button: an idle powershell.exe / cmd.exe / wsl.exe is not a "running
   // process", and 'unknown' (backend couldn't tell) must not render as text.
@@ -19705,13 +20207,13 @@
       const { task } = data, port = task.ports[0];
       const copy = text => navigator.clipboard.writeText(text).catch(() => {});
       if (port) item('<i class="ph ph-arrow-square-out"></i>', 'Open in browser tab', '↵', data.open);
-      item('<i class="ph ph-terminal-window"></i>', 'Go to tab', '⇧↵', data.goToTab);
+      if (data.goToTab) item('<i class="ph ph-terminal-window"></i>', 'Go to tab', '⇧↵', data.goToTab);
       sep();
       if (port) item('<i class="ph ph-copy"></i>', 'Copy URL', '', () => copy(port.url));
       item('<i class="ph ph-copy"></i>', 'Copy command', '', () => copy(task.command));
       item('<i class="ph ph-copy"></i>', 'Copy PID', '', () => copy(String(task.pid)));
-      sep();
-      item('<i class="ph ph-stop-circle"></i>', 'End process', 'Del', data.end, true);
+      if (data.end) sep();
+      if (data.end) item('<i class="ph ph-stop-circle"></i>', 'End process', 'Del', data.end, true);
     } else if (type === 'composer') {
       for (const [k, label, icon] of COMPOSER_PARTS) {
         if (k === 'mic' && !window.electronAPI?.sttModel) continue; // dictation is desktop-only
@@ -20266,13 +20768,13 @@
       if (data._fromBody) {
         item('<i class="ph ph-copy"></i>', 'Copy', 'Ctrl+Shift+C', () => {
           const t = findTermById(termId);
-          if (t && t.term.type !== 'browser' && t.term.term.hasSelection()) {
+          if (t && t.term.type !== 'browser' && t.term.term?.hasSelection()) {
             void copyPrivateTerminal(t.term.term).catch(() => {});
           }
         });
         item('<i class="ph ph-clipboard-text"></i>', 'Paste', 'Ctrl+Shift+V', () => {
           const t = findTermById(termId)?.term;
-          if (t && t.type !== 'browser') { doPaste(t); t.term.focus(); }
+          if (t && t.type !== 'browser') { doPaste(t); t.term?.focus(); }
         });
       }
       if (!data._fromBody) {
@@ -21297,7 +21799,9 @@
 
     // Zoom the hovered terminal, including TUIs that consume wheel events.
     // Browser tabs and the session drawer retain their own scrolling behavior.
-    if (!active?.term || active.type === 'browser') return;
+    if (!active || active.type === 'browser') return;
+    ensureTerminal(active);
+    if (!active.term) return;
 
     // Stop the wheel scroll from bubbling and zooming the actual browser window
     e.preventDefault();
@@ -21338,18 +21842,20 @@
   function closeSearch() {
     searchbar.classList.remove('open');
     const t = activeTerminal();
-    if (t && t.type !== 'browser') t.term.focus();
+    if (t && t.type !== 'browser') ensureTerminal(t)?.focus();
   }
 
   searchInput.addEventListener('input', () => {
     const t = activeTerminal();
-    if (t && t.search && searchInput.value) t.search.findNext(searchInput.value, { incremental: true });
+    if (t && t.type !== 'browser') ensureTerminal(t);
+    if (t?.search && searchInput.value) t.search.findNext(searchInput.value, { incremental: true });
   });
   searchInput.addEventListener('keydown', e => {
     if (e.key === 'Escape') closeSearch();
     if (e.key === 'Enter') {
       const t = activeTerminal();
-      if (t && t.search) {
+      if (t && t.type !== 'browser') ensureTerminal(t);
+      if (t?.search) {
         if (e.shiftKey) t.search.findPrevious(searchInput.value);
         else t.search.findNext(searchInput.value);
       }
@@ -21358,11 +21864,13 @@
   });
   document.getElementById('search-prev').addEventListener('click', () => {
     const t = activeTerminal();
-    if (t && searchInput.value) t.search.findPrevious(searchInput.value);
+    if (t && t.type !== 'browser') ensureTerminal(t);
+    if (t?.search && searchInput.value) t.search.findPrevious(searchInput.value);
   });
   document.getElementById('search-next').addEventListener('click', () => {
     const t = activeTerminal();
-    if (t && searchInput.value) t.search.findNext(searchInput.value);
+    if (t && t.type !== 'browser') ensureTerminal(t);
+    if (t?.search && searchInput.value) t.search.findNext(searchInput.value);
   });
 
   /* ═══════════════════════════════════════════════════════════════
@@ -21613,7 +22121,9 @@
       label: sn.name, meta: sn.cmd, icon: 'ph-lightning',
       run: e => {
         const t = activeTerminal();
-        if (!t || t.type === 'browser' || !t.term) return;
+        if (!t || t.type === 'browser') return;
+        ensureTerminal(t);
+        if (!t.term) return;
         t.term.paste(sn.cmd);
         if (e && e.ctrlKey) sendStdin(t.id, new TextEncoder().encode('\r'));
       },
@@ -22044,12 +22554,13 @@
     const list = document.getElementById('mobile-pairing-list');
     if (!p) { list.replaceChildren(row('ph-warning-circle', 'Off', 'Set "enabled": true in mobile.json and restart', [])); return; }
     const rows = [];
-    if (p.listening && p.addresses.length && p.token && typeof window.qrcode === 'function') {
+    if (p.listening && p.addresses.length && p.token) {
       const rankAddr = a => /\/\/(192\.168\.|10\.)/.test(a) ? 0 : /\/\/172\.(1[6-9]|2\d|3[01])\./.test(a) ? 2 : 1;
       const qrAddrs = [...p.addresses].sort((a, b) => rankAddr(a) - rankAddr(b)).slice(0, 4);
       const qs = new URLSearchParams();
       for (const a of qrAddrs) qs.append('url', a);
       qs.set('token', p.token);
+      if (!window.qrcode) await loadVendorScript('vendor/qrcode.js').catch(() => null); // lazy: pairing QR only
       try {
         const qr = window.qrcode(0, 'M');
         qr.addData(`terminalvibe://connect?${qs.toString()}`);
@@ -23802,12 +24313,14 @@
     for (const t of terms) {
       if (t.type === 'browser') continue;
       t._customFontSize = currentFontSize; // Reset temporary zoom on global change
-      t.term.options.fontSize = currentFontSize;
-      t.term.options.fontFamily = terminalFontFamily(currentFontFamily);
-      t.term.options.lineHeight = currentLineHeight;
-      t.term.options.cursorStyle = currentCursorStyle;
-      t.term.options.cursorBlink = currentCursorBlink;
-      t.term.options.scrollback = currentScrollback;
+      if (t.term) {
+        t.term.options.fontSize = currentFontSize;
+        t.term.options.fontFamily = terminalFontFamily(currentFontFamily);
+        t.term.options.lineHeight = currentLineHeight;
+        t.term.options.cursorStyle = currentCursorStyle;
+        t.term.options.cursorBlink = currentCursorBlink;
+        t.term.options.scrollback = currentScrollback;
+      }
       fitTerm(t);
     }
     saveState();
@@ -23926,7 +24439,7 @@
       // Text selected outside the terminal (a chat message) beats a leftover terminal selection.
       const page = getSelection();
       const elsewhere = page && !page.isCollapsed && !t?.term?.element?.contains(page.anchorNode);
-      if (t && t.type !== 'browser' && t.term.hasSelection() && !elsewhere) {
+      if (t && t.type !== 'browser' && t.term?.hasSelection() && !elsewhere) {
         e.preventDefault(); e.stopPropagation();
         void copyPrivateTerminal(t.term).catch(() => {});
       }
@@ -24217,11 +24730,11 @@
         <button type="button" class="tm-close" title="Close" aria-label="Close"><i class="ph ph-x"></i></button></div>
       <div class="tm-ribbon" aria-label="Live telemetry">
         <div class="tm-rcell">
-          <div class="tm-rinfo"><div class="tm-rtop"><span class="tm-rlabel">CPU</span><span class="tm-rval" data-sys="cpu">–</span></div><span class="tm-rsub">Terminals <span data-total="cpu">–</span></span></div>
+          <div class="tm-rinfo"><div class="tm-rtop"><span class="tm-rlabel">CPU</span><span class="tm-rval" data-sys="cpu">–</span></div><span class="tm-rsub">TerminalVibe <span data-total="cpu">–</span></span></div>
           <svg class="tm-rspark" data-spark="cpu" viewBox="0 0 108 36" preserveAspectRatio="none" aria-hidden="true"></svg>
         </div>
         <div class="tm-rcell">
-          <div class="tm-rinfo"><div class="tm-rtop"><span class="tm-rlabel">Memory</span><span class="tm-rval" data-sys="mem">–</span></div><span class="tm-rsub"><span data-sys="mempct"></span>Terminals <span data-total="mem">–</span></span></div>
+          <div class="tm-rinfo"><div class="tm-rtop"><span class="tm-rlabel">Memory</span><span class="tm-rval" data-sys="mem">–</span></div><span class="tm-rsub"><span data-sys="mempct"></span>TerminalVibe <span data-total="mem">–</span></span></div>
           <svg class="tm-rspark" data-spark="mem" viewBox="0 0 108 36" preserveAspectRatio="none" aria-hidden="true"></svg>
         </div>
         <div class="tm-rcell">
@@ -24237,7 +24750,7 @@
         <div class="tm-legend" role="listbox" aria-label="Processes"></div></div>
       <div class="tm-foot"><span class="tm-keys"><kbd>↑↓</kbd>Move<kbd>↵</kbd>Open<kbd>⇧↵</kbd>Go to tab<kbd>Del</kbd>End</span><span class="tm-note" role="status"></span><button type="button" class="tm-done">Close</button></div></div>`;
     const list = overlay.querySelector('.tm-list'), input = overlay.querySelector('.tm-search input');
-    let tasks = null, system = null, error = '', kind = 'all', sort = 'mem', poll = null, loading = false, selPid = null, lastShape = '', view = 'list', legendShape = '';
+    let tasks = null, system = null, error = '', kind = 'all', sort = 'mem', poll = null, loading = false, selKey = null, lastShape = '', view = 'list', legendShape = '';
     const folded = new Set();
     const map = overlay.querySelector('.tm-map'), legend = overlay.querySelector('.tm-legend'), chart = overlay.querySelector('.tm-chart');
     const sparks = {
@@ -24246,7 +24759,7 @@
       term: overlay.querySelector('[data-spark="term"]'),
     };
     const HISTORY = 40; // 60 s at POLL_MS
-    const history = []; // [{ pid: cpu% }] oldest first; only collected while open
+    const history = []; // [{ key: cpu% }] oldest first; only collected while open
     const sysHistory = []; // [{ cpu, memPct, termCpu }] oldest first; always collected while open, even when idle
     // One color per process, never shared: its logo's brand color, else (or if taken/too dark) the next free hue.
     const colors = new Map();
@@ -24259,14 +24772,14 @@
       return '#' + f(0) + f(8) + f(4);
     };
     const colorFor = task => {
-      if (colors.has(task.pid)) return colors.get(task.pid);
+      if (colors.has(task.key)) return colors.get(task.key);
       const key = String(task.name).toLowerCase().replace(/[\d.]+$/, '');
       const brand = window.PROC_ICON_COLORS?.[window.PROC_ICON_ALIAS?.[key] || key];
       const used = [...colors.values()];
       let c = brand && vivid(brand) && !used.some(u => near(u, brand)) ? brand : null;
       for (let i = 0; !c && i < 96; i++) if (!used.some(u => near(u, hue(i)))) c = hue(i);
       for (let i = 96; !c || used.includes(c); i++) c = hue(i); // more processes than distinct hues: still never equal
-      colors.set(task.pid, c);
+      colors.set(task.key, c);
       return c;
     };
     // Squarified treemap (Bruls et al.): rows of boxes laid along the short side, kept close to square.
@@ -24297,8 +24810,13 @@
       }
       // A thread's chat agent is keyed by the thread (workspace) itself.
       const wsp = workspaces.find(w => w.id === termId);
-      return wsp ? { wsp, t: { id: termId, label: 'Chat' } } : null;
+      if (wsp) return { wsp, t: { id: termId, label: 'Chat' } };
+      // TerminalVibe's own processes, and ones still running after their terminal closed (or from an earlier session).
+      return termId === 'app' ? { wsp: APP_GROUP, t: { id: termId, label: 'App' } } : { wsp: BG_GROUP, t: { id: termId, label: 'Terminal closed' } };
     };
+    const APP_GROUP = { id: 'tm:app', label: 'TerminalVibe', icon: { phosphor: 'terminal-window' } };
+    const BG_GROUP = { id: 'tm:background', label: 'Background', icon: { phosphor: 'clock' } };
+    const inTab = task => workspaces.includes(where(task.termId)?.wsp);
     const load = async () => {
       if (loading) return;
       loading = true;
@@ -24313,13 +24831,13 @@
         tasks = Array.isArray(payload) ? payload : (payload?.tasks || []);
         system = !Array.isArray(payload) && payload?.system ? payload.system : null;
         error = '';
-        history.push(Object.fromEntries(tasks.map(t => [t.pid, t.cpu])));
+        history.push(Object.fromEntries(tasks.map(t => [t.key, t.cpu])));
         if (history.length > HISTORY) history.shift();
         const termCpu = tasks.filter(t => where(t.termId)).reduce((s, t) => s + t.cpu, 0);
         const memPct = system?.memTotal ? system.memUsed / system.memTotal * 100 : 0;
         sysHistory.push({ cpu: system ? system.cpu : termCpu, memPct, termCpu });
         if (sysHistory.length > HISTORY) sysHistory.shift();
-        for (const pid of colors.keys()) if (!tasks.some(t => t.pid === pid)) colors.delete(pid);
+        for (const key of colors.keys()) if (!tasks.some(t => t.key === key)) colors.delete(key);
       } catch (e) {
         console.warn('[tasks]', e);
         error = tasks ? '' : 'Could not list processes.';
@@ -24394,15 +24912,15 @@
         if (closed) continue;
         for (const { task, at } of rows) {
           const port = task.ports[0];
-          html += `<div class="tm-row${task.pid === selPid ? ' sel' : ''}" role="option" id="tm-row-${task.pid}" data-pid="${task.pid}" aria-selected="${task.pid === selPid}" title="${escHtml(task.command)}">`
+          html += `<div class="tm-row${task.key === selKey ? ' sel' : ''}" role="option" id="tm-row-${escHtml(task.key)}" data-key="${escHtml(task.key)}" aria-selected="${task.key === selKey}" title="${escHtml(task.command)}">`
             + `<span class="tm-icon">${procIconHtml(task.name)}</span>`
             + `<span class="tm-name"><span>${escHtml(task.name)}</span><span class="tm-sub">${escHtml(at.t.label || 'Terminal')}${task.children ? ` · ${task.children} child${task.children > 1 ? 'ren' : ''}` : ''}</span></span>`
             + `<span class="tm-cpu">${fmtCpu(task.cpu)}</span>`
             + `<span class="tm-mem"><span class="tm-meter"><span style="width:${(task.mem / maxMem * 100).toFixed(1)}%"></span></span>${fmtMem(task.mem)}</span>`
             + `<span class="tm-port">${port ? ':' + port.port + (task.ports.length > 1 ? ` +${task.ports.length - 1}` : '') : ''}</span>`
             + `<span class="tm-acts">${port ? `<button type="button" data-act="open" title="Open in browser tab" aria-label="Open in browser tab"><i class="ph ph-arrow-square-out"></i></button>` : ''}`
-            + `<button type="button" data-act="tab" title="Go to tab" aria-label="Go to tab"><i class="ph ph-terminal-window"></i></button>`
-            + `<button type="button" data-act="end" class="tm-end" title="End process" aria-label="End process"><i class="ph ph-stop-circle"></i></button></span></div>`;
+            + (inTab(task) ? `<button type="button" data-act="tab" title="Go to tab" aria-label="Go to tab"><i class="ph ph-terminal-window"></i></button>` : '')
+            + (task.self ? '' : `<button type="button" data-act="end" class="tm-end" title="End process" aria-label="End process"><i class="ph ph-stop-circle"></i></button>`) + '</span></div>';
         }
       }
       // Polls only change numbers: patch them in place so the hovered row's buttons and tooltips survive.
@@ -24420,21 +24938,21 @@
     };
     const renderGraph = (shown, live) => {
       overlay.querySelector('[data-total="cpu2"]').textContent = fmtCpu(live.reduce((s, t) => s + t.cpu, 0));
-      // Treemap: boxes keyed by pid and moved in place, so hover and tooltips survive polls.
+      // Treemap: boxes keyed by task and moved in place, so hover and tooltips survive polls.
       const W = map.clientWidth || 600, H = map.clientHeight || 260;
       const rects = squarify(shown.map(t => ({ t, value: Math.max(t.mem, 1) })), 0, 0, W, H);
-      const keep = new Set(rects.map(r => String(r.t.pid)));
-      map.querySelectorAll('.tm-box').forEach(b => { if (!keep.has(b.dataset.pid)) b.remove(); });
+      const keep = new Set(rects.map(r => r.t.key));
+      map.querySelectorAll('.tm-box').forEach(b => { if (!keep.has(b.dataset.key)) b.remove(); });
       for (const { t, x, y, w, h } of rects) {
-        let box = map.querySelector(`.tm-box[data-pid="${t.pid}"]`);
+        let box = map.querySelector(`.tm-box[data-key="${CSS.escape(t.key)}"]`);
         if (!box) {
           box = map.appendChild(Object.assign(document.createElement('div'), { className: 'tm-box' }));
-          box.dataset.pid = t.pid;
+          box.dataset.key = t.key;
           box.innerHTML = '<span class="tm-box-name"></span><span class="tm-box-meta"></span>';
         }
         const at = where(t.termId);
         box.style.cssText = `--c:${colorFor(t)};left:${x / W * 100}%;top:${y / H * 100}%;width:${w / W * 100}%;height:${h / H * 100}%`;
-        box.classList.toggle('sel', t.pid === selPid);
+        box.classList.toggle('sel', t.key === selKey);
         box.classList.toggle('tiny', w < 72 || h < 44);
         box.title = `${t.name} · ${fmtMem(t.mem)} · ${at?.wsp.label || ''}\n${t.command}`;
         box.children[0].textContent = t.name;
@@ -24442,18 +24960,18 @@
       }
       // CPU: stacked areas over the collected history, same order and colors as the map.
       const n = history.length;
-      const sums = history.map(h => shown.reduce((s, t) => s + (h[t.pid] || 0), 0));
+      const sums = history.map(h => shown.reduce((s, t) => s + (h[t.key] || 0), 0));
       const top = Math.max(5, ...sums) * 1.1;
       const px = i => n < 2 ? 100 : i / (HISTORY - 1) * 100 + (HISTORY - n) / (HISTORY - 1) * 100;
       const base = new Array(n).fill(0);
       chart.innerHTML = [...shown].reverse().map(t => {
-        const upper = base.map((b, i) => b + (history[i][t.pid] || 0));
+        const upper = base.map((b, i) => b + (history[i][t.key] || 0));
         const pts = upper.map((v, i) => `${px(i).toFixed(2)},${(40 - v / top * 40).toFixed(2)}`).concat(base.map((v, i) => `${px(i).toFixed(2)},${(40 - v / top * 40).toFixed(2)}`).reverse());
         base.splice(0, n, ...upper);
         return n ? `<polygon points="${pts.join(' ')}" style="--c:${colorFor(t)}"/>` : '';
       }).join('');
       // Legend rows: rebuilt only when the set/order changes, otherwise numbers are patched.
-      const html = shown.map(t => `<div class="tm-row tm-lrow${t.pid === selPid ? ' sel' : ''}" role="option" id="tm-row-${t.pid}" data-pid="${t.pid}" aria-selected="${t.pid === selPid}" title="${escHtml(t.command)}">`
+      const html = shown.map(t => `<div class="tm-row tm-lrow${t.key === selKey ? ' sel' : ''}" role="option" id="tm-row-${escHtml(t.key)}" data-key="${escHtml(t.key)}" aria-selected="${t.key === selKey}" title="${escHtml(t.command)}">`
         + `<span class="tm-swatch" style="--c:${colorFor(t)}"></span><span class="tm-icon">${procIconHtml(t.name)}</span><span class="tm-lname">${escHtml(t.name)}</span>`
         + `<span class="tm-cpu">${fmtCpu(t.cpu)}</span><span class="tm-lmem">${fmtMem(t.mem)}</span></div>`).join('');
       const shape = html.replace(/<span class="tm-(cpu|lmem)">[^<]*<\/span>/g, '').replace(/ ?sel(?=")|aria-selected="\w+"/g, '');
@@ -24467,14 +24985,14 @@
     };
     const rows = () => [...(view === 'graph' && overlay.querySelector('.tm-dlg.graph') ? legend : list).querySelectorAll('.tm-row')];
     const select = row => {
-      selPid = row ? Number(row.dataset.pid) : null;
-      map.querySelectorAll('.tm-box').forEach(b => b.classList.toggle('sel', Number(b.dataset.pid) === selPid));
+      selKey = row ? row.dataset.key : null;
+      map.querySelectorAll('.tm-box').forEach(b => b.classList.toggle('sel', b.dataset.key === selKey));
       rows().forEach(r => { r.classList.toggle('sel', r === row); r.setAttribute('aria-selected', String(r === row)); });
       if (row) { input.setAttribute('aria-activedescendant', row.id); row.scrollIntoView({ block: 'nearest' }); } else input.removeAttribute('aria-activedescendant');
     };
-    const taskOf = row => row && tasks?.find(t => t.pid === Number(row.dataset.pid));
+    const taskOf = row => row && tasks?.find(t => t.key === row.dataset.key);
     const goToTab = task => {
-      const at = task && where(task.termId);
+      const at = task && inTab(task) && where(task.termId);
       if (!at) return;
       close();
       activateWorkspace(at.wsp.id);
@@ -24488,12 +25006,12 @@
       if (wsp) addBrowserTab(wsp.id, null, port.url); else openExternalUrl(port.url);
     };
     const endTask = task => {
-      if (!task) return;
+      if (!task || task.self) return;
       showConfirm(`End ${task.name} (PID ${task.pid})${task.children ? ` and ${task.children} child process${task.children > 1 ? 'es' : ''}` : ''}?`, async () => {
         try {
-          if (window.electronAPI?.endTask) await window.electronAPI.endTask(task.pid);
+          if (window.electronAPI?.endTask) await window.electronAPI.endTask(task.key);
           else {
-            const response = await fetch('/api/tasks/end', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ pid: task.pid }) });
+            const response = await fetch('/api/tasks/end', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ key: task.key }) });
             if (!response.ok) throw new Error((await response.json().catch(() => ({}))).error || 'Could not end the process.');
           }
         } catch (e) { overlay.querySelector('.tm-note').textContent = (String(e.message || e).replace(/^Error invoking remote method '[^']+': (Error: )?/, '')); }
@@ -24516,7 +25034,7 @@
       button.setAttribute('aria-expanded', 'false');
     };
     // A treemap box stands for its legend row.
-    const rowAt = el => { const box = el.closest('.tm-box'); return box ? legend.querySelector(`.tm-row[data-pid="${box.dataset.pid}"]`) : el.closest('.tm-row'); };
+    const rowAt = el => { const box = el.closest('.tm-box'); return box ? legend.querySelector(`.tm-row[data-key="${CSS.escape(box.dataset.key)}"]`) : el.closest('.tm-row'); };
     new ResizeObserver(() => { if (view === 'graph' && overlay.style.display !== 'none') render(); }).observe(map);
     button.title = 'Task manager'; button.setAttribute('aria-label', 'Task manager');
     button.addEventListener('click', () => overlay.style.display === 'none' ? open() : close());
@@ -24537,13 +25055,13 @@
       if (!task) return;
       e.preventDefault();
       select(row);
-      showCtxMenu(e, 'task', { task, open: () => openTask(task), goToTab: () => goToTab(task), end: () => endTask(task) });
+      showCtxMenu(e, 'task', { task, open: () => openTask(task), goToTab: inTab(task) ? () => goToTab(task) : null, end: task.self ? null : () => endTask(task) });
     });
     overlay.addEventListener('mousemove', e => { const r = rowAt(e.target); if (r && !r.classList.contains('sel')) select(r); });
     overlay.addEventListener('click', e => {
       if (e.target.closest('.tm-close, .tm-done')) { close(); return; }
       const viewBtn = e.target.closest('[data-view]');
-      if (viewBtn) { view = viewBtn.dataset.view; overlay.querySelectorAll('[data-view]').forEach(b => b.setAttribute('aria-checked', String(b === viewBtn))); selPid = null; render(); input.focus(); return; }
+      if (viewBtn) { view = viewBtn.dataset.view; overlay.querySelectorAll('[data-view]').forEach(b => b.setAttribute('aria-checked', String(b === viewBtn))); selKey = null; render(); input.focus(); return; }
       const seg = e.target.closest('.tm-seg button[data-kind]');
       if (seg) { kind = seg.dataset.kind; overlay.querySelectorAll('.tm-seg button').forEach(b => b.setAttribute('aria-checked', String(b === seg))); render(); input.focus(); return; }
       const sortBtn = e.target.closest('[data-sort]');
@@ -24742,6 +25260,7 @@
         } catch (error) { parts.push(`Browser content unavailable: ${clean(error.message)}`); }
         continue;
       }
+      if (typeof ensureTerminal === 'function') ensureTerminal(t); // the user asked for this workspace's buffers
       const buffers = t.term?.buffer;
       if (!buffers) { parts.push('Terminal buffer unavailable.'); continue; }
       const seen = new Set();
@@ -24914,8 +25433,11 @@
         const started = await createAgentTerminal({ id: t.id, ...slot, cwd: spec.cwd, executable: spec.argv[0], argv: spec.argv.slice(1), returnToShell: spec.returnToShell !== false, ...(spec.secretGrant ? { secretGrant: spec.secretGrant } : {}) });
         if (!started) {
           t.dead = true;
-          t.term.write('\r\n[Could not launch agent. Check executable and cwd.]\r\n');
-          t.term.options.disableStdin = true;
+          // typeof guard: agent-control tests extract this handler with stubbed entries
+          if (typeof writeEntryOutput === 'function') writeEntryOutput(t, '\r\n[Could not launch agent. Check executable and cwd.]\r\n');
+          else t.term?.write('\r\n[Could not launch agent. Check executable and cwd.]\r\n');
+          t._stdinDisabled = true;
+          if (t.term) t.term.options.disableStdin = true;
         }
         launches.push({ id: t.id, name: t.label, started });
       }
@@ -25043,6 +25565,7 @@
     if (method === 'read') {
       const lines = p.lines === undefined ? 100 : p.lines;
       if (!Number.isInteger(lines) || lines < 1 || lines > 2000) throw new Error('lines must be 1–2000');
+      if (typeof ensureTerminal === 'function') ensureTerminal(t); // an explicit read creates the xterm and replays its buffered output
       const buffer = t.term.buffer.active, output = [];
       for (let i = Math.max(0, buffer.length - lines); i < buffer.length; i++) output.push(buffer.getLine(i)?.translateToString(true) || '');
       return { paneId: t.id, dead: !!t.dead, text: output.join('\n') };
@@ -26003,6 +26526,7 @@
 
     // Keep the workspace buttons' running-process lists up to date
     setInterval(() => { if (!document.hidden) refreshAllWorkspaceProcs(); }, 1000);
+    scheduleIdleWarmup(); // create hidden xterms / pre-render chats during idle, MRU first
     setInterval(() => { if (!document.hidden) refreshAgentProcCards(); }, 1000);
 
     // Save on close (browser)

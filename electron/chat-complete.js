@@ -234,6 +234,8 @@ vim|toggle Vim mode for the composer
 voice|start or stop voice; use /voice settings to choose a voice
 warnings|view retained warnings and diagnostic details
 worktree|start or continue a conversation in a new worktree`),
+  // The chat runs OpenCode through its server (chat-sdk.js post), not its TUI: only what the server can do.
+  opencode: [{ name: 'compact', description: 'compact the session to free up context' }],
 };
 const readJson = file => { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; } };
 // Enabled plugins' commands and skills, named "plugin:name" like the TUI shows them.
@@ -426,6 +428,16 @@ function listCommands(harness, cwd, home = os.homedir(), env = process.env) {
     own = mdCommands(path.join(env.CODEX_HOME || path.join(home, '.codex'), 'prompts')).map(c => ({ ...c, name: 'prompts:' + c.name, source: 'personal' }));
   } else if (harness === 'antigravity') {
     own = listAntigravitySkills(cwd, home, env).map(c => ({ ...c, skill: true }));
+  } else if (harness === 'opencode') {
+    // Markdown files in command/ or commands/, and the "command" entries of its config (project, global, TerminalVibe's).
+    // shortcut: opencode.jsonc and JSON with comments are skipped; parse JSONC if users keep commands there.
+    const xdg = path.join(env.XDG_CONFIG_HOME || path.join(home, '.config'), 'opencode');
+    const md = (dir, source) => ['command', 'commands'].flatMap(sub => mdCommands(path.join(dir, sub))).map(c => ({ ...c, source }));
+    const config = (json, source) => Object.entries(json?.command || {}).map(([name, c]) => ({ name, description: String(c?.description || ''), source }));
+    let content = null; try { content = JSON.parse(env.OPENCODE_CONFIG_CONTENT || 'null'); } catch {}
+    const projects = projectDirs(cwd, home, '.opencode');
+    own = [...projects.flatMap(dir => [...md(dir, 'project'), ...config(readJson(path.join(path.dirname(dir), 'opencode.json')), 'project')]),
+      ...md(xdg, 'personal'), ...md(path.join(home, '.opencode'), 'personal'), ...config(readJson(path.join(xdg, 'opencode.json')), 'personal'), ...config(content, 'personal')];
   }
   const seen = new Set(['model', 'effort']); // the chat's model picker sets these
   // The chat's own: a side question opens a side chat (forked from this one) instead of the TUI overlay.
@@ -503,6 +515,16 @@ if (require.main === module) {
     fs.writeFileSync(path.join(home, '.config', 'opencode', 'skills', 'oc-only', 'SKILL.md'), '---\ndescription: OpenCode skill\n---\n');
     const ocSkills = listOpenCodeSkills(project, home, {});
     assert.deepEqual(ocSkills.map(s => s.name).sort(), ['fold', 'oc-only', 'shared-one', 'shared-two']);
+    // OpenCode commands: project and global markdown, config entries (file and TerminalVibe's env), plus compact.
+    fs.mkdirSync(path.join(project, '.opencode', 'commands'), { recursive: true });
+    fs.writeFileSync(path.join(project, '.opencode', 'commands', 'ship.md'), '---\ndescription: Ship it\n---\nShip $ARGUMENTS\n');
+    fs.mkdirSync(path.join(home, '.config', 'opencode', 'command'), { recursive: true });
+    fs.writeFileSync(path.join(home, '.config', 'opencode', 'command', 'tidy.md'), '---\ndescription: Tidy\n---\nTidy\n');
+    fs.writeFileSync(path.join(project, 'opencode.json'), JSON.stringify({ command: { proj: { template: 'x', description: 'From project config' } } }));
+    const ocCmds = listCommands('opencode', project, home, { OPENCODE_CONFIG_CONTENT: '{"command":{"envcmd":{"template":"y"}}}' });
+    assert.deepEqual(ocCmds.filter(c => c.custom).map(c => c.name).sort(), ['envcmd', 'proj', 'ship', 'tidy']);
+    assert.equal(ocCmds.find(c => c.name === 'ship').description, 'Ship it');
+    assert.ok(ocCmds.some(c => c.name === 'compact' && !c.custom));
     const claudeWithAgent = listClaudeSkills(project, home, {});
     assert.equal(claudeWithAgent.filter(s => s.name === 'fold').length, 1, 'no duplicate skills across .claude and .agents');
     assert.equal(claudeWithAgent.find(s => s.name === 'shared-one')?.description, 'From dot-agent');

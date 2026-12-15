@@ -44,7 +44,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   chatBgStop: (id, pid) => ipcRenderer.invoke('chat:bg-stop', id, pid),
   killRunningServer: (pid, port) => ipcRenderer.invoke('servers:kill', { pid, port }),
   listTasks: () => ipcRenderer.invoke('tasks:list'),
-  endTask: (pid) => ipcRenderer.invoke('tasks:end', pid),
+  endTask: (key) => ipcRenderer.invoke('tasks:end', key),
   onAgentRequest: (cb) => {
     const listener = async (_event, request) => {
       try { ipcRenderer.send('agent:result', { id: request.id, result: await cb(request) }); }

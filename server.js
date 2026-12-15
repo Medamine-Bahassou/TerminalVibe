@@ -163,7 +163,7 @@ const appServer = http.createServer((req, res) => {
     let body = '';
     req.on('data', chunk => { body += chunk; if (body.length > 1024) req.destroy(); });
     req.on('end', async () => {
-      try { await tasks.endTask(JSON.parse(body || '{}').pid, roots); res.end(JSON.stringify({ ok: true })); }
+      try { await tasks.endTask(JSON.parse(body || '{}').key, roots); res.end(JSON.stringify({ ok: true })); }
       catch (error) { res.writeHead(400); res.end(JSON.stringify({ error: error.message })); }
     });
     return;

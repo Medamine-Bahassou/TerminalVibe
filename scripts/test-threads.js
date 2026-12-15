@@ -227,6 +227,42 @@ const meta = { id: 'thread-1', title: 'Fix the build', projectId: 'p1', cwd, cre
     assert.deepStrictEqual([live.status, live.since > 0, live.last], ['running', true, null], 'a subagent thread reads its live state from the parent call');
   }
 
+  // delegate_task hardening: a JSON-string input with a capitalized harness still gets its row (and model);
+  // concurrent same-prompt calls match runs by model, not spawn order; parallel calls sharing a timestamp get
+  // distinct ids; a failed launch with no run file and no error flag shows failed, a stopped one stopped.
+  {
+    const { delegateKey } = require('../electron/delegate-mcp');
+    const runs = path.join(home, '.terminalvibe', 'subagents');
+    const t1 = Date.parse('2026-05-03T10:00:00Z');
+    const writeRun = (harness, prompt, n, sessionId, status, pid, model) => fs.writeFileSync(
+      path.join(runs, `${delegateKey(harness, prompt)}.${t1 + n * 1000}.1.${n}.json`),
+      JSON.stringify({ harness, sessionId, status, pid, model, startedAt: t1 + n * 1000, endedAt: status === 'running' ? null : t1 + n * 1000 + 500 }));
+    // Runs spawn model-a first, model-b second; the calls below are ordered model-b, then model-a.
+    writeRun('opencode', 'same task', 1, 'ses_modela001', 'running', process.pid, 'prov/model-a');
+    writeRun('opencode', 'same task', 2, 'ses_modelb001', 'running', process.pid, 'prov/model-b');
+    writeRun('opencode', 'stop me', 3, 'ses_stopped001', 'stopped', 1, 'prov/model-s');
+    const ts = new Date(t1 + 900).toISOString();
+    const callB = (id, input, output) => ({ role: 'tool', name: 'terminalvibe_delegate_task', summary: 'S', detail: '{}', input, callId: id, ts, ...(output ? { output } : {}) });
+    const sid2 = 'ses_delegparent2';
+    fs.writeFileSync(path.join(home, '.terminalvibe', 'acp', sid2 + '.jsonl'), jsonl([
+      { role: 'user', text: 'more subagents', ts: new Date(t1).toISOString() },
+      // First call: input recorded as a JSON string, harness capitalized.
+      callB('d1', JSON.stringify({ harness: 'OpenCode', description: 'B first', prompt: 'same task', model: 'prov/model-b' })),
+      callB('d2', { harness: 'opencode', description: 'A second', prompt: 'same task', model: 'prov/model-a' }),
+      callB('d3', { harness: 'opencode', description: 'Missing', prompt: 'never ran', model: 'prov/model-x' }, 'The subagent failed: OpenCode was not found: opencode'),
+      callB('d4', { harness: 'opencode', description: 'Stop', prompt: 'stop me' }, '[OpenCode session ses_stopped001]\nThe subagent failed: Stopped'),
+    ]));
+    const [seg2] = await threadHistory({ id: 'deleg2', segments: [{ harness: 'opencode', sessionId: sid2, since: 0 }] }, home);
+    const got = seg2.items.filter(x => x.agent).map(x => [x.agent.sessionId, x.agent.harness, x.agent.type, x.agent.model, x.agent.status]);
+    assert.deepStrictEqual(got, [
+      ['ses_modelb001', 'opencode', 'OpenCode', 'prov/model-b', 'running'],
+      ['ses_modela001', 'opencode', 'OpenCode', 'prov/model-a', 'running'],
+      [null, 'opencode', 'OpenCode', 'prov/model-x', 'failed'],
+      ['ses_stopped001', 'opencode', 'OpenCode', 'prov/model-s', 'stopped'],
+    ]);
+    assert.strictEqual(new Set(seg2.items.filter(x => x.agent).map(x => x.agent.toolUseId)).size, 4, 'parallel calls sharing a timestamp get distinct ids');
+  }
+
   // Background commands (Claude Code's Bash with run_in_background): a running one has its latest output read live,
   // a finished one its status, and its end is an "event" (once, though Claude logs it as queued and as a turn).
   // A background subagent's row is finished by the same notification.

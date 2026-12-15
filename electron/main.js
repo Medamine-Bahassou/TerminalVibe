@@ -1,4 +1,21 @@
 const { app, BaseWindow, BrowserWindow, WebContentsView, ipcMain, shell, clipboard, screen, dialog, Menu, webContents } = require('electron');
+// No --disable-gpu-rasterization: it saved ~10 MB in the GPU process but moved
+// tile rasterization into the renderer, which then often settled ~90 MB higher
+// (measured: renderer 204-229 MB in most runs with it, 110-114 MB without).
+// Collapse Chromium processes on Linux (verified on Electron 43): running the GPU
+// and network services inside the browser process removes the gpu-process and the
+// utility (network.mojom.NetworkService) processes. Measured saving is modest
+// (the browser process absorbs most of their private memory) and a GPU/network
+// crash now takes down the whole app instead of restarting in isolation.
+// NetworkServiceInProcess is a no-op on this Chromium; NetworkServiceInProcess2
+// is the effective feature name (both listed so older/newer Chromium builds keep
+// working). Not enabled on Windows/macOS: untested there.
+// (A GPU-off "Low memory mode" saved another ~10% but made the whole UI lag:
+// every hover and transition was painted in software. Removed.)
+if (process.platform === 'linux') {
+  app.commandLine.appendSwitch('in-process-gpu');
+  app.commandLine.appendSwitch('enable-features', 'NetworkServiceInProcess,NetworkServiceInProcess2');
+}
 const fs = require('fs');
 const path = require('path');
 // node-pty forks a helper (conpty_console_list_agent) on every terminal kill without windowsHide: on Windows a
@@ -9,13 +26,16 @@ if (process.platform === 'win32') {
     ? fork(modulePath, args || [], { windowsHide: true, ...options })
     : fork(modulePath, { windowsHide: true, ...args });
 }
-const pty = require('node-pty');
-const yaml = require('js-yaml');
+// node-pty (native addon + its JS) costs a few MB of RSS in main and is only needed once a terminal
+// exists: load it on the first spawn instead of at boot.
+let pty = null;
 const { hasRunningProcess, runningProcessInfo, runningProcessInfoFresh, processWorkingDirectory } = require('./proc');
 const { createPtyFlow } = require('./pty-flow');
 const { startAgentControl, validateLaunch, dispatchWithCapabilities, canReplaceSession } = require('./agent-control');
 const { createSecretStore, validateSecretRequestParams, validateSecretName } = require('./secrets');
-const { listRunningServers, killServer } = require('./servers');
+// Process listing (task manager) only: loaded on first use.
+let _servers = null;
+const serversMod = () => _servers ??= require('./servers');
 const { terminalEnv } = require('./terminal-env');
 const { prepareShellStartup } = require('./shell-startup');
 const { listShellsFresh, findShell, sshLaunch, sshHostList, saveSshHost, removeSshHost, testSshHost, resolveExecutable } = require('./shells');
@@ -131,7 +151,7 @@ async function dispatchAgentRequest(request) {
 // ── Helpers ──
 
 const isDev = !app.isPackaged;
-const devPort = 7769; // dev-mode app server port
+const devPort = parseInt(process.env.TV_DEV_PORT || '7769', 10); // dev-mode app server port (lets parallel dev builds run)
 
 // ── Config directory (~/.terminalvibe/) ──
 const CONFIG_DIR = path.join(require('os').homedir(), '.terminalvibe');
@@ -742,16 +762,16 @@ ipcMain.handle('shell:open-in-vscode', async (_e, target) => {
 });
 
 // ── IPC: clipboard (terminal text; navigator.clipboard also works) ──
-ipcMain.handle('servers:list', () => listRunningServers(process.pid));
-ipcMain.handle('servers:kill', (_e, { pid, port } = {}) => killServer(pid, port));
-const taskRoots = () => [...ptys].map(([id, t]) => ({ id, pid: t.pid })).concat(require('./chat-sdk').sessionRoots());
+ipcMain.handle('servers:list', () => serversMod().listRunningServers(process.pid));
+ipcMain.handle('servers:kill', (_e, { pid, port } = {}) => serversMod().killServer(pid, port));
+const taskRoots = () => [...ptys].map(([id, t]) => ({ id, pid: t.pid })).concat(chatSdk?.sessionRoots() ?? []);
 ipcMain.handle('tasks:list', async () => {
   const tasksMod = require('./tasks');
   return { tasks: await tasksMod.listTasks(taskRoots()), system: tasksMod.systemStats() };
 });
 ipcMain.handle('tasks:end', (_e, pid) => require('./tasks').endTask(pid, taskRoots()));
 // Processes a chat's agent left running (agent-procs.js): its live agent and the tab's terminal are skipped.
-const chatRoots = id => [require('./chat-sdk').sessionPid(id), ptys.get(id)?.pid || null];
+const chatRoots = id => [chatSdk?.sessionPid(id) || null, ptys.get(id)?.pid || null];
 ipcMain.handle('chat:bg-procs', async (_e, id, working) => {
   if (typeof id !== 'string') return [];
   let listeners = [];
@@ -967,7 +987,7 @@ function buildStateFromYaml(opts) {
   let text;
   if (opts.file === '-') text = fs.readFileSync(0, 'utf-8');
   else text = fs.readFileSync(opts.file, 'utf-8');
-  const data = yaml.load(text);
+  const data = require('js-yaml').load(text); // lazy: only CLI `create -f` needs the parser
   const list = (data && Array.isArray(data.workspaces)) ? data.workspaces : (Array.isArray(data) ? data : []);
   const workspaces = [];
   const sideOrder = [];
@@ -1492,7 +1512,12 @@ ipcMain.handle('git:branch', async (_e, cwd) => {
     if (path.dirname(dir) === dir) return null;
   }
 });
-const { runGit, gitHostPath, wslHome } = require('./git-command');
+// Git runs only for chat/project actions: loaded on first use.
+let _gitCommand = null;
+const gitCommand = () => _gitCommand ??= require('./git-command');
+const runGit = (...args) => gitCommand().runGit(...args);
+const gitHostPath = (...args) => gitCommand().gitHostPath(...args);
+const wslHome = (...args) => gitCommand().wslHome(...args);
 
 // A chat turn's changes, whatever made them (edit tools, sed, scripts, formatters): the folder's working
 // tree is snapshotted as a git tree when the turn starts and diffed against its state when it ends.
@@ -1514,29 +1539,39 @@ async function gitSnapshot(cwd) {
 }
 ipcMain.handle('git:snapshot', async (_e, cwd) => (await gitSnapshot(cwd))?.tree || null);
 // Files changed between two snapshots, as the chat's changed-files card wants them: [{ path, add, del, patch }].
-// Two trees always diff the same, so results are kept on disk: reopening the app re-renders every past
-// turn, and spawning git for each one stalled the main process for seconds at startup.
-// ponytail: whole-file JSON rewrite, capped at 400 turns; move to one file per diff if it grows.
-const turnDiffFile = () => path.join(app.getPath('userData'), 'turn-diffs.json');
-let turnDiffCache = null, turnDiffSave = null;
-function turnDiffs() {
-  if (!turnDiffCache) {
-    try { turnDiffCache = new Map(Object.entries(JSON.parse(fs.readFileSync(turnDiffFile(), 'utf8')))); }
-    catch { turnDiffCache = new Map(); }
-  }
-  return turnDiffCache;
+// Two trees always diff the same, so each result is kept on disk, one file per diff: reopening the app
+// re-renders every past turn, and spawning git for each one stalled the main process for seconds at startup.
+// The old single turn-diffs.json was capped at 400 and evicted first-in-first-out, so with more turns than that
+// every boot re-ran git for dozens of them and chat history loads queued behind those spawns.
+// ponytail: never pruned (~10 KB a turn); delete files by mtime if the folder grows large.
+const turnDiffDir = () => path.join(app.getPath('userData'), 'turn-diffs');
+const turnDiffPath = key => path.join(turnDiffDir(), require('crypto').createHash('sha1').update(key).digest('hex') + '.json');
+let turnDiffMigration = null;
+const migrateTurnDiffs = () => turnDiffMigration ||= (async () => {
+  const legacy = path.join(app.getPath('userData'), 'turn-diffs.json');
+  const old = JSON.parse(await fs.promises.readFile(legacy, 'utf8'));
+  await fs.promises.mkdir(turnDiffDir(), { recursive: true });
+  await Promise.all(Object.entries(old).map(([key, files]) => fs.promises.writeFile(turnDiffPath(key), JSON.stringify(files))));
+  await fs.promises.rm(legacy, { force: true });
+})().catch(() => {});
+// Diffs not cached yet run a few at a time: each one spawns git, and spawning blocks the main process.
+let turnDiffSlots = 3;
+const turnDiffWaiters = [];
+async function turnDiffLimited(cwd, from, to) {
+  if (turnDiffSlots) turnDiffSlots--; else await new Promise(resolve => turnDiffWaiters.push(resolve));
+  try { return await turnDiff(cwd, from, to); }
+  finally { const next = turnDiffWaiters.shift(); if (next) next(); else turnDiffSlots++; }
 }
 ipcMain.handle('git:turn-diff', async (_e, cwd, from, to) => {
   const isTree = s => typeof s === 'string' && /^[0-9a-f]{40,64}$/.test(s);
   if (!isTree(from) || !isTree(to)) return null;
-  const key = `${path.resolve(String(cwd))}\0${from}..${to}`, cache = turnDiffs();
-  if (cache.has(key)) return cache.get(key);
-  const files = await turnDiff(cwd, from, to);
-  if (files && JSON.stringify(files).length < 1 << 20) {
-    cache.set(key, files);
-    while (cache.size > 400) cache.delete(cache.keys().next().value);
-    clearTimeout(turnDiffSave);
-    turnDiffSave = setTimeout(() => fs.promises.writeFile(turnDiffFile(), JSON.stringify(Object.fromEntries(cache))).catch(() => {}), 1000);
+  const file = turnDiffPath(`${path.resolve(String(cwd))}\0${from}..${to}`);
+  await migrateTurnDiffs();
+  try { return JSON.parse(await fs.promises.readFile(file, 'utf8')); } catch {}
+  const files = await turnDiffLimited(cwd, from, to);
+  const json = files && JSON.stringify(files);
+  if (json && json.length < 1 << 20) {
+    fs.promises.mkdir(turnDiffDir(), { recursive: true }).then(() => fs.promises.writeFile(file, json)).catch(() => {});
   }
   return files;
 });
@@ -1846,13 +1881,13 @@ function createTerminal(_e, { id, cols, rows, cwd, argv, executable, replaceIdle
     if (agent === 'opencode' && openCodeV2) ({ argv, config: env.OPENCODE_CONFIG_CONTENT } = require('./opencode-v2').tuiLaunch(argv, env.OPENCODE_CONFIG_CONTENT));
     startup = executable || argv?.length || ssh ? { args: [], env: {}, tmpDir: null } : prepareShellStartup(shell, env);
     const shellArgs = ssh ? ssh.args : [...(profile?.args || []), ...(!cwdRequested && profile?.homeArgs || []), ...startup.args];
+    pty ??= require('node-pty');
     const t = pty.spawn(resolveExecutable(executable || shell), argv && argv.length ? argv : shellArgs, {
       name: 'xterm-256color',
       cols: cols || 80,
       rows: rows || 24,
       cwd: spawnCwd,
-      env: { ...env, ...startup.env, ...(secretEnv || {}), TERMINALVIBE_PANE_ID: id,
-        ...(agentControl ? { TERMINALVIBE_CONTROL_FILE: agentControl.file } : {}) },
+      env: { ...env, ...startup.env, ...(secretEnv || {}), ...paneEnv(id, { ...env, ...startup.env }) },
     });
     if (ssh) t.tvSshKill = ssh.killArgs;
     ptys.set(id, t);
@@ -1921,6 +1956,12 @@ async function openCodeIsV2(bin) {
   if (!openCodeMajors.has(key)) openCodeMajors.set(key, providers.agentVersion(bin, terminalEnv()).then(v => parseInt(v) >= 2));
   return openCodeMajors.get(key);
 }
+// Everything a pane starts inherits its id: the task manager finds a pane's processes by it, detached ones too. WSL passes
+// a Windows variable on to Linux only when WSLENV names it. (Kept inside the slice test-history-terminal.js evaluates.)
+function paneEnv(id, env) {
+  return { TERMINALVIBE_PANE_ID: id, ...(agentControl ? { TERMINALVIBE_CONTROL_FILE: agentControl.file } : {}),
+    ...(process.platform === 'win32' ? { WSLENV: [env.WSLENV, 'TERMINALVIBE_PANE_ID'].filter(Boolean).join(':') } : {}) };
+}
 ipcMain.handle('terminal:create', async (e, spec) => createTerminal(e,
   spec?.provider === 'opencode' && spec.executable ? { ...spec, openCodeV2: await openCodeIsV2(spec.executable) } : spec));
 ipcMain.on('terminal:resize', (_e, { id, cols, rows }) => {
@@ -1943,7 +1984,7 @@ ipcMain.on('terminal:write', (_e, { id, data }) => {
 ipcMain.on('terminal:ack', (_e, { id, n }) => ptyFlow.get(id)?.ack(n));
 ipcMain.on('terminal:close', (_e, id) => {
   secretStore.revokePane(id);
-  require('./chat-sdk').stop(id); // a Chat tab's agent session goes with its tab
+  chatSdk?.stop(id); // a Chat tab's agent session goes with its tab (no-op until chat is first used)
   notifyBusy.delete(id); ptyIO.delete(id);
   const t = ptys.get(id);
   if (t) { try { t.kill(); } catch {} ptys.delete(id); }
@@ -1971,11 +2012,26 @@ ipcMain.handle('terminal:hasRunningProcess', (_e, id, fresh) => {
   return t ? (fresh ? runningProcessInfoFresh(t.pid) : runningProcessInfo(t.pid)) : { running: false, name: null };
 });
 // Chat tabs' Claude Code / Codex sessions, driven through their structured protocols (chat-sdk.js).
-require('./chat-sdk').register(ipcMain, {
-  send: sendToRenderer, version: app.getVersion(), dataDir: CONFIG_DIR,
-  env: (key, harness) => ({ ...providers.envFor(harness, terminalEnv()), TERMINALVIBE_PANE_ID: key, ...(agentControl ? { TERMINALVIBE_CONTROL_FILE: agentControl.file } : {}) }),
-  args: harness => providers.argsFor(harness),
-});
+// chat-sdk (+ delegate-mcp/openui-prompt it pulls) loads on first chat use only: thin handlers for
+// its channels are registered at startup and delegate to the real ones, which register() captures
+// into a shim map on load, so no channel is ever registered twice. Until then chatSdk is null and
+// the session lookups/stops above are no-ops (a chat that never started has no session anyway).
+let chatSdk = null;
+const chatHandlers = new Map();
+function loadChatSdk() {
+  if (!chatSdk) {
+    chatSdk = require('./chat-sdk');
+    chatSdk.register({ handle: (channel, fn) => chatHandlers.set(channel, fn) }, {
+      send: sendToRenderer, version: app.getVersion(), dataDir: CONFIG_DIR,
+      env: (key, harness) => { const env = providers.envFor(harness, terminalEnv()); return { ...env, ...paneEnv(key, env) }; },
+      args: harness => providers.argsFor(harness),
+    });
+  }
+  return chatSdk;
+}
+for (const channel of ['chat-sdk:models', 'chat-sdk:skills', 'chat-sdk:start', 'chat-sdk:send', 'chat-sdk:interrupt', 'chat-sdk:stop-task', 'chat-sdk:respond', 'chat-sdk:set-access', 'chat-sdk:stop', 'chat-sdk:status']) {
+  ipcMain.handle(channel, (e, ...args) => { loadChatSdk(); return chatHandlers.get(channel)(e, ...args); });
+}
 // Settings > Providers (providers.js).
 ipcMain.handle('providers:status', (_e, names) => providers.status(names, terminalEnv()));
 ipcMain.handle('providers:check-updates', () => providers.checkUpdates(terminalEnv()));
@@ -1986,7 +2042,7 @@ ipcMain.handle('providers:save', (_e, config) => providers.save(config));
 ipcMain.on('terminal:kill-all', () => {
   clearPendingSecrets();
   secretStore.clear();
-  require('./chat-sdk').stopAll();
+  chatSdk?.stopAll();
   notifyBusy.clear(); ptyIO.clear();
   // A flow-paused PTY stops draining ConPTY output, and closing a pseudo-console whose output isn't drained can block.
   for (const t of ptys.values()) { try { t.resume(); } catch {} try { t.kill(); } catch {} }
@@ -2302,19 +2358,36 @@ app.whenReady().then(async () => {
   // new / create / no-subcommand → open the GUI (new/create pre-build state)
   if (cliArgs.cmd === 'new' || cliArgs.cmd === 'create') setupCliLaunch(cliArgs);
   createWindow();
-  // Preload thread reader module while the renderer parses HTML so the first chat history IPC has no require() lag.
-  setImmediate(() => { try { require('./threads'); } catch {} });
+  // Warm the lazily-loaded modules in idle time so the first chat open / first terminal spawn doesn't pay the
+  // require()s at click time (chat-sdk ~15ms, node-pty + node:sqlite load, provider --version probes ~0.5s).
+  // 2.5s in, the renderer has booted and the splash is gone; unref'd so it never delays shutdown.
+  setTimeout(() => {
+    try { loadChatSdk(); } catch {}
+    try { require('./threads'); require('node:sqlite'); } catch {}
+    try { pty ??= require('node-pty'); } catch {}
+    try { providers.status(['claude', 'codex', 'agy', 'opencode'], terminalEnv()).catch(() => {}); } catch {}
+  }, 2500).unref?.();
   startAgentControl({ directory: path.join(CONFIG_DIR, 'control'), dispatch: dispatchAgentRequest })
     .then(ctl => { agentControl = ctl; })
     .catch(err => console.error('[agent-control]', err));
   // Phone companion app (TerminalVibe-mobile): LAN API over the renderer's threads. Off with "enabled": false in mobile.json.
-  const mobile = require('./mobile-server');
-  let mobileServer = null;
-  try { mobileServer = mobile.start({ getWindow: () => mainWindow, configDir: CONFIG_DIR }); } catch (err) { console.error('[mobile]', err.message); }
-  ipcMain.handle('mobile:pairing', () => mobileServer?.pairing() || null);
-  ipcMain.handle('mobile:new-token', () => mobileServer?.newToken() || null);
-  ipcMain.handle('mobile:firewall', () => mobileServer ? mobile.firewallStatus(mobileServer.pairing().port) : null);
-  ipcMain.handle('mobile:allow-firewall', () => mobileServer ? mobile.allowFirewall(mobileServer.pairing().port) : null);
+  // Loaded only when enabled (checked by reading the config file, no module load); the pairing handlers
+  // load/start it on first use if it was off at boot.
+  let mobileMod = null, mobileServer = null, mobileTried = false;
+  const loadMobile = () => {
+    if (!mobileTried) {
+      mobileTried = true;
+      mobileMod = require('./mobile-server');
+      try { mobileServer = mobileMod.start({ getWindow: () => mainWindow, configDir: CONFIG_DIR }); } catch (err) { console.error('[mobile]', err.message); }
+    }
+    return mobileServer;
+  };
+  try { if (JSON.parse(fs.readFileSync(path.join(CONFIG_DIR, 'mobile.json'), 'utf8')).enabled !== false) loadMobile(); }
+  catch { loadMobile(); } // no/invalid config: start() defaults to enabled and creates it
+  ipcMain.handle('mobile:pairing', () => loadMobile()?.pairing() || null);
+  ipcMain.handle('mobile:new-token', () => loadMobile()?.newToken() || null);
+  ipcMain.handle('mobile:firewall', () => { const server = loadMobile(); return server ? mobileMod.firewallStatus(server.pairing().port) : null; });
+  ipcMain.handle('mobile:allow-firewall', () => { const server = loadMobile(); return server ? mobileMod.allowFirewall(server.pairing().port) : null; });
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
   });

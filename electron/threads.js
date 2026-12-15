@@ -28,8 +28,12 @@ function detectAgents(names, env = process.env, home = os.homedir()) {
   return out;
 }
 
-function parseRows(raw, filter) {
+// Yields every 2048 lines: a cold read of a 19 MB transcript is ~40ms of JSON.parse, which used to land as one
+// uninterruptible block on the main thread (typing/tab-switch lag on first chat open). The parse() step after
+// this still runs whole — see parseFile.
+async function parseRows(raw, filter) {
   const out = [];
+  let lines = 0;
   for (let start = 0; start < raw.length;) {
     let end = raw.indexOf('\n', start);
     if (end < 0) end = raw.length;
@@ -43,6 +47,7 @@ function parseRows(raw, filter) {
       }
     }
     start = end + 1;
+    if (++lines >= 2048) { lines = 0; await new Promise(r => setImmediate(r)); }
   }
   return out;
 }
@@ -116,6 +121,21 @@ function patchChanges(text) {
   }
   return out.length ? out.map(f => fileChange(f.path, f.lines)) : null;
 }
+// OpenCode's edit tools: 2.x lists each file's unified diff in metadata.files ({ file, patch }), 1.x gives one
+// metadata.diff for input.filePath, apply_patch carries its patch text, and a write is the new file's content.
+function openCodeFiles(tool, input, meta, cwd = '') {
+  input = input && typeof input === 'object' ? input : {}; meta = meta && typeof meta === 'object' ? meta : {};
+  const hunks = diff => { const lines = String(diff || '').split('\n'), at = lines.findIndex(l => l.startsWith('@@')); return at < 0 ? [] : lines.slice(at).filter(Boolean); };
+  const abs = file => path.resolve(cwd, String(file));
+  const listed = (Array.isArray(meta.files) ? meta.files : []).filter(f => (f?.file || f?.filePath) && (f.patch || f.diff))
+    .map(f => fileChange(abs(f.file || f.filePath), hunks(f.patch || f.diff)));
+  if (listed.length) return listed;
+  const file = input.filePath || input.path;
+  if (file && meta.diff) return [fileChange(abs(file), hunks(meta.diff))];
+  if (typeof input.patchText === 'string') return patchChanges(input.patchText);
+  if (file && /^write$/i.test(tool) && typeof input.content === 'string') return [fileChange(abs(file), input.content.split('\n').map(l => '+' + l))];
+  return null;
+}
 
 // Parsed transcripts, keyed by file and reused until the file changes.
 const parsed = new Map(); // file -> { size, mtimeMs, result }
@@ -142,10 +162,10 @@ async function parseFile(file, parse, filter = null) {
   try { await handle.read(chunk, 0, chunk.length, from); } finally { await handle.close(); }
   // A line still being written waits (as bytes, so a split UTF-8 character stays whole) for the rest of it.
   const buf = grew ? Buffer.concat([hit.rest, chunk]) : chunk, cut = buf.lastIndexOf(10) + 1;
-  const added = cut > 0 ? parseRows(buf.subarray(0, cut).toString(), filter) : [];
+  const added = cut > 0 ? await parseRows(buf.subarray(0, cut).toString(), filter) : [];
   const all = grew ? (added.length ? hit.rows.concat(added) : hit.rows) : added;
   const rest = buf.subarray(cut);
-  const tail = rest.length ? parseRows(rest.toString(), filter) : [];
+  const tail = rest.length ? await parseRows(rest.toString(), filter) : [];
   const result = parse(tail.length ? all.concat(tail) : all); // a last line without its newline still counts
   parsed.delete(file);
   parsed.set(file, { size: st.size, mtimeMs: st.mtimeMs, ino: st.ino, parse, filter, rows: all, rest, result });
@@ -274,7 +294,7 @@ function parseClaude(list, side = false) {
         const item = { role: 'tool', name: String(b.name || 'tool'), summary: toolSummary(b.input), detail: toolDetail(b.input), ts: row.timestamp || null };
         // Claude's questions to the user: the chat shows each question and the answer given, not the tool's JSON.
         if (b.name === 'AskUserQuestion' && Array.isArray(b.input?.questions)) item.qa = b.input.questions.map(q => ({ question: String(q?.question || q?.header || ''), answer: null }));
-        if (isDelegate(b.name)) item.input = b.input;
+        if (isDelegate(b.name)) item.input = jsonInput(b.input);
         // A command left running in the background: it runs on after this call (backgroundTails reads its output).
         if (b.name === 'Bash' && b.input?.run_in_background) {
           item.bg = { command: String(b.input.command || ''), description: String(b.input.description || ''), status: 'running', taskId: null, file: null, startedAt: row.timestamp || null };
@@ -449,7 +469,8 @@ const parseSidechain = list => parseClaude(list, true);
 // A running background command's latest output (Claude Code writes it to <session>/tasks/<id>.output): the last
 // lines, re-read on each history read while it runs (the transcript itself doesn't change meanwhile).
 async function backgroundTails(items) {
-  await Promise.all(items.filter(x => x.bg?.status === 'running' && x.bg.file && /[\\/]tasks[\\/][\w-]+\.output$/.test(x.bg.file)).map(async ({ bg }) => {
+  // Claude Code's <session>/tasks/<id>.output, OpenCode 2.x's opencode/shell/<project>/sh_<id>.out.
+  await Promise.all(items.filter(x => x.bg?.status === 'running' && x.bg.file && /[\\/]tasks[\\/][\w-]+\.output$|[\\/]opencode[\\/]shell[\\/]\w+[\\/]sh_\w+\.out$/.test(x.bg.file)).map(async ({ bg }) => {
     try {
       const st = await fs.promises.stat(bg.file);
       bg.size = st.size;
@@ -638,12 +659,16 @@ function parseAcp(list) {
     if (r.callId) calls.set(r.callId, items.length);
     items.push(r);
   }
-  const out = items.filter(r => ['user', 'assistant', 'thinking', 'tool'].includes(r.role)).map(r => ({ ...(r.role === 'user'
+  const out = items.filter(r => ['user', 'assistant', 'thinking', 'tool', 'event'].includes(r.role)).map(r => ({ ...(r.role === 'user'
     ? { role: 'user', text: stripNote(String(r.text || '')), ...threadRefs(String(r.text || '')), ts: r.ts || null }
+    // A background job ended (OpenCode 2.x): the line its own turn starts with, as Claude Code's task notifications.
+    : r.role === 'event' ? { role: 'event', kind: r.kind === 'agent' ? 'agent' : 'bg', status: String(r.status || 'completed'), text: String(r.text || ''),
+      title: String(r.title || ''), command: String(r.command || ''), ts: r.ts || null, ...(r.inTurn ? { inTurn: true } : {}) }
     : r.role === 'tool' ? { role: 'tool', name: String(r.name || 'tool'), summary: String(r.summary || ''), detail: String(r.detail || ''), ...(r.output !== undefined ? { output: toolOutput(r.output) } : {}), ts: r.ts || null, ...(r.error ? { error: true } : {}),
-      ...(r.agent && typeof r.agent === 'object' ? { agent: { ...r.agent, last: null } } : {}), ...(r.input ? { input: r.input } : {}) }
+      ...(r.agent && typeof r.agent === 'object' ? { agent: { ...r.agent, last: null } } : {}), ...(r.input ? { input: r.input } : {}), ...(Array.isArray(r.files) ? { files: r.files } : {}),
+      ...(r.bg && typeof r.bg === 'object' ? { bg: { ...r.bg } } : {}) }
     : { role: r.role, text: String(r.text || ''), ts: r.ts || null }), ...(r.interrupted ? { interrupted: r.interrupted, interruptedAt: r.interruptedAt } : {}) }))
-    .filter(r => r.role === 'tool' || r.text || r.interrupted);
+    .filter(r => r.role === 'tool' || r.role === 'event' || r.text || r.interrupted);
   if (used > 0 && max > 0) {
     out.ctx = { used, max, ...(model ? { model } : {}), ...(last ? { last } : {}), ...(session ? { session: { ...session, cost } } : {}) };
   }
@@ -701,10 +726,12 @@ async function openCodeTranscript({ sessionId, cwd, since, exclude = [] }, home)
         if (part.type === 'text') list.push({ role: 'assistant', text: part.text, ts });
         else if (part.type === 'reasoning') list.push({ role: 'thinking', text: part.text, ts });
         else if (part.type === 'tool') {
-          const { input, content, status } = part.state || {};
+          const { input, content, status, metadata } = part.state || {};
           const output = (content || []).map(c => c.text || '').join('\n');
+          const files = status === 'error' ? null : openCodeFiles(part.name, input, metadata, cwd || '');
           list.push({ role: 'tool', name: part.name, summary: toolSummary(input), detail: toolDetail(input), ts,
-            ...(output ? { output } : {}), ...(status === 'error' ? { error: true } : {}) });
+            ...(isDelegate(part.name) ? { input: jsonInput(input) } : {}),
+            ...(output ? { output } : {}), ...(status === 'error' ? { error: true } : {}), ...(files ? { files } : {}) });
         }
       }
     }
@@ -735,6 +762,9 @@ async function acpSegment(seg, home) {
   if (acpStamp.size < 0) return { sessionId, items: own?.items || [], ...(agyCtx ? { ctx: agyCtx, ...(agyCtx.model ? { model: agyCtx.model } : {}) } : {}), _src: src };
   let items = await parseFile(file, parseAcp);
   const acpCtx = items.ctx || null, acpMax = items.ctxMax || 0;
+  // OpenCode's background commands: their latest output, re-read while they run.
+  await backgroundTails(items);
+  src.files.push(...await Promise.all(items.filter(x => x.bg?.status === 'running' && x.bg.file).map(x => fileStamp(x.bg.file))));
   // A terminal session continued in the chat: what was said before the chat started recording comes first.
   const from = Date.parse(items[0]?.ts);
   if (own && from) items = [...own.items.filter(x => Date.parse(x.ts) < from), ...items];
@@ -769,7 +799,14 @@ const jsonInput = v => { if (typeof v === 'string') { try { v = JSON.parse(v); }
 const DELEGATE_NAMES = { codex: 'Codex', claude: 'Claude Code', opencode: 'OpenCode' };
 // A run still marked running whose process is gone (TerminalVibe or the agent was killed) was stopped.
 const alive = pid => { if (!Number.isInteger(pid) || pid <= 1) return false; try { process.kill(pid, 0); return true; } catch (err) { return err.code === 'EPERM'; } };
+const delegateHarness = h => { const k = String(h || '').trim().toLowerCase().replace(/[\s_]+/g, '-'); return { codex: 'codex', claude: 'claude', 'claude-code': 'claude', opencode: 'opencode', 'open-code': 'opencode' }[k] || null; };
 async function delegatedSubagents(items, home) {
+  // Some harnesses record the tool input as a JSON string (and may spell the harness "Codex"): normalize both
+  // before filtering, or the row (and its model) is dropped entirely.
+  for (const x of items) if (x.role === 'tool' && isDelegate(x.name)) {
+    x.input = jsonInput(x.input);
+    if (x.input) { const h = delegateHarness(x.input.harness); if (h) x.input.harness = h; }
+  }
   const calls = items.filter(x => x.role === 'tool' && isDelegate(x.name) && x.input && typeof x.input.prompt === 'string' && DELEGATE_NAMES[x.input.harness]);
   if (!calls.length) return;
   const { delegateKey } = require('./delegate-mcp');
@@ -789,26 +826,40 @@ async function delegatedSubagents(items, home) {
   const sessionOf = x => typeof x.output === 'string' ? /^\[[^\]\n]+ session ([^\]\n]+)\]\n/.exec(x.output)?.[1] || null : null;
   const pick = new Map();
   for (const x of calls) {
-    const sid = sessionOf(x), run = sid && runsOf.get(delegateKey(x.input.harness, x.input.prompt.trim())).find(r => r.sessionId === sid);
+    const sid = sessionOf(x), run = sid && runsOf.get(delegateKey(x.input.harness, x.input.prompt.trim())).find(r => !claimed.has(r) && r.sessionId === sid);
     if (run) { pick.set(x, run); claimed.add(run); }
   }
   for (const x of calls) {
     if (pick.has(x) || sessionOf(x)) continue;
     const at = Date.parse(x.ts) || 0;
-    const run = runsOf.get(delegateKey(x.input.harness, x.input.prompt.trim())).find(r => !claimed.has(r) && (r.startedAt || 0) >= at - 5000);
+    const pool = runsOf.get(delegateKey(x.input.harness, x.input.prompt.trim())).filter(r => !claimed.has(r) && (r.startedAt || 0) >= at - 5000);
+    // Concurrent calls with the same prompt may spawn out of order: prefer the run carrying this call's model.
+    const want = typeof x.input.model === 'string' && x.input.model.trim() ? x.input.model.trim() : null;
+    const run = pool.find(r => (typeof r.model === 'string' && r.model.trim() ? r.model.trim() : null) === want) || pool[0];
     if (run) { pick.set(x, run); claimed.add(run); }
   }
+  // One id per call, disambiguated: parallel calls in one message share a timestamp (and prompt key).
+  const idSeen = new Map(), idOf = calls.map((x, n) => {
+    const base = `tv-${delegateKey(x.input.harness, x.input.prompt.trim())}-${Date.parse(x.ts) || n}`;
+    const count = (idSeen.get(base) || 0) + 1; idSeen.set(base, count);
+    return count > 1 ? `${base}-${count}` : base;
+  });
   await Promise.all(calls.map(async (x, n) => {
     const { harness, prompt, description, model } = x.input;
     const run = pick.get(x) || null;
     const sid = sessionOf(x);
     if (typeof x.output === 'string') x.output = x.output.replace(/^\[[^\]\n]+ session [^\]\n]+\]\n/, ''); // the report, without its session line
     const runStatus = run?.status === 'running' && !alive(run.pid) ? 'stopped' : run?.status;
+    // delegate_task reports a failed/stopped run as plain output text (some harnesses never flag the call error),
+    // and a launch that failed before spawn leaves no run file at all: read the status out of the text.
+    const failedText = /^The subagent failed:/.test(x.output || ''), stoppedText = /^The subagent failed: Stopped\b/.test(x.output || '');
+    const wantModel = typeof model === 'string' && model.trim() ? model.trim() : null;
+    const runModel = typeof run?.model === 'string' && run.model.trim() ? run.model.trim() : null;
     // One id per call (a thread opened for it is found again by this id).
-    const agent = x.agent = { toolUseId: `tv-${delegateKey(harness, prompt.trim())}-${Date.parse(x.ts) || n}`, harness, sessionId: run?.sessionId || sid || null, type: DELEGATE_NAMES[harness],
-      description: String(description || ''), prompt, model: model || run?.model || null, since: run?.startedAt || Date.parse(x.ts) || null,
-      status: runStatus === 'stopped' && x.output === undefined ? 'stopped'
-        : x.error || runStatus === 'failed' || runStatus === 'stopped' ? 'failed' : x.output !== undefined || runStatus === 'completed' ? 'completed' : 'running',
+    const agent = x.agent = { toolUseId: idOf[n], harness, sessionId: run?.sessionId || sid || null, type: DELEGATE_NAMES[harness],
+      description: String(description || ''), prompt, model: wantModel || runModel, since: run?.startedAt || Date.parse(x.ts) || null,
+      status: stoppedText || (runStatus === 'stopped' && x.output === undefined) ? 'stopped'
+        : x.error || failedText || runStatus === 'failed' || runStatus === 'stopped' ? 'failed' : x.output !== undefined || runStatus === 'completed' ? 'completed' : 'running',
       ms: run?.endedAt && run.startedAt ? run.endedAt - run.startedAt : null, last: null };
     if (!agent.sessionId) return;
     try {
@@ -1179,7 +1230,7 @@ async function deleteThread(id, home = os.homedir(), root = threadsRoot(home)) {
   return true;
 }
 
-module.exports = { detectAgents, saveThreadAttachment, syncThread, threadHistory, threadHistorySince, threadHistoryPreview, subagentStatus, writeHandoff, forkThread, deleteThread, toolSummary, toolOutput, parseClaude, parseCodex, parseAcp, acpFile, fileChange };
+module.exports = { detectAgents, saveThreadAttachment, syncThread, threadHistory, threadHistorySince, threadHistoryPreview, subagentStatus, writeHandoff, forkThread, deleteThread, toolSummary, toolOutput, parseClaude, parseCodex, parseAcp, acpFile, fileChange, openCodeFiles };
 
 if (require.main === module) {
   const assert = require('assert');
