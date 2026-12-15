@@ -80,7 +80,9 @@ const codexCtx = home => ({ codexHome: home, env: { ...process.env, CODEX_HOME: 
   const ocFake = fake('fake-opencode.js', record('opencode.argv') + `
     if (process.argv[2] === 'models') { console.log('opencode/hy4-flash-free\\nacme/hy4-extra'); process.exit(0); }
     setTimeout(() => console.log(JSON.stringify({ type: 'text', sessionID: 'ses_fake1234', part: { text: 'opencode done' } })), 300);`);
-  const launch = { claude: { file: claudeFake, args: [] }, codex: { file: codexFake, args: [] }, opencode: { file: ocFake, args: [] } };
+  // Run the fakes through node: Windows can't execute a .js file (no shebangs).
+  const viaNode = f => ({ file: process.execPath, args: [f] });
+  const launch = { claude: viaNode(claudeFake), codex: viaNode(codexFake), opencode: viaNode(ocFake) };
   const server = spawn(process.execPath, [path.join(__dirname, '..', 'electron', 'delegate-mcp.js')], {
     env: { PATH: process.env.PATH, HOME: home, CODEX_HOME: codexHome, TERMINALVIBE_DATA_DIR: path.join(tmp, 'data'),
       TERMINALVIBE_DELEGATE_LAUNCH: JSON.stringify(launch), TERMINALVIBE_DELEGATE_ACCESS: 'edits', TERMINALVIBE_DELEGATE_CWD: work },
@@ -146,7 +148,8 @@ const codexCtx = home => ({ codexHome: home, env: { ...process.env, CODEX_HOME: 
     // A child killed by a signal (code null) is a failure, not a completed empty reply.
     const killed = await call(11, 'tools/call', { name: 'delegate_task', arguments: { harness: 'codex', description: 't', prompt: 'KILLME please' } });
     assert.equal(killed.result.isError, true);
-    assert.match(textOf(killed), /terminated by SIGKILL/);
+    // Windows has no signals: a self-kill is TerminateProcess, seen as exit code 1.
+    assert.match(textOf(killed), process.platform === 'win32' ? /exited with code 1/ : /terminated by SIGKILL/);
 
     // Non-zero exit with no stderr still reports the exit code.
     const quiet = await call(12, 'tools/call', { name: 'delegate_task', arguments: { harness: 'claude', description: 't', prompt: 'FAILQUIET' } });
