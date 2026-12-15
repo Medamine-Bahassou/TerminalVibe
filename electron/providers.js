@@ -270,7 +270,12 @@ function claudeDownloadSize(env, pid) {
   } catch { return 0; }
 }
 
-async function updateAgent(id, env, onProgress = () => {}) {
+function updateLaunch(id, bin, platform, readFile) {
+  // Only codex.js tells codex.exe whether npm, pnpm or bun installed it, so don't let resolveLaunch skip to the exe.
+  const exists = id === 'codex' ? () => false : undefined;
+  return require('./chat-sdk').resolveLaunch(bin, [id === 'opencode' ? 'upgrade' : 'update'], platform, readFile, exists);
+}
+async function updateAgent(id, env,onProgress = () => {}) {
   if (typeof id !== 'string' || !Object.hasOwn(UPDATE_NAMES, id)) return { error: 'Unknown agent harness.' };
   const bin = detect([id], env, { includeDisabled: true })[id];
   if (!bin) return { error: 'The installed executable could not be found.' };
@@ -278,7 +283,7 @@ async function updateAgent(id, env, onProgress = () => {}) {
     return { error: 'This installation must be updated through its package manager.' };
   }
   if (updating) return { error: 'Another agent update is already running.' };
-  const launch = require('./chat-sdk').resolveLaunch(bin, [id === 'opencode' ? 'upgrade' : 'update']);
+  const launch = updateLaunch(id, bin);
   if (!launch) return { error: 'The updater could not be started.' };
   updating = true;
   let tmp, watch;
@@ -360,5 +365,7 @@ if (require.main === module) {
   assert.equal(updateProgress('Checking for updates', download), null);
   assert.equal(updateUrl('opencode', '1.19.6'), npmLatest('opencode-ai'));
   assert.equal(updateUrl('opencode', '2.0.31'), npmLatest('@opencode/cli'));
+  assert.deepStrictEqual(updateLaunch('codex', 'C:\\npm\\codex.cmd', 'win32', () => '"%_prog%"  "%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js" %*'),
+    { file: 'node', args: ['C:\\npm\\node_modules\\@openai\\codex\\bin\\codex.js', 'update'] });
   console.log('providers ok');
 }
