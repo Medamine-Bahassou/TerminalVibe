@@ -124,7 +124,7 @@ app.whenReady().then(async () => {
     let observeThreadPage;
     const chat = { id: 'tab', chat: { storeId: 'stable-chat' } }, curChat = () => chat;
     const threadPart = (_, id) => document.getElementById('sbr-thread-' + id);
-    const notices = [], zoomBadge = text => notices.push(text), rememberThreadScroll = () => {};
+    const notices = [], zoomBadge = text => notices.push(text), rememberThreadScroll = () => {}, showFullThreadHistory = () => false;
     const _chatFiles = [], renderChatFiles = () => {}, autosizeThreadInput = () => {};
     const insertChatMention = file => { file.mention = '[Citation ' + (_chatFiles.length + 1) + ']'; };
     flow.innerHTML = '<div class="thr-worked">Worked for 2s</div><div class="thr-msg assistant" data-key="0:1"><div class="thr-msg-text">First <strong>shared words</strong> response.</div><div class="thr-actions">Copy 03:54 AM</div></div><div class="thr-seg">Antigravity CLI 03:54 AM</div><div class="thr-note">Started with full history</div><details class="thr-tools" open><summary>shell cat history</summary><pre class="thr-tool-detail">tool output only</pre></details><div class="thr-msg user" data-key="0:2"><div class="thr-msg-text">User prompt only</div></div><div style="height:600px;flex:none"></div><details class="thr-turn" open><summary>Worked for 7s</summary><div class="thr-turn-steps"><div class="thr-msg assistant" data-key="0:9"><div class="thr-msg-text">Second <strong>shared words</strong> target response.</div></div></div></details>';

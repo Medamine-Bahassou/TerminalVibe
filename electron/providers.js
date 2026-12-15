@@ -55,6 +55,7 @@ function save(raw) {
   fs.mkdirSync(path.dirname(FILE), { recursive: true });
   fs.writeFileSync(FILE, JSON.stringify(next, null, 2));
   cfg = next;
+  versionCache.clear(); // a changed binary must re-probe (declared below; save() only runs after load)
   applyConfigDirs();
   return cfg;
 }
@@ -79,8 +80,18 @@ function detect(names, env, { includeDisabled = false } = {}) {
   return found;
 }
 
+// `--version` of every agent binary took ~0.5s of spawns on the first providers:status call (first chat open);
+// cached per binary for 2 minutes and busted by save() below.
+const versionCache = new Map(); // bin -> { at, version }
+const VERSION_TTL = 120 * 1000;
+
 // An agent binary's `--version` ("2.4.2"), or null.
-const agentVersion = (bin, env) => new Promise(resolve => {
+const agentVersion = (bin, env) => {
+  const hit = versionCache.get(bin);
+  if (hit && Date.now() - hit.at < VERSION_TTL) return Promise.resolve(hit.version);
+  return probeAgentVersion(bin, env).then(version => { versionCache.set(bin, { at: Date.now(), version }); return version; });
+};
+const probeAgentVersion = (bin, env) => new Promise(resolve => {
   // resolveLaunch() is the identity off Windows (and for anything but a .cmd/.bat shim), so requiring
   // chat-sdk.js — the largest module in main — just for a version probe costs ~1 MB of private memory
   // on every boot.
@@ -204,6 +215,7 @@ async function managerOf(id, bin, env) {
 }
 
 async function checkUpdates(env) {
+  versionCache.clear(); // an agent updated since (here or in a terminal) must not show its old version as installed
   const { agents } = await status(Object.keys(UPDATE_NAMES), env);
   return Promise.all(Object.entries(UPDATE_NAMES).map(async ([id, name]) => {
     const agent = agents[id];

@@ -1,0 +1,161 @@
+// delegate-mcp.js: childArgs model flags, model validation/normalization, and the list_models
+// tool over JSON-RPC (fake harnesses, so no real agent runs).
+'use strict';
+const assert = require('node:assert/strict');
+const { spawn } = require('child_process');
+const fs = require('fs'), os = require('os'), path = require('path');
+const { childArgs, normalizeModel, listModels } = require('../electron/delegate-mcp');
+
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tv-delegate-mcp-'));
+const fake = (name, body) => { const f = path.join(tmp, name); fs.writeFileSync(f, `#!/usr/bin/env node\n${body}`); fs.chmodSync(f, 0o755); return f; };
+const argvOf = name => { const f = path.join(tmp, name); return fs.existsSync(f) ? fs.readFileSync(f, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l)) : []; };
+const record = name => `require('fs').appendFileSync(${JSON.stringify(path.join(tmp, name))}, JSON.stringify(process.argv.slice(2)) + '\\n');`;
+
+// Fake OpenCode models probe for the unit checks.
+const ocModels = { file: process.execPath, args: [fake('fake-oc-models.js',
+  record('oc-models.argv') + `if (process.argv[2] === 'models') console.log('opencode/hy4-flash-free\\nacme/hy4-extra\\nanthropic/claude-sonnet-4-5\\nopencode/big-pickle');`)] };
+// Fake Codex model cache.
+const codexHome = path.join(tmp, 'codex-home');
+fs.mkdirSync(codexHome);
+fs.writeFileSync(path.join(codexHome, 'models_cache.json'), JSON.stringify({ models: [
+  { slug: 'gpt-test-1', visibility: 'list', display_name: 'GPT Test' },
+  { slug: 'gpt-secret', visibility: 'hidden' }] }));
+const codexCtx = home => ({ codexHome: home, env: { ...process.env, CODEX_HOME: home } });
+
+(async () => {
+  // childArgs: the model flag each harness expects, prompts kept off the flag parser.
+  const cx = childArgs('codex', { prompt: null, model: 'gpt-x' }, 'edits');
+  assert.deepEqual(cx.slice(-3), ['-m', 'gpt-x', '-'], 'codex reads the prompt from stdin');
+  assert(childArgs('codex', { prompt: null }, 'full').includes('--dangerously-bypass-approvals-and-sandbox'));
+  const cl = childArgs('claude', { prompt: null, model: 'opus' }, 'full');
+  assert(cl.includes('--model') && cl.includes('opus') && !cl.includes('--'), 'claude reads the prompt from stdin');
+  assert.equal(childArgs('claude', { prompt: null }, 'edits').includes('--model'), false, 'no model flag when omitted');
+  const oc = childArgs('opencode', { prompt: '-x go', model: 'opencode/hy4-flash-free' }, 'read-only');
+  assert(oc.includes('-m') && oc.includes('opencode/hy4-flash-free') && oc.includes('--agent') && oc.includes('plan'), 'opencode plan agent');
+  assert.equal(oc.at(-1), ' -x go', 'a prompt starting with - is never read as a flag');
+  assert(childArgs('opencode', { prompt: 'go' }, 'full').includes('--auto'));
+
+  // Claude Code: aliases normalize case, full ids pass, anything else names the choices.
+  assert.deepEqual(await normalizeModel('claude', 'Opus'), { model: 'opus' });
+  assert.deepEqual(await normalizeModel('claude', 'default'), { model: null });
+  assert.deepEqual(await normalizeModel('claude', null), { model: null });
+  assert.deepEqual(await normalizeModel('claude', 'Claude-Opus-4-5-20250929'), { model: 'claude-opus-4-5-20250929' });
+  const badClaude = await normalizeModel('claude', 'gpt-5');
+  assert.match(badClaude.error, /opus, sonnet, haiku, fable/);
+
+  // Codex: only visible slugs from models_cache.json; an unreadable cache passes the model through.
+  const cxList = await listModels('codex', codexCtx(codexHome));
+  assert.deepEqual(cxList.models.map(m => m.id), ['gpt-test-1'], 'hidden models are not listed');
+  assert.deepEqual(await normalizeModel('codex', 'GPT-TEST-1', codexCtx(codexHome)), { model: 'gpt-test-1' });
+  assert.match((await normalizeModel('codex', 'gpt-secret', codexCtx(codexHome))).error, /gpt-test-1/);
+  assert.deepEqual(await normalizeModel('codex', 'anything-1', codexCtx(path.join(codexHome, 'nope'))), { model: 'anything-1' });
+
+  // OpenCode: provider/model ids, with bare names expanded when unambiguous.
+  const ocCtx = { launch: ocModels, env: process.env, cwd: tmp };
+  assert.deepEqual((await listModels('opencode', ocCtx)).models.map(m => m.id),
+    ['opencode/hy4-flash-free', 'acme/hy4-extra', 'anthropic/claude-sonnet-4-5', 'opencode/big-pickle']);
+  assert.deepEqual(await normalizeModel('opencode', 'hy4-flash-free', ocCtx), { model: 'opencode/hy4-flash-free' });
+  assert.match((await normalizeModel('opencode', 'hy4', ocCtx)).error, /hy4-flash-free.*hy4-extra/);
+  assert.deepEqual(await normalizeModel('opencode', 'ANTHROPIC/CLAUDE-SONNET-4-5', ocCtx), { model: 'anthropic/claude-sonnet-4-5' });
+  assert.deepEqual(await normalizeModel('opencode', 'opencode/big-pickle#high', ocCtx), { model: 'opencode/big-pickle#high' });
+  assert.match((await normalizeModel('opencode', 'bogus/nope', ocCtx)).error, /opencode\/hy4-flash-free/);
+  const ocDown = { launch: { file: path.join(tmp, 'no-such-opencode'), args: [] }, env: process.env, cwd: tmp };
+  assert.deepEqual(await normalizeModel('opencode', 'some/model-x', ocDown), { model: 'some/model-x' }, 'no list: pass through');
+  assert.match((await normalizeModel('opencode', 'bare', ocDown)).error, /provider\/model/, 'a bare OpenCode model always needs a provider');
+
+  // JSON-RPC over stdio with fake harnesses (HOME isolated so providers.json cannot leak in).
+  const home = path.join(tmp, 'home'); fs.mkdirSync(home);
+  const work = path.join(tmp, 'work'); fs.mkdirSync(work);
+  const claudeFake = fake('fake-claude.js', record('claude.argv') + `
+    const prompt = require('fs').readFileSync(0, 'utf8');
+    if (prompt.includes('FAILQUIET')) process.exit(3);
+    require('fs').writeSync(1, JSON.stringify({ type: 'system', subtype: 'init', session_id: 'sess-claude-1' }) + '\\n');
+    require('fs').writeSync(1, JSON.stringify({ type: 'result', result: 'claude done' }));`);
+  const codexFake = fake('fake-codex.js', record('codex.argv') + `
+    const prompt = require('fs').readFileSync(0, 'utf8');
+    if (prompt.includes('KILLME')) process.kill(process.pid, 'SIGKILL');
+    if (prompt.includes('FAILQUIET')) process.exit(3);
+    console.log(JSON.stringify({ type: 'thread.started', thread_id: 'thr-1' }));
+    console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'codex done' } }));`);
+  const ocFake = fake('fake-opencode.js', record('opencode.argv') + `
+    if (process.argv[2] === 'models') { console.log('opencode/hy4-flash-free\\nacme/hy4-extra'); process.exit(0); }
+    setTimeout(() => console.log(JSON.stringify({ type: 'text', sessionID: 'ses_fake1234', part: { text: 'opencode done' } })), 300);`);
+  const launch = { claude: { file: claudeFake, args: [] }, codex: { file: codexFake, args: [] }, opencode: { file: ocFake, args: [] } };
+  const server = spawn(process.execPath, [path.join(__dirname, '..', 'electron', 'delegate-mcp.js')], {
+    env: { PATH: process.env.PATH, HOME: home, CODEX_HOME: codexHome, TERMINALVIBE_DATA_DIR: path.join(tmp, 'data'),
+      TERMINALVIBE_DELEGATE_LAUNCH: JSON.stringify(launch), TERMINALVIBE_DELEGATE_ACCESS: 'edits', TERMINALVIBE_DELEGATE_CWD: work },
+    stdio: ['pipe', 'pipe', 'inherit'],
+  });
+  const pending = new Map();
+  let buf = '';
+  server.stdout.setEncoding('utf8').on('data', c => {
+    buf += c; let nl;
+    while ((nl = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, nl).trim(); buf = buf.slice(nl + 1);
+      if (!line) continue;
+      const msg = JSON.parse(line);
+      if (pending.has(msg.id)) { pending.get(msg.id)(msg); pending.delete(msg.id); }
+    }
+  });
+  const call = (id, method, params) => new Promise((resolve, reject) => {
+    pending.set(id, resolve);
+    setTimeout(() => reject(new Error(`timeout waiting for ${method}`)), 20000).unref();
+    server.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+  });
+  const textOf = r => r.result.content[0].text;
+  try {
+    await call(1, 'initialize', {});
+    const listed = await call(2, 'tools/list', {});
+    const names = listed.result.tools.map(t => t.name);
+    assert(names.includes('delegate_task') && names.includes('list_models'), `tools: ${names}`);
+    assert.match(listed.result.tools.find(t => t.name === 'delegate_task').inputSchema.properties.model.description, /list_models/);
+
+    assert.match(textOf(await call(3, 'tools/call', { name: 'list_models', arguments: { harness: 'opencode' } })), /opencode\/hy4-flash-free/);
+    assert.match(textOf(await call(4, 'tools/call', { name: 'list_models', arguments: { harness: 'codex' } })), /gpt-test-1/);
+    assert.match(textOf(await call(5, 'tools/call', { name: 'list_models', arguments: { harness: 'claude' } })), /opus/);
+    assert.equal((await call(6, 'tools/call', { name: 'list_models', arguments: { harness: 'nope' } })).result.isError, true);
+
+    // A valid Claude run: alias normalized, and the report survives with no trailing newline on stdout.
+    const okClaude = await call(7, 'tools/call', { name: 'delegate_task', arguments: { harness: 'claude', description: 't', prompt: 'hi', model: 'Opus' } });
+    assert.equal(okClaude.result.isError, false);
+    assert.match(textOf(okClaude), /claude done/);
+    assert(argvOf('claude.argv').at(-1).includes('opus') && argvOf('claude.argv').at(-1).includes('--model'), 'normalized alias reaches the child');
+
+    // A bad model is rejected before anything spawns.
+    const before = argvOf('claude.argv').length;
+    const bad = await call(8, 'tools/call', { name: 'delegate_task', arguments: { harness: 'claude', description: 't', prompt: 'hi', model: 'gpt-5' } });
+    assert.equal(bad.result.isError, true);
+    assert.match(textOf(bad), /opus, sonnet, haiku, fable/);
+    assert.equal(argvOf('claude.argv').length, before, 'no child spawned for a bad model');
+
+    // OpenCode: a bare unique model name expands to provider/model in the child's argv.
+    const okOc = await call(9, 'tools/call', { name: 'delegate_task', arguments: { harness: 'opencode', description: 't', prompt: 'hi', model: 'hy4-flash-free' } });
+    assert.match(textOf(okOc), /opencode done/);
+    assert(argvOf('opencode.argv').at(-1).includes('opencode/hy4-flash-free'), 'expanded provider/model reaches the child');
+    // The recorded prompt is stamped with the run's start, before OpenCode's first event (else threads.js doubles it).
+    const [u, a] = fs.readFileSync(path.join(tmp, 'data', 'acp', 'ses_fake1234.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
+    assert.equal(u.role, 'user');
+    assert(Date.parse(a.ts) - Date.parse(u.ts) >= 250, 'prompt stamped at run start, not at the delayed first event');
+
+    // Codex: an unknown model lists the valid slugs without spawning.
+    const badCx = await call(10, 'tools/call', { name: 'delegate_task', arguments: { harness: 'codex', description: 't', prompt: 'hi', model: 'gpt-nope' } });
+    assert.equal(badCx.result.isError, true);
+    assert.match(textOf(badCx), /gpt-test-1/);
+    assert.equal(argvOf('codex.argv').length, 0, 'no child spawned for a bad codex model');
+
+    // A child killed by a signal (code null) is a failure, not a completed empty reply.
+    const killed = await call(11, 'tools/call', { name: 'delegate_task', arguments: { harness: 'codex', description: 't', prompt: 'KILLME please' } });
+    assert.equal(killed.result.isError, true);
+    assert.match(textOf(killed), /terminated by SIGKILL/);
+
+    // Non-zero exit with no stderr still reports the exit code.
+    const quiet = await call(12, 'tools/call', { name: 'delegate_task', arguments: { harness: 'claude', description: 't', prompt: 'FAILQUIET' } });
+    assert.equal(quiet.result.isError, true);
+    assert.match(textOf(quiet), /exited with code 3/);
+  } finally {
+    server.stdin.end();
+    server.kill();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+  console.log('PASS: delegate-mcp model flags, validation/normalization, list_models, and child exit handling.');
+})().catch(error => { console.error(error); process.exitCode = 1; });

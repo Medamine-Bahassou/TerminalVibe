@@ -1539,29 +1539,39 @@ async function gitSnapshot(cwd) {
 }
 ipcMain.handle('git:snapshot', async (_e, cwd) => (await gitSnapshot(cwd))?.tree || null);
 // Files changed between two snapshots, as the chat's changed-files card wants them: [{ path, add, del, patch }].
-// Two trees always diff the same, so results are kept on disk: reopening the app re-renders every past
-// turn, and spawning git for each one stalled the main process for seconds at startup.
-// ponytail: whole-file JSON rewrite, capped at 400 turns; move to one file per diff if it grows.
-const turnDiffFile = () => path.join(app.getPath('userData'), 'turn-diffs.json');
-let turnDiffCache = null, turnDiffSave = null;
-function turnDiffs() {
-  if (!turnDiffCache) {
-    try { turnDiffCache = new Map(Object.entries(JSON.parse(fs.readFileSync(turnDiffFile(), 'utf8')))); }
-    catch { turnDiffCache = new Map(); }
-  }
-  return turnDiffCache;
+// Two trees always diff the same, so each result is kept on disk, one file per diff: reopening the app
+// re-renders every past turn, and spawning git for each one stalled the main process for seconds at startup.
+// The old single turn-diffs.json was capped at 400 and evicted first-in-first-out, so with more turns than that
+// every boot re-ran git for dozens of them and chat history loads queued behind those spawns.
+// ponytail: never pruned (~10 KB a turn); delete files by mtime if the folder grows large.
+const turnDiffDir = () => path.join(app.getPath('userData'), 'turn-diffs');
+const turnDiffPath = key => path.join(turnDiffDir(), require('crypto').createHash('sha1').update(key).digest('hex') + '.json');
+let turnDiffMigration = null;
+const migrateTurnDiffs = () => turnDiffMigration ||= (async () => {
+  const legacy = path.join(app.getPath('userData'), 'turn-diffs.json');
+  const old = JSON.parse(await fs.promises.readFile(legacy, 'utf8'));
+  await fs.promises.mkdir(turnDiffDir(), { recursive: true });
+  await Promise.all(Object.entries(old).map(([key, files]) => fs.promises.writeFile(turnDiffPath(key), JSON.stringify(files))));
+  await fs.promises.rm(legacy, { force: true });
+})().catch(() => {});
+// Diffs not cached yet run a few at a time: each one spawns git, and spawning blocks the main process.
+let turnDiffSlots = 3;
+const turnDiffWaiters = [];
+async function turnDiffLimited(cwd, from, to) {
+  if (turnDiffSlots) turnDiffSlots--; else await new Promise(resolve => turnDiffWaiters.push(resolve));
+  try { return await turnDiff(cwd, from, to); }
+  finally { const next = turnDiffWaiters.shift(); if (next) next(); else turnDiffSlots++; }
 }
 ipcMain.handle('git:turn-diff', async (_e, cwd, from, to) => {
   const isTree = s => typeof s === 'string' && /^[0-9a-f]{40,64}$/.test(s);
   if (!isTree(from) || !isTree(to)) return null;
-  const key = `${path.resolve(String(cwd))}\0${from}..${to}`, cache = turnDiffs();
-  if (cache.has(key)) return cache.get(key);
-  const files = await turnDiff(cwd, from, to);
-  if (files && JSON.stringify(files).length < 1 << 20) {
-    cache.set(key, files);
-    while (cache.size > 400) cache.delete(cache.keys().next().value);
-    clearTimeout(turnDiffSave);
-    turnDiffSave = setTimeout(() => fs.promises.writeFile(turnDiffFile(), JSON.stringify(Object.fromEntries(cache))).catch(() => {}), 1000);
+  const file = turnDiffPath(`${path.resolve(String(cwd))}\0${from}..${to}`);
+  await migrateTurnDiffs();
+  try { return JSON.parse(await fs.promises.readFile(file, 'utf8')); } catch {}
+  const files = await turnDiffLimited(cwd, from, to);
+  const json = files && JSON.stringify(files);
+  if (json && json.length < 1 << 20) {
+    fs.promises.mkdir(turnDiffDir(), { recursive: true }).then(() => fs.promises.writeFile(file, json)).catch(() => {});
   }
   return files;
 });
@@ -2348,6 +2358,15 @@ app.whenReady().then(async () => {
   // new / create / no-subcommand → open the GUI (new/create pre-build state)
   if (cliArgs.cmd === 'new' || cliArgs.cmd === 'create') setupCliLaunch(cliArgs);
   createWindow();
+  // Warm the lazily-loaded modules in idle time so the first chat open / first terminal spawn doesn't pay the
+  // require()s at click time (chat-sdk ~15ms, node-pty + node:sqlite load, provider --version probes ~0.5s).
+  // 2.5s in, the renderer has booted and the splash is gone; unref'd so it never delays shutdown.
+  setTimeout(() => {
+    try { loadChatSdk(); } catch {}
+    try { require('./threads'); require('node:sqlite'); } catch {}
+    try { pty ??= require('node-pty'); } catch {}
+    try { providers.status(['claude', 'codex', 'agy', 'opencode'], terminalEnv()).catch(() => {}); } catch {}
+  }, 2500).unref?.();
   startAgentControl({ directory: path.join(CONFIG_DIR, 'control'), dispatch: dispatchAgentRequest })
     .then(ctl => { agentControl = ctl; })
     .catch(err => console.error('[agent-control]', err));

@@ -3621,6 +3621,7 @@
       all.forEach(term => fitTerm(term));
       syncBrowserSlots();
     }, 350);
+    scheduleIdleWarmup(); // this workspace's hidden tabs/siblings, during idle
   }
 
   // Workspace ids in the sidebar's visual order: pinned items first (in their
@@ -3813,7 +3814,7 @@
     if (!entry.term._webglAddon && !entry.term._canvasAddon) return; // DOM renderer only: nothing to free
     entry._parkTimer = setTimeout(() => _parkTermRenderers(entry), _PARK_GRACE_MS);
   }
-  function _syncWebgl(entry, visible) {
+  function _syncWebgl(entry, visible, defer = false) {
     if (!entry || entry.type === 'browser' || !entry.term) return;
     const term = entry.term;
     // The chat hides its shell. Promoting that shell to WebGL can block the
@@ -3826,6 +3827,22 @@
       return;
     }
     if (term._webglAddon) { entry._webglLastUse = performance.now(); return; }
+    // Show paths (tab click, new tab, CLI view) pass defer: creating the GL
+    // context + shaders blocks the click handler for ~60ms (measured), while
+    // the DOM renderer paints the first frame fine. Attach in the next idle
+    // slice instead; a switch away meanwhile just leaves it parked/DOM.
+    if (defer && !entry._webglQueued) {
+      entry._webglQueued = true;
+      const attach = () => {
+        entry._webglQueued = false;
+        if (!entry.term || entry.dead || entry.threadHistory && !entry._cliView) return;
+        if (!entry.el || entry.el.offsetParent === null || entry.el.style.display === 'none') return;
+        _syncWebgl(entry, true);
+      };
+      if (window.requestIdleCallback) requestIdleCallback(attach, { timeout: 600 });
+      else requestAnimationFrame(() => setTimeout(attach, 0));
+      return;
+    }
     let live = 0, oldest = null, oldestT = Infinity;
     for (const wsp of workspaces) {
       for (const t of getWorkspaceTerminals(wsp)) {
@@ -3865,7 +3882,7 @@
     if (!workspaces?.length) return;
     for (const wsp of workspaces) for (const t of getWorkspaceTerminals(wsp)) {
       if (t.type === 'browser' || !t.term) continue;
-      _syncWebgl(t, !document.hidden && !!t.el && t.el.offsetParent !== null && t.el.style.display !== 'none');
+      _syncWebgl(t, !document.hidden && !!t.el && t.el.offsetParent !== null && t.el.style.display !== 'none', true);
     }
   });
 
@@ -4774,7 +4791,7 @@
     try { _termFitObserver.observe(entry.el); } catch { }
     applyTermBgImage(entry);
     updateTermLockBadge(entry);
-    _syncWebgl(entry, entry.el.offsetParent !== null && entry.el.style.display !== 'none');
+    _syncWebgl(entry, entry.el.offsetParent !== null && entry.el.style.display !== 'none', true);
     requestAnimationFrame(() => {
       requestAnimationFrame(() => {
         if (entry.term && !entry.dead && entry.el && entry.el.offsetParent !== null) {
@@ -5255,7 +5272,7 @@
             slot.style.display = entry.type === 'browser' ? 'flex' : 'block';
             body.appendChild(slot);
             if (entry.type !== 'browser') ensureTerminal(entry);
-            if (entry.type !== 'browser') _syncWebgl(entry, true);
+            if (entry.type !== 'browser') _syncWebgl(entry, true, true);
             focusSlot(entry);
             // Double RAF ensures DOM has rendered and canvas is ready
             requestAnimationFrame(() => {
@@ -5540,7 +5557,7 @@
             // Rewriting an identical display invalidates style for the slot (and its overlay),
             // so only touch the slots whose visibility actually changed.
             if (slot.style.display !== display) slot.style.display = display;
-            if (t.type !== 'browser') _syncWebgl(t, isActive);
+            if (t.type !== 'browser') _syncWebgl(t, isActive, true);
             if (t.type === 'browser') {
               if (isActive) resumeBrowserTab(t);
               else {
@@ -5619,6 +5636,7 @@
       requestAnimationFrame(() => requestAnimationFrame(syncOverlay));
       setTimeout(syncOverlay, 100);
     }
+    scheduleIdleWarmup(); // MRU changed: warm the next likely tabs during idle
     scheduleNavigationSave();
   }
 
@@ -7158,7 +7176,7 @@
         body.appendChild(slot);
         if (isAct && t.type !== 'browser') {
           ensureTerminal(t); // first show creates the xterm
-          _syncWebgl(t, true); // the slot is shown: attach WebGL (mirrors addTerminal)
+          _syncWebgl(t, true, true); // the slot is shown: attach WebGL (deferred to idle, mirrors addTerminal)
         }
       });
       syncGroupChatButton(groupEl, node.terminals.find(t => t.id === node.activeTermId));
@@ -9583,7 +9601,7 @@
     if (cli) {
       requestAnimationFrame(() => {
         if (!tab._cliView || !tab.el?.offsetParent || tab.el.style.display === 'none') return;
-        _syncWebgl(tab, true);
+        _syncWebgl(tab, true, true);
         const term = typeof ensureTerminal === 'function' ? ensureTerminal(tab) : tab.term;
         if (term) { fitTerm(tab); term.refresh(0, term.rows - 1); term.focus(); }
       });
@@ -10494,13 +10512,21 @@
     if (!call || !sessionId) return;
     const open = allChatTabs().find(t => t.chat?.subagent?.call === call);
     if (open) { openChatTab(open); return; }
+    // The row's harness is an id (codex/claude/opencode); normalize spellings like "Claude Code" defensively.
+    const hk = String(harness || '').trim().toLowerCase().replace(/[\s_-]+/g, ' ');
+    harness = hk === 'codex' ? 'codex' : hk === 'opencode' || hk === 'open code' ? 'opencode' : 'claude';
     const ws = wsOf(parent) || activeWs();
     const tab = ws && newChatTab(ws, findGroupContainingTerm(ws.layout, parent.id)?.id, harness, chatCwd(parent) || undefined);
     if (!tab) return;
     Object.assign(tab.chat, { title: title || 'Subagent', subagent: { parentId: threadKey(parent), call,
       status: status === 'running' ? 'running' : null, since: Number(since) || Date.now() },
-      // since: when it started (Codex looks its session up by date)
-      segments: [{ harness, sessionId, ...(delegated ? {} : { subagent: call }), since: Number(since) || Date.now(), model: model || undefined }] });
+      // since: when it started (Codex looks its session up by date); used: this is the thread's own session, so
+      // it resumes (and its model applies) instead of starting a new one with the user's last picks.
+      segments: [{ harness, sessionId, ...(delegated ? {} : { subagent: call }), since: Number(since) || Date.now(), model: model || undefined, used: true }] });
+    // newChatTab seeded the tab's opts with the last model picks; continuing must keep the delegate's model.
+    // Claude's picker holds family aliases, so a full claude-* id maps to its family.
+    const optModel = harness === 'claude' && model ? (['opus', 'sonnet', 'haiku', 'fable'].find(a => String(model).toLowerCase().includes(a)) || model) : model;
+    if (optModel) setChatOpts(tab, { harness, model: optModel });
     setChatTabLabel(tab);
     saveState();
     _flowSig = '';
@@ -10886,10 +10912,10 @@
       previousQueue.dataset.thrId = 'sbr-thread-queue';
     }
     if (owner) {
-      // A hidden chat tab is already hidden by CSS (not focusable or clickable). Changing
-      // inert invalidates style for every descendant, on hiding and again on coming back.
+      // A hidden chat tab is clipped by CSS (not painted or clickable) but stays in the tab order, so its
+      // history loses focus too. Changing inert invalidates style for every descendant, on hiding and again on coming back.
       previous.inert = false;
-      if (!hidden) disableSnapshotHistoryFocus(previous);
+      disableSnapshotHistoryFocus(previous);
     }
     to.classList.remove('thr-snapshot');
     to.removeAttribute('aria-hidden');
@@ -15207,7 +15233,7 @@
     return parts;
   }
   function findCitationRange(citation, flow) {
-    return findCitationRangeIn(citation, flow) || (mountCitedDetails(citation, flow) ? findCitationRange(citation, flow) : null);
+    return findCitationRangeIn(citation, flow) || (mountCitedDetails(citation, flow) || showFullThreadHistory(flow) ? findCitationRange(citation, flow) : null);
   }
   // A collapsed work group keeps its messages in a <template> or lazy map (fillLazyDetails), out of the DOM the search walks:
   // mount the groups holding the cited message or text. → whether any was mounted.
@@ -18117,6 +18143,99 @@
       startFull(entry);
     }
   }
+  // Idle warm-up for the lazy paths: histories are only fetched and xterms only
+  // created when a tab is first shown, which made the first click after boot pay
+  // the whole cost in the click handler (~70ms terminal create, ~1s chat fetch
+  // + transcript render, measured). Instead, once boot settles, spend idle
+  // slices creating a bounded number of hidden xterms (MRU first, parked so no
+  // Canvas/WebGL is attached while hidden) and prefetching/pre-rendering chat
+  // histories into snapshots, so syncThreadPanel's existing snapshot adoption
+  // finds them ready. Showing a tab meanwhile always wins: every step re-checks.
+  const _WARM_MAX_TERMS = 12, _WARM_MAX_PREFETCH = 8, _WARM_MAX_RENDERS = 4;
+  let _warmQueued = false, _warmQueue = [];
+  function scheduleIdleWarmup() {
+    if (_warmQueued || SETTINGS_ONLY) return;
+    _warmQueued = true;
+    const run = deadline => { _warmQueued = false; warmIdleSlice(deadline); };
+    if (window.requestIdleCallback) window.requestIdleCallback(run, { timeout: 3000 });
+    else setTimeout(() => run(null), 600);
+  }
+  function warmOrder() {
+    const out = [], seen = new Set();
+    const push = t => { if (t && !seen.has(t.id)) { seen.add(t.id); out.push(t); } };
+    const orderedWs = [...workspaces].sort((a, b) => (b.id === activeWsId ? 1 : 0) - (a.id === activeWsId ? 1 : 0));
+    for (const ws of orderedWs) {
+      const terms = getWorkspaceTerminals(ws);
+      const byId = id => terms.find(t => t.id === id);
+      push(byId(ws.activeTermId));
+      const walk = node => { if (!node) return; if (node.type === 'split') return node.children.forEach(walk); if (node.type === 'group') push(byId(node.activeTermId)); };
+      walk(ws.layout);
+      for (const id of [...(ws._recent || [])].reverse()) push(byId(id));
+      for (const t of terms) push(t);
+    }
+    return out;
+  }
+  function _buildWarmQueue() {
+    const q = [];
+    let terms = 0, prefetches = 0, renders = 0;
+    for (const t of warmOrder()) {
+      if (t.type !== 'browser' && !t.term && !t.dead && terms < _WARM_MAX_TERMS) {
+        terms++; const e = t; q.push({ run: () => warmTerminal(e) });
+      }
+      if (t.threadHistory && t.chat && threadSegments(t).length) {
+        if (prefetches < _WARM_MAX_PREFETCH) { prefetches++; const e = t; q.push({ run: () => prefetchThread(e, true) }); }
+        if (renders < _WARM_MAX_RENDERS && t.el?.isConnected && curChat() !== t && !t._cliView) {
+          renders++; const e = t; q.push({ render: true, run: () => { void warmChatRender(e); } });
+        }
+      }
+    }
+    return q;
+  }
+  function warmIdleSlice(deadline) {
+    if (!_warmQueue.length) _warmQueue = _buildWarmQueue();
+    let ran = 0, didRender = false;
+    while (_warmQueue.length) {
+      const task = _warmQueue[0];
+      if (ran && deadline && deadline.timeRemaining() < 10) break;
+      if (ran && task.render && didRender) break;
+      if (ran > 6 && !deadline) break;
+      _warmQueue.shift(); ran++;
+      try { task.run(); } catch { }
+      if (task.render) didRender = true;
+    }
+    if (_warmQueue.length) scheduleIdleWarmup();
+  }
+  function warmTerminal(entry) {
+    if (!entry || entry.term || entry.type === 'browser' || entry.dead) return;
+    const visible = entry.el && entry.el.offsetParent !== null && entry.el.style.display !== 'none';
+    if (!visible) entry._parked = true; // hidden: skip the Canvas attach _syncWebgl would do; the show path clears it
+    try { ensureTerminal(entry); } catch { }
+  }
+  async function warmChatRender(tab) {
+    try {
+      if (!tab?.el?.isConnected || curChat() === tab || tab._cliView || tab._closePending) return;
+      if (tab.el.querySelector(':scope > .thr-snapshot .thr-flow[data-seen]')) return;
+      prefetchThread(tab, true);
+      const pref = _threadPrefetch.get(tab.chat?.storeId || tab.id);
+      if (!pref?.full) return;
+      const r = await pref.full.catch(() => null);
+      if (!r?.ok || !r.res?.length) return;
+      // The transcript render is one long task: only spend it in an idle slice.
+      await new Promise(res => window.requestIdleCallback ? requestIdleCallback(res, { timeout: 2000 }) : setTimeout(res, 300));
+      if (!tab.el?.isConnected || curChat() === tab || tab._closePending || tab.el.querySelector(':scope > .thr-snapshot')) return;
+      const snap = createThreadSnapshot(tab);
+      const flow = snap.querySelector('.thr-flow');
+      threadPart(snap, 'input').value = (tab._draft ?? tab.chat?.draft) || '';
+      renderChatFiles(tab._files || tab.chat?.draftFiles || [], snap);
+      syncThreadComposer(tab, snap);
+      flow._historyRev = pref.rev || null;
+      flow._historyRevTab = tab;
+      flow._historyRevStore = tab.chat?.storeId;
+      flow._lastSegments = r.res;
+      flow._historyPreviewTried = true;
+      renderThreadFlow(tab, snap, flow, threadSegments(tab), r.res, '');
+    } catch { }
+  }
   async function loadThreadFlow(ws, surface, flow, storeId) {
     const api = window.electronAPI;
     const segs = threadSegments(ws);
@@ -18369,13 +18488,15 @@
     ws._lastUserTs = Math.max(ws._lastUserTs || 0, ...hist.flatMap(h => h.items).filter(m => m.role === 'user').map(m => Date.parse(m.ts) || 0));
     const awaitingTurnPrompt = !!_turns.get(ws.id)?.awaitingPrompt || remaining.some(p => !p.steer);
     const ctx = contextLines(ws);
-    const sigP = sig + '|r' + [...resumed].join(',') + '|p' + remaining.length + (working ? '|w' : '') + (awaitingTurnPrompt ? '|awaiting-prompt' : '') + '|c' + ctx.key;
+    const sigP = sig + '|r' + [...resumed].join(',') + '|p' + remaining.length + (working ? '|w' : '') + (awaitingTurnPrompt ? '|awaiting-prompt' : '') + '|c' + ctx.key + (flow._fullHistory ? '|all' : '');
     flow._lastPollLocalKey = `${segs.length}|${remaining.length}|${working ? 1 : 0}|${awaitingTurnPrompt ? 1 : 0}|${liveThreadAgent(ws) ? 1 : 0}|${ctx.key}|${t?.resumes?.length || 0}|${t?.stopped?.length || 0}`;
     if (sigP === (surface === thrPage ? _flowSig : flow.dataset.signature)) return;
     if (surface === thrPage) _flowSig = sigP; else flow.dataset.signature = sigP;
     const atBottom = !!ws._scrollState?.bottom || flow.scrollHeight - flow.scrollTop - flow.clientHeight <= 2;
     const scrollTop = flow.scrollTop;
-    const distanceFromBottom = replacingPreview ? flow.scrollHeight - flow.clientHeight - scrollTop : 0;
+    // Older turns of a long chat being added above (showFullThreadHistory) keep the reader's place, as a preview does.
+    const expanding = !!flow._expandingHistory; flow._expandingHistory = false;
+    const distanceFromBottom = replacingPreview || expanding ? flow.scrollHeight - flow.clientHeight - scrollTop : 0;
     ws._usedModel = { harness: segs.at(-1)?.harness, model: hist[segs.length - 1]?.usedModel || null }; // for pendingHtml's headers
     // For pendingHtml's handoff line: every agent that said something, the last one's harness, and whether a new
     // session that got the history has started but not spoken yet.
@@ -18573,7 +18694,7 @@
         for (const { m } of subs) { const s = subState(m.agent, done); counts[s] = (counts[s] || 0) + 1; }
         const label = { running: 'working', done: 'done', failed: 'failed', stopped: 'stopped' };
         const status = Object.keys(label).filter(s => counts[s]).map(s => `${counts[s]} ${label[s]}`).join(' · ');
-        return `<details class="thr-subs" data-key="${subs[0].key}:group"><summary>${subAvatar(counts.running ? 'running' : counts.failed ? 'failed' : counts.stopped ? 'stopped' : 'done', status)}`
+        return `<details class="thr-subs" data-key="${subs[0].key}:group"><summary>${subAvatar(counts.running ? 'running' : counts.failed ? 'failed' : counts.stopped ? 'stopped' : 'done', status, subs[0].m.agent.harness)}`
           + `<span class="thr-sub-main"><span class="thr-sub-title">${counts.running ? 'Running' : 'Ran'} ${subs.length} subagents</span><span class="thr-sub-detail">${status}</span></span>`
           + `<i class="ph ph-caret-right thr-sub-caret" aria-hidden="true"></i></summary><div class="thr-subs-list">${subs.map(({ m, key }) => subHtml(m, key, done)).join('')}</div></details>`;
       };
@@ -18701,7 +18822,20 @@
     // It's the user's own pending action, so it shows at once, even mid-response.
     html += forkNote + pendingHtml(ws, forkNote ? '' : lastHead, ctx) + (working ? '' : ctx.before(Infinity)) + ctx.waiting;
     finishChunk();
-    const content = updateThreadHistory(flow, chunks);
+    // A very long chat renders only its latest turns until the reader scrolls near the top (or searches / jumps
+    // back): a chat tab switch lays out every rendered row, so 600+ rows cost ~250ms per switch. The window's start
+    // stays put as turns arrive, so a new message adds one chunk instead of shifting (and re-rendering) them all.
+    if (flow._seenFor !== ws.id) { flow._fullHistory = false; flow._windowStart = undefined; }
+    if (surface === thrPage && thrFind.q) flow._fullHistory = true; // an open find searches the whole chat
+    // ponytail: over 300 chunks only the last 120 render, and the rest comes in at once; page it if one expand gets slow.
+    let start = 0;
+    if (!flow._fullHistory && chunks.length > 300) start = Math.min(flow._windowStart ??= chunks.length - 120, chunks.length - 1);
+    flow._hiddenHead = start;
+    if (start && !flow._windowScroll) {
+      flow._windowScroll = true;
+      flow.addEventListener('scroll', () => { if (flow._hiddenHead && flow.scrollTop < flow.clientHeight) showFullThreadHistory(flow); }, { passive: true });
+    }
+    const content = updateThreadHistory(flow, start ? chunks.slice(start) : chunks);
     // Fade in assistant replies the first time they appear (not on re-renders or when opening a thread).
     const firstPaint = flow._seenFor !== ws.id;
     if (firstPaint) { flow._seenFor = ws.id; flow._seenMsgs = new Set(); }
@@ -18751,15 +18885,23 @@
     if (!wasSeen && ws._scrollState && !ws._scrollState.bottom) { flow.scrollTop = ws._scrollState.top; flow.dataset.seen = '1'; } // back where it was
     else {
       const bottom = Math.max(0, flow.scrollHeight - flow.clientHeight);
-      const pinBottom = atBottom || !wasSeen || (replacingPreview && distanceFromBottom <= 2);
+      const pinBottom = atBottom || !wasSeen || ((replacingPreview || expanding) && distanceFromBottom <= 2);
       const restoredTop = pinBottom ? bottom
-        : replacingPreview ? Math.max(0, bottom - distanceFromBottom) : scrollTop;
+        : replacingPreview || expanding ? Math.max(0, bottom - distanceFromBottom) : scrollTop;
       // Assigning the current position cancels an in-flight smooth scroll.
       if (flow.scrollTop !== restoredTop) flow.scrollTop = restoredTop;
       flow.dataset.seen = '1';
       if (surface === thrPage) ws._scrollState = { top: flow.scrollTop, bottom: pinBottom };
     }
     if (surface === thrPage) syncScrollEnd();
+  }
+  // Renders a long chat's older turns now (renderThreadFlow's window): scrolling near the top, find, jumping back.
+  function showFullThreadHistory(flow) {
+    if (!flow?._hiddenHead || !flow._ownerTab || !flow._lastSegments) return false;
+    const ws = flow._ownerTab, surface = flow.closest('.sbr-page');
+    flow._fullHistory = true; flow._expandingHistory = true;
+    renderThreadFlow(ws, surface, flow, threadSegments(ws), flow._lastSegments, '');
+    return true;
   }
   async function hydrateThreadImage(element) {
     const p = element.dataset.path;
@@ -19678,6 +19820,7 @@
   const thrFindEl = id => thrPage.querySelector('#sbr-thread-find' + id);
   function thrFindRun(keepIndex) {
     const flow = thrPage.querySelector('#sbr-thread-flow'), q = thrFind.q.toLowerCase(), ranges = [];
+    if (q && showFullThreadHistory(flow)) return; // a long chat's older turns are searched too: that render runs the find
     if (q && flow) {
       const walker = document.createTreeWalker(flow, NodeFilter.SHOW_TEXT, { acceptNode: n =>
         n.parentElement?.closest('.thr-msg.user .thr-msg-text, .thr-msg.assistant .thr-msg-text')
@@ -19754,7 +19897,10 @@
      Show up to three processes and a count of any remaining processes.
      The tooltip lists all running processes (excluding idle shells). */
   const _wsProcsCache = new Map(); // wsId -> { processes: {id,name,label,cwd}[], termIds, ts }
-  const _WS_PROCS_TTL = 900;
+  // The poll runs every 1s; a 900ms TTL never hit, so every poll re-asked the
+  // backend for every live terminal. 3s keeps chips fresh (Enter/Ctrl+C/D still
+  // clear the cache for an immediate re-check) at a third of the IPC.
+  const _WS_PROCS_TTL = 3000;
   // Idle shells and unidentified sessions are never shown in the workspace
   // button: an idle powershell.exe / cmd.exe / wsl.exe is not a "running
   // process", and 'unknown' (backend couldn't tell) must not render as text.
@@ -26380,6 +26526,7 @@
 
     // Keep the workspace buttons' running-process lists up to date
     setInterval(() => { if (!document.hidden) refreshAllWorkspaceProcs(); }, 1000);
+    scheduleIdleWarmup(); // create hidden xterms / pre-render chats during idle, MRU first
     setInterval(() => { if (!document.hidden) refreshAgentProcCards(); }, 1000);
 
     // Save on close (browser)

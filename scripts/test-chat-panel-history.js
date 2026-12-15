@@ -24,7 +24,7 @@ app.whenReady().then(async () => {
       surface.append(tab.el.firstChild); tab.el.append(surface);
     }
     let current = host, thrPage = host.el.firstChild, resolveRead;
-    const curChat = () => current, threadSegments = () => [{}], threadMeta = tab => tab.chat;
+    const curChat = () => current, threadSegments = () => [{}], threadMeta = tab => tab.chat, showFullThreadHistory = () => false;
     const pendingMessages = () => [], chatWorking = () => false;
     const renderThreadFlow = (_tab, _surface, flow, _segs, history) => {
       const message = document.createElement('div'); message.textContent = history[0].items[0].text;
@@ -94,7 +94,7 @@ app.whenReady().then(async () => {
   console.log(await win.webContents.executeJavaScript(`(() => {
     document.body.innerHTML = '<div id="search-fixture"><span id="sbr-thread-find-count"></span><div class="thr-flow" id="sbr-thread-flow"><div class="thr-msg assistant"><div class="thr-msg-text" style="height:60px;overflow:auto">'
       + '<p>line</p>'.repeat(20) + '<p>reply match</p></div></div></div></div>';
-    const thrPage = document.getElementById('search-fixture');
+    const thrPage = document.getElementById('search-fixture'), showFullThreadHistory = () => false;
     ${find}
     thrFind.q = 'reply match';
     thrFindRun(false);

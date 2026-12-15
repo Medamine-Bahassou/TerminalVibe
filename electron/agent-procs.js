@@ -25,32 +25,49 @@ const isHarnessServer = p => {
 };
 const isBareShell = p => /^-?(ba|z|da|fi|k)?sh$/.test(path.basename(p.args?.[0] || p.comm)) && (p.args?.length || 1) <= 1;
 
+// The renderer polls chat:bg-procs and chat:busy-elsewhere back to back every second while a chat is open; one
+// scan serves both (750ms). Reads are async: the sync version blocked the main thread ~30ms per poll, which is
+// exactly when the user is typing in the open chat.
+let _scanCache = null; // { key, at, all }
 async function scanLinux(paneId, ids = []) {
+  const key = `${paneId}\0${ids.join(',')}`;
+  if (_scanCache?.key === key && Date.now() - _scanCache.at < 750) return _scanCache.all;
+  const all = await scanLinuxFresh(paneId, ids);
+  _scanCache = { key, at: Date.now(), all };
+  return all;
+}
+async function scanLinuxFresh(paneId, ids = []) {
+  const fsp = fs.promises;
   const needle = Buffer.from(`\0TERMINALVIBE_PANE_ID=${paneId}\0`), first = Buffer.from(`TERMINALVIBE_PANE_ID=${paneId}\0`);
   const ticks = 100; // USER_HZ on every Linux build Node targets
   let boot = 0;
-  try { boot = Number(/^btime (\d+)/m.exec(fs.readFileSync('/proc/stat', 'utf8'))?.[1]) * 1000 || 0; } catch {}
+  try { boot = Number(/^btime (\d+)/m.exec(await fsp.readFile('/proc/stat', 'utf8'))?.[1]) * 1000 || 0; } catch {}
   const all = new Map(); // pid -> { ppid, match, ... }
-  for (const name of fs.readdirSync('/proc')) {
-    if (!/^\d+$/.test(name)) continue;
+  const names = (await fsp.readdir('/proc').catch(() => [])).filter(n => /^\d+$/.test(n));
+  const readP = async name => {
     const pid = Number(name), dir = path.join('/proc', name);
     let stat;
-    try { stat = fs.readFileSync(path.join(dir, 'stat'), 'utf8'); } catch { continue; }
+    try { stat = await fsp.readFile(path.join(dir, 'stat'), 'utf8'); } catch { return; }
     const close = stat.lastIndexOf(')'), comm = stat.slice(stat.indexOf('(') + 1, close), f = stat.slice(close + 2).split(' ');
     const p = { pid, ppid: Number(f[1]), comm, match: false, ticks: Number(f[11]) + Number(f[12]) }; // CPU time used (utime + stime)
     all.set(pid, p);
-    if (ids.length) { // a process with the session id as an argument (--resume <id>, --session-id=<id>) has the conversation open
-      try { p.args = fs.readFileSync(path.join(dir, 'cmdline'), 'utf8').split('\0').filter(Boolean); } catch { p.args = []; }
+    const jobs = [];
+    if (ids.length) jobs.push((async () => { // a process with the session id as an argument (--resume <id>, --session-id=<id>) has the conversation open
+      try { p.args = (await fsp.readFile(path.join(dir, 'cmdline'), 'utf8')).split('\0').filter(Boolean); } catch { p.args = []; }
       p.hasSession = p.args.some(x => ids.some(id => x === id || x.endsWith('=' + id)));
-    }
-    let env;
-    try { env = fs.readFileSync(path.join(dir, 'environ')); } catch { continue; } // another user's process
-    if (!(env.indexOf(needle) >= 0 || env.subarray(0, first.length).equals(first))) continue;
-    p.match = true;
-    if (!p.args?.length) try { p.args = fs.readFileSync(path.join(dir, 'cmdline'), 'utf8').split('\0').filter(Boolean); } catch { p.args = [comm]; }
-    try { p.cwd = fs.readlinkSync(path.join(dir, 'cwd')); } catch { p.cwd = null; }
-    p.startedAt = boot ? boot + Number(f[19]) / ticks * 1000 : null; // field 22: start time, in ticks since boot
-  }
+    })());
+    jobs.push((async () => {
+      let env;
+      try { env = await fsp.readFile(path.join(dir, 'environ')); } catch { return; } // another user's process
+      if (!(env.indexOf(needle) >= 0 || env.subarray(0, first.length).equals(first))) return;
+      p.match = true;
+      if (!p.args?.length) { try { p.args = (await fsp.readFile(path.join(dir, 'cmdline'), 'utf8')).split('\0').filter(Boolean); } catch { p.args = [comm]; } }
+      try { p.cwd = await fsp.readlink(path.join(dir, 'cwd')); } catch { p.cwd = null; }
+      p.startedAt = boot ? boot + Number(f[19]) / ticks * 1000 : null; // field 22: start time, in ticks since boot
+    })());
+    await Promise.all(jobs);
+  };
+  for (let i = 0; i < names.length; i += 64) await Promise.all(names.slice(i, i + 64).map(readP));
   return all;
 }
 

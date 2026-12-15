@@ -166,6 +166,9 @@ function codexTurnParams(o = {}) {
 }
 const CLAUDE_MODE = access => access === 'default' || !access ? 'manual' : access;
 const DELEGATE_TOOL = /terminalvibe[._]+delegate_task$/; // delegate-mcp.js as each agent names it
+// A delegate call's arguments, as an object: some harnesses stream them as a JSON string.
+const delegateInputOf = input => { if (typeof input === 'string') { try { return JSON.parse(input); } catch { return {}; } } return input && typeof input === 'object' ? input : {}; };
+const delegateShaped = input => typeof delegateInputOf(input).prompt === 'string' && !!delegateInputOf(input).prompt.trim();
 
 class Session {
   constructor(key, harness, emit) {
@@ -356,6 +359,7 @@ class ClaudeSession extends Session {
     if (access === this.access) return;
     this.access = access;
     this.control({ subtype: 'set_permission_mode', mode: CLAUDE_MODE(access) });
+    writeDelegateAccess(this.delegateAccessFile, this.harness, access); // incl. ExitPlanMode approval, which no IPC set-access follows
   }
 }
 
@@ -597,7 +601,7 @@ class AcpSession extends Session {
     const input = t.input ?? {}, delegated = DELEGATE_TOOL.test(t.name || '');
     this.record({ role: 'tool', name: t.name, summary: short(t.title || toolSummaryOf(input), 200),
       detail: short(typeof input === 'string' ? input : JSON.stringify(input, null, 2), ACP_TOOL_DETAIL),
-      ...(delegated ? { input: typeof input === 'string' ? (() => { try { return JSON.parse(input); } catch { return {}; } })() : input, callId: t.id } : {}),
+      ...(delegated ? { input: delegateInputOf(input), callId: t.id } : {}),
       ...(!started && t.output !== undefined ? { output: require('./threads').toolOutput(t.output) } : {}), ...(error ? { error: true } : {}) });
   }
   onMessage(m) {
@@ -664,14 +668,20 @@ class AcpSession extends Session {
         return;
       }
       const t = existing || { name: 'tool', id: u.toolCallId };
-      if (u.name || u.kind) t.name = String(u.name || u.kind);
+      // A kind-only update must not rename a named tool (updates often carry kind but no name).
+      if (u.name) t.name = String(u.name);
+      else if (t.name === 'tool' && u.kind) t.name = String(u.kind);
       if (u.title) t.title = String(u.title);
       if (u.rawInput !== undefined || u.args !== undefined) t.input = u.rawInput ?? u.args;
       if (u.rawOutput !== undefined) t.output = u.rawOutput;
       else if (u.content !== undefined) t.output = u.content;
       this.tools.set(u.toolCallId, t);
       if (u.status === 'completed' || u.status === 'failed') { this.recordTool(t, u.status === 'failed'); this.tools.delete(u.toolCallId); }
-      else if (!t.started && t.input !== undefined && DELEGATE_TOOL.test(t.name)) { t.started = true; this.recordTool(t, false, true); } // a subagent: shown running
+      else if (t.input !== undefined && DELEGATE_TOOL.test(t.name)) {
+        // A subagent: shown running. An update that first carries the real input re-records the start (same callId).
+        const shaped = !!delegateInputOf(t.input).prompt;
+        if (!t.started || (shaped && !t.startedShaped)) { t.started = true; t.startedShaped = shaped; this.recordTool(t, false, true); }
+      }
     }
   }
   async listSkills() {
@@ -766,8 +776,13 @@ class AcpSession extends Session {
   }
   endTurn(error) {
     this.flush();
-    for (const t of this.tools.values()) if (!ASK_QUESTION_TOOL.test(t.name || '')) this.recordTool(t, false);
-    this.tools.clear();
+    // Record what is left, but keep a delegate call in the map: its terminal update can land after the turn
+    // (interrupted), and only the kept entry still knows its name/input/callId for the same merged row.
+    for (const [id, t] of [...this.tools]) {
+      if (ASK_QUESTION_TOOL.test(t.name || '')) { this.tools.delete(id); continue; }
+      if (!t.endRecorded) { this.recordTool(t, false); t.endRecorded = true; }
+      if (!DELEGATE_TOOL.test(t.name || '')) this.tools.delete(id);
+    }
     const pendingQ = this.turnQuestion;
     this.turnQuestion = null;
     if (pendingQ?.id) { this.seenQuestionCalls ||= new Set(); this.seenQuestionCalls.add(pendingQ.id); }
@@ -913,6 +928,7 @@ class OpenCodeSession extends Session {
     this.pendingIdle = false;
     this.children = new Set(); // subagent (task tool) sessions: their steps are recorded to their own transcript
     this.startedCalls = new Set(); // delegate_task and subagent calls recorded as running
+    this.startedShapedCalls = new Set(); // delegate calls whose recorded start already carries their input
     const server = await startOpenCodeServer(bin, { ...env, OPENCODE_CONFIG_CONTENT: openCodeAskConfig(env?.OPENCODE_CONFIG_CONTENT) }, cwd);
     this.client = server.client; this.server = server.child;
     this.alive = true;
@@ -1044,10 +1060,15 @@ class OpenCodeSession extends Session {
           this.emitTasks();
         }
       }
-      // A delegated subagent (TerminalVibe's delegate_task): shown running too.
-      if (DELEGATE_TOOL.test(part.tool || '') && status === 'running' && !this.startedCalls.has(part.id)) {
-        this.startedCalls.add(part.id);
-        this.recordTool(part, true);
+      // A delegated subagent (TerminalVibe's delegate_task): shown running too. Recorded again once a running
+      // part carries the call's input (an early part may still hold an empty one); parseAcp merges by callId.
+      if (DELEGATE_TOOL.test(part.tool || '') && status === 'running') {
+        this.startedCalls ||= new Set(); this.startedShapedCalls ||= new Set();
+        const shaped = typeof delegateInputOf(part.state?.input).prompt === 'string' && !!delegateInputOf(part.state?.input).prompt.trim();
+        if (!this.startedCalls.has(part.id) || (shaped && !this.startedShapedCalls.has(part.id))) {
+          this.startedCalls.add(part.id); if (shaped) this.startedShapedCalls.add(part.id);
+          this.recordTool(part, true);
+        }
       }
       if (status === 'completed' || status === 'error') {
         this.flushParts();
@@ -1125,8 +1146,9 @@ class OpenCodeSession extends Session {
   // end: a background job's end ({ status, text }), which updates its call's record the same way.
   recordTool(part, started = false, end = null) {
     if (this.recordedTools.has(part.id)) return;
-    if (!started) this.recordedTools.add(part.id);
     const state = part.state || {}, input = state.input ?? {};
+    // Only a finished call is final: a turn-end flush of a still-running call must not block its real result arriving late.
+    if (!started && (end || state.status === 'completed' || state.status === 'error')) this.recordedTools.add(part.id);
     const detail = typeof input === 'string' ? input : JSON.stringify(input, null, 2);
     const meta = state.metadata || {}, threads = require('./threads');
     const ms = end ? Date.now() - (state.time?.start || Date.now()) : state.time?.end && state.time?.start ? state.time.end - state.time.start : null;
@@ -1145,7 +1167,7 @@ class OpenCodeSession extends Session {
     const files = state.status === 'completed' ? threads.openCodeFiles(part.tool, input, meta, this.cwd) : null; // the changed-files card
     this.record({ role: 'tool', name: String(part.tool || 'tool'), ...(files ? { files } : {}),
       summary: short(state.title || toolSummaryOf(input), 200), detail: short(detail, ACP_TOOL_DETAIL), ...agent, ...bg,
-      ...(DELEGATE_TOOL.test(part.tool || '') ? { input, callId: part.id } : {}), // a delegated subagent (threads.js delegatedSubagents)
+      ...(DELEGATE_TOOL.test(part.tool || '') ? { input: delegateInputOf(input), callId: part.id } : {}), // a delegated subagent (threads.js delegatedSubagents)
       ...(!started && report !== undefined ? { output: report } : {}),
       ...(state.status === 'error' ? { error: true, ...(state.error ? { output: threads.toolOutput(state.error) } : {}) } : {}) }, part.sessionID);
   }
@@ -2251,6 +2273,60 @@ if (require.main === module) {
     assert(!childArgs('claude', { prompt: null }, 'edits').includes('--'), 'the prompt comes on stdin');
     assert.equal(delegateKey('codex', 'a'), delegateKey('codex', 'a'));
     assert.notEqual(delegateKey('codex', 'a'), delegateKey('claude', 'a'));
+    // delegate_task recording: a JSON-string input is recorded parsed (model kept), a still-running call
+    // flushed at a turn's end does not block its late result, and a start re-records once the input is the call's.
+    {
+      const ocRecs = [], mk = () => { const s = new OpenCodeSession('t', 'opencode', () => {});
+        Object.assign(s, { sessionId: 'sesD', tools: new Map(), parts: new Map(), recordedTools: new Set(), recordedParts: new Set(),
+          startedCalls: new Set(), children: new Set(), cwd: '/w', record: r => ocRecs.push(r) }); return s; };
+      const oc1 = mk(), strIn = JSON.stringify({ harness: 'claude', prompt: 'go', model: 'opus', description: 'd' });
+      oc1.onPart({ id: 'dp1', type: 'tool', tool: 'terminalvibe_delegate_task', sessionID: 'sesD', state: { status: 'running', input: strIn } });
+      oc1.onPart({ id: 'dp1', type: 'tool', tool: 'terminalvibe_delegate_task', sessionID: 'sesD', state: { status: 'completed', input: strIn, output: 'done', time: { start: 1, end: 2 } } });
+      assert.deepStrictEqual(ocRecs.at(-1).input, { harness: 'claude', prompt: 'go', model: 'opus', description: 'd' }, 'OpenCode records a string delegate input parsed, model kept');
+      const oc2 = mk(); ocRecs.length = 0;
+      const inp2 = { harness: 'codex', prompt: 'go', model: 'm1' };
+      oc2.onPart({ id: 'dp2', type: 'tool', tool: 'terminalvibe_delegate_task', sessionID: 'sesD', state: { status: 'running', input: inp2 } });
+      oc2.waiting = 1; oc2.endTurn(null); // interrupted: the flush must not make the call final
+      oc2.onPart({ id: 'dp2', type: 'tool', tool: 'terminalvibe_delegate_task', sessionID: 'sesD', state: { status: 'completed', input: inp2, output: 'late', time: { start: 1, end: 2 } } });
+      assert.strictEqual(ocRecs.at(-1).output, 'late', 'a result arriving after the turn-end flush is still recorded');
+      const oc3 = mk(); ocRecs.length = 0;
+      oc3.onPart({ id: 'dp3', type: 'tool', tool: 'terminalvibe_delegate_task', sessionID: 'sesD', state: { status: 'running', input: {} } });
+      oc3.onPart({ id: 'dp3', type: 'tool', tool: 'terminalvibe_delegate_task', sessionID: 'sesD', state: { status: 'running', input: { harness: 'codex', prompt: 'x', model: 'm2' } } });
+      assert.strictEqual(ocRecs.filter(r => r.callId === 'dp3').at(-1).input.prompt, 'x', 'the running row gains the call input once it arrives');
+    }
+    // ACP: a kind-only update keeps the delegate name; an empty first input is replaced by the real one at the
+    // start; a call interrupted at a turn's end still gets its late result merged by callId (no orphan row).
+    {
+      const mkAcp = recs => { const s = new AcpSession('t', 'antigravity', () => {});
+        Object.assign(s, { sessionId: 'sesD', tools: new Map(), waiting: 1, busy: true, seenQuestionCalls: new Set(), turnQuestion: null, record: r => recs.push(r) }); return s; };
+      const shapedIn = { harness: 'opencode', prompt: 'p', model: 'opencode/hy4' };
+      let recs = [], a = mkAcp(recs);
+      a.onUpdate({ sessionUpdate: 'tool_call', toolCallId: 'da1', name: 'terminalvibe_delegate_task', rawInput: shapedIn });
+      a.onUpdate({ sessionUpdate: 'tool_call_update', toolCallId: 'da1', kind: 'execute', status: 'in_progress' });
+      a.onUpdate({ sessionUpdate: 'tool_call_update', toolCallId: 'da1', status: 'completed', rawOutput: 'ok' });
+      assert.strictEqual(recs.at(-1).name, 'terminalvibe_delegate_task', 'a kind-only update does not rename a delegate call');
+      assert.strictEqual(recs.at(-1).input.model, 'opencode/hy4', 'the model rides the final record');
+      recs = []; a = mkAcp(recs);
+      a.onUpdate({ sessionUpdate: 'tool_call', toolCallId: 'da2', name: 'terminalvibe_delegate_task', rawInput: {} });
+      a.onUpdate({ sessionUpdate: 'tool_call_update', toolCallId: 'da2', status: 'in_progress', rawInput: shapedIn });
+      assert.strictEqual(recs.at(-1).input.prompt, 'p', 'the running row gains the call input once it arrives');
+      recs = []; a = mkAcp(recs);
+      a.onUpdate({ sessionUpdate: 'tool_call', toolCallId: 'da3', name: 'terminalvibe_delegate_task', rawInput: shapedIn });
+      a.endTurn(null); // interrupted: recorded, but kept for the late terminal update
+      a.onUpdate({ sessionUpdate: 'tool_call_update', toolCallId: 'da3', status: 'completed', rawOutput: 'late report' }); // no name on updates
+      const items = require('./threads').parseAcp(recs.map((r, i) => ({ ...r, ts: new Date(1e12 + i).toISOString() }))).filter(x => x.role === 'tool');
+      assert.strictEqual(items.length, 1, 'the late result merges into the delegate row, no orphan');
+      assert.deepStrictEqual([items[0].name, items[0].output, items[0].input.model], ['terminalvibe_delegate_task', 'late report', 'opencode/hy4']);
+    }
+    // Claude: an internal setAccess (ExitPlanMode approval) also syncs the delegate access file.
+    {
+      const tmp = fs.mkdtempSync(path.join(require('os').tmpdir(), 'tv-claude-access-')), file = path.join(tmp, 'a.access');
+      const cs = new ClaudeSession('t', 'claude', () => {});
+      cs.delegateAccessFile = file; cs.access = 'plan'; cs.write = () => {};
+      cs.setAccess('default');
+      assert.equal(fs.readFileSync(file, 'utf8'), 'edits', 'Claude setAccess syncs the delegate access file');
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
     // ZCode: models from the user's providers (levels from the built-in rules), the picked one as the turn's default.
     const zhome = fs.mkdtempSync(path.join(require('os').tmpdir(), 'tv-zcode-'));
     try {

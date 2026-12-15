@@ -28,8 +28,12 @@ function detectAgents(names, env = process.env, home = os.homedir()) {
   return out;
 }
 
-function parseRows(raw, filter) {
+// Yields every 2048 lines: a cold read of a 19 MB transcript is ~40ms of JSON.parse, which used to land as one
+// uninterruptible block on the main thread (typing/tab-switch lag on first chat open). The parse() step after
+// this still runs whole — see parseFile.
+async function parseRows(raw, filter) {
   const out = [];
+  let lines = 0;
   for (let start = 0; start < raw.length;) {
     let end = raw.indexOf('\n', start);
     if (end < 0) end = raw.length;
@@ -43,6 +47,7 @@ function parseRows(raw, filter) {
       }
     }
     start = end + 1;
+    if (++lines >= 2048) { lines = 0; await new Promise(r => setImmediate(r)); }
   }
   return out;
 }
@@ -157,10 +162,10 @@ async function parseFile(file, parse, filter = null) {
   try { await handle.read(chunk, 0, chunk.length, from); } finally { await handle.close(); }
   // A line still being written waits (as bytes, so a split UTF-8 character stays whole) for the rest of it.
   const buf = grew ? Buffer.concat([hit.rest, chunk]) : chunk, cut = buf.lastIndexOf(10) + 1;
-  const added = cut > 0 ? parseRows(buf.subarray(0, cut).toString(), filter) : [];
+  const added = cut > 0 ? await parseRows(buf.subarray(0, cut).toString(), filter) : [];
   const all = grew ? (added.length ? hit.rows.concat(added) : hit.rows) : added;
   const rest = buf.subarray(cut);
-  const tail = rest.length ? parseRows(rest.toString(), filter) : [];
+  const tail = rest.length ? await parseRows(rest.toString(), filter) : [];
   const result = parse(tail.length ? all.concat(tail) : all); // a last line without its newline still counts
   parsed.delete(file);
   parsed.set(file, { size: st.size, mtimeMs: st.mtimeMs, ino: st.ino, parse, filter, rows: all, rest, result });
@@ -289,7 +294,7 @@ function parseClaude(list, side = false) {
         const item = { role: 'tool', name: String(b.name || 'tool'), summary: toolSummary(b.input), detail: toolDetail(b.input), ts: row.timestamp || null };
         // Claude's questions to the user: the chat shows each question and the answer given, not the tool's JSON.
         if (b.name === 'AskUserQuestion' && Array.isArray(b.input?.questions)) item.qa = b.input.questions.map(q => ({ question: String(q?.question || q?.header || ''), answer: null }));
-        if (isDelegate(b.name)) item.input = b.input;
+        if (isDelegate(b.name)) item.input = jsonInput(b.input);
         // A command left running in the background: it runs on after this call (backgroundTails reads its output).
         if (b.name === 'Bash' && b.input?.run_in_background) {
           item.bg = { command: String(b.input.command || ''), description: String(b.input.description || ''), status: 'running', taskId: null, file: null, startedAt: row.timestamp || null };
@@ -725,6 +730,7 @@ async function openCodeTranscript({ sessionId, cwd, since, exclude = [] }, home)
           const output = (content || []).map(c => c.text || '').join('\n');
           const files = status === 'error' ? null : openCodeFiles(part.name, input, metadata, cwd || '');
           list.push({ role: 'tool', name: part.name, summary: toolSummary(input), detail: toolDetail(input), ts,
+            ...(isDelegate(part.name) ? { input: jsonInput(input) } : {}),
             ...(output ? { output } : {}), ...(status === 'error' ? { error: true } : {}), ...(files ? { files } : {}) });
         }
       }
@@ -793,7 +799,14 @@ const jsonInput = v => { if (typeof v === 'string') { try { v = JSON.parse(v); }
 const DELEGATE_NAMES = { codex: 'Codex', claude: 'Claude Code', opencode: 'OpenCode' };
 // A run still marked running whose process is gone (TerminalVibe or the agent was killed) was stopped.
 const alive = pid => { if (!Number.isInteger(pid) || pid <= 1) return false; try { process.kill(pid, 0); return true; } catch (err) { return err.code === 'EPERM'; } };
+const delegateHarness = h => { const k = String(h || '').trim().toLowerCase().replace(/[\s_]+/g, '-'); return { codex: 'codex', claude: 'claude', 'claude-code': 'claude', opencode: 'opencode', 'open-code': 'opencode' }[k] || null; };
 async function delegatedSubagents(items, home) {
+  // Some harnesses record the tool input as a JSON string (and may spell the harness "Codex"): normalize both
+  // before filtering, or the row (and its model) is dropped entirely.
+  for (const x of items) if (x.role === 'tool' && isDelegate(x.name)) {
+    x.input = jsonInput(x.input);
+    if (x.input) { const h = delegateHarness(x.input.harness); if (h) x.input.harness = h; }
+  }
   const calls = items.filter(x => x.role === 'tool' && isDelegate(x.name) && x.input && typeof x.input.prompt === 'string' && DELEGATE_NAMES[x.input.harness]);
   if (!calls.length) return;
   const { delegateKey } = require('./delegate-mcp');
@@ -813,26 +826,40 @@ async function delegatedSubagents(items, home) {
   const sessionOf = x => typeof x.output === 'string' ? /^\[[^\]\n]+ session ([^\]\n]+)\]\n/.exec(x.output)?.[1] || null : null;
   const pick = new Map();
   for (const x of calls) {
-    const sid = sessionOf(x), run = sid && runsOf.get(delegateKey(x.input.harness, x.input.prompt.trim())).find(r => r.sessionId === sid);
+    const sid = sessionOf(x), run = sid && runsOf.get(delegateKey(x.input.harness, x.input.prompt.trim())).find(r => !claimed.has(r) && r.sessionId === sid);
     if (run) { pick.set(x, run); claimed.add(run); }
   }
   for (const x of calls) {
     if (pick.has(x) || sessionOf(x)) continue;
     const at = Date.parse(x.ts) || 0;
-    const run = runsOf.get(delegateKey(x.input.harness, x.input.prompt.trim())).find(r => !claimed.has(r) && (r.startedAt || 0) >= at - 5000);
+    const pool = runsOf.get(delegateKey(x.input.harness, x.input.prompt.trim())).filter(r => !claimed.has(r) && (r.startedAt || 0) >= at - 5000);
+    // Concurrent calls with the same prompt may spawn out of order: prefer the run carrying this call's model.
+    const want = typeof x.input.model === 'string' && x.input.model.trim() ? x.input.model.trim() : null;
+    const run = pool.find(r => (typeof r.model === 'string' && r.model.trim() ? r.model.trim() : null) === want) || pool[0];
     if (run) { pick.set(x, run); claimed.add(run); }
   }
+  // One id per call, disambiguated: parallel calls in one message share a timestamp (and prompt key).
+  const idSeen = new Map(), idOf = calls.map((x, n) => {
+    const base = `tv-${delegateKey(x.input.harness, x.input.prompt.trim())}-${Date.parse(x.ts) || n}`;
+    const count = (idSeen.get(base) || 0) + 1; idSeen.set(base, count);
+    return count > 1 ? `${base}-${count}` : base;
+  });
   await Promise.all(calls.map(async (x, n) => {
     const { harness, prompt, description, model } = x.input;
     const run = pick.get(x) || null;
     const sid = sessionOf(x);
     if (typeof x.output === 'string') x.output = x.output.replace(/^\[[^\]\n]+ session [^\]\n]+\]\n/, ''); // the report, without its session line
     const runStatus = run?.status === 'running' && !alive(run.pid) ? 'stopped' : run?.status;
+    // delegate_task reports a failed/stopped run as plain output text (some harnesses never flag the call error),
+    // and a launch that failed before spawn leaves no run file at all: read the status out of the text.
+    const failedText = /^The subagent failed:/.test(x.output || ''), stoppedText = /^The subagent failed: Stopped\b/.test(x.output || '');
+    const wantModel = typeof model === 'string' && model.trim() ? model.trim() : null;
+    const runModel = typeof run?.model === 'string' && run.model.trim() ? run.model.trim() : null;
     // One id per call (a thread opened for it is found again by this id).
-    const agent = x.agent = { toolUseId: `tv-${delegateKey(harness, prompt.trim())}-${Date.parse(x.ts) || n}`, harness, sessionId: run?.sessionId || sid || null, type: DELEGATE_NAMES[harness],
-      description: String(description || ''), prompt, model: model || run?.model || null, since: run?.startedAt || Date.parse(x.ts) || null,
-      status: runStatus === 'stopped' && x.output === undefined ? 'stopped'
-        : x.error || runStatus === 'failed' || runStatus === 'stopped' ? 'failed' : x.output !== undefined || runStatus === 'completed' ? 'completed' : 'running',
+    const agent = x.agent = { toolUseId: idOf[n], harness, sessionId: run?.sessionId || sid || null, type: DELEGATE_NAMES[harness],
+      description: String(description || ''), prompt, model: wantModel || runModel, since: run?.startedAt || Date.parse(x.ts) || null,
+      status: stoppedText || (runStatus === 'stopped' && x.output === undefined) ? 'stopped'
+        : x.error || failedText || runStatus === 'failed' || runStatus === 'stopped' ? 'failed' : x.output !== undefined || runStatus === 'completed' ? 'completed' : 'running',
       ms: run?.endedAt && run.startedAt ? run.endedAt - run.startedAt : null, last: null };
     if (!agent.sessionId) return;
     try {
