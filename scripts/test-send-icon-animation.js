@@ -36,7 +36,10 @@ app.whenReady().then(async () => {
     check(thrSend.getAttribute('aria-label') === 'Steer' && thrSend.querySelector('.ph-arrow-elbow-up-right'), 'Steer action and icon update immediately');
     check(thrSend.querySelectorAll('.thr-send-icon').length === 2 && iconAnimations().length === 2, 'Icon switches must crossfade');
     await wait(20); _chatCtrl = true; syncSendBtn();
-    await wait(20); thrInput.value = ''; _chatCtrl = false; syncSendBtn();
+    check(thrSend.getAttribute('aria-label') === 'Steer' && !thrSend.querySelector('svg'), 'Holding Ctrl while the agent works must not change the button');
+    await wait(20); thrInput.value = ''; syncSendBtn();
+    check(thrSend.getAttribute('aria-label') === 'Stop' && !thrSend.disabled, 'Holding Ctrl in an empty composer must keep Stop');
+    _chatCtrl = false; syncSendBtn();
     check(thrSend.getAttribute('aria-label') === 'Stop' && !thrSend.disabled, 'Rapid changes keep the latest button action');
     // Hidden Chromium windows may not advance the rendering timeline; finish it explicitly.
     iconAnimations().forEach(animation => animation.finish());

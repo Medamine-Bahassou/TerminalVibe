@@ -14,7 +14,7 @@ app.whenReady().then(async () => {
   const composerText = source.slice(source.indexOf('  const ultrathinkWord ='), source.indexOf('  function openMdTokens('));
   const imageReference = source.slice(source.indexOf('  function cacheThreadImage('), source.indexOf('  function syncChatInputLinks('));
   const composerImages = source.slice(source.indexOf('  function syncChatInputLinks('), source.indexOf('  function insertChatMention('));
-  const userHtml = source.slice(source.indexOf('  function userTextHtml('), source.indexOf('  const _pendingMsgs ='));
+  const userHtml = source.slice(source.indexOf('  function chipEdgesHtml('), source.indexOf('  const _pendingMsgs ='));
   const pending = source.slice(source.indexOf('  const pendingMessages ='), source.indexOf('  const _thrImgCache ='));
   const hydrate = source.slice(source.indexOf('  async function hydrateThreadImage('), source.indexOf('  function bindThreadCopy('));
   const markdown = source.slice(source.indexOf('  function mdLite('), source.indexOf('  const toolIcon ='));

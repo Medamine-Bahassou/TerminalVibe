@@ -1,5 +1,5 @@
 // Raw HTML in replies renders from a safe set of tags; scripts, handlers and stray closing tags never reach the chat.
-// Pass a .png path (and a width, --light) to save a screenshot of html-sample.md, which uses every supported tag.
+// Pass a .png path (and a width, --light, --expanded) to save a screenshot of html-sample.md, which uses every supported tag.
 const fs = require('fs'), path = require('path');
 if (!process.versions.electron) {
   const r = require('child_process').spawnSync(require('electron'), [__filename, '--no-sandbox', ...process.argv.slice(2)], { stdio: 'inherit', env: { ...process.env, ELECTRON_RUN_AS_NODE: '' } });
@@ -109,7 +109,7 @@ app.whenReady().then(async () => {
     const columns = width => { box.style.width = width + 'px'; return getComputedStyle($('div')).gridTemplateColumns.split(' ').length; };
     check(columns(900) === 3 && columns(320) === 2 && columns(200) === 1, 'Grid columns: ' + [900, 320, 200].map(columns));
     show('<div style="display:flex;gap:12px">' + '<div style="flex:1;padding:16px;border:1px solid">Card</div>'.repeat(3) + '</div>');
-    const rows = width => { box.style.width = width + 'px'; return new Set([...$('div').children].map(card => card.offsetTop)).size; };
+    const rows = width => { box.style.width = width + 'px'; return new Set([...$('div').querySelectorAll(':scope > div')].map(card => card.offsetTop)).size; };
     check(rows(700) === 1 && rows(320) === 2, 'Cards in a row wrap when narrow: ' + [700, 320].map(rows));
     box.style.width = '';
     check(look('background:#dcfce7;color:#166534;padding:2px 8px;border-radius:12px', 'span')?.matches('.oui-tag.oui-tone-success'), 'Badge: ' + box.innerHTML);
@@ -125,9 +125,30 @@ app.whenReady().then(async () => {
     show('<h2>Title</h2>\\n<div>one</div><div>two</div>\\n<b>b</b> <i>i</i>');
     check(mdFromDom(box).trim() === '## Title\\n\\none\\n\\ntwo\\n\\n**b** *i*', 'Copy as markdown: ' + JSON.stringify(mdFromDom(box)));
 
+    // Laid-out HTML opens on its own from a corner button; a plain note has none.
+    show('<div style="background:#eee;padding:12px"><b>Note</b> text</div>');
+    check(!$('.thr-html-expand'), 'A note needs no Expand button');
+    show('<div style="max-width:300px;padding:16px;border:1px solid"><h3>Sales</h3><div style="display:flex"><div style="padding:8px;border:1px solid">a</div></div></div>');
+    check(box.querySelectorAll('.thr-html-expand').length === 1 && $('.thr-html > .thr-html-expand') && !mdFromDom(box).includes('Expand'), 'Expand button: ' + box.innerHTML);
+    {
+      const bound = [], bindThreadFlowClicks = el => bound.push(el);
+      ${part('  function openHtmlDialog(', "  // mdLite's output (or a copied")}
+      let escaped = false;
+      document.addEventListener('keydown', () => { escaped = true; }, { once: true });
+      openHtmlDialog($('.thr-html'), null);
+      const d = document.querySelector('#sbr-thread > dialog:modal'), copy = d.querySelector('.thr-msg-text > div');
+      check(d.querySelector('.thr-html-title').textContent === 'Sales' && !copy.querySelector('.thr-h, .thr-html-expand') && copy.offsetWidth > 600 && bound.length === 1
+        && ['paddingLeft', 'paddingBottom', 'marginLeft', 'borderLeftWidth'].every(p => getComputedStyle(copy)[p] === '0px'), 'Dialog: ' + d.innerHTML);
+      d.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      check(!escaped, 'Escape must not reach the chat (it can stop the agent)');
+      d.querySelector('.thr-html-close').click();
+      await new Promise(r => setTimeout(r, 300));
+      check(!d.isConnected && $('.thr-html .thr-h'), 'Closing leaves the reply as it was');
+      if (${process.argv.includes('--expanded')}) setTimeout(() => openHtmlDialog($('.thr-html'), null), 50);
+    }
     show(${JSON.stringify(fs.readFileSync(path.join(__dirname, 'html-sample.md'), 'utf8'))});
     document.body.style.cssText = 'overflow:auto;padding:24px';
-    await new Promise(r => setTimeout(r, 200));
+    await new Promise(r => setTimeout(r, 400));
     return 'PASS: safe HTML tags, details, tables, whitespace, links, svg, literal JSX, sanitizing, balancing and copying.';
   })()`));
   if (shot) {

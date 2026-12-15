@@ -1251,19 +1251,20 @@ body:not(.link-mod-held) .xterm .xterm-cursor-pointer { cursor:inherit; }
 #sbr-thread .thr-tools-caret { color:var(--dim-text); transition:transform 140ms; }
 #sbr-thread .thr-tools[open] .thr-tools-caret { transform:rotate(90deg); }
 #sbr-thread .thr-tool-list {
-  display:flex; flex-direction:column; gap:2px; margin:2px 0 0 22px;
+  display:flex; flex-direction:column; gap:2px; margin:2px 0 0;
   max-height:min(360px, 50dvh); overflow-y:auto;
   scrollbar-width:thin; scrollbar-color:var(--border) transparent;
 }
-/* Fade only the edges with more rows beyond them. */
+/* Fade only the edges with more rows beyond them. !important: it follows the scroll position and never moves on its own,
+   so it stays under reduced motion (Windows with animation effects off), which turns every other animation off. */
 @property --thr-tool-fade-top { syntax:"<length>"; inherits:false; initial-value:0px; }
 @property --thr-tool-fade-bottom { syntax:"<length>"; inherits:false; initial-value:0px; }
 @supports (animation-timeline: scroll(self)) {
   #sbr-thread .thr-tool-list {
     mask-image:linear-gradient(to bottom, transparent, black var(--thr-tool-fade-top),
       black calc(100% - var(--thr-tool-fade-bottom)), transparent);
-    animation:thr-tool-scroll-fade auto linear both;
-    animation-timeline:scroll(self);
+    animation:thr-tool-scroll-fade auto linear both !important;
+    animation-timeline:scroll(self) !important;
   }
   @keyframes thr-tool-scroll-fade {
     0% { --thr-tool-fade-top:0px; --thr-tool-fade-bottom:16px; }
@@ -1302,12 +1303,12 @@ body .ctx-item:hover .ctx-shell-icon { fill:var(--fg); }
 
 /* ── Thread history: each tool call expands to its full command / arguments ── */
 #sbr-thread .thr-tools .thr-tool { display:block; min-height:0; }
-#sbr-thread .thr-tools .thr-tool > summary { display:flex; align-items:center; gap:6px; min-height:24px; font-size:12px; color:var(--muted-text); }
-#sbr-thread .thr-tools .thr-tool > summary > i { font-size:13px; color:var(--dim-text); }
+#sbr-thread .thr-tools .thr-tool > summary { display:flex; align-items:center; gap:8px; min-height:24px; font-size:12px; color:var(--muted-text); }
+#sbr-thread .thr-tools .thr-tool > summary > i { font-size:14px; color:var(--dim-text); }
 #sbr-thread .thr-tools .thr-tool > summary:hover :is(.thr-tool-name,.thr-tool-caret) { color:var(--fg); }
 #sbr-thread .thr-tool-caret { margin-left:auto; font-size:11px !important; transition:transform 140ms; }
 #sbr-thread .thr-tool[open] .thr-tool-caret { transform:rotate(90deg); }
-#sbr-thread .thr-tool-detail { margin:2px 0 6px 19px; padding:8px 10px; max-height:240px; overflow:auto; background:var(--bg); border:1px solid var(--ui-line); border-radius:10px !important; font:400 11.5px/1.5 var(--mono-font); color:var(--muted-text); white-space:pre-wrap; overflow-wrap:anywhere; user-select:text; }
+#sbr-thread .thr-tool-detail { margin:2px 0 6px 22px; padding:8px 10px; max-height:240px; overflow:auto; background:var(--bg); border:1px solid var(--ui-line); border-radius:10px !important; font:400 11.5px/1.5 var(--mono-font); color:var(--muted-text); white-space:pre-wrap; overflow-wrap:anywhere; user-select:text; }
 @media (prefers-reduced-motion: reduce) { #sbr-thread .thr-tool-caret { transition:none; } }
 
 /* ── Thread history: find bar (Ctrl+F in the panel) and match highlights ── */
@@ -1561,7 +1562,7 @@ body.show-emails .xterm .xterm-decoration.term-email-blur { display:none !import
 #sbr-thread .thr-diff .dl.del { color:var(--fg); background:color-mix(in srgb,var(--ui-error) 14%,transparent); }
 #sbr-thread .thr-diff .dl.hunk { color:var(--dim-text); }
 #sbr-thread .thr-diff .dl.sep { height:8px; }
-#sbr-thread .thr-tool-change { margin:4px 0 8px 19px; }
+#sbr-thread .thr-tool-change { margin:4px 0 8px 22px; }
 #sbr-thread .thr-tool-change .thr-change-path { padding:0 8px; }
 #sbr-thread .thr-tool-change .thr-diff { margin:4px 0 0; }
 @media (prefers-reduced-motion: reduce) { #sbr-thread :is(.thr-turn-caret,.thr-thought-caret,.thr-thought > summary,.thr-change > summary,.thr-diff-btn) { transition:none; } }
@@ -1641,7 +1642,7 @@ body .ctx-item.disabled { color:var(--dim-text); cursor:default; pointer-events:
 #sbr-thread .thr-code { border:0; background:color-mix(in srgb,var(--fg) 5%,var(--bg)); color:var(--fg); }
 #sbr-thread .thr-tool-detail { border:0; background:transparent; color:var(--fg); }
 #sbr-thread .thr-tool-detail { padding:10px 12px; }
-#sbr-thread .thr-tool-output { box-sizing:border-box; height:180px; overflow:auto; margin:0 0 8px 19px; padding:8px 12px; border:0; background:transparent; color:var(--fg); font:400 11.5px/1.5 var(--mono-font); white-space:pre; user-select:text; }
+#sbr-thread .thr-tool-output { box-sizing:border-box; height:180px; overflow:auto; margin:0 0 8px 22px; padding:8px 12px; border:0; background:transparent; color:var(--fg); font:400 11.5px/1.5 var(--mono-font); white-space:pre; user-select:text; }
 #sbr-thread .thr-tool-output:focus-visible { outline:none; box-shadow:inset 0 0 0 2px color-mix(in srgb,var(--accent) 60%,transparent); }
 body.blur-work-usernames .thr-work-username, .ui-tooltip .thr-work-username { display:inline-block; width:12ch; overflow:hidden; white-space:nowrap; vertical-align:bottom; font-family:var(--mono-font); filter:blur(4px); }
 #sbr-thread :is(.thr-tool-detail,.thr-code,.thr-diff) .tk-c { color:var(--ansi-blue, #7aa2f7); }
@@ -1830,7 +1831,6 @@ body.ui-animations .tv-model-picker.closing { animation:tv-model-picker-out 120m
 #sbr-thread .thr-queue-edit { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:6px 4px; color:var(--muted-text); font:400 12px/1.4 var(--ui-font); }
 #sbr-thread .thr-queue-edit button { padding:4px 8px; border:0; border-radius:10px !important; background:transparent; color:var(--accent); font:inherit; cursor:pointer; }
 #sbr-thread .thr-queue-edit button:hover { background:var(--ui-hover); }
-#sbr-thread .thr-queued-text .thr-image-ref { display:inline-flex; align-items:baseline; gap:4px; max-width:100%; vertical-align:baseline; white-space:nowrap; }
 #sbr-thread .thr-queued-images { display:flex; flex-wrap:wrap; gap:6px; }
 #sbr-thread .thr-queued-images .thr-queued-preview { width:32px; height:32px; padding:0; overflow:hidden; background:var(--bg); border-radius:10px !important; }
 #sbr-thread .thr-queued-preview img { display:block; width:100%; height:100%; object-fit:cover; }
@@ -4201,14 +4201,14 @@ body dialog.thr-sources-dlg .thr-sources-foot kbd { min-width:20px; padding:1px 
 /* Sources dialog motion: same as the app's other modals (opt-in via Appearance, off for reduced motion): the backdrop
    fades, the panel fades and scales from .96, on open and on close (display/overlay stay until the fade ends). */
 @media (prefers-reduced-motion: no-preference) {
-  body.ui-animations dialog.thr-sources-dlg { opacity:0; transform:scale(.96);
+  body.ui-animations dialog:is(.thr-sources-dlg, .thr-html-dlg) { opacity:0; transform:scale(.96);
     transition:opacity 180ms ease-out, transform 180ms cubic-bezier(.2,.8,.2,1), display 180ms allow-discrete, overlay 180ms allow-discrete; }
-  body.ui-animations dialog.thr-sources-dlg[open] { opacity:1; transform:scale(1); }
-  body.ui-animations dialog.thr-sources-dlg::backdrop { opacity:0; transition:opacity 180ms ease-out, display 180ms allow-discrete, overlay 180ms allow-discrete; }
-  body.ui-animations dialog.thr-sources-dlg[open]::backdrop { opacity:1; }
+  body.ui-animations dialog:is(.thr-sources-dlg, .thr-html-dlg)[open] { opacity:1; transform:scale(1); }
+  body.ui-animations dialog:is(.thr-sources-dlg, .thr-html-dlg)::backdrop { opacity:0; transition:opacity 180ms ease-out, display 180ms allow-discrete, overlay 180ms allow-discrete; }
+  body.ui-animations dialog:is(.thr-sources-dlg, .thr-html-dlg)[open]::backdrop { opacity:1; }
   @starting-style {
-    body.ui-animations dialog.thr-sources-dlg[open] { opacity:0; transform:scale(.96); }
-    body.ui-animations dialog.thr-sources-dlg[open]::backdrop { opacity:0; }
+    body.ui-animations dialog:is(.thr-sources-dlg, .thr-html-dlg)[open] { opacity:0; transform:scale(.96); }
+    body.ui-animations dialog:is(.thr-sources-dlg, .thr-html-dlg)[open]::backdrop { opacity:0; }
   }
 }
 
@@ -4354,7 +4354,10 @@ body .skill-pop .el-pop-thumb { flex-shrink:0; width:64px; height:64px; padding:
 :is(#sbr-thread, body) .thr-inline-ref a.thr-url-ref, :is(#sbr-thread, body) a.thr-url-ref { color:var(--ansi-cyan, var(--accent)); }
 :is(#sbr-thread, body) .thr-inline-ref a.thr-skill-ref, :is(#sbr-thread, body) a.thr-skill-ref { color:var(--ansi-yellow, var(--accent)); }
 :is(#sbr-thread, body) .thr-inline-ref a.thr-el-ref, :is(#sbr-thread, body) a.thr-el-ref { color:var(--ansi-magenta, var(--accent)); }
-:is(#sbr-thread, body) .thr-inline-ref a.thr-thread-ref, :is(#sbr-thread, body) a.thr-thread-ref { color:var(--ansi-green, var(--accent)); }
+:is(#sbr-thread, body) .thr-inline-ref a.thr-thread-ref, :is(#sbr-thread, body) a:is(.thr-thread-ref, .thr-thread-mention) { color:var(--ansi-green, var(--accent)); }
+/* A sent message draws its web links as .thr-link, not as a chip: same cyan as the composer's. */
+#sbr-thread .thr-bubble a.thr-link[data-href^="http"] { color:var(--ansi-cyan, var(--accent)); }
+#sbr-thread .thr-bubble a.thr-link[data-href^="http"]:hover { text-decoration-color:currentColor; }
 /* Picker dialog, element row (modern pass): no box of its own (the dialog and the composer are the only frames).
    A 56px thumbnail, then three lines by weight: the element's text (what you'd call it), tag + site (quiet), the
    selector (mono, dimmest, cut at the start so its end shows). No screenshot: the picker icon on a hover tile. */
@@ -5008,7 +5011,10 @@ body .skill-pop.uc-pop { width:auto; max-width:calc(100vw - 16px); padding:0; ov
 .uc-pop .uc-row { display:flex; align-items:center; gap:8px; min-height:20px; color:var(--muted-text); }
 .uc-pop .uc-row > span:first-child { display:flex; align-items:center; gap:8px; min-width:0; }
 .uc-pop .uc-num { margin-left:auto; color:var(--fg); font-variant-numeric:tabular-nums; white-space:nowrap; }
-.uc-pop .uc-mono { font:400 11.5px var(--mono-font); }
+/* A long model id truncates from the left, so it never runs over its label and the model's name stays visible. */
+.uc-pop .uc-num:has(> .uc-mono) { min-width:0; }
+.uc-pop .uc-row:has(.uc-mono) > span:first-child { flex:none; }
+.uc-pop .uc-mono { display:block; overflow:hidden; text-overflow:ellipsis; direction:rtl; font:400 11.5px/16px var(--mono-font); }
 .uc-pop .uc-key { width:8px; height:8px; border-radius:2px !important; background:color-mix(in srgb,var(--fg) 12%,transparent); }
 .uc-pop .uc-win + .uc-win { margin-top:12px; }
 .uc-pop .uc-win > .uc-row:first-child { margin-bottom:4px; }
@@ -5179,13 +5185,13 @@ body #sidebar.expanded .ws-folder-row:not([data-color]) .ws-folder-icon { color:
 #sbr-thread .thr-link { user-select:text; -webkit-user-select:text; }
 
 /* ── Atomic message & composer chips: user-select:none prevents Chromium half-chip drag flicker; JS marks enclosed chips .sel. ── */
-#sbr-thread :is(.thr-msg-text, .thr-input-links) :is(.thr-inline-ref, .thr-image-ref, .thr-thread-mention, .thr-cite) {
+#sbr-thread :is(.thr-msg-text, .thr-queued-text, .thr-input-links) :is(.thr-inline-ref, .thr-image-ref, .thr-thread-mention, .thr-cite) {
   user-select:none; -webkit-user-select:none;
 }
-#sbr-thread :is(.thr-msg-text, .thr-input-links) :is(.thr-inline-ref, .thr-image-ref, .thr-thread-mention, .thr-cite).sel {
+#sbr-thread :is(.thr-msg-text, .thr-queued-text, .thr-input-links) :is(.thr-inline-ref, .thr-image-ref, .thr-thread-mention, .thr-cite).sel {
   background:Highlight; color:HighlightText; border-radius:5px !important;
 }
-#sbr-thread :is(.thr-msg-text, .thr-input-links) :is(.thr-inline-ref, .thr-image-ref, .thr-thread-mention, .thr-cite).sel :is(a, span, small) {
+#sbr-thread :is(.thr-msg-text, .thr-queued-text, .thr-input-links) :is(.thr-inline-ref, .thr-image-ref, .thr-thread-mention, .thr-cite).sel :is(a, span, small) {
   color:HighlightText;
 }
 
@@ -5447,13 +5453,18 @@ body #settings-modal .bg-upload-area.compact:focus-visible {
 /* ── Chat history: hard cut under the composer footer (no top/bottom fade, user removed it), keeping the
    scrollbar strip unmasked and the background seamless behind the composer and its footer. ── */
 @supports (animation-timeline: scroll(self)) {
+  /* Turn steps, the threads list and the model lists fade like the tool list: only at an edge with more beyond it. */
   #sbr-thread .thr-turn:not(.thr-turn-live) > .thr-turn-steps,
-  #sbr-thread .thr-turn-live > .thr-turn-scroll {
+  #sbr-thread .thr-turn-live > .thr-turn-scroll,
+  #threads-sidebar .ts-list,
+  .tv-model-picker .mp-list,
+  .tv-settings-model-picker .smp-list {
     mask-image:linear-gradient(to bottom, transparent, black var(--thr-tool-fade-top),
       black calc(100% - var(--thr-tool-fade-bottom)), transparent);
-    animation:thr-tool-scroll-fade auto linear both;
-    animation-timeline:scroll(self);
+    animation:thr-tool-scroll-fade auto linear both !important;
+    animation-timeline:scroll(self) !important;
   }
+  #sbr-thread .thr-turn-live > .thr-turn-scroll { animation-direction:reverse !important; } /* column-reverse: its scroll starts at the bottom */
   #sbr-thread:not(.thr-new) .thr-composer-wrap { background:transparent; }
   #sbr-thread:not(.thr-new) .thr-flow {
     --thr-flow-cut-bottom:max(0px, calc(var(--thr-composer-pad, 46px) - 44px));
@@ -6334,3 +6345,27 @@ html body #chat-schedule :is(.chat-schedule-countdown, .chat-clock-readout) { ba
 /* A link drawn as a button: OpenUI's secondary Button */
 #sbr-thread :is(.thr-msg-text, .thr-thought-text) .thr-link.oui-btn { text-decoration:none; }
 #sbr-thread :is(.thr-msg-text, .thr-thought-text) .thr-link.oui-btn > :is(i, .thr-favicon) { margin:0; }
+
+/* A reply's laid-out HTML: an Expand button in its bottom right corner (always shown, in reserved room), and the dialog it
+   opens (the Sources dialog's shell and motion, a title bar with Close, only the body scrolls). */
+#sbr-thread .thr-html { position:relative; }
+#sbr-thread :is(.thr-html-expand, .thr-html-close) { display:grid; place-items:center; width:28px; height:28px; padding:0; background:transparent; border:0; border-radius:10px !important; color:var(--muted-text); cursor:pointer; transition:background-color 140ms, color 140ms; }
+#sbr-thread .thr-html-expand { position:absolute; right:0; bottom:0; }
+#sbr-thread [data-md-box] > .thr-html-expand { right:4px; bottom:4px; }
+#sbr-thread :is(.thr-html-expand, .thr-html-close):hover { background:var(--ui-hover); color:var(--fg); }
+#sbr-thread :is(.thr-html-expand, .thr-html-close):focus-visible { outline:none; color:var(--fg); box-shadow:0 0 0 2px var(--bg), 0 0 0 4px color-mix(in srgb,var(--accent) 60%,transparent); }
+#sbr-thread :is(.thr-html-expand, .thr-html-close) i { font-size:14px; }
+#sbr-thread dialog.thr-html-dlg { width:min(1200px, calc(100vw - 48px)); max-width:none; max-height:calc(100vh - 48px); margin:auto; padding:0; flex-direction:column; overflow:hidden;
+  border:1px solid color-mix(in srgb,var(--bg) 86%,var(--fg)); border-radius:19px !important; background:var(--bg); color:var(--fg); box-shadow:0 1px 2px #0006, 0 8px 24px #0006, 0 32px 80px #0008; font:400 13px/20px var(--ui-font); }
+#sbr-thread dialog.thr-html-dlg:modal { display:flex; }
+dialog.thr-html-dlg::backdrop { background:rgba(0,0,0,0.5); backdrop-filter:blur(8px); -webkit-backdrop-filter:blur(8px); }
+#sbr-thread .thr-html-bar { display:flex; align-items:center; gap:12px; flex:none; min-height:48px; padding:0 12px 0 20px; border-bottom:1px solid var(--ui-line); }
+#sbr-thread .thr-html-title { flex:1; min-width:0; font-size:15px; font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+#sbr-thread .thr-html-body { min-height:0; padding:20px; overflow:hidden auto; scrollbar-width:thin; scrollbar-color:var(--border) transparent; }
+@media (prefers-reduced-motion: reduce) { #sbr-thread :is(.thr-html-expand, .thr-html-close) { transition:none; } }
+
+/* Tool calls as a tree: a trunk under the group's icon and a rounded elbow into each call, ending at the last one.
+   Opaque color: the trunk and elbows overlap, and a translucent line would show darker there. */
+#sbr-thread .thr-tool-list > .thr-tool { --tree-line:color-mix(in srgb,var(--bg) 78%,var(--fg)); position:relative; padding-left:24px; }
+#sbr-thread .thr-tool-list > .thr-tool::before { content:""; position:absolute; left:7px; top:-2px; width:12px; height:15px; box-sizing:border-box; border:solid var(--tree-line); border-width:0 0 1px 1px; border-bottom-left-radius:10px !important; pointer-events:none; }
+#sbr-thread .thr-tool-list > .thr-tool:not(:last-child)::after { content:""; position:absolute; left:7px; top:-2px; bottom:0; width:1px; background:var(--tree-line); pointer-events:none; }

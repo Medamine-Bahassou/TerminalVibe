@@ -9465,12 +9465,20 @@
     for (const [i, file] of (message.files || []).entries()) {
       const attachment = !!file.path && !file.cite && !file.at && !file.thread;
       const replacement = attachment ? `\u0000I${links.length}\u0000` : file.cite ? '“' + file.cite.replace(/\s+/g, ' ').slice(0, 80) + '”' : file.name;
-      if (attachment) links.push(chatImageLinkHtml(file, `data-queue-act="preview" data-file-i="${i}"`));
+      if (attachment) links.push(`<span class="thr-inline-ref">${chatImageLinkHtml(file, `data-queue-act="preview" data-file-i="${i}"`)}</span>`);
       if (file.mention && text.includes(file.mention)) text = text.split(file.mention).join(replacement);
       else if (attachment) text += (text ? ' ' : '') + replacement;
     }
     if (!text) text = message.files?.map(f => f.name || f.cite).join(', ') || message.text || '';
-    return escHtml(text).replace(/\u0000I(\d+)\u0000/g, (_, i) => links[i] || '');
+    return chipEdgesHtml(escHtml(text).replace(/\u0000I(\d+)\u0000/g, (_, i) => links[i] || ''));
+  }
+  // A chip at the very start or end of a message has no text beyond it for a drag to reach, so it could never be
+  // selected: a zero-width space gives the selection somewhere to land. mdFromDom drops it from copies.
+  function chipEdgesHtml(html) {
+    const chip = '<(?:span class="thr-inline-ref"|a href="#" class="thr-(?:thread-mention|cite)")';
+    if (new RegExp('^' + chip).test(html)) html = '\u200b' + html;
+    if (new RegExp(chip + '(?:(?!<\\/a>).)*<\\/a>(?:<\\/span>)?$', 's').test(html)) html += '\u200b';
+    return html;
   }
   function userTextHtml(text, threads = []) {
     // Threads dropped in as context: from the transcript (threads) or a pending message's own notes.
@@ -9535,7 +9543,7 @@
           const dir = /[\\/]$/.test(p) || !/\.\w+$/.test(file);
           return `${pre}<span class="thr-inline-ref"><a href="#" class="thr-at-ref" data-path="${p}" title="${p}"><i class="ph ${dir ? 'ph-folder ft-folder' : linkFileIcon(file)}" aria-hidden="true"></i><span>${name}</span></a></span>`;
         })).join('');
-    return { html, paths };
+    return { html: chipEdgesHtml(html), paths };
   }
   const _pendingMsgs = new Map(); // chat tab id -> { text, at }: sent, not in the transcript yet
   const _chatSending = new Set();
@@ -13094,7 +13102,8 @@
     return `<a href="#" class="thr-image-ref thr-img-link" tabindex="${tabIndex}" data-path="${escHtml(path)}" data-tip="${escHtml(name)}" data-tip-wrap><span class="thr-inline-image-icon">${image && preview ? `<img src="${escHtml(preview)}" alt="">` : `<i class="ph ${icon}" aria-hidden="true"></i>`}</span><span class="thr-img-link-name">${escHtml(name)}</span><small class="thr-img-size" data-size-path="${escHtml(path)}">${size ? escHtml(fmtBytes(size).replace(' ', '')) : ''}</small></a>`;
   }
   // draftTab: the chat whose composer holds this not-yet-sent file; only then can an image be annotated.
-  function openChatAttachment(file, draftTab = null) {
+  // files: the images the viewer's arrows step through (the composer's, or the queued message's own).
+  function openChatAttachment(file, draftTab = null, files = draftTab ? _chatFiles : []) {
     if (!file?.path) return;
     const image = file.image ?? /\.(png|jpe?g|gif|webp|bmp)$/i.test(file.path);
     // The annotated copy is a new file in the thread's attachments (own temp dir, so the same name is safe); the draft then sends it instead.
@@ -13108,7 +13117,7 @@
     };
     const onEdit = draftTab && window.electronAPI?.saveThreadAttachment ? onEditFor(file) : null;
     if (image) {
-      const imgs = draftTab ? _chatFiles.filter(f => f.path && (f.image ?? /\.(png|jpe?g|gif|webp|bmp)$/i.test(f.path))) : [];
+      const imgs = files.filter(f => f.path && (f.image ?? /\.(png|jpe?g|gif|webp|bmp)$/i.test(f.path)));
       const gallery = imgs.map(f => ({ ref: { kind: 'file', path: f.path, label: f.name || f.path.split(/[\\/]/).pop() }, src: f.preview, opts: { onEdit: draftTab && window.electronAPI?.saveThreadAttachment ? onEditFor(f) : null } }));
       openClaudeRefViewer(null, { kind: 'file', path: file.path, label: file.name || file.path.split(/[\\/]/).pop() }, '', file.preview, { onEdit, gallery, index: Math.max(0, imgs.indexOf(file)) });
     }
@@ -15903,7 +15912,7 @@
   window.addEventListener('keydown', syncChatModifier, true);
   window.addEventListener('keyup', syncChatModifier, true);
   window.addEventListener('blur', () => { _chatCtrl = _chatAlt = false; syncSendBtn(); });
-  // Enter steers an active turn; Ctrl+Enter queues for the next turn.
+  // Enter steers an active turn; Ctrl+Enter queues for the next turn. Holding Ctrl while it runs leaves the button as it is.
   function syncSendBtn() {
     const c = curChat(), typed = !!(thrInput.value.trim() || _chatFiles.length);
     const editing = !!c?._editingQueued;
@@ -15912,7 +15921,7 @@
     const answering = typed && !!chatWorking(c)?.ask?.options.some(o => o.input);
     const working = !!c && !answering && (!!chatWorking(c) || _chatStarting.has(c.id));
     const scheduling = !editing && typed && !answering && (_chatAlt || scheduleDialog?.open);
-    const queue = !scheduling && !editing && ((working && (_chatCtrl || (typed && _chatStarting.has(c.id)))) || (_chatCtrl && typed && !!c?.chat?.queuedMessages?.length)), stop = !editing && working && !typed && !queue;
+    const queue = !scheduling && !editing && typed && ((working && _chatStarting.has(c.id)) || (!working && _chatCtrl && !!c?.chat?.queuedMessages?.length)), stop = !editing && working && !typed && !queue;
     thrSend.classList.toggle('stop', stop);
     const resume = !editing && !working && !typed && !!c?.chat?.interruptedAt && !c._resuming && !_chatSending.has(c.id);
     thrSend.disabled = (!!c?._elsewhere && !stop) || (!stop && !typed && !resume);
@@ -16501,7 +16510,7 @@
     if (button.dataset.queueAct === 'preview') {
       e.preventDefault();
       const file = message?.files?.[+button.dataset.fileI];
-      if (file) openChatAttachment(file);
+      if (file) openChatAttachment(file, null, message.files);
       return;
     }
     if (button.dataset.queueAct === 'edit' && message) {
@@ -17324,11 +17333,41 @@
     select(rows[0]);
     input.focus();
   }
+  // A reply's HTML block on its own, in a dialog as large as the window allows. It sits inside the chat's surface, so the chat's
+  // styles and link clicks apply to it.
+  function openHtmlDialog(el, owner) {
+    const copy = el.cloneNode(true);
+    copy.querySelector(':scope > .thr-html-expand')?.remove();
+    copy.classList.remove('thr-html');
+    // The dialog is the frame now: no second box, and no width limit. mdHtmlLook writes the sides as longhands.
+    for (const name of ['data-md-box', 'data-md-bg']) copy.removeAttribute(name);
+    const sides = ['top', 'right', 'bottom', 'left'];
+    for (const p of ['border', 'border-radius', 'padding', 'margin', 'width', 'min-width', 'max-width', 'height', 'min-height', 'max-height',
+      ...sides.flatMap(s => [`border-${s}`, `border-${s}-width`, `border-${s}-style`, `border-${s}-color`, `padding-${s}`, `margin-${s}`])]) copy.style.removeProperty(p);
+    const heading = [...copy.children].find(c => c.matches('.thr-h')), title = heading?.textContent.trim() || 'HTML';
+    if (heading) heading.remove(); // the title bar shows it
+    const d = Object.assign(document.createElement('dialog'), { className: 'thr-html-dlg' });
+    d.setAttribute('aria-label', title);
+    d.innerHTML = `<div class="thr-html-bar"><span class="thr-html-title">${escHtml(title)}</span><button type="button" class="thr-html-close" title="Close" aria-label="Close"><i class="ph ph-x" aria-hidden="true"></i></button></div>`
+      + '<div class="thr-html-body"><div class="thr-msg-text"></div></div>';
+    const body = d.querySelector('.thr-html-body');
+    body.firstChild.append(copy);
+    body._ownerTab = owner;
+    bindThreadFlowClicks(body); // Copy and Run
+    d.addEventListener('click', e => {
+      // What these open shows behind a modal dialog, so it gives way.
+      if (e.target === d || e.target.closest('.thr-html-close, .thr-link, .thr-rimg, .thr-code-run')) d.close();
+    });
+    d.addEventListener('keydown', e => { if (e.key === 'Escape') e.stopPropagation(); }); // closes the dialog only
+    d.addEventListener('close', () => setTimeout(() => d.remove(), 200)); // after its fade
+    el.closest('#sbr-thread').append(d);
+    d.showModal();
+  }
   // mdLite's output (or a copied slice of it) back to markdown source, for copying a selection.
   function mdFromDom(node) {
     const kids = n => [...n.childNodes].map(mdFromDom).reduce((text, part) => /\n\n$/.test(text) && /^\n\n/.test(part) ? text + part.slice(2) : text + part, '');
     const block = s => `\n\n${s}\n\n`;
-    if (node.nodeType === Node.TEXT_NODE) return node.data;
+    if (node.nodeType === Node.TEXT_NODE) return node.data.replace(/\u200b/g, ''); // chipEdgesHtml
     if (node.nodeType === Node.DOCUMENT_FRAGMENT_NODE) return kids(node);
     if (node.nodeType !== Node.ELEMENT_NODE) return '';
     const el = node, tag = el.nodeName;
@@ -17805,6 +17844,14 @@
         if (!card.style.minWidth) card.style.setProperty('min-width', 'min(140px, 100%)', 'important');
       }
       for (const fill of tpl.content.querySelectorAll('[data-md-bg="neutral"] > [data-md-bg]:only-child:empty')) fill.parentElement.dataset.mdBg = 'track';
+      // Laid-out HTML (a dashboard, a row of cards; not a one-line note) gets a button that opens it larger (openHtmlDialog).
+      for (const el of tpl.content.children) {
+        if (!el.matches(':is(div, section, article, main, aside, figure, header, footer, center)[data-md]')) continue;
+        if (![el, ...el.querySelectorAll('[style]')].some(x => /flex|grid/.test(x.style?.display)) && !el.querySelector('[data-md-box], [data-md-bg], .thr-table')) continue;
+        el.classList.add('thr-html');
+        el.style.setProperty('padding-bottom', el.matches('[data-md-box]') ? '36px' : '32px', 'important'); // the button's room
+        el.insertAdjacentHTML('beforeend', '<button type="button" class="thr-html-expand" title="Expand" aria-label="Expand"><i class="ph ph-corners-out" aria-hidden="true"></i></button>');
+      }
       // A block next to bare text is the first / last *element*, whose outer margin is reset: a <wbr> takes that place, so it keeps its air.
       if (tpl.content.firstChild?.nodeType === Node.TEXT_NODE) tpl.content.prepend(document.createElement('wbr'));
       if (tpl.content.lastChild?.nodeType === Node.TEXT_NODE) tpl.content.append(document.createElement('wbr'));
@@ -18262,7 +18309,7 @@
       left = `<section class="uc-col"><div class="uc-head"><span class="uc-title">Context window</span><span class="uc-sub">${fmtTokens(ctx.used)} / ${fmtTokens(ctx.max)}</span></div>`
         + `${cells(kinds)}<div class="uc-rows">${legend}</div>`
         + (s || ctx.model ? `<div class="uc-rows uc-meta">${s ? row('Session', `${fmtTokens(sTotal)} tokens${s.cost != null ? ` · $${s.cost.toFixed(2)}` : ''}`) : ''}`
-          + (ctx.model ? row('Model', `<span class="uc-mono">${escHtml(ctx.model)}</span>`) : '') + '</div>' : '') + '</section>';
+          + (ctx.model ? row('Model', `<span class="uc-mono" title="${escHtml(ctx.model)}"><bdi>${escHtml(ctx.model)}</bdi></span>`) : '') + '</div>' : '') + '</section>';
     }
     let right = '';
     if (plan) {
@@ -19242,7 +19289,7 @@
           const chipRange = document.createRange();
           const candidates = root.querySelectorAll ? root.querySelectorAll(CHIP_SEL) : [];
           for (const chip of candidates) {
-            if (!chip.closest('.thr-msg-text')) continue;
+            if (!chip.closest('.thr-msg-text, .thr-queued-text')) continue;
             // Only mark the outermost chip when one wraps another (e.g. .thr-inline-ref > .thr-image-ref).
             if (chip.parentElement?.closest(CHIP_SEL)) continue;
             chipRange.selectNode(chip);
@@ -19257,7 +19304,7 @@
       // (Chromium's native triple-click stops at inline-flex / user-select:none chip boundaries).
       flow.addEventListener('mousedown', e => {
         if (e.button !== 0 || e.detail < 3) return;
-        const msg = e.target.closest?.('.thr-msg-text');
+        const msg = e.target.closest?.('.thr-msg-text, .thr-queued-text');
         if (!msg || e.target.closest('pre')) return;
         const block = e.target.closest('p, li, blockquote, .thr-h, td, th') || msg;
         if (!block.querySelector('.thr-inline-ref, .thr-image-ref, .thr-thread-mention, .thr-cite')) return;
@@ -19416,6 +19463,8 @@
         setTimeout(() => { tableCopy.innerHTML = '<i class="ph ph-copy" aria-hidden="true"></i>'; }, 1200);
         return;
       }
+      const expand = target.closest?.('.thr-html-expand');
+      if (expand && flow.contains(expand)) { openHtmlDialog(expand.parentElement, flow._ownerTab); return; }
       const svgToggle = target.closest?.('.thr-svg-toggle');
       if (svgToggle && flow.contains(svgToggle)) {
         const wrap = svgToggle.closest('.thr-svg-wrap'), code = wrap.dataset.view !== 'code';
@@ -21669,7 +21718,7 @@
     for (const wsp of workspaces) {
       for (const t of getWorkspaceTerminals(wsp)) {
         if (isLiveTerminal(t)) {
-          pending.push(checkTerminalRunning(t.id).then(name => (name && !_isHiddenWsProc(name)) ? { label: t.label, name } : null));
+          pending.push(checkTerminalRunning(t.id, true).then(name => (name && !_isHiddenWsProc(name)) ? { label: t.label, name } : null));
         }
       }
     }

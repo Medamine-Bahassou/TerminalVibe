@@ -7,7 +7,8 @@
  *
  * Linux: inspects /proc. Windows: lists child processes via Get-CimInstance
  * (an idle powershell.exe / cmd.exe / wsl.exe with no busy children counts
- * as idle — never "unknown"). Other platforms: conservatively assume busy.
+ * as idle — never "unknown"); a WSL tab's Linux side is asked through wsl.exe
+ * by runningProcessInfoFresh. Other platforms: conservatively assume busy.
  */
 const fs = require('fs');
 const path = require('path');
@@ -48,9 +49,9 @@ function readCmdline(pid) {
 function processDisplayName(pid, comm) {
   if (comm === 'zcode-cli') return 'zcode'; // ZCode's CLI renames its process (process.title)
   if (!INTERP_RE.test(comm)) return comm;
-  const cmdline = readProc(`/proc/${pid}/cmdline`);
-  if (!cmdline) return comm;
-  const argv = cmdline.split('\0').filter(Boolean);
+  return scriptName((readProc(`/proc/${pid}/cmdline`) || '').split('\0').filter(Boolean), comm);
+}
+function scriptName(argv, comm) {
   for (let i = 1; i < argv.length; i++) {
     const a = argv[i];
     if (a === '-m' && argv[i + 1]) return argv[i + 1]; // python -m module
@@ -234,9 +235,39 @@ function runningProcessDetails(pid) {
 }
 
 // Guards that stop an agent or type into it need the processes as of now, not a table up to seconds old.
-async function runningProcessInfoFresh(pid) {
+// wsl: { distro, pane } for a WSL tab. Windows only sees its wsl.exe, so a command running in it reads as idle.
+async function runningProcessInfoFresh(pid, wsl = null) {
   if (process.platform === 'win32') await refreshWindowsProcessTable();
-  return runningProcessDetails(pid);
+  const info = runningProcessDetails(pid);
+  if (!wsl || info.running) return info;
+  return wslForeground(wsl).then(found => found || info, () => ({ running: true, name: null })); // cannot inspect: assume busy
+}
+
+// The tab's shell leads a terminal session and carries the pane id ($1), which its parent (WSL's relay) doesn't: a tmux
+// or terminal opened inside the tab is not it. Prints the shell's group, the foreground group, both names and the
+// foreground command line. After `set`, $3 $4 $5 $7 are the stat fields ppid, pgrp, session and tpgid.
+const WSL_FOREGROUND = `for e in $(grep -lazx "TERMINALVIBE_PANE_ID=$1" /proc/[0-9]*/environ 2>/dev/null); do
+p=\${e%/environ}; s=$(cat $p/stat 2>/dev/null) || continue
+set -- "$1" \${s##*) }
+[ "/proc/$5" = "$p" ] && [ "$7" -gt 0 ] || continue
+grep -qazx "TERMINALVIBE_PANE_ID=$1" /proc/$3/environ 2>/dev/null && continue
+echo "$4"; echo "$7"; cat $p/comm; cat /proc/$7/comm 2>/dev/null || echo; cat /proc/$7/cmdline 2>/dev/null
+break
+done; exit 0`;
+function wslForeground({ distro, pane }) {
+  return new Promise((resolve, reject) => require('child_process').execFile('wsl.exe',
+    ['-d', distro, '-e', 'sh', '-c', WSL_FOREGROUND, 'sh', pane], { timeout: 5000, windowsHide: true },
+    (err, stdout) => (err ? reject(err) : resolve(parseWslForeground(stdout)))));
+}
+// Same rule as on Linux: busy when a job, not the shell, owns the terminal. null: the tab's shell wasn't found.
+function parseWslForeground(stdout) {
+  const [pgrp, fg, shell, comm, ...rest] = stdout.split('\n');
+  if (!fg) return null;
+  if (fg === pgrp && SHELL_RE.test(shell)) return { running: false, name: null };
+  const argv = rest.join('\n').split('\0').filter(Boolean);
+  // npm sets its title to the whole command ("npm run build:w", cut at 15 characters): its first word is the name.
+  const name = INTERP_RE.test(comm) ? scriptName(argv, comm) : comm.split(' ')[0];
+  return { running: true, name: name || null, command: argv.join(' ') || null };
 }
 
 function windowsProcessTable() {
@@ -322,4 +353,4 @@ function foregroundPid(pid) {
   return tpgid > 1 ? tpgid : null;
 }
 
-module.exports = { hasRunningProcess, runningProcessInfo, runningProcessDetails, runningProcessInfoFresh, refreshWindowsProcessTable, processWorkingDirectory, foregroundPid };
+module.exports = { hasRunningProcess, runningProcessInfo, runningProcessDetails, runningProcessInfoFresh, parseWslForeground, refreshWindowsProcessTable, processWorkingDirectory, foregroundPid };

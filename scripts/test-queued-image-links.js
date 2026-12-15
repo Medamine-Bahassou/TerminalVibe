@@ -7,10 +7,15 @@ vm.runInContext(source.slice(source.indexOf('  const fmtBytes ='), source.indexO
 const image = { image: true, name: 'image.png', mention: '@image1', path: '/tmp/image.png', size: 2048, preview: 'data:image/png;base64,abc' };
 const text = ctx.queuedMessageTextHtml({ typed: 'Check @image1 please', files: [image] });
 assert(text.includes('thr-image-ref') && text.includes('thr-inline-image-icon'));
+assert(text.includes('<span class="thr-inline-ref"><a href="#" class="thr-image-ref'), 'queued chips share the composer chip wrapper (selection, underline)');
 assert(text.includes('2KB') && text.includes('data:image/png;base64,abc'));
 assert(text.includes('data-queue-act="preview"') && text.includes('data-file-i="0"'));
 assert(text.indexOf('Check') < text.indexOf('image.png') && text.indexOf('image.png') < text.indexOf('please'));
 assert(!text.includes('@image1'));
+assert(!text.includes('\u200b'), 'a chip with text on both sides needs no selection edge');
+assert(ctx.queuedMessageTextHtml({ typed: '@image1 first', files: [image] }).startsWith('\u200b<span') , 'a leading chip must be reachable by a drag selection');
+assert(ctx.queuedMessageTextHtml({ typed: 'last @image1', files: [image] }).endsWith('</span>\u200b'), 'a trailing chip must be reachable by a drag selection');
+assert(!ctx.chipEdgesHtml('<a href="#" class="thr-cite thr-cite-reply">x</a>').includes('\u200b'), 'a reply card is a block: no extra line around it');
 const restored = ctx.queuedMessageTextHtml({ typed: 'Check @image1', files: [{ ...image, preview: undefined }] });
 assert(restored.includes('ph-image') && restored.includes('thr-image-ref'));
 assert(ctx.queuedMessageTextHtml({ typed: '', files: [image] }).includes('thr-image-ref'), 'image-only queued messages retain a link');
@@ -24,4 +29,14 @@ const document = { name: 'report.pdf', path: '/tmp/report.pdf', mention: '[File 
 const documentText = ctx.queuedMessageTextHtml({ typed: 'Read [File 1]', files: [document] });
 assert(documentText.includes('thr-image-ref') && documentText.includes('report.pdf') && documentText.includes('4KB'));
 assert(documentText.includes('ph-file') && documentText.includes('data-queue-act="preview"'), 'Queued documents retain a clickable file reference');
+// A queued message's images open as one gallery: the viewer's arrows step through them, documents are skipped.
+const viewed = [];
+Object.assign(ctx, { window: {}, openClaudeRefViewer: (...args) => viewed.push(args) });
+vm.runInContext(source.slice(source.indexOf('  function openChatAttachment('), source.indexOf('  function hydrateChatAttachmentSizes(')), ctx);
+const second = { ...image, name: 'second.png', path: '/tmp/second.png' };
+ctx.openChatAttachment(second, null, [image, document, second]);
+const { gallery, index, onEdit } = viewed[0][4];
+assert.deepEqual([...gallery].map(g => g.ref.path), ['/tmp/image.png', '/tmp/second.png']);
+assert(index === 1 && !onEdit && gallery.every(g => !g.opts.onEdit), 'opens on the clicked image; queued images are not annotated');
+assert(/openChatAttachment\(file, null, message\.files\)/.test(source), 'the queue preview passes its message\'s files');
 console.log('Queued image link checks passed');

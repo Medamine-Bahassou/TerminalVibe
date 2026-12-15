@@ -1890,6 +1890,7 @@ function createTerminal(_e, { id, cols, rows, cwd, argv, executable, replaceIdle
       env: { ...env, ...startup.env, ...(secretEnv || {}), ...paneEnv(id, { ...env, ...startup.env }) },
     });
     if (ssh) t.tvSshKill = ssh.killArgs;
+    if (profile?.id?.startsWith('wsl:')) t.tvWsl = { distro: profile.id.slice(4), pane: id };
     ptys.set(id, t);
     // Explicit launches can finish without input. An interactive shell has to
     // receive a submitted command before its foreground processes count.
@@ -2009,7 +2010,7 @@ ipcMain.handle('terminal:agent-settings', (_e, id, harness) => {
 });
 ipcMain.handle('terminal:hasRunningProcess', (_e, id, fresh) => {
   const t = ptys.get(id);
-  return t ? (fresh ? runningProcessInfoFresh(t.pid) : runningProcessInfo(t.pid)) : { running: false, name: null };
+  return t ? (fresh ? runningProcessInfoFresh(t.pid, t.tvWsl) : runningProcessInfo(t.pid)) : { running: false, name: null };
 });
 // Chat tabs' Claude Code / Codex sessions, driven through their structured protocols (chat-sdk.js).
 // chat-sdk (+ delegate-mcp/openui-prompt it pulls) loads on first chat use only: thin handlers for

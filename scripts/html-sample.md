@@ -33,6 +33,13 @@ Text after the details.
   <tfoot><tr><td>Total</td><td></td><td align="right">6</td></tr></tfoot>
 </table>
 
+<div style="max-width:720px;padding:24px;border:1px solid #333;border-radius:12px;background:#161616">
+<h2>Sales dashboard (sample data)</h2>
+<div style="display:grid;grid-template-columns:repeat(3,1fr);gap:16px"><div style="padding:16px;border:1px solid #333"><div style="color:#999">Total revenue</div><div style="font-size:24px;font-weight:700">$260k</div></div><div style="padding:16px;border:1px solid #333"><div style="color:#999">Best month</div><div style="font-size:24px;font-weight:700">Jun</div></div><div style="padding:16px;border:1px solid #333"><div style="color:#999">Growth</div><div style="font-size:24px;font-weight:700">+88%</div></div></div>
+<p style="color:#999">Monthly revenue ($k)</p>
+<div style="display:flex;gap:20px;align-items:flex-end"><div style="flex:1;text-align:center"><div>32</div><div style="height:64px;background:#60a5fa;border-radius:4px"></div><div style="color:#888">Jan</div></div><div style="flex:1;text-align:center"><div>38</div><div style="height:76px;background:#60a5fa;border-radius:4px"></div><div style="color:#888">Feb</div></div><div style="flex:1;text-align:center"><div>35</div><div style="height:70px;background:#60a5fa;border-radius:4px"></div><div style="color:#888">Mar</div></div><div style="flex:1;text-align:center"><div>44</div><div style="height:88px;background:#60a5fa;border-radius:4px"></div><div style="color:#888">Apr</div></div><div style="flex:1;text-align:center"><div>51</div><div style="height:102px;background:#60a5fa;border-radius:4px"></div><div style="color:#888">May</div></div><div style="flex:1;text-align:center"><div>60</div><div style="height:120px;background:#60a5fa;border-radius:4px"></div><div style="color:#888">Jun</div></div></div>
+</div>
+
 <div style="display:flex;gap:12px">
   <div style="flex:1;padding:16px;border-radius:12px;background:linear-gradient(135deg,#667eea,#764ba2);color:#fff;box-shadow:0 10px 30px rgba(0,0,0,.4)"><div style="font-size:12px;text-transform:uppercase;letter-spacing:1px;opacity:.8">Revenue</div><div style="font-size:32px;font-weight:800">$12,400</div></div>
   <div style="flex:1;padding:16px;border:1px solid #ddd;border-radius:12px;background:#fff;color:#111"><h3 style="margin:0">Card</h3><p style="color:#666">Muted description</p></div>

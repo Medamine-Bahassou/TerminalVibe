@@ -21,6 +21,13 @@ add(101,'zsh');assert.deepEqual(info(101),{running:false,name:null},'Fork-to-she
 add(101,'claude');assert.deepEqual(info(101),{running:true,name:'claude'},'Direct agents must appear after exec');
 add(107,'electron',0x40);
 assert.equal(fixture.module.exports.processWorkingDirectory(107),null,'A startup fork must not leak the host runtime directory into new tabs');
+// A WSL tab on Windows: the distro's answer (shell group, foreground group, both names, command line).
+const wsl=out=>JSON.parse(JSON.stringify(fixture.module.exports.parseWslForeground(out)));
+assert.deepEqual(wsl('60\n60\nzsh\nzsh\n-zsh\0'),{running:false,name:null},'An idle WSL prompt closes without a confirmation');
+assert.deepEqual(wsl('60\n75\nzsh\nnpm run build:w\nnpm run build:win:fast\0\0\0'),{running:true,name:'npm',command:'npm run build:win:fast'},'npm running in a WSL tab must be confirmed');
+assert.deepEqual(wsl('60\n75\nbash\nnode\nnode\0/srv/vite.js\0--host\0'),{running:true,name:'vite',command:'node /srv/vite.js --host'});
+assert.deepEqual(wsl('60\n75\nzsh\n\n'),{running:true,name:null,command:null},'A foreground job whose leader exited still counts');
+assert.equal(wsl(''),null,'No shell found for the pane: keep what Windows said');
 console.log('PASS: pre-exec Electron/Node filtering, idle shells, foreground Claude and genuine Electron workloads');
 
 (async()=>{

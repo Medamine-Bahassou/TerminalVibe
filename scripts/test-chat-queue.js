@@ -131,7 +131,7 @@ app.whenReady().then(async () => {
     const baseline = writes.length;
     type('queued first');
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Control', ctrlKey: true }));
-    check(thrSend.querySelector('svg') && thrSend.getAttribute('aria-label') === 'Queue message', 'Holding Ctrl did not show the queue icon');
+    check(!thrSend.querySelector('svg') && thrSend.getAttribute('aria-label') === 'Steer', 'Holding Ctrl while the agent works changed the send button');
     _chatFiles = [{ path: '/tmp/image.png', name: 'image.png', image: true }];
     enter(true); await tick();
     type('queued second'); enter(true); await tick();
@@ -195,8 +195,9 @@ app.whenReady().then(async () => {
     current = a; type(''); working = true; syncSendBtn();
     check(thrSend.classList.contains('stop'), 'Empty busy composer lost the stop action');
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Control', ctrlKey: true }));
+    check(thrSend.getAttribute('aria-label') === 'Stop' && !thrSend.disabled, 'Holding Ctrl in an empty busy composer replaced the stop action');
     window.dispatchEvent(new Event('blur'));
-    check(thrSend.getAttribute('aria-label') === 'Stop', 'Window blur left the Ctrl queue state stuck');
+    check(!_chatCtrl, 'Window blur left the Ctrl queue state stuck');
     {
       const thrChip = () => thrSend;
       ${pickerClose}
