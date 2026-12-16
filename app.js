@@ -5900,6 +5900,7 @@
     const hasBrowserOverlay = getWorkspaceTerminals(wsp).some(x => x.type === 'browser' && x.browserContainer);
     // Recently used tabs across the workspace (newest last): closing a floating tab goes back to the one used before it.
     const prev = wsp.activeTermId;
+    const groupPrevTermId = findGroupContainingTerm(wsp.layout, termId)?.activeTermId;
     if (prev && prev !== termId) wsp._recent = [...(wsp._recent || []).filter(id => id !== prev && id !== termId), prev].slice(-20);
     wsp.activeTermId = termId;
     // A floating tab is always shown: activating it leaves its group's tab bar as it is.
@@ -5929,10 +5930,12 @@
       if (group) {
         const groupEl = document.getElementById('group-' + group.id);
         if (groupEl) {
-          // Update tab active state
-          groupEl.querySelectorAll('.tg-tab').forEach(tab => {
-            tab.classList.toggle('active', tab.dataset.termid === termId);
-          });
+          // Update tab active state: only the old and new tabs can change.
+          const tabElFor = id => id ? groupEl.querySelector(`.tg-tab[data-termid="${id}"]`) : null;
+          const prevTabEl = tabElFor(groupPrevTermId);
+          if (prevTabEl && groupPrevTermId !== termId) prevTabEl.classList.remove('active');
+          const newTabEl = tabElFor(termId);
+          if (newTabEl) newTabEl.classList.add('active');
           activeGroupEl = groupEl;
           // Sync group color from active tab
           const activeTab = groupEl.querySelector('.tg-tab.active');
@@ -5941,8 +5944,12 @@
           } else {
             groupEl.style.removeProperty('--group-tab-color');
           }
-          // Toggle slot visibility + suspend/resume browser tabs
+          // Toggle slot visibility + suspend/resume browser tabs. Only the
+          // previously-active and newly-active slots change visibility, so
+          // only touch those two — walking every terminal in the group (slot
+          // lookup + _syncWebgl) made the click handler scale with tab count.
           group.terminals.forEach(t => {
+            if (t.id !== termId && t.id !== prev && t.id !== groupPrevTermId) return;
             const slot = !t.float && document.getElementById('slot-' + t.id);
             if (!slot) return;
             const isActive = t.id === termId;
@@ -5974,7 +5981,20 @@
       // syncThreadPanel repositions chat surfaces (and pairs side panels) itself; doing it here
       // as well walked every group twice on each tab click.
       const chatNeedsSync = t?.threadHistory && t.el && (curChat() !== t || thrPage.parentElement !== t.el);
-      if (!chatNeedsSync) syncChatPanels(wsp); // a thread's side chat panel shows (or goes) with this selection
+      // Non-thread targets only need the side chat hidden/shown with the flip:
+      // run it in the pre-paint rAF (coalesced — rapid switches sync once, for
+      // the latest selection) instead of walking every group synchronously in
+      // the click handler. rAF callbacks run before the next paint, so there
+      // is no visible frame with a stale chat panel.
+      if (!chatNeedsSync) {
+        if (!wsp._chatSyncQueued) {
+          wsp._chatSyncQueued = true;
+          requestAnimationFrame(() => {
+            wsp._chatSyncQueued = false;
+            if (activeWsId === wsId) syncChatPanels(wsp);
+          });
+        }
+      }
       if (chatNeedsSync) {
         _preferChat = t;
         syncThreadPanel();
