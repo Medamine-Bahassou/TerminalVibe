@@ -97,6 +97,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   removeSshHost: (name) => ipcRenderer.invoke('ssh:remove-host', name),
   testSshHost: (name) => ipcRenderer.invoke('ssh:test-host', name),
   setDefaultShell: (id) => ipcRenderer.send('shell:set-default', id),
+  setLowMem: (on) => ipcRenderer.send('lowmem:set', !!on),
 
   // Native PTY (node-pty runs in the main process)
   terminalCreate: (o) => ipcRenderer.invoke('terminal:create', o),

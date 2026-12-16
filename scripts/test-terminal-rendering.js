@@ -91,6 +91,13 @@ app.whenReady().then(async () => {
     await write(last.term);
     _syncWebgl(accelerated[0], true);
     check(accelerated[0].term._webglAddon && !accelerated[0].term._canvasAddon, 'Canvas did not switch back to WebGL');
+    _setLowMem(true);
+    const slow = makeEntry();
+    _syncWebgl(slow, true);
+    check(slow.term._canvasAddon && !slow.term._webglAddon, 'Low-memory mode did not select Canvas');
+    _setLowMem(false);
+    _syncWebgl(slow, true);
+    check(slow.term._webglAddon && !slow.term._canvasAddon, 'Disabling low-memory mode did not restore WebGL');
     for (const wsp of workspaces) for (const t of wsp.terminals) {
       _disposeTermRenderers(t.term);
       t.term.dispose();

@@ -252,10 +252,14 @@ async function environments(distros = []) {
 const parsed = new Map(); // file → { mtimeMs, size, records } (a file is read again only once it changes)
 async function recordsOf(entry, parse) {
   const hit = parsed.get(entry.file);
-  if (hit && hit.mtimeMs === entry.st.mtimeMs && hit.size === entry.st.size) return hit.records;
+  if (hit && hit.mtimeMs === entry.st.mtimeMs && hit.size === entry.st.size) {
+    parsed.delete(entry.file); parsed.set(entry.file, hit); // LRU refresh
+    return hit.records;
+  }
   const records = parse === readOpenCode ? await readOpenCode(entry.file, entry.since)
     : parse(await fs.promises.readFile(entry.file, 'utf8').catch(() => ''), entry.file);
   parsed.set(entry.file, { mtimeMs: entry.st.mtimeMs, size: entry.st.size, records });
+  while (parsed.size > 32) parsed.delete(parsed.keys().next().value); // was unbounded: every file ever read stayed in RAM for the session
   return records;
 }
 

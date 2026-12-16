@@ -150,7 +150,7 @@ function addImages(items, start, ts, images) {
 
 // The whole transcript, so a long thread keeps its middle (a cut-out middle ran a turn on into a much later one and
 // lost the prompts the chat places its lines by). Transcripts only grow: after the first read, only new bytes are parsed.
-const PARSED_BYTES = 96 * 1024 * 1024; // the cache holds at most this much transcript (its rows), newest files kept
+const PARSED_BYTES = 24 * 1024 * 1024; // the cache holds at most this much transcript (its rows), newest files kept; rows AND parse results are both retained (~2-3x heap of source bytes)
 async function parseFile(file, parse, filter = null) {
   const st = await fs.promises.stat(file);
   const hit = parsed.get(file);
@@ -915,7 +915,7 @@ const written = new Map(); // dir -> metadata and parsed item references from th
 const savedHistories = new Map();
 const latestHistoryCache = new Map(); // dir -> { rev, metaKey, items, segments }
 let historyRevSeq = 0;
-const HISTORY_CACHE_LIMIT = 24; // per-dir caches below retain raw JSON + parsed segments/items (×3 maps); 64 threads was hundreds of MB worst-case in main
+const HISTORY_CACHE_LIMIT = 8; // per-dir caches retain raw JSON + parsed segments/items in main (~2x the history.json size per dir, measured); 24 dirs was ~112MB worst-case
 async function readSavedRecord(dir) {
   const file = path.join(dir, 'history.json');
   try {

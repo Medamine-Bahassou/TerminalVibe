@@ -1939,7 +1939,7 @@
   // ring now also takes output for terminals that HAVE an xterm but are
   // hidden: parsing into an unseen xterm is pure cost, so chunks accumulate
   // raw here and replay (in order, before live data) on the next show.
-  const LAZY_BUF_MAX = 256 * 1024;
+  const LAZY_BUF_MAX = 128 * 1024; // per hidden terminal; shells end at a prompt and TUIs repaint on show, so a smaller ring costs nothing
   function bufferLazyOutput(entry, data) {
     const text = typeof data === 'string' ? data : (entry._lazyDec ||= new TextDecoder()).decode(data, { stream: true });
     if (!text) return;
@@ -2149,7 +2149,7 @@
   let _bootWebglLoaded = null; // null = pending, boolean once settled
   function _kickBootWebglPreload() {
     if (_bootWebglLoaded !== null || _bootWebglLoad || typeof _ensureRendererAddon !== 'function') return;
-    try { _bootWebglLoad = Promise.resolve(_ensureRendererAddon('webgl')); }
+    try { _bootWebglLoad = Promise.resolve(_ensureRendererAddon(_lowMem ? 'canvas' : 'webgl')); }
     catch { _bootWebglLoad = Promise.resolve(false); }
     _bootWebglLoad.then(ok => { _bootWebglLoaded = !!ok; }, () => { _bootWebglLoaded = false; });
   }
@@ -2366,6 +2366,8 @@
     document.body.classList.toggle('ui-animations', animationsEnabled && !_booting && !_lowPerf);
     const toggle = document.getElementById('set-animations');
     if (toggle) toggle.checked = animationsEnabled;
+    const lmToggle = document.getElementById('set-lowmem');
+    if (lmToggle) lmToggle.checked = _lowMem;
   }
 
   function applyTheme(name) {
@@ -2969,7 +2971,7 @@
       (typeof currentTheme !== 'undefined' && currentTheme?.bg) || '',
       currentColorScheme, currentFontSize, currentFontFamily, _sigValue(customFonts),
       currentLineHeight, currentCursorStyle, currentCursorBlink, currentScrollback,
-      animationsEnabled ? 1 : 0, settingsCategory, pinnedCollapsed ? 1 : 0, sidebarMode,
+      animationsEnabled ? 1 : 0, _lowMem ? 1 : 0, settingsCategory, pinnedCollapsed ? 1 : 0, sidebarMode,
       showWsProcs ? 1 : 0, hideEmails ? 1 : 0,
       _sigValue(typeof streamerSettings !== 'undefined' ? streamerSettings : null),
       notifyOnCommandFinish, notificationSound, terminalLinkTarget, _sigValue(threadSettings),
@@ -3079,6 +3081,7 @@
         cursorBlink: currentCursorBlink,
         scrollback: currentScrollback,
         animationsEnabled,
+        lowMem: _lowMem,
         settingsCategory,
         pinnedCollapsed,
         sidebarMode,
@@ -3130,6 +3133,7 @@
       cursorBlink: currentCursorBlink,
       scrollback: currentScrollback,
       animationsEnabled,
+      lowMem: _lowMem,
       settingsCategory,
       pinnedCollapsed,
       sidebarMode,
@@ -3214,6 +3218,7 @@
       if (state.cursorBlink !== undefined) currentCursorBlink = state.cursorBlink;
       if (state.scrollback) currentScrollback = state.scrollback;
       animationsEnabled = state.animationsEnabled !== false;
+      _setLowMem(state.lowMem === true);
       applyAnimationsSetting();
       if (typeof state.settingsCategory === 'string') settingsCategory = state.settingsCategory;
       if (state.pinnedCollapsed !== undefined) pinnedCollapsed = !!state.pinnedCollapsed;
@@ -4183,6 +4188,15 @@
     } catch { return false; }
   }
   let _lowPerf = _detectLowPerf();
+  // Low-memory mode (Settings toggle, default off): Canvas terminal renderer; main also
+  // reads the flag file at startup to disable GPU acceleration (restart-required).
+  let _lowMem = false;
+  try { _lowMem = localStorage.getItem('tv-lowmem') === '1'; } catch {}
+  function _setLowMem(on) {
+    _lowMem = !!on;
+    try { on ? localStorage.setItem('tv-lowmem', '1') : localStorage.removeItem('tv-lowmem'); } catch {}
+    window.electronAPI?.setLowMem?.(_lowMem);
+  }
   // (Measured: WebGL contexts are cheap once GPU tile rasterization is off
   // in main — the tile textures, not GL contexts, were the GPU memory.)
   // Keep an explicitly selected Courier font, but don't fall back to its thin,
@@ -4302,6 +4316,7 @@
       return;
     }
     if (term._webglAddon) { entry._webglLastUse = performance.now(); return; }
+    if (_lowMem) { _useCanvas(entry); return; } // low-memory mode: Canvas renderer (no GL contexts/textures)
     // Show paths (tab click, new tab, CLI view) pass defer: creating the GL
     // context + shaders blocks the click handler for ~60ms (measured), while
     // the DOM renderer paints the first frame fine. Attach in the next idle
@@ -5416,7 +5431,7 @@
       lineHeight: currentLineHeight,
       cursorBlink: currentCursorBlink,
       cursorStyle: currentCursorStyle,
-      scrollback: _lowPerf ? Math.min(currentScrollback, 3000) : currentScrollback, // weak machines: cap the buffer (memory + search cost per terminal); setting still applies on stronger hosts
+      scrollback: _lowPerf ? Math.min(currentScrollback, 2000) : currentScrollback, // weak machines: cap the buffer (measured ~2.2MB heap per 1000 lines per terminal); setting still applies on stronger hosts
       allowTransparency: entry._bgTransparent, // opaque unless a bg image shows through: alpha blending every cell costs frames on weak iGPUs
       allowProposedApi: true,
       macOptionIsMeta: true,
@@ -5556,6 +5571,7 @@
       if (r.at + r.length > boundary) continue;
       text = text.slice(0, r.at) + r.token + text.slice(r.at + r.length); boundary = r.at;
       _privateTokens.set(r.token, r.value);
+      if (_privateTokens.size > 500) _privateTokens.delete(_privateTokens.keys().next().value);
     }
     return text;
   }
@@ -11453,6 +11469,21 @@
     if (shown && thrPage.parentElement !== shown.el && !(_curChat && thrPage.parentElement === _curChat.el && _curChat.el.style.display !== 'none' && _curChat.el.offsetParent)) { _preferChat = shown; syncThreadPanel(); }
   }, 500);
   const curChat = () => _curChat;
+  // Retained snapshots (full transcript DOM + its _lastSegments) for hidden chats are pure RAM
+  // retention: keep at most the 2 most recently shown hidden ones; older ones refetch on return.
+  function _evictChatSnapshots(ws) {
+    if (!ws) return;
+    const hidden = [];
+    for (const t of getWorkspaceTerminals(ws)) {
+      const el = t.el?.querySelector(':scope > .thr-snapshot');
+      if (!el) continue;
+      const shown = ws.id === activeWsId && !t._cliView && (t.el.style.display !== 'none' || t.el.classList.contains('chat-panel-on'));
+      if (shown) el._snapTouch = Date.now();
+      else hidden.push({ el, touch: el._snapTouch || 0 });
+    }
+    hidden.sort((a, b) => a.touch - b.touch);
+    while (hidden.length > 2) hidden.shift().el.remove();
+  }
   function syncThreadPanel(force) {
     let page = thrPage;
     if (!page) return;
@@ -11554,6 +11585,7 @@
       syncThreadComposer(sibling, snap);
       refreshThreadFlow(sibling, snap);
     }
+    _evictChatSnapshots(ws);
     _threadPoll = setInterval(() => {
       if (!page.isConnected || page.parentElement !== tab.el) { syncThreadPanel(); return; } // tab closed or moved
       if (_curChat === tab && !document.hidden && page.offsetParent) {
@@ -13927,7 +13959,7 @@
   }
   function cacheThreadImage(path, preview) {
     _thrImgCache.set(path, preview);
-    if (_thrImgCache.size > 30) _thrImgCache.delete(_thrImgCache.keys().next().value);
+    if (_thrImgCache.size > 12) _thrImgCache.delete(_thrImgCache.keys().next().value); // data URLs are MBs each; 30 entries could retain ~100MB of images
   }
   function chatImageReferenceHtml(file, tabIndex = 0) {
     const path = file.path || '', name = file.name || path.split(/[\\/]/).pop();
@@ -18479,7 +18511,7 @@
     loadKatex().then(k => {
       for (const el of els) {
         const display = el.classList.contains('thr-math-display'), key = (display ? 'D' : 'I') + el.dataset.tex;
-        if (!_mathHtml.has(key)) _mathHtml.set(key, k.renderToString(el.dataset.tex, { displayMode: display, throwOnError: false }));
+        if (!_mathHtml.has(key)) { _mathHtml.set(key, k.renderToString(el.dataset.tex, { displayMode: display, throwOnError: false })); if (_mathHtml.size > 200) _mathHtml.delete(_mathHtml.keys().next().value); }
         el.innerHTML = _mathHtml.get(key); el.classList.add('thr-math-done');
       }
     }).catch(() => {}); // stays as raw TeX
@@ -19415,7 +19447,7 @@
     }
     const meta = threadMeta(tab);
     entry = { at: now, meta, preview: null, full: null, fullDone: false, fullRes: null, rev: null };
-    if (_threadPrefetch.size >= 8) _threadPrefetch.delete(_threadPrefetch.keys().next().value);
+    if (_threadPrefetch.size >= 4) _threadPrefetch.delete(_threadPrefetch.keys().next().value); // each entry retains a full history's segments; 8 was up to 8 transcripts in RAM
     _threadPrefetch.set(key, entry);
     if (api.threadHistoryPreview && !tab.chat?.side && !pendingMessages(tab).length && !chatWorking(tab)) {
       entry.preview = api.threadHistoryPreview(meta).catch(() => null);
@@ -19435,7 +19467,7 @@
   // Canvas/WebGL is attached while hidden) and prefetching/pre-rendering chat
   // histories into snapshots, so syncThreadPanel's existing snapshot adoption
   // finds them ready. Showing a tab meanwhile always wins: every step re-checks.
-  const _WARM_MAX_TERMS = 12, _WARM_MAX_PREFETCH = 8, _WARM_MAX_RENDERS = 4;
+  const _WARM_MAX_TERMS = 12, _WARM_MAX_PREFETCH = 4, _WARM_MAX_RENDERS = 4;
   let _warmQueued = false, _warmQueue = [], _warmChatPending = 0, _bootChatWarmFor = null;
   let _lastSwitchAt = 0; // performance.now() of the last switch or user activity (warm-up yields to it)
   // Warm-up must also yield to typing/clicking, not just tab switches: a
@@ -24871,6 +24903,16 @@
       saveState();
     };
 
+    const lowMemToggle = document.getElementById('set-lowmem');
+    if (lowMemToggle) {
+      lowMemToggle.checked = _lowMem;
+      lowMemToggle.onchange = e => {
+        _setLowMem(e.target.checked);
+        saveState();
+        if (typeof zoomBadge === 'function') zoomBadge('Low-memory mode applies after restart', { duration: 4000 });
+      };
+    }
+
     // Workspace process details
     const wsProcsToggle = document.getElementById('set-wsprocs');
     if (wsProcsToggle) {
@@ -25764,6 +25806,7 @@
       if (state.cursorBlink !== undefined) currentCursorBlink = state.cursorBlink;
       if (state.scrollback) currentScrollback = state.scrollback;
       animationsEnabled = state.animationsEnabled !== false;
+      _setLowMem(state.lowMem === true);
       applyAnimationsSetting();
       if (typeof state.settingsCategory === 'string') settingsCategory = state.settingsCategory;
       if (state.pinnedCollapsed !== undefined) pinnedCollapsed = !!state.pinnedCollapsed;

@@ -622,6 +622,18 @@
                   </label>
                 </div>
               </div>
+              <div data-setting class="settings-row flex items-center justify-between px-3 py-2.5 gap-4 hover:bg-white/[0.01]">
+                <div class="flex flex-col gap-1">
+                  <label for="set-lowmem" class="settings-row-title text-[12.5px] font-medium text-[var(--fg)]">Low-memory mode</label>
+                  <span id="lowmem-description" class="settings-row-desc text-[11px] text-[var(--muted-text)] leading-tight">Canvas terminal rendering and no GPU acceleration. Lowest RAM on weak machines; browser-tab WebGL and hardware video fall back to software. Restart to apply the GPU part</span>
+                </div>
+                <div class="flex items-center justify-end gap-3 shrink-0">
+                  <label class="inline-flex items-center cursor-pointer">
+                    <input type="checkbox" class="sr-only peer" id="set-lowmem" role="switch" aria-describedby="lowmem-description" aria-label="Low-memory mode">
+                    <div class="relative w-9 h-5 bg-white/10 rounded-full peer-focus:outline-none peer-focus:ring-4 peer-focus:ring-[color-mix(in_srgb,var(--accent)_40%,transparent)] peer peer-checked:after:translate-x-full after:content-[''] after:absolute after:top-[2px] after:start-[2px] after:bg-white after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-[var(--accent)]"></div>
+                  </label>
+                </div>
+              </div>
               <div
                 data-setting class="settings-row flex items-center justify-between px-3 py-2.5 gap-4 hover:bg-white/[0.01]">
                 <div class="flex flex-col gap-1">

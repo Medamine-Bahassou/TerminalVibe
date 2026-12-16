@@ -19,6 +19,9 @@ if (process.platform === 'linux') {
 // Weak machines (renderer-side twin: _detectLowPerf in app.js): the spellcheck
 // service costs CPU/memory on every keystroke in chat inputs — off there.
 const _lowCpuMain = (require('os').cpus().length || 8) <= 4;
+// Low-memory mode (Settings toggle writes the flag file via 'lowmem:set'): GPU
+// acceleration off entirely. Read before 'ready', so toggling needs a restart.
+try { if (require('fs').readFileSync(require('path').join(require('os').homedir(), '.terminalvibe', 'lowmem'), 'utf8').trim() === '1') app.commandLine.appendSwitch('disable-gpu'); } catch {}
 const fs = require('fs');
 const path = require('path');
 // node-pty forks a helper (conpty_console_list_agent) on every terminal kill without windowsHide: on Windows a
@@ -185,6 +188,13 @@ function saveBootBg(bg) {
   _lastBootBg = bg;
   fs.promises.writeFile(CONFIG_BOOT_BG_FILE, bg, 'utf8').catch(() => {});
 }
+
+ipcMain.on('lowmem:set', (_e, on) => {
+  try {
+    const f = path.join(CONFIG_DIR, 'lowmem');
+    if (on) fs.writeFileSync(f, '1'); else fs.rmSync(f, { force: true });
+  } catch {}
+});
 
 function ensureConfigDir() {
   try {
