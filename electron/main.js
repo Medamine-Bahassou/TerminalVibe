@@ -1908,17 +1908,19 @@ function createTerminal(_e, { id, cols, rows, cwd, argv, executable, replaceIdle
     let outBuf = '', outTimer = null;
     const flow = createPtyFlow(t);
     ptyFlow.set(id, flow);
+    const stampOut = () => { const io = ptyIO.get(id); if (io) io.out = Date.now(); }; // at flush time, not per chunk in a flood
     const flushOut = () => {
       if (!outBuf) { outTimer = null; return; }
+      stampOut();
       sendToRenderer('terminal:data', { id, data: outBuf });
       outBuf = '';
       outTimer = setTimeout(flushOut, 5);
     };
     t.onData((data) => {
       if (ptys.get(id) !== t) return;
-      const io = ptyIO.get(id) || {}; io.out = Date.now(); ptyIO.set(id, io);
       flow.sent(data.length);
       if (outTimer) { outBuf += data; return; }
+      stampOut();
       sendToRenderer('terminal:data', { id, data });
       outTimer = setTimeout(flushOut, 5);
     });
@@ -2016,7 +2018,7 @@ ipcMain.handle('terminal:agent-settings', (_e, id, harness) => {
 });
 ipcMain.handle('terminal:hasRunningProcess', (_e, id, fresh) => {
   const t = ptys.get(id);
-  return t ? (fresh ? runningProcessInfoFresh(t.pid, t.tvWsl) : runningProcessInfo(t.pid)) : { running: false, name: null };
+  return t ? (fresh ? runningProcessInfoFresh(t.pid, t.tvWsl) : runningProcessInfo(t.pid, { memo: true })) : { running: false, name: null };
 });
 // Chat tabs' Claude Code / Codex sessions, driven through their structured protocols (chat-sdk.js).
 // chat-sdk (+ delegate-mcp/openui-prompt it pulls) loads on first chat use only: thin handlers for
@@ -2087,7 +2089,7 @@ setInterval(() => {
   for (const [id, t] of ptys) {
     const cur = notifyBusy.get(id) || { wasBusy: false, name: null, agentSince: 0 };
     notifyBusy.set(id, cur);
-    const event = finishStep(cur, runningProcessInfo(t.pid), ptyIO.get(id) || {}, now);
+    const event = finishStep(cur, runningProcessInfo(t.pid, { memo: true }), ptyIO.get(id) || {}, now);
     if (event) sendToRenderer('terminal:finished', { id, ...event });
   }
 }, 1000);
@@ -2366,18 +2368,6 @@ app.whenReady().then(async () => {
   // new / create / no-subcommand → open the GUI (new/create pre-build state)
   if (cliArgs.cmd === 'new' || cliArgs.cmd === 'create') setupCliLaunch(cliArgs);
   createWindow();
-  // Warm the lazily-loaded modules in idle time so the first chat open / first terminal spawn doesn't pay the
-  // require()s at click time (chat-sdk ~15ms, node-pty + node:sqlite load, provider --version probes ~0.5s).
-  // 2.5s in, the renderer has booted and the splash is gone; unref'd so it never delays shutdown.
-  setTimeout(() => {
-    try { loadChatSdk(); } catch {}
-    try { require('./threads'); require('node:sqlite'); } catch {}
-    try { pty ??= require('node-pty'); } catch {}
-    try { providers.status(['claude', 'codex', 'agy', 'opencode'], terminalEnv()).catch(() => {}); } catch {}
-  }, 2500).unref?.();
-  startAgentControl({ directory: path.join(CONFIG_DIR, 'control'), dispatch: dispatchAgentRequest })
-    .then(ctl => { agentControl = ctl; })
-    .catch(err => console.error('[agent-control]', err));
   // Phone companion app (TerminalVibe-mobile): LAN API over the renderer's threads. Off with "enabled": false in mobile.json.
   // Loaded only when enabled (checked by reading the config file, no module load); the pairing handlers
   // load/start it on first use if it was off at boot.
@@ -2390,12 +2380,43 @@ app.whenReady().then(async () => {
     }
     return mobileServer;
   };
-  try { if (JSON.parse(fs.readFileSync(path.join(CONFIG_DIR, 'mobile.json'), 'utf8')).enabled !== false) loadMobile(); }
-  catch { loadMobile(); } // no/invalid config: start() defaults to enabled and creates it
   ipcMain.handle('mobile:pairing', () => loadMobile()?.pairing() || null);
   ipcMain.handle('mobile:new-token', () => loadMobile()?.newToken() || null);
   ipcMain.handle('mobile:firewall', () => { const server = loadMobile(); return server ? mobileMod.firewallStatus(server.pairing().port) : null; });
   ipcMain.handle('mobile:allow-firewall', () => { const server = loadMobile(); return server ? mobileMod.allowFirewall(server.pairing().port) : null; });
+  // Warm the lazily-loaded modules in idle time so the first chat open / first terminal spawn doesn't pay the
+  // require()s at click time (chat-sdk ~15ms, node-pty + node:sqlite load, provider --version probes ~0.5s).
+  // 2.5s after ready, the renderer has booted and the splash is gone; unref'd so it never delays shutdown.
+  // Anchored to whenReady (not ready-to-show) so the warm-up lands in the same idle window as before:
+  // ready-to-show + 2.5s pushed it onto the first interactive spawn.
+  setTimeout(() => {
+    try { loadChatSdk(); } catch {}
+    try { require('./threads'); require('node:sqlite'); } catch {}
+    try { pty ??= require('node-pty'); } catch {}
+    try { providers.status(['claude', 'codex', 'agy', 'opencode'], terminalEnv()).catch(() => {}); } catch {}
+  }, 2500).unref?.();
+  // Deferred boot tasks: agent control and the phone server's initial load wait
+  // until the window's first paint (ready-to-show) plus an idle tick, so
+  // splash/first-terminal boot doesn't compete with them. The mobile handlers
+  // above still load on first use.
+  let deferredBootStarted = false;
+  const startDeferredBootTasks = () => {
+    if (deferredBootStarted) return;
+    deferredBootStarted = true;
+    startAgentControl({ directory: path.join(CONFIG_DIR, 'control'), dispatch: dispatchAgentRequest })
+      .then(ctl => { agentControl = ctl; })
+      .catch(err => console.error('[agent-control]', err));
+    try { if (JSON.parse(fs.readFileSync(path.join(CONFIG_DIR, 'mobile.json'), 'utf8')).enabled !== false) loadMobile(); }
+    catch { loadMobile(); } // no/invalid config: start() defaults to enabled and creates it
+  };
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.once('ready-to-show', () => setTimeout(startDeferredBootTasks, 0).unref?.());
+    // Safety net: never leave deferred tasks unstarted if ready-to-show was
+    // already emitted before the listener attached.
+    setTimeout(startDeferredBootTasks, 10000).unref?.();
+  } else {
+    startDeferredBootTasks();
+  }
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
   });

@@ -21,14 +21,19 @@ function readProc(p) {
   }
 }
 
-// Field offsets inside /proc/<pid>/stat AFTER the closing paren of comm:
+// /proc/<pid>/stat is "pid (comm) state ppid ..."; comm itself may contain
+// parentheses or spaces, so it spans the first '(' to the LAST ')'.
+// Field offsets inside the fields AFTER the closing paren of comm:
 // [0]=state, [1]=ppid, [2]=pgrp, [3]=session, [4]=tty_nr, [5]=tpgid, ...
-function procStatFields(pid) {
+function procStat(pid) {
   const s = readProc(`/proc/${pid}/stat`);
   if (!s) return null;
-  const idx = s.lastIndexOf(')');
-  if (idx === -1) return null;
-  return s.slice(idx + 2).split(' ');
+  const open = s.indexOf('('), close = s.lastIndexOf(')');
+  if (open === -1 || close === -1 || close < open) return null;
+  return { comm: s.slice(open + 1, close), fields: s.slice(close + 2).split(' ') };
+}
+function procStatFields(pid) {
+  return procStat(pid)?.fields || null;
 }
 
 const PF_FORKNOEXEC = 0x40;
@@ -67,27 +72,49 @@ function scriptName(argv, comm) {
  * @returns {boolean} true when a real process (excluding the idle shell) is
  *   running inside the terminal.
  */
-function hasRunningProcess(pid) {
-  return runningProcessInfo(pid).running;
+function hasRunningProcess(pid, opts) {
+  return runningProcessInfo(pid, opts).running;
 }
 
+const _infoMemo = new Map(); // pid -> { ts, info }; opt-in polls only
+const INFO_MEMO_MS = 200;
 /**
  * Like hasRunningProcess, but also returns the name (comm) of the running
  * process when one is detected — used for quit/close confirmation messages.
+ * opts.memo (poll paths only) serves a ~200ms per-pid memo: the hasRunningProcess
+ * IPC's non-fresh branch and the notify tick ask for every PTY every second, and
+ * the memo collapses those overlapping sync /proc reads. Callers that pass no
+ * opts (runningProcessInfoFresh, agent guards, close confirms) stay fresh.
  * @returns {{running: boolean, name: string|null}}
  */
-function runningProcessInfo(pid) {
+function runningProcessInfo(pid, opts) {
+  if (!opts || (!opts.memo && opts !== true)) return computeRunningProcessInfo(pid);
+  const now = Date.now();
+  const hit = _infoMemo.get(pid);
+  if (hit && now - hit.ts < INFO_MEMO_MS) return { ...hit.info };
+  const info = computeRunningProcessInfo(pid);
+  if (_infoMemo.size > 512) for (const [k, e] of _infoMemo) if (now - e.ts >= INFO_MEMO_MS) _infoMemo.delete(k);
+  _infoMemo.set(pid, { ts: now, info: { ...info } });
+  return { ...info };
+}
+
+function computeRunningProcessInfo(pid) {
   if (process.platform === 'win32') return windowsProcessInfo(pid);
   if (process.platform !== 'linux') return { running: true, name: null };
   if (!pid || pid <= 1) return { running: false, name: null };
-  const fields = procStatFields(pid);
+  const stat = procStat(pid);
+  const fields = stat?.fields || null;
   // node-pty returns just after forkpty: the child can still be a copy of
   // Electron/Node until exec starts the shell. Linux PF_FORKNOEXEC marks that
   // state explicitly; inherited runtime names are not terminal workloads.
   if (fields && (Number(fields[6]) & PF_FORKNOEXEC)) return { running: false, name: null };
-  const commRaw = readProc(`/proc/${pid}/comm`);
-  if (commRaw == null) return { running: true, name: null }; // cannot inspect — assume busy
-  const comm = commRaw.trim();
+  // comm rides along in the stat line already read; re-read /proc/<pid>/comm only when stat was unreadable.
+  let comm = stat ? stat.comm.trim() : null;
+  if (comm == null) {
+    const commRaw = readProc(`/proc/${pid}/comm`);
+    if (commRaw == null) return { running: true, name: null }; // cannot inspect — assume busy
+    comm = commRaw.trim();
+  }
   if (!SHELL_RE.test(comm)) {
     // The PTY's direct child is not a shell (e.g. `exec vim`, a direct
     // command or an app) — a process is definitely running.
@@ -100,7 +127,7 @@ function runningProcessInfo(pid) {
   const pgrp = parseInt(fields[2], 10);
   const tpgid = parseInt(fields[5], 10);
   if (tpgid !== 0 && tpgid !== pgrp) {
-    const jobComm = readProc(`/proc/${tpgid}/comm`);
+    const jobComm = procStat(tpgid)?.comm ?? readProc(`/proc/${tpgid}/comm`);
     return { running: true, name: jobComm ? processDisplayName(tpgid, jobComm.trim()) : null };
   }
   return { running: false, name: null };
