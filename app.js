@@ -2863,41 +2863,166 @@
     return commit();
   }
 
-  let navigationSaveTimer;
-  const _BOOT_NAV_SAVE_GRACE_MS = 3000;
-  let _navSaveDirtyDuringBootGrace = false;
-  function scheduleNavigationSave() {
-    clearTimeout(navigationSaveTimer);
-    // First clicks right after boot: a navigation saveState (~150ms, measured)
-    // landing in the click handler's wake makes the first tab switch jank.
-    // Within the grace period after the splash lifts, just mark dirty and
-    // flush once the grace expires (direct saveState() calls still save now).
-    const graceEndsAt = _splashReleasedAt ? _splashReleasedAt + _BOOT_NAV_SAVE_GRACE_MS : 0;
-    const now = Date.now();
-    if (graceEndsAt && now < graceEndsAt) {
-      _navSaveDirtyDuringBootGrace = true;
-      navigationSaveTimer = setTimeout(() => {
-        if (!_navSaveDirtyDuringBootGrace) return;
-        _navSaveDirtyDuringBootGrace = false;
-        saveState();
-      }, graceEndsAt - now);
-      return;
-    }
-    _navSaveDirtyDuringBootGrace = false;
-    navigationSaveTimer = setTimeout(saveState, 500);
+  // Lightweight state signature: scalar settings + ids/labels/lengths walked
+  // over the live workspaces/layouts/chats. Deliberately NOT a stringify of
+  // the serialized state (that is the ~150ms cost being skipped); long
+  // strings contribute length + head/tail and arrays over 24 entries
+  // contribute their first/last 12, so a miss normally just causes an extra
+  // write. STATE_KEY is part of the signature so a profile switch can never
+  // match the previous profile's signature.
+  function _sigValue(root) {
+    const seen = new Set();
+    const walk = (v, depth) => {
+      if (v == null) return '';
+      const t = typeof v;
+      if (t === 'string') return v.length <= 64 ? v : v.length + ':' + v.slice(0, 16) + '..' + v.slice(-16);
+      if (t === 'number' || t === 'boolean' || t === 'bigint') return String(v);
+      if (t !== 'object') return t;
+      if (seen.has(v)) return '<seen>';
+      if (depth <= 0) return Array.isArray(v) ? '[' + v.length + ']' : '{' + Object.keys(v).length + '}';
+      seen.add(v);
+      let out;
+      if (Array.isArray(v)) {
+        const parts = [];
+        const pushRange = (from, to) => { for (let i = from; i < to; i++) parts.push(walk(v[i], depth - 1)); };
+        if (v.length <= 24) pushRange(0, v.length);
+        else { pushRange(0, 12); parts.push('..' + v.length); pushRange(v.length - 12, v.length); }
+        out = '[' + v.length + ':' + parts.join(',') + ']';
+      } else {
+        out = '{' + Object.keys(v).sort().map(k => k + '=' + walk(v[k], depth - 1)).join(',') + '}';
+      }
+      seen.delete(v);
+      return out;
+    };
+    return walk(root, 4);
   }
 
+  function _sigTerm(t) {
+    return [t.id, t.label, t.color || '', t.tabGroupId || '', _sigValue(t.float || null),
+      t.type === 'browser' ? 'browser:' + (t.url || '') : (t.cwd || ''),
+      _sigValue(t.bgImage || null),
+      t.dead ? 1 : 0, t.agentManaged ? 1 : 0, t.keepOnExit ? 1 : 0, t.locked ? 1 : 0,
+      t.pinLabel ? 1 : 0, t.threadHistory ? 1 : 0,
+      t.toolProvider || '', t.shell || '', t.claudeSessionId || '', _sigValue(t.chat || null)].join('|');
+  }
+
+  function _sigLayout(node) {
+    if (!node) return '-';
+    if (node.type === 'split') {
+      return 'S' + node.id + node.direction + '[' + (node.sizes || []).join(',') + ']' + (node.size || '') +
+        '(' + (node.children || []).map(_sigLayout).join(',') + ')';
+    }
+    if (node.type === 'group') {
+      return 'G' + node.id + node.activeTermId + (node.size || '') + _sigValue(node.tabGroups || null) +
+        _sigValue(node._history || null) + '(' + (node.terminals || []).map(_sigTerm).join(',') + ')';
+    }
+    return '?' + node.type;
+  }
+
+  function _sigSettings() {
+    return [
+      currentThemeName,
+      (typeof currentTheme !== 'undefined' && currentTheme?.bg) || '',
+      currentColorScheme, currentFontSize, currentFontFamily, _sigValue(customFonts),
+      currentLineHeight, currentCursorStyle, currentCursorBlink, currentScrollback,
+      animationsEnabled ? 1 : 0, settingsCategory, pinnedCollapsed ? 1 : 0, sidebarMode,
+      showWsProcs ? 1 : 0, hideEmails ? 1 : 0,
+      _sigValue(typeof streamerSettings !== 'undefined' ? streamerSettings : null),
+      notifyOnCommandFinish, notificationSound, terminalLinkTarget, _sigValue(threadSettings),
+      backgroundMode, _sigValue(globalBackgroundImage), backgroundOpacity,
+      _sigValue(chatBackgroundImage), chatBackgroundOpacity,
+      searchEngine, customSearchUrl, defaultTerminalPath || '', defaultShell || '',
+      _sigValue(customShortcuts),
+    ].join('|');
+  }
+
+  function _stateSig() {
+    const sb = document.getElementById('sidebar');
+    const wsSig = workspaces.map(ws => [
+      ws.id, ws.label, ws.activeTermId || '', ws.color || '', _sigValue(ws.icon || null),
+      ws.folderId || '', ws.pinned ? 1 : 0, _sigValue(ws.bgImage || null),
+      ws.bgOpacity == null ? '' : ws.bgOpacity, _sigValue(ws.chat || null), ws.cwd || '',
+      _sigLayout(ws.layout),
+    ].join('\x1f')).join('\x1e');
+    const closedSig = closedThreads.map(t => Object.keys(t)
+      .filter(k => k !== '_files' && k !== '_flowHtml' && k !== '_open').sort()
+      .map(k => k + '=' + _sigValue(t[k])).join(',')).join('\x1e');
+    const folderSig = folders.map(f => [f.id, f.label, f.collapsed ? 1 : 0, f.color || '', f.pinned ? 1 : 0].join('\x1f')).join('\x1e');
+    const sideSig = sideOrder.map(e => e.type + ':' + e.id).join('\x1e');
+    return [STATE_KEY, 'main', _sigSettings(),
+      sb ? (sb.classList.contains('expanded') ? 1 : 0) + ':' + (sb.offsetWidth || '') : '',
+      activeWsId || '', closedSig, folderSig, sideSig, wsSig].join('\x1e');
+  }
+
+  // saveState serializing + writing synchronously measured ~150ms in the
+  // click profile, so it never writes on the caller's stack any more: every
+  // trigger coalesces through one 2s trailing timer (max wait 10s so a
+  // continuous stream of edits cannot starve the save). flushSaveState() is
+  // the immediate path for blur / hidden / beforeunload, and first checks
+  // the signature so an unchanged state writes nothing at all.
+  const _SAVE_COALESCE_MS = 2000;
+  const _SAVE_MAX_WAIT_MS = 10000;
+  const _BOOT_NAV_SAVE_GRACE_MS = 3000;
+  let saveTimer = null;
+  let _saveDueAt = 0;
+  let _saveResolvers = [];
+  let _lastSavedSig = null;
+
+  function scheduleSaveState(delay = _SAVE_COALESCE_MS) {
+    if (_profileSwitching) return Promise.resolve();
+    const now = Date.now();
+    if (!_saveDueAt) _saveDueAt = now + _SAVE_MAX_WAIT_MS;
+    const wait = Math.min(delay, Math.max(50, _saveDueAt - now));
+    return new Promise(resolve => {
+      _saveResolvers.push(resolve);
+      clearTimeout(saveTimer);
+      saveTimer = setTimeout(flushSaveState, wait);
+    });
+  }
+
+  function scheduleNavigationSave() {
+    // First clicks right after boot: a navigation save landing in the click
+    // handler's wake makes the first tab switch jank. Within the grace
+    // period after the splash lifts, hold the (already coalesced) save
+    // until the grace expires.
+    const graceEndsAt = _splashReleasedAt ? _splashReleasedAt + _BOOT_NAV_SAVE_GRACE_MS : 0;
+    const now = Date.now();
+    const delay = graceEndsAt && now < graceEndsAt ? Math.max(_SAVE_COALESCE_MS, graceEndsAt - now) : _SAVE_COALESCE_MS;
+    return scheduleSaveState(delay);
+  }
+
+  // Scheduled entry point for every saveState() caller. The returned promise
+  // resolves once the coalesced flush lands (or is skipped as unchanged) so
+  // callers that chain .then() — the profile switch — still wait for the
+  // write to reach disk before switching profiles.
   function saveState() {
-    clearTimeout(navigationSaveTimer);
+    return scheduleSaveState();
+  }
+
+  function flushSaveState() {
+    clearTimeout(saveTimer);
+    saveTimer = null;
+    _saveDueAt = 0;
+    const resolvers = _saveResolvers;
+    _saveResolvers = [];
+    let result;
+    try { result = _flushSaveStateNow(); } catch (err) { console.warn('[state] save failed:', err); }
+    const done = Promise.resolve(result).catch(() => { });
+    if (resolvers.length) done.then(() => resolvers.forEach(r => r()));
+    return done;
+  }
+
+  function _flushSaveStateNow() {
     // During an in-place profile switch the old profile's final state was
     // already persisted before teardown; suppress any mid-teardown save so the
     // half-torn-down (emptying) state never overwrites it.
     if (_profileSwitching) return;
-    _navSaveDirtyDuringBootGrace = false; // a full save flushes any deferred boot-grace navigation save
     // In the settings window we must NOT clobber the main window's live
     // workspaces/folders/sideOrder. Only merge the settings fields into the
     // shared state and ping the main window to re-apply them.
     if (SETTINGS_ONLY) {
+      const sig = STATE_KEY + '|settings|' + _sigSettings();
+      if (sig === _lastSavedSig) return Promise.resolve();
       const settings = {
         theme: currentThemeName,
         ...(typeof currentTheme !== 'undefined' && currentTheme?.bg ? { bootBg: currentTheme.bg } : {}),
@@ -2938,6 +3063,7 @@
         merged = Object.assign(JSON.parse(localStorage.getItem(STATE_KEY) || '{}'), settings);
       } catch { }
       return persistStateToStorage(merged, STATE_KEY).then(() => {
+        _lastSavedSig = sig;
         // The main window reads disk state on this event. Notify only after
         // image/state writes finish, or it can restore the old setting.
         window.electronAPI?.settingsChanged?.();
@@ -2945,6 +3071,8 @@
     }
 
     syncBrowserShortcuts();
+    const sig = _stateSig();
+    if (sig === _lastSavedSig) return Promise.resolve();
     const key = STATE_KEY;
     const state = {
       theme: currentThemeName,
@@ -3002,7 +3130,7 @@
         return o;
       }),
     };
-    return persistStateToStorage(state, key);
+    return persistStateToStorage(state, key).then(() => { _lastSavedSig = sig; });
   }
 
   let _bootDiskState;
@@ -27544,9 +27672,9 @@
     // Auto-save every 5 minutes (was 30s — saveState serializes all
     // workspaces). Hidden/blur saves below cover the gaps the longer
     // interval opens; explicit saves on edits are unchanged.
-    setInterval(saveState, 5 * 60 * 1000);
-    document.addEventListener('visibilitychange', () => { if (document.hidden) saveState(); });
-    window.addEventListener('blur', saveState);
+    setInterval(() => scheduleSaveState(), 5 * 60 * 1000);
+    document.addEventListener('visibilitychange', () => { if (document.hidden) flushSaveState(); });
+    window.addEventListener('blur', flushSaveState);
 
     // Keep the workspace buttons' running-process lists up to date. The
     // signature is the live-terminal set bucketed to the 3s backend TTL in
@@ -27562,10 +27690,11 @@
     // running; the poll's own per-chat signature + idle throttle still apply.
     poll1s(() => refreshAgentProcCards(), { when: () => !!window.electronAPI?.chatBgProcs && (!!_chatProcs.size || !!curChat()?.chat) });
 
-    // Save on close (browser)
+    // Save on close (browser): flushed synchronously here so a pending
+    // coalesced save is never lost on quit.
     window.addEventListener('beforeunload', (e) => {
       if (_profileSwitching) return;
-      saveState();
+      flushSaveState();
       if (!isDesktop()) {
         const hasLiveTerms = workspaces.some(ws => getWorkspaceTerminals(ws).some(t => !t.dead));
         if (hasLiveTerms) { e.preventDefault(); e.returnValue = ''; }
@@ -27574,7 +27703,7 @@
 
     // Save on window close (Electron)
     if (isDesktop() && window.electronAPI) {
-      window.addEventListener('beforeunload', () => { if (_profileSwitching) return; saveState(); });
+      window.addEventListener('beforeunload', () => { if (_profileSwitching) return; flushSaveState(); });
     }
 
     // Robust Cross-Origin & Local Asset Iframe Focus Tracker. Also watches the
