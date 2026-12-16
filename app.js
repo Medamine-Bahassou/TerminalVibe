@@ -2081,6 +2081,43 @@
     if (!getWorkspaceTerminals(activeWs() || {}).length) renderPaneArea();
   }
 
+  // Splash stays until switching between tabs is fast: every PTY spawned
+  // (none pending / restore in flight, all workspaces) AND every terminal in
+  // the active workspace warmed — xterm created (parked while hidden, replayed
+  // buffer included) so a tab switch never pays creation cost. Inactive
+  // workspaces warm on first switch to them, as before. 8s cap so a wedged
+  // spawn can never strand the app on the splash.
+  function bootTabsReady() {
+    try {
+      const ws = activeWs();
+      for (const wsp of workspaces) {
+        const isActive = ws && wsp.id === ws.id;
+        for (const entry of getWorkspaceTerminals(wsp)) {
+          if (entry.dead) continue;
+          if (entry.pending || entry._restoringPty) return false;
+          if (isActive && entry.type !== 'browser') {
+            if (!entry.term) warmTerminal(entry);
+            if (!entry.term) return false;
+          }
+        }
+      }
+      return true;
+    } catch { return true; }
+  }
+  let _splashReleaseTimer = null;
+  function releaseSplashWhenTabsReady(onRelease) {
+    const deadline = Date.now() + 8000;
+    const poll = () => {
+      if (bootTabsReady() || Date.now() >= deadline) {
+        _splashReleaseTimer = null;
+        onRelease();
+        return;
+      }
+      _splashReleaseTimer = setTimeout(poll, 50);
+    };
+    poll();
+  }
+
   /* ═══════════════════════════════════════════════════════════════
    U U*ID helper
    ═══════════════════════════════════════════════════════════════ */
@@ -3377,7 +3414,7 @@
         // Always release the transition lock + hide the splash, even if the
         // target profile has no state or restore throws — never strand the app.
         _profileSwitching = false;
-        if (splash) splash.classList.add('hide');
+        if (splash) releaseSplashWhenTabsReady(() => splash.classList.add('hide'));
       }
     }).catch(() => {
       _profileSwitching = false;
@@ -27306,8 +27343,7 @@
         _booting = false;
         requestAnimationFrame(() => applyAnimationsSetting());
       };
-      requestAnimationFrame(finishBoot);
-      setTimeout(finishBoot, 60);
+      requestAnimationFrame(() => releaseSplashWhenTabsReady(finishBoot));
     }
 
     // Settings live in a separate Electron window; re-apply on any change
