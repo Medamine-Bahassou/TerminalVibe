@@ -2132,16 +2132,18 @@
     if (!getWorkspaceTerminals(activeWs() || {}).length) renderPaneArea();
   }
 
-  // Splash stays until switching between tabs is fast: every PTY spawned
-  // (none pending / restore in flight, all workspaces) AND every terminal in
-  // the active workspace warmed — xterm created (parked while hidden, replayed
-  // buffer included) so a tab switch never pays creation cost. Inactive
-  // workspaces warm on first switch to them, as before. 8s cap so a wedged
-  // spawn can never strand the app on the splash.
-  // The WebGL addon script also preloads here (once, in parallel with the
-  // warming above): otherwise the first tab show pays the lazy script load
-  // plus fit/attach. Once it lands, on-screen entries are sync-attached so
-  // the first visible frame is already WebGL; hidden entries stay parked.
+  // Splash stays only until the app is INTERACTIVE: the PTYs the user can
+  // see are spawned. Everything else — creating xterms for hidden tabs,
+  // chat prefetch/render warming, WebGL preload/attach — used to also gate
+  // the splash, which made startup hang for seconds on slow/loaded hosts
+  // (measured splash 2.5–8.5s past first output; the gate created every
+  // xterm, drove chat renders synchronously, and sync-compiled shaders).
+  // That work now happens after the splash lifts, gated by the activity
+  // yield in warmIdleSlice, and xterm/WebGL creation on a cold tab's first
+  // show is a one-off ~100ms. 3s cap so a wedged spawn can never strand
+  // the app on the splash.
+  // The WebGL addon script still preloads here (once, in parallel, NOT
+  // awaited): the first tab show then attaches without paying script load.
   let _bootWebglLoad = null;
   let _bootWebglLoaded = null; // null = pending, boolean once settled
   function _kickBootWebglPreload() {
@@ -2152,32 +2154,19 @@
   }
   function bootTabsReady() {
     try {
-      _kickBootWebglPreload();
+      _kickBootWebglPreload(); // parallel preload only; never awaited (see above)
+      if (!SETTINGS_ONLY && typeof _warmOnFirstInteraction === 'function') _warmOnFirstInteraction(); // schedule post-splash warm-up (activity-gated)
       const ws = activeWs();
       for (const wsp of workspaces) {
         const isActive = ws && wsp.id === ws.id;
+        if (!isActive) continue;
         for (const entry of getWorkspaceTerminals(wsp)) {
           if (entry.dead) continue;
-          if (entry.pending || entry._restoringPty) return false;
-          if (isActive && entry.type !== 'browser') {
-            if (!entry.term) warmTerminal(entry);
-            if (!entry.term) return false;
-          }
-        }
-      }
-      // Chat warmth is splash readiness too: hidden tabs' histories are
-      // prefetched and snapshots pre-rendered under the splash (bounded by
-      // the warm caps and the 8s splash deadline), so the first click/tab
-      // switch doesn't pay syncChatPanels/syncThreadPanel. See _warmChatReady.
-      if (!SETTINGS_ONLY && typeof _warmChatReady === 'function' && !_warmChatReady()) return false;
-      if (typeof _ensureRendererAddon === 'function') {
-        if (_bootWebglLoaded === null) return false; // splash (8s-capped) waits for the preload
-        if (_bootWebglLoaded && typeof _syncWebgl === 'function') {
-          for (const entry of getWorkspaceTerminals(ws || {})) {
-            if (!entry.term || entry.dead || entry.type === 'browser' || entry.term._webglAddon) continue;
-            if (!entry.el || entry.el.offsetParent === null || entry.el.style.display === 'none') continue;
-            try { _syncWebgl(entry, true); } catch { }
-          }
+          // Only what is on screen gates the splash. Hidden entries spawn
+          // in the background (restoreOrCreateInitial stagger) and create
+          // their xterm on first show.
+          if ((entry.pending || entry._restoringPty)
+            && (typeof isTermOnScreen !== 'function' || isTermOnScreen(wsp, entry.id) || entry.runCmd || entry.argv?.length)) return false;
         }
       }
       return true;
@@ -2186,7 +2175,7 @@
   let _splashReleaseTimer = null;
   let _splashReleasedAt = 0; // set when the splash lifts; gates the boot nav-save grace below
   function releaseSplashWhenTabsReady(onRelease) {
-    const deadline = Date.now() + 8000;
+    const deadline = Date.now() + 3000; // interactive-ready gate only (see bootTabsReady); a wedged visible spawn must not strand the splash
     const poll = () => {
       if (bootTabsReady() || Date.now() >= deadline) {
         _splashReleaseTimer = null;
@@ -19470,11 +19459,10 @@
     if (_warmQueue.length) scheduleIdleWarmup();
   }
   // Boot-splash gate (called from bootTabsReady): the splash counts as the
-  // first interaction, so warm-up is not deferred to the user's first click.
-  // Drives slices synchronously per splash poll and reports ready only once
-  // no chat prefetch/render task is queued or in flight for the active
-  // workspace (warm queue is active-workspace-only, capped by _WARM_MAX_*;
-  // the splash's own 8s deadline bounds a wedged fetch/render).
+  // NOTE: no longer called from bootTabsReady — the splash is now
+  // interactive-ready only (see there). Kept for the splash's original
+  // semantics if a future gate needs chat warmth; warm-up itself runs
+  // post-splash via _warmOnFirstInteraction + activity-gated idle slices.
   function _warmChatReady() {
     if (SETTINGS_ONLY) return true;
     _warmOnFirstInteraction(); // idempotent; sets _warmInteracted + schedules idle warm-up
