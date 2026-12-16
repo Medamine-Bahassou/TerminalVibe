@@ -24601,7 +24601,29 @@
     loadChatAgents().then(r => render(r?.found || {}));
   }
 
+  // On-demand CSS sheets split out of workspace-late.css (settings-only and
+  // task-manager-only rules): injected once, right after the late link so
+  // they keep their original cascade position (before lucide/tailwind).
+  function ensureDeferredSheet(href, id) {
+    let link = document.getElementById(id);
+    if (!link) {
+      link = document.createElement('link');
+      link.rel = 'stylesheet';
+      link.href = href;
+      link.id = id;
+      const anchor = document.querySelector('link[href="workspace-late.css"]');
+      if (anchor) anchor.after(link);
+      else document.head.appendChild(link);
+    }
+    if (link.sheet) return Promise.resolve();
+    return new Promise(resolve => {
+      link.addEventListener('load', resolve, { once: true });
+      link.addEventListener('error', resolve, { once: true });
+    });
+  }
+
   function openSettings(cat) {
+    ensureDeferredSheet('workspace-settings.css', 'tv-css-settings');
     // Populate theme select
     const themeSelect = document.getElementById('set-theme');
     themeSelect.innerHTML = '';
@@ -25878,6 +25900,7 @@
     await restoreSettingsOnly();
     applyTheme(currentThemeName);
     document.body.classList.add('settings-only');
+    await ensureDeferredSheet('workspace-settings.css', 'tv-css-settings');
     openSettings();
     document.getElementById('splash')?.classList.add('hide');
   }
@@ -26211,6 +26234,7 @@
       }, () => input.focus(), { okLabel: 'End process', danger: true });
     };
     const open = () => {
+      ensureDeferredSheet('workspace-tasks.css', 'tv-css-tasks');
       overlay.style.display = '';
       button.setAttribute('aria-expanded', 'true');
       input.value = ''; overlay.querySelector('.tm-note').textContent = '';
