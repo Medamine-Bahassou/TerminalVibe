@@ -1971,9 +1971,11 @@
   // or is hidden off screen.
   function writeEntryOutput(entry, data) {
     if (!entry || entry.type === 'browser') return;
+    if (entry.term && entry._flushing) { bufferLazyOutput(entry, data); return; }
     if (entry.term && !_termIsHidden(entry)) {
       if (entry._lazyBuf) _flushLazyOutput(entry); // buffered hidden output lands first
-      entry.term.write(data);
+      if (entry._flushing) bufferLazyOutput(entry, data); // chunked replay running: queue behind
+      else entry.term.write(data);
     } else bufferLazyOutput(entry, data);
   }
   function writePtyData(result, id, data, flush) {
@@ -2001,9 +2003,20 @@
       window.electronAPI.terminalAck?.(id, ackLen); // ack when buffered, as the lazy path
       return;
     }
+    // Replay in progress: live data buffers behind the remaining slices.
+    if (entry?.term && entry._flushing) {
+      bufferLazyOutput(entry, data);
+      window.electronAPI.terminalAck?.(id, data.length);
+      return;
+    }
     // Visible again with buffered hidden output (a show path that missed the
     // ensureTerminal flush): land it before any live data so order is preserved.
     if (entry?.term && entry._lazyBuf && !_termIsHidden(entry, result)) _flushLazyOutput(entry);
+    if (entry?.term && entry._flushing) { // chunked replay just kicked off: queue behind it
+      bufferLazyOutput(entry, data);
+      window.electronAPI.terminalAck?.(id, data.length);
+      return;
+    }
     const xterm = entry?.type !== 'browser' && entry?.term;
     if (xterm) {
       data = (entry._held || '') + data;
@@ -5320,10 +5333,28 @@
       });
     });
   }
+  // Replay drains in slices: a busy hidden tab can hold 256KB, and writing it
+  // all synchronously reparsed the whole buffer inside the switch handler
+  // (measured 610ms longtask). Small buffers (the common prompt case) still
+  // land in one write; large ones drain 32KB per macrotask while live output
+  // buffers behind them (write paths check _flushing), preserving order.
   function _flushLazyOutput(entry) {
-    if (!entry._lazyBuf || !entry.term) return;
-    const buf = entry._lazyBuf; entry._lazyBuf = '';
-    entry.term.write(buf);
+    if (!entry._lazyBuf || !entry.term || entry._flushing) return;
+    if (entry._lazyBuf.length <= 32768) {
+      const buf = entry._lazyBuf; entry._lazyBuf = '';
+      entry.term.write(buf);
+      return;
+    }
+    entry._flushing = true;
+    const step = () => {
+      if (!entry.term || entry.dead) { entry._flushing = false; return; }
+      const slice = entry._lazyBuf.slice(0, 32768);
+      entry._lazyBuf = entry._lazyBuf.slice(32768);
+      entry.term.write(slice);
+      if (entry._lazyBuf) setTimeout(step, 0);
+      else entry._flushing = false;
+    };
+    step();
   }
   // The one lazy getter: create the xterm (and addons) on first use, open it
   // into its slot when it has one, and replay buffered PTY output. Safe to
