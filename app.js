@@ -1929,18 +1929,24 @@
     if (_termUsers.size !== learned) refreshTerminalTabLabels();
   }
   // Lazy terminals (restored tabs hidden at startup): the PTY runs but no xterm
-  // exists yet (see ensureTerminal). Output is buffered bounded and replayed
-  // into the terminal when it is created; Electron chunks are acked as soon as
-  // they are buffered (below), so main never stalls a hidden shell. A busy
-  // hidden tab that outgrows the buffer gets its terminal created instead of
-  // dropping output, so its scrollback trims exactly like a normal tab's.
-  const LAZY_BUF_MAX = 512 * 1024;
+  // exists yet (see ensureTerminal). Output goes into a capped per-entry ring
+  // and is replayed into the terminal on first visit; Electron chunks are
+  // acked as soon as they are buffered (below), so main never stalls a hidden
+  // shell. A hidden tab that outgrows the ring keeps only its tail instead of
+  // forcing an xterm into existence at startup: shells end at a live prompt
+  // and TUIs repaint in full on the fit/resize first show issues.
+  const LAZY_BUF_MAX = 256 * 1024;
   function bufferLazyOutput(entry, data) {
     const text = typeof data === 'string' ? data : (entry._lazyDec ||= new TextDecoder()).decode(data, { stream: true });
     if (!text) return;
     learnTerminalOutputUsernames(text);
     entry._lazyBuf = (entry._lazyBuf || '') + text;
-    if (entry._lazyBuf.length > LAZY_BUF_MAX) ensureTerminal(entry);
+    if (entry._lazyBuf.length > LAZY_BUF_MAX) {
+      let cut = entry._lazyBuf.length - LAZY_BUF_MAX;
+      const nl = entry._lazyBuf.indexOf('\n', cut); // resume at a line boundary, not mid-escape
+      if (nl !== -1) cut = nl + 1;
+      entry._lazyBuf = '\x1b[0m' + entry._lazyBuf.slice(cut);
+    }
   }
   // Write into an entry's terminal, buffering instead while it does not exist yet.
   function writeEntryOutput(entry, data) {
