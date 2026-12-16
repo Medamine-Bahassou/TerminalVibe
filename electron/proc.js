@@ -21,16 +21,44 @@ function readProc(p) {
   }
 }
 
+// Per-tick /proc cache: while a poll tick is active (beginProcTick/endProcTick,
+// used by main's 1s notify tick), each pid's stat line and cmdline are read at
+// most once, however many helpers ask during that tick. Outside a tick the
+// cache is off, so fresh callers (quit confirms, agent guards) always re-read.
+let _tickCache = null; // Map<pid, {stat?, cmdline?}> while a tick runs
+function beginProcTick() { _tickCache = new Map(); }
+function endProcTick() { _tickCache = null; }
+function tickEntry(pid) {
+  if (!_tickCache) return null;
+  let e = _tickCache.get(pid);
+  if (!e) { e = {}; _tickCache.set(pid, e); }
+  return e;
+}
+
 // /proc/<pid>/stat is "pid (comm) state ppid ..."; comm itself may contain
 // parentheses or spaces, so it spans the first '(' to the LAST ')'.
 // Field offsets inside the fields AFTER the closing paren of comm:
 // [0]=state, [1]=ppid, [2]=pgrp, [3]=session, [4]=tty_nr, [5]=tpgid, ...
+// One read derives comm + state fields; callers must not re-read /comm after
+// a successful stat (only the unreadable-stat fallback in compute* may).
 function procStat(pid) {
+  const e = tickEntry(pid);
+  if (e && 'stat' in e) return e.stat;
   const s = readProc(`/proc/${pid}/stat`);
-  if (!s) return null;
-  const open = s.indexOf('('), close = s.lastIndexOf(')');
-  if (open === -1 || close === -1 || close < open) return null;
-  return { comm: s.slice(open + 1, close), fields: s.slice(close + 2).split(' ') };
+  let stat = null;
+  if (s) {
+    const open = s.indexOf('('), close = s.lastIndexOf(')');
+    if (open !== -1 && close >= open) stat = { comm: s.slice(open + 1, close), fields: s.slice(close + 2).split(' ') };
+  }
+  if (e) e.stat = stat;
+  return stat;
+}
+function procCmdlineRaw(pid) {
+  const e = tickEntry(pid);
+  if (e && 'cmdline' in e) return e.cmdline;
+  const raw = readProc(`/proc/${pid}/cmdline`);
+  if (e) e.cmdline = raw;
+  return raw;
 }
 function procStatFields(pid) {
   return procStat(pid)?.fields || null;
@@ -42,7 +70,7 @@ const INTERP_RE = /^(node|nodejs|python|python3|python2|ruby|perl|php|deno|bun|l
 const SCRIPT_EXT_RE = /\.(js|mjs|cjs|ts|py|rb|pl|lua|php|sh)$/i;
 
 function readCmdline(pid) {
-  const cmdline = readProc(`/proc/${pid}/cmdline`);
+  const cmdline = procCmdlineRaw(pid);
   if (!cmdline) return null;
   const text = cmdline.split('\0').filter(Boolean).join(' ').trim();
   return text || null;
@@ -54,7 +82,7 @@ function readCmdline(pid) {
 function processDisplayName(pid, comm) {
   if (comm === 'zcode-cli') return 'zcode'; // ZCode's CLI renames its process (process.title)
   if (!INTERP_RE.test(comm)) return comm;
-  return scriptName((readProc(`/proc/${pid}/cmdline`) || '').split('\0').filter(Boolean), comm);
+  return scriptName((procCmdlineRaw(pid) || '').split('\0').filter(Boolean), comm);
 }
 function scriptName(argv, comm) {
   for (let i = 1; i < argv.length; i++) {
@@ -357,27 +385,47 @@ function windowsProcessInfo(pid) {
 
 // Resolve at spawn time: cached OSC cwd can lag behind `cd` or a running TUI.
 // Other systems retain the renderer's last reported cwd as a fallback.
+// Successful lookups are memoized per pid for 1s (spawn bursts / agent-settings
+// polls repeat this stat+readlink+statSync); nulls are never cached — a fork
+// may exec, or a cwd may appear, at any moment.
+const _cwdMemo = new Map(); // pid -> { ts, cwd }
+const CWD_MEMO_MS = 1000;
 function processWorkingDirectory(pid) {
   if (process.platform !== 'linux' || !Number.isInteger(pid) || pid <= 1) return null;
+  const now = Date.now();
+  const hit = _cwdMemo.get(pid);
+  if (hit && now - hit.ts < CWD_MEMO_MS) return hit.cwd;
   const fields = procStatFields(pid);
   if (fields && (Number(fields[6]) & PF_FORKNOEXEC)) return null;
   const foreground = fields && Number(fields[5]);
   for (const candidate of new Set([foreground > 1 ? foreground : pid, pid])) {
     try {
       const cwd = fs.readlinkSync(`/proc/${candidate}/cwd`);
-      if (path.isAbsolute(cwd) && fs.statSync(cwd).isDirectory()) return cwd;
+      if (path.isAbsolute(cwd) && fs.statSync(cwd).isDirectory()) {
+        if (_cwdMemo.size > 512) for (const [k, e] of _cwdMemo) if (now - e.ts >= CWD_MEMO_MS) _cwdMemo.delete(k);
+        _cwdMemo.set(pid, { ts: now, cwd });
+        return cwd;
+      }
     } catch {}
   }
   return null;
 }
 
 // The PTY's foreground job (the agent typed at the shell, or the PTY's own child when it was exec'd), Linux only.
+// One stat read derives both comm and the foreground group (fields[5]); the
+// /comm file is read only when stat was unreadable, matching compute*.
 function foregroundPid(pid) {
   if (process.platform !== 'linux' || !Number.isInteger(pid) || pid <= 1) return null;
-  const comm = (readProc(`/proc/${pid}/comm`) || '').trim();
+  const stat = procStat(pid);
+  let comm = stat ? stat.comm.trim() : null;
+  if (comm == null) {
+    const commRaw = readProc(`/proc/${pid}/comm`);
+    if (commRaw == null) return pid; // unreadable (dead pid): not a shell on record — preserve prior ''
+    comm = commRaw.trim();
+  }
   if (!SHELL_RE.test(comm)) return pid;
-  const tpgid = Number(procStatFields(pid)?.[5]);
+  const tpgid = stat ? Number(stat.fields[5]) : NaN;
   return tpgid > 1 ? tpgid : null;
 }
 
-module.exports = { hasRunningProcess, runningProcessInfo, runningProcessDetails, runningProcessInfoFresh, parseWslForeground, refreshWindowsProcessTable, processWorkingDirectory, foregroundPid };
+module.exports = { hasRunningProcess, runningProcessInfo, runningProcessDetails, runningProcessInfoFresh, parseWslForeground, refreshWindowsProcessTable, processWorkingDirectory, foregroundPid, beginProcTick, endProcTick };
