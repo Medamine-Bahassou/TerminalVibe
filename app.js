@@ -17981,7 +17981,7 @@
     const lang = tag.toLowerCase().split(/[\s{]/)[0];
     try {
       if (window.hljs && lang && hljs.getLanguage(lang)) html = hljs.highlight(code, { language: lang, ignoreIllegals: true }).value;
-      else if (window.hljs && !lang && code.length < 20000) { const r = hljs.highlightAuto(code, HL_AUTO); if (r.relevance >= 3) html = r.value; }
+      else if (window.hljs && !lang && code.length < 4000) { const r = hljs.highlightAuto(code, HL_AUTO); if (r.relevance >= 3) html = r.value; } // auto-detect runs 10 grammars per block: only small untagged blocks are worth it; larger ones stay plain
     } catch {}
     if (_hlFenceCache.size > 300) _hlFenceCache.clear(); // ponytail: wholesale clear, LRU if long chats thrash it
     _hlFenceCache.set(key, html);
@@ -18011,12 +18011,20 @@
     try { _hlFenceCache.clear(); } catch {}
     try { _mdLiteCache.clear(); } catch {}
     // Already drawn code gets its colors in place: a step opened later or an OpenUI block isn't part of the flow's render below.
-    if (window.hljs) for (const code of document.querySelectorAll('.thr-code[data-lang] > code.hljs')) code.innerHTML = hlFence(code.textContent, code.parentElement.dataset.lang);
+    // Visible surfaces only: re-highlighting every code block in every hidden
+    // snapshot (and force-refreshing them) cost ~1s on first fence paint.
+    // Hidden snapshots just lose their signature and re-render when shown.
+    if (window.hljs) for (const code of document.querySelectorAll('.thr-code[data-lang] > code.hljs')) {
+      const snap = code.closest('.thr-snapshot');
+      if (snap && snap.offsetParent === null) continue;
+      code.innerHTML = hlFence(code.textContent, code.parentElement.dataset.lang);
+    }
     // The messages are the same, so without dropping the signatures renderThreadFlow would skip this redraw.
     _flowSig = '';
     for (const flow of document.querySelectorAll('.thr-snapshot .thr-flow')) {
       delete flow.dataset.signature;
-      if (flow._ownerTab) refreshThreadFlow(flow._ownerTab, flow.closest('.thr-snapshot'));
+      const snap = flow.closest('.thr-snapshot');
+      if (flow._ownerTab && snap && snap.offsetParent !== null) refreshThreadFlow(flow._ownerTab, snap);
     }
     const cw = curChat?.();
     if (cw) refreshThreadFlow(cw);
@@ -18438,6 +18446,17 @@
   // Escape first, then the markdown agents use: fences (highlighted by their language tag), `code`, **bold**,
   // *italic*, ~~strike~~, links, headings, lists, > quotes, tables and --- rules.
   const _mdLiteCache = new Map();
+  // Tool-output length for renderThreadFlow's signature: JSON.stringify per
+  // tool item per poll was a steady-state tax on long chats. Output objects
+  // are replaced wholesale on refetch, so identity-keyed caching is exact.
+  const _outLenCache = new WeakMap();
+  function _toolOutputLen(o) {
+    if (typeof o === 'string') return o.length;
+    if (!o || typeof o !== 'object') return 0;
+    let v = _outLenCache.get(o);
+    if (v == null) { v = JSON.stringify(o).length; _outLenCache.set(o, v); }
+    return v;
+  }
   // Raw HTML in replies: these tags render; any other (<script>, <form>, <your-name>) stays text, as does JSX (lowercase only).
   const MD_HTML_BLOCK = 'address|article|aside|blockquote|caption|center|col|colgroup|dd|details|div|dl|dt|figcaption|figure|footer|h[1-6]|header|hr|li|main|nav|ol|p|section|summary|table|tbody|td|tfoot|th|thead|tr|ul';
   const MD_HTML_INLINE = 'a|abbr|b|big|br|cite|code|del|dfn|em|font|i|img|ins|kbd|mark|q|rp|rt|ruby|s|samp|small|span|strike|strong|sub|sup|time|tt|u|var|wbr';
@@ -19719,7 +19738,7 @@
     }).join(',')
       // Tool outputs grow while they stream: their count and total size catch that without
       // stringifying every output on each refresh (that made switching to long chats lag).
-      + '|' + hist.map(h => { let n = 0, len = 0, subs = ''; for (const m of h.items) if (m.role === 'tool') { n++; len += typeof m.output === 'string' ? m.output.length : (m.output ? JSON.stringify(m.output).length : 0); if (m.agent) subs += m.agent.status[0] + (m.agent.last?.steps || 0); if (m.bg) subs += 'b' + m.bg.status[0] + (m.bg.size || 0); } return n + ':' + len + subs; }).join(',')
+      + '|' + hist.map(h => { let n = 0, len = 0, subs = ''; for (const m of h.items) if (m.role === 'tool') { n++; len += _toolOutputLen(m.output); if (m.agent) subs += m.agent.status[0] + (m.agent.last?.steps || 0); if (m.bg) subs += 'b' + m.bg.status[0] + (m.bg.size || 0); } return n + ':' + len + subs; }).join(',')
       + (liveThreadAgent(ws) ? '|alive' : '');
     // The sent message shows until the transcript has it (or 60s pass).
     const pending = pendingMessages(ws);
@@ -19853,6 +19872,26 @@
           + (bg.tail?.trim() ? `<pre class="thr-tool-output thr-bg-out" tabindex="0" role="region" aria-label="Latest output">${escHtml(bg.tail.trimEnd())}</pre>` : '<div class="thr-bg-empty">No output yet</div>')
           + '</div>').join('')}</div></details>`;
     };
+    // Windowing pre-pass: over THREAD_WINDOW_TURNS turns only the last 120
+    // reach the DOM (see below), but every turn's HTML (mdLite, highlight,
+    // userTextHtml) was still being built. Count turns cheaply first; the
+    // build below then skips windowed-out turns entirely, leaving an empty
+    // placeholder chunk per skipped turn so chunk indices/counts — and the
+    // existing _windowStart/_hiddenHead logic — are unchanged. Expansion
+    // (showFullThreadHistory) and find set _fullHistory, which disables
+    // skipping and rebuilds everything.
+    const THREAD_WINDOW_TURNS = 300;
+    let _turnTotal = 0;
+    for (let i = 0; i < segs.length; i++) {
+      const res = hist[i];
+      if (!res?.items?.length) continue;
+      for (const m of res.items) if (m.role === 'user' || (m.role === 'event' && !m.inTurn)) _turnTotal++;
+    }
+    let _skipUntilTurn = 0, _turnIdx = 0, _builtChunkStart = -1;
+    if (!flow._fullHistory && !(surface === thrPage && thrFind.q) && _turnTotal > THREAD_WINDOW_TURNS) {
+      if (flow._seenFor !== ws.id) flow._windowStartTurn = undefined;
+      _skipUntilTurn = Math.min(flow._windowStartTurn ??= (_turnTotal - 120), _turnTotal - 1);
+    }
     segs.forEach((seg, i) => {
       if (forkNote && !seg.frozen) { html += forkNote; forkNote = ''; lastHead = ''; }
       const h = harnessOf(seg.harness), name = h?.name || seg.harness, res = hist[i] || { items: [] };
@@ -20033,6 +20072,9 @@
       for (let u = firstPrompt; u >= 0 && u < list.length;) {
         let e = u + 1;
         while (e < list.length && !startsTurn(list[e].m)) e++;
+        if (_turnIdx < _skipUntilTurn) { chunks.push(''); _turnIdx++; u = e; continue; } // windowed out: no HTML build (see pre-pass)
+        if (_turnIdx === _skipUntilTurn && _skipUntilTurn > 0 && _builtChunkStart < 0) _builtChunkStart = chunks.length + (html ? 1 : 0);
+        _turnIdx++;
         // A mid-turn event gets no line: its call's row in the steps shows how it ended, and the reply says what it means.
         const prompt = list[u], rest = list.slice(u + 1, e).filter(x => x.m.role !== 'event');
         const live = working && !awaitingTurnPrompt && i === segs.length - 1 && e === list.length;
@@ -20095,11 +20137,12 @@
     // A very long chat renders only its latest turns until the reader scrolls near the top (or searches / jumps
     // back): a chat tab switch lays out every rendered row, so 600+ rows cost ~250ms per switch. The window's start
     // stays put as turns arrive, so a new message adds one chunk instead of shifting (and re-rendering) them all.
-    if (flow._seenFor !== ws.id) { flow._fullHistory = false; flow._windowStart = undefined; }
+    if (flow._seenFor !== ws.id) { flow._fullHistory = false; flow._windowStart = undefined; flow._windowStartTurn = undefined; }
     if (surface === thrPage && thrFind.q) flow._fullHistory = true; // an open find searches the whole chat
     // ponytail: over 300 chunks only the last 120 render, and the rest comes in at once; page it if one expand gets slow.
     let start = 0;
-    if (!flow._fullHistory && chunks.length > 300) start = Math.min(flow._windowStart ??= chunks.length - 120, chunks.length - 1);
+    if (_skipUntilTurn > 0 && _builtChunkStart >= 0) start = Math.min(_builtChunkStart, chunks.length - 1); // placeholders already blank the head
+    else if (!flow._fullHistory && chunks.length > 300) start = Math.min(flow._windowStart ??= chunks.length - 120, chunks.length - 1);
     flow._hiddenHead = start;
     if (start && !flow._windowScroll) {
       flow._windowScroll = true;
