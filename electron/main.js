@@ -753,6 +753,12 @@ ipcMain.handle('fs:rename', async (_e, file, name) => {
   if (fs.existsSync(to)) return false;
   return fs.promises.rename(path.normalize(file), to).then(() => true, () => false);
 });
+ipcMain.handle('fs:create', async (_e, dir, name, isDir) => {
+  if (typeof dir !== 'string' || !path.isAbsolute(dir) || typeof name !== 'string' || !name || name !== path.basename(name) || name === '.' || name === '..') return false;
+  const to = path.join(path.normalize(dir), name);
+  if (fs.existsSync(to)) return false;
+  return (isDir ? fs.promises.mkdir(to) : fs.promises.writeFile(to, '')).then(() => to, () => false);
+});
 ipcMain.handle('fs:trash', (_e, file) => {
   if (typeof file !== 'string' || !path.isAbsolute(file)) return false;
   return shell.trashItem(path.normalize(file)).then(() => true, () => false);
@@ -849,7 +855,8 @@ const IMAGE_SNIFF = [
   ['image/bmp', b => b.toString('latin1', 0, 2) === 'BM'],
 ];
 const MEDIA_TYPES = { wav: 'audio/wav', mp3: 'audio/mpeg', ogg: 'audio/ogg', oga: 'audio/ogg', opus: 'audio/ogg', flac: 'audio/flac',
-  m4a: 'audio/mp4', aac: 'audio/aac', mp4: 'video/mp4', m4v: 'video/mp4', webm: 'video/webm', mov: 'video/quicktime', pdf: 'application/pdf' };
+  m4a: 'audio/mp4', aac: 'audio/aac', mp4: 'video/mp4', m4v: 'video/mp4', webm: 'video/webm', mov: 'video/quicktime', mkv: 'video/x-matroska', ogv: 'video/ogg',
+  avif: 'image/avif', ico: 'image/x-icon', pdf: 'application/pdf' };
 ipcMain.handle('fs:attachment-preview', (_e, file) => require('./attachment-preview').readAttachmentPreview(typeof file === 'string' ? expandHome(file) : file)); // ~/ links too
 ipcMain.handle('fs:office-preview', (_e, file) => require('./attachment-preview').readOfficePreview(typeof file === 'string' ? expandHome(file) : file));
 ipcMain.handle('shell:open-document', async (_e, file) => {
@@ -2087,7 +2094,7 @@ ipcMain.handle('providers:update-agent', (e, id) => providers.updateAgent(id, te
 }));
 ipcMain.handle('providers:save', (_e, config) => providers.save(config));
 // The ACP Registry (acp-registry.js): search the dynamic index, prepare (install) a distribution.
-ipcMain.handle('acp-registry:search', async (_e, query) => require('./acp-registry').search(String(query || '')));
+ipcMain.handle('acp-registry:search', async (_e, query) => require('./acp-registry').search(String(query || ''), Infinity)); // the whole registry; the dialog pages it
 ipcMain.handle('acp-registry:icon', async (_e, url) => {
   // The dialog inlines registry logos (they are monochrome currentColor glyphs; as <img> they would
   // render black). Only the registry CDN's own SVGs, size-capped.

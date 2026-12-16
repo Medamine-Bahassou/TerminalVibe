@@ -839,10 +839,13 @@ body #sidebar .ws-btn button.ws-proc:focus-visible {
   box-sizing:border-box; max-width:min(320px, calc(100vw - 8px));
   max-height:calc(100vh - 8px); padding:10px 12px; white-space:normal;
 }
-.ws-process-tooltip-heading { margin-bottom:6px; font-weight:500; overflow-wrap:anywhere; }
-.ws-process-tooltip-row { display:flex; align-items:center; gap:8px; min-height:22px; color:var(--muted-text); }
-.ws-process-tooltip-row > span { min-width:0; overflow-wrap:anywhere; }
-.ws-process-tooltip-row .ws-proc-icon { flex-shrink:0; width:12px; height:12px; font-size:12px; fill:currentColor; }
+.ws-process-tooltip-heading { margin-bottom:6px; font-weight:500; font-size:12.5px; line-height:17px; overflow-wrap:break-word; }
+.ws-process-tooltip-row { display:flex; align-items:flex-start; gap:8px; min-height:20px; padding:2px 0; line-height:17px; color:var(--muted-text); }
+.ws-process-tooltip-row > span:not(.ws-proc-icon):not(.ui-tip-right) { flex:1; min-width:0; overflow-wrap:break-word; }
+.ws-process-tooltip-row .ws-proc-icon { flex-shrink:0; width:14px; height:14px; font-size:14px; margin-top:1.5px; fill:currentColor; }
+.ws-process-tooltip-row.ui-tip-agent { padding:2.5px 0; color:var(--fg); }
+.ws-process-tooltip-row .ui-tip-mono { font-family:var(--mono-font); font-size:11px; }
+.ws-process-tooltip-row .ui-tip-right { flex-shrink:0; margin-left:8px; font-size:11px; color:var(--dim-text); }
 
 /* Folder groups use the same quiet surfaces and spacing as workspace cards. */
 body #sidebar.expanded .ws-folder-row { gap:2px; padding:2px 0; }
@@ -1148,9 +1151,9 @@ body:not(.link-mod-held) .xterm .xterm-cursor-pointer { cursor:inherit; }
    constantly-appended subtrees); the rounded transcript components that still need a squircle opt back in
    below. The :not() stays inside :where() to keep zero specificity — a bare :not would outrank class-level
    corner-shape:round. ── */
-:where(*:not(.xterm *):not(.thr-flow *), *:not(.xterm *):not(.thr-flow *)::before, *:not(.xterm *):not(.thr-flow *)::after) { corner-shape:squircle; }
+:where(*:not(.xterm *):not(.thr-flow *):not(.cfp-chunk *), *:not(.xterm *):not(.thr-flow *):not(.cfp-chunk *)::before, *:not(.xterm *):not(.thr-flow *):not(.cfp-chunk *)::after) { corner-shape:squircle; }
 /* Rounded transcript components (inside .thr-flow) opt back into the squircle explicitly. */
-:where(.thr-flow .thr-changes, .thr-flow .thr-code-wrap, .thr-flow .thr-code, .thr-flow .thr-diff, .thr-flow .thr-img-wrap, .thr-flow .thr-rimg-wrap, .thr-flow .thr-thought, .thr-flow .thr-qa, .thr-flow .thr-tools, .thr-flow .thr-tool-detail, .thr-flow .thr-tool-output, .thr-flow .thr-cite, .thr-flow .thr-image-ref, .thr-flow .thr-inline-ref, .thr-flow .thr-thread-mention, .thr-flow .thr-svg-preview, .thr-flow .thr-html-svg, .thr-flow .thr-table-scroll, .thr-flow .thr-bubble, .thr-flow .thr-queued-bubble, .thr-flow .oui-cardx, .thr-flow .oui-md-card, .thr-flow .oui-slide-card, .thr-flow .oui-gallery-tile, .thr-flow .oui-imagetext-img, .thr-flow .oui-imagetext-large-img, .thr-flow .oui-image, .thr-flow .oui-list-row, .thr-flow .oui-callout, .thr-flow .oui-textcallout) { corner-shape:squircle; }
+:where(.thr-flow .thr-changes, .thr-flow .thr-code-wrap, .thr-flow .thr-code, .thr-flow .thr-diff, .thr-flow .thr-img-wrap, .thr-flow .thr-img, .thr-flow .thr-rimg-wrap, .thr-flow .thr-thought, .thr-flow .thr-qa, .thr-flow .thr-tools, .thr-flow .thr-tool-detail, .thr-flow .thr-tool-output, .thr-flow .thr-cite, .thr-flow .thr-image-ref, .thr-flow .thr-inline-ref, .thr-flow .thr-thread-mention, .thr-flow .thr-svg-preview, .thr-flow .thr-html-svg, .thr-flow .thr-table-scroll, .thr-flow .thr-bubble, .thr-flow .thr-queued-bubble, .thr-flow .thr-oui, .thr-flow .thr-oui *, .thr-flow .thr-oui *::before, .thr-flow .thr-oui *::after, .thr-flow .thr-oui-answer *) { corner-shape:squircle; }
 
 /* Weak machines (body.low-cpu, app.js _detectLowPerf): modal backdrops dim without the blur, which is redrawn over the whole
    window every frame. Only modal/popover backdrops: the terminal's email/username redaction keeps its blur. */

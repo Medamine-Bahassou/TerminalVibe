@@ -45,7 +45,7 @@
 #providers-panel .prov-editor { min-width:0; padding:16px 20px 20px; }
 #providers-panel .prov-ed-head { display:flex; align-items:center; gap:8px; margin-bottom:12px; }
 #providers-panel .prov-ed-title { flex:1; font-size:14px; font-weight:600; color:var(--fg); }
-#providers-panel .prov-kv { display:grid; grid-template-columns:96px minmax(0,1fr); align-items:center; gap:12px; min-height:32px; border-top:1px solid var(--ui-line); }
+#providers-panel .prov-kv { display:grid; grid-template-columns:96px minmax(0,1fr); align-items:center; gap:12px; min-height:36px; padding:6px 0; border-top:1px solid var(--ui-line); }
 #providers-panel .prov-kv .prov-value { display:flex; align-items:center; gap:6px; min-width:0; font-size:13px; color:var(--fg); }
 #providers-panel .prov-kv code { overflow-wrap:anywhere; color:var(--muted-text); font:400 12px var(--mono-font); }
 #providers-panel .prov-email { margin-left:-6px; }
@@ -158,6 +158,7 @@
 #prov-add-dialog .prov-add-sec[hidden] { display:none; }
 #prov-add-dialog .prov-add-list { display:grid; gap:2px; margin:0; padding:0; list-style:none; }
 #prov-add-dialog .prov-add-list[hidden] { display:none; }
+#prov-add-dialog .prov-add-more { height:1px; }
 #prov-add-dialog .prov-add-row { display:grid; grid-template-columns:16px minmax(0,1fr) auto; align-items:center; gap:10px; min-height:32px; padding:6px 10px; border-radius:10px !important; cursor:pointer; transition:background-color 120ms; }
 #prov-add-dialog .prov-add-row:hover, #prov-add-dialog .prov-add-row.sel { background:var(--ui-hover); }
 #prov-add-dialog .prov-add-empty { padding:16px 10px; color:var(--dim-text); font-size:12px; text-align:center; }
@@ -224,7 +225,7 @@
   #prov-add-dialog button, #prov-add-dialog .prov-add-row, #prov-add-dialog .prov-add-input, #prov-add-dialog .prov-add-busy-icon::before { transition:none; animation:none; }
 }
 /* Distribution preference in a registry provider's form: quiet toggle buttons, the pick stands out. */
-#settings-modal #providers-panel .prov-dist { display:flex; gap:6px; flex-wrap:wrap; }
+#settings-modal #providers-panel .prov-dist { display:flex; flex-direction:row; gap:6px; flex-wrap:wrap; }
 #settings-modal #providers-panel .prov-dist-btn[aria-pressed="true"] { background:var(--ui-hover); color:var(--fg); }
 
 /* ── Settings › Terminal › SSH hosts: Host entries of ~/.ssh/config + an add form ── */

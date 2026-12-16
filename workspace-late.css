@@ -545,8 +545,8 @@ body .claude-image-viewer .civ-stage { display:flex; align-items:center; justify
 #sbr-thread .thr-cite > span { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; text-decoration:underline; text-decoration-color:color-mix(in srgb,var(--accent) 45%,transparent); text-underline-offset:3px; }
 
 /* Shared tooltip rows (data-tip-rows): icon-font icons sized like the process logos */
-.ui-tooltip .ws-process-tooltip-row > i { font-size:14px; width:14px; flex-shrink:0; color:var(--muted-text); }
-.ui-tooltip .ws-process-tooltip-row > span { overflow-wrap:anywhere; }
+.ui-tooltip .ws-process-tooltip-row > i { font-size:14px; width:14px; flex-shrink:0; margin-top:1.5px; color:var(--dim-text); }
+.ui-tooltip .ws-process-tooltip-row > span { overflow-wrap:break-word; }
 
 /* ── Threads sidebar: width animates open/closed (like the left sidebar); its left edge resizes it ── */
 #threads-sidebar { position:relative; width:var(--ts-w, 284px); overflow:hidden; }
@@ -1703,10 +1703,16 @@ body .claude-image-viewer .civ-pop button.civ-color[aria-pressed="true"] .civ-sw
 body .claude-image-viewer .civ-pop button.civ-width-btn { flex:1; }
 @media (prefers-reduced-motion: reduce) { body .claude-image-viewer .civ-pop button { transition:none; } }
 
-/* ── Agent harness logos: transparent PNGs from icons/harness/ (procIconHtml → PROC_ICON_IMAGES).
+/* ── Agent harness logos: transparent PNGs from icons/harness/ (procIconHtml → PROC_ICON_IMAGES,
+   embedded there as data URIs so they load in every context, file:// included).
    One-color logos (PROC_ICON_MONO) are alpha masks painted in currentColor. ── */
 img.ws-proc-icon { object-fit:contain; }
-.ws-proc-mono { display:inline-block; flex-shrink:0; background-color:currentColor; -webkit-mask:var(--proc-icon) center / contain no-repeat; mask:var(--proc-icon) center / contain no-repeat; }
+/* Default box: a mask span has no intrinsic size and an <img> is 128px, so any context
+   without its own .ws-proc-icon size rule would show nothing / a giant logo instead. */
+:is(img.ws-proc-icon, .ws-proc-mono, .ws-proc-svg) { width:16px; height:16px; }
+.ws-proc-svg { display:inline-grid; place-items:center; flex-shrink:0; }
+.ws-proc-svg > svg { width:100%; height:100%; }
+.ws-proc-mono { display:inline-block; flex-shrink:0; background-color:currentColor; -webkit-mask:var(--proc-icon) center / contain no-repeat; mask:var(--proc-icon) center / contain no-repeat; mask-mode:alpha; }
 
 /* ── Chat subagents (Claude's Agent tool): a two-line row (harness logo + status, task, progress or report, time)
    that opens the subagent's own read-only thread. Subagents started together share a "N subagents" card. ── */
@@ -2036,12 +2042,19 @@ body #sidebar :is(.ws-add, .ws-folder-add-btn) .ph { font-size:16px; }
    header or "Scroll to end" while the history scrolls under them. */
 #sbr-thread .thr-oui { isolation:isolate; }
 
-/* A submitted OpenUI form in the user's message: its answers as label / value rows, not the JSON the agent gets. */
-#sbr-thread .thr-oui-answer { display:grid; grid-template-columns:minmax(0,max-content) minmax(0,1fr); gap:4px 16px; margin-top:8px;
-  padding-top:8px; border-top:1px solid var(--ui-line); font-size:12px; line-height:1.5; white-space:normal; }
-#sbr-thread .thr-oui-answer:empty { display:none; }
-#sbr-thread .thr-oui-answer-label { color:var(--muted-text); overflow-wrap:anywhere; }
-#sbr-thread .thr-oui-answer-value { color:var(--fg); overflow-wrap:anywhere; }
+/* A submitted OpenUI form in the user's message: stacked label over quiet squircle pills (choices) or a text block (free text). */
+:is(#sbr-thread, .thr-flow) .thr-oui-answer { display:flex; flex-direction:column; gap:10px; margin-top:10px;
+  padding-top:10px; border-top:1px solid var(--ui-line); white-space:normal; }
+:is(#sbr-thread, .thr-flow) .thr-oui-answer:empty { display:none; }
+:is(#sbr-thread, .thr-flow) .thr-oui-answer-group { display:flex; flex-direction:column; gap:4px; min-width:0; }
+:is(#sbr-thread, .thr-flow) .thr-oui-answer-label { font-size:11.5px; line-height:15px; color:var(--dim-text); overflow-wrap:break-word; }
+:is(#sbr-thread, .thr-flow) .thr-oui-answer-pills { display:flex; flex-wrap:wrap; gap:4px; }
+:is(#sbr-thread, .thr-flow) .thr-oui-answer-pill { display:inline-flex; align-items:center; max-width:100%; padding:2px 7px;
+  border-radius:6px !important; background:color-mix(in srgb,var(--bg) 78%,var(--fg)); color:var(--fg);
+  font-size:11.5px; line-height:16px; overflow-wrap:break-word; }
+:is(#sbr-thread, .thr-flow) .thr-oui-answer-text { padding:6px 9px; border-radius:10px !important;
+  background:color-mix(in srgb,var(--bg) 86%,var(--fg)); color:var(--fg);
+  font-size:12.5px; line-height:18px; white-space:pre-wrap; overflow-wrap:break-word; }
 #sbr-thread .thr-oui:empty { display:none; }
 #sbr-thread .oui-block { display:flex; flex-direction:column; gap:12px; font:400 13px/1.5 var(--ui-font); color:var(--fg); white-space:normal; }
 /* A Card renders flat: its content belongs to the reply, so no box, background or padding of its own. */
@@ -2568,6 +2581,15 @@ body .skill-pop .skill-pop-view { display:inline-flex; align-items:center; margi
 .chat-file-panel > .chat-panel-sash::after { content:''; position:absolute; top:0; bottom:0; left:3px; width:1px; background:transparent; transition:background-color 140ms; }
 .chat-file-panel > .chat-panel-sash:is(:hover, .dragging, :focus-visible)::after { background:var(--accent); }
 .chat-file-panel .cfp-head { display:flex; align-items:center; gap:8px; flex:none; height:40px; padding:0 8px 0 12px; border-bottom:1px solid var(--ui-line); font:400 13px/20px var(--ui-font); color:var(--fg); }
+.chat-file-panel .cfp-head.cfp-head-crumb { height:36px; gap:4px; padding:0 8px 0 6px; }
+.chat-file-panel .cfp-crumbs { display:flex; align-items:center; gap:2px; flex:1; min-width:0; overflow:hidden; font:400 12.5px/18px var(--ui-font); color:var(--dim-text); }
+.chat-file-panel .cfp-crumb-seg { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.chat-file-panel .cfp-crumb-btn { flex:0 1 auto; min-width:0; max-width:160px; padding:4px 6px; border:0; border-radius:6px !important; background:transparent; color:var(--dim-text); font:inherit; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; cursor:pointer; transition:background-color 140ms, color 140ms; }
+.chat-file-panel .cfp-crumb-btn:hover { background:var(--ui-hover); color:var(--fg); }
+.chat-file-panel .cfp-crumb-sep { flex:none; font-size:11px; color:var(--dim-text); opacity:.55; }
+.chat-file-panel .cfp-crumb-leaf { flex:none; padding:0 6px; color:var(--fg); font-weight:500; white-space:nowrap; }
+body .chat-file-panel .cfp-head-crumb .cfp-icon { width:28px; height:28px; border-radius:10px !important; }
+body .chat-file-panel .cfp-head-crumb .cfp-icon.copied { color:var(--ui-success); }
 .chat-file-panel .cfp-head > i { font-size:15px; color:var(--muted-text); flex:none; }
 .chat-file-panel .cfp-title { font-weight:500; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; flex:none; max-width:50%; }
 .chat-file-panel .cfp-path { flex:1; min-width:0; color:var(--dim-text); font:400 11.5px/16px var(--mono-font); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
@@ -2578,6 +2600,7 @@ body .chat-file-panel .cfp-icon { display:grid; place-items:center; flex:none; w
 /* The file: a read-only editor view, line numbers in a gutter, long lines wrapped under their own number. */
 .chat-file-panel .cfp-body { flex:1; min-height:0; overflow:auto; padding:8px 0 24px; outline:none; user-select:text; -webkit-user-select:text; cursor:text; }
 .chat-file-panel .cfp-code { font:400 12.5px/20px var(--mono-font); color:var(--fg); }
+.chat-file-panel .cfp-chunk { content-visibility:auto; }
 .chat-file-panel .cfp-row { display:flex; }
 /* Gutters as wide as the longest line number (--cfp-digits, set by openChatPanel; 1ch = one mono digit). */
 .chat-file-panel .cfp-ln { flex:none; width:calc(var(--cfp-digits, 3) * 1ch + 20px); padding-right:12px; box-sizing:border-box; text-align:right; color:var(--dim-text); font-variant-numeric:tabular-nums; user-select:none; -webkit-user-select:none; }
@@ -3364,7 +3387,7 @@ button { -webkit-user-select:none; user-select:none; }
    (floatChatBrowser). ── */
 body .chat-file-panel.cfp-floating { right:auto; bottom:auto; border-left:0; min-width:240px; min-height:160px; z-index:20; overflow:hidden; border:1px solid color-mix(in srgb,var(--bg) 86%,var(--fg)); border-radius:16px !important; box-shadow:0 1px 2px #0006, 0 8px 24px #0006, 0 32px 80px #0008; }
 .chat-file-panel.cfp-floating > .chat-panel-sash,
-.chat-file-panel.cfp-floating [data-web="tab"] { display:none; } /* no sash, no ✕ cell, Open as tab is in ⋮ */
+.chat-file-panel.cfp-floating :is([data-web="tab"], [data-web="float"]) { display:none; } /* no sash, no ✕ cell, Open as tab is in ⋮, Dock is in the float bar */
 .chat-file-panel.cfp-floating .cfp-web-bar { cursor:grab; }
 :is(.chat-file-panel.cfp-floating, .tab-float) > .cfp-float-handle { position:relative; flex:none; display:grid; place-items:center; height:24px; background:var(--bg); color:var(--dim-text); cursor:grab; transition:color 140ms; }
 :is(.chat-file-panel.cfp-floating, .tab-float) > .cfp-float-handle:hover { color:var(--fg); }
@@ -3394,12 +3417,31 @@ body.cfp-float-dragging :is(webview, iframe) { pointer-events:none; }
 /* ── Chat right panel: Files tab (tree of the chat's folder) ── */
 .chat-file-panel .cfx-head .cfp-title { flex:none; font-weight:500; }
 .chat-file-panel .cfx-head .cfp-path { flex:1; min-width:0; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; direction:rtl; text-align:left; font:400 11px var(--mono-font); color:var(--dim-text); }
-.chat-file-panel .cfx-body { padding:6px 6px 24px; cursor:default; user-select:none; -webkit-user-select:none; }
-.chat-file-panel .cfx-item { display:flex; align-items:center; gap:6px; height:28px; padding:0 10px 0 calc(6px + var(--d) * 16px); border-radius:10px !important; color:var(--fg); font:400 13px var(--ui-font); cursor:pointer; transition:background-color 140ms; }
+.chat-file-panel .cfx-body { padding:4px 6px 24px; cursor:default; user-select:none; -webkit-user-select:none; }
+.chat-file-panel .cfx-search-bar { padding:6px 8px; border-bottom:1px solid var(--ui-line); flex:none; }
+.chat-file-panel .cfx-search-bar[hidden] { display:none; }
+.chat-file-panel .cfx-search-box { display:flex; align-items:center; gap:6px; height:28px; padding:0 6px 0 8px; background:var(--input-bg); border:1px solid var(--input-border); border-radius:10px !important; transition:border-color 140ms, box-shadow 140ms; }
+.chat-file-panel .cfx-search-box:focus-within { border-color:var(--input-border-focus); box-shadow:var(--input-ring); }
+.chat-file-panel .cfx-search-box > i { font-size:13px; color:var(--dim-text); flex:none; }
+.chat-file-panel .cfx-search-input { flex:1; min-width:0; border:0; background:transparent; color:var(--fg); font:400 12px/16px var(--ui-font); outline:none; }
+.chat-file-panel .cfx-search-input::placeholder { color:var(--dim-text); }
+.chat-file-panel .cfx-search-x { display:grid; place-items:center; width:20px; height:20px; padding:0; border:0; border-radius:6px !important; background:transparent; color:var(--dim-text); cursor:pointer; }
+.chat-file-panel .cfx-search-x[hidden] { display:none; }
+.chat-file-panel .cfx-search-x:hover { background:var(--ui-hover); color:var(--fg); }
+.chat-file-panel .cfp-head-crumb .cfp-icon[aria-pressed="true"] { background:var(--ui-hover); color:var(--fg); }
+.chat-file-panel .cfx-item { position:relative; display:flex; align-items:center; gap:6px; height:26px; padding:0 8px 0 calc(6px + var(--d, 0) * 16px); border-radius:10px !important; color:var(--fg); font:400 12.5px/18px var(--ui-font); cursor:pointer; transition:background-color 140ms; }
+.chat-file-panel .cfx-item.cfx-dim { opacity:.48; }
+.chat-file-panel .cfx-item[data-guide]::before { content:''; position:absolute; left:calc(12px + (var(--d) - 1) * 16px); top:0; bottom:0; width:1px; background:var(--ui-line); pointer-events:none; }
 .chat-file-panel .cfx-item:hover, .chat-file-panel .cfx-item.sel { background:var(--ui-hover); }
 .chat-file-panel .cfx-item > i { flex:none; width:16px; font-size:14px; color:var(--muted-text); text-align:center; }
 .chat-file-panel .cfx-item > .cfx-caret { width:14px; font-size:12px; color:var(--dim-text); }
-.chat-file-panel .cfx-name { flex:1; min-width:0; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+.chat-file-panel .cfx-item > .cfx-chevron { width:14px; font-size:12px; color:var(--dim-text); opacity:.7; }
+.chat-file-panel .cfx-item:hover > .cfx-chevron { color:var(--muted-text); opacity:1; }
+.chat-file-panel .cfx-name { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.chat-file-panel .cfx-rel { margin-left:6px; color:var(--dim-text); font-size:11px; }
+.chat-file-panel .cfx-at { display:none; place-items:center; flex:none; width:20px; height:20px; padding:0; border:0; border-radius:6px !important; background:color-mix(in srgb,var(--fg) 10%,transparent); color:var(--muted-text); font:500 11px/1 var(--mono-font); cursor:pointer; transition:background-color 120ms, color 120ms; }
+.chat-file-panel .cfx-item:hover .cfx-at { display:inline-grid; }
+.chat-file-panel .cfx-at:hover { background:color-mix(in srgb,var(--fg) 18%,transparent); color:var(--fg); }
 .chat-file-panel .cfx-git { flex:none; font:500 11px var(--mono-font); color:var(--ansi-yellow, var(--muted-text)); }
 .chat-file-panel .cfx-git:is([data-git="A"], [data-git="U"]) { color:var(--ansi-green, var(--ui-success)); }
 .chat-file-panel .cfx-git[data-git="D"] { color:var(--ui-error); }
@@ -3717,22 +3759,28 @@ body #sidebar:not(.expanded) :is(.ws-add, .sidebar-actions .sa-btn, .sb-foot-btn
   --seti-folder:#dcb67a; --seti-yellow:#e5c04b; --seti-blue:#5ca8e6; --seti-cyan:#56c8e0;
   --seti-orange:#e3824c; --seti-green:#69c183; --seti-teal:#5bc0a8; --seti-red:#e06c75;
   --seti-purple:#a882dd; --seti-grey:#80929a;
+  --seti-excel:#3fb96c; --seti-csv:#8fd18b; --seti-word:#4b8fe8; --seti-ppt:#e26d47;
 }
 :root[data-color-scheme="light"] {
   --seti-folder:#b88428; --seti-yellow:#b58900; --seti-blue:#2574b8; --seti-cyan:#128ca6;
   --seti-orange:#c95b22; --seti-green:#2e8b52; --seti-teal:#1d8a72; --seti-red:#c43b47;
   --seti-purple:#7a4eb8; --seti-grey:#64747d;
+  --seti-excel:#1d7a42; --seti-csv:#469b57; --seti-word:#1f5fb8; --seti-ppt:#c44720;
 }
-body :is(#sbr-thread, #threads-sidebar, .chat-file-panel) i.ph:is(.ft-js, .ft-json, .ft-svg) { color:var(--seti-yellow); }
-body :is(#sbr-thread, #threads-sidebar, .chat-file-panel) i.ph:is(.ft-ts, .ft-css, .ft-py, .ft-c, .ft-md) { color:var(--seti-blue); }
-body :is(#sbr-thread, #threads-sidebar, .chat-file-panel) i.ph:is(.ft-react, .ft-go) { color:var(--seti-cyan); }
-body :is(#sbr-thread, #threads-sidebar, .chat-file-panel) i.ph:is(.ft-html, .ft-rs, .ft-git, .ft-archive) { color:var(--seti-orange); }
-body :is(#sbr-thread, #threads-sidebar, .chat-file-panel) i.ph:is(.ft-vue, .ft-shell, .ft-data) { color:var(--seti-green); }
-body :is(#sbr-thread, #threads-sidebar, .chat-file-panel) i.ph.ft-image { color:var(--seti-teal); }
-body :is(#sbr-thread, #threads-sidebar, .chat-file-panel) i.ph:is(.ft-jvm, .ft-rb, .ft-pdf, .ft-svelte) { color:var(--seti-red); }
-body :is(#sbr-thread, #threads-sidebar, .chat-file-panel) i.ph:is(.ft-php, .ft-config) { color:var(--seti-purple); }
-body :is(#sbr-thread, #threads-sidebar, .chat-file-panel) i.ph.ft-other { color:var(--seti-grey); }
-body :is(#sbr-thread, #threads-sidebar, .chat-file-panel) i.ph.ft-folder { color:var(--seti-folder); }
+body :is(#sbr-thread, #threads-sidebar, .chat-file-panel, .tg-chat-view) i.ph:is(.ft-js, .ft-json, .ft-svg) { color:var(--seti-yellow); }
+body :is(#sbr-thread, #threads-sidebar, .chat-file-panel, .tg-chat-view) i.ph:is(.ft-ts, .ft-css, .ft-py, .ft-c, .ft-md) { color:var(--seti-blue); }
+body :is(#sbr-thread, #threads-sidebar, .chat-file-panel, .tg-chat-view) i.ph.ft-doc { color:var(--seti-word); }
+body :is(#sbr-thread, #threads-sidebar, .chat-file-panel, .tg-chat-view) i.ph:is(.ft-react, .ft-go) { color:var(--seti-cyan); }
+body :is(#sbr-thread, #threads-sidebar, .chat-file-panel, .tg-chat-view) i.ph:is(.ft-html, .ft-rs, .ft-git, .ft-archive) { color:var(--seti-orange); }
+body :is(#sbr-thread, #threads-sidebar, .chat-file-panel, .tg-chat-view) i.ph.ft-ppt { color:var(--seti-ppt); }
+body :is(#sbr-thread, #threads-sidebar, .chat-file-panel, .tg-chat-view) i.ph.ft-xls { color:var(--seti-excel); }
+body :is(#sbr-thread, #threads-sidebar, .chat-file-panel, .tg-chat-view) i.ph.ft-csv { color:var(--seti-csv); }
+body :is(#sbr-thread, #threads-sidebar, .chat-file-panel, .tg-chat-view) i.ph:is(.ft-vue, .ft-shell, .ft-data) { color:var(--seti-green); }
+body :is(#sbr-thread, #threads-sidebar, .chat-file-panel, .tg-chat-view) i.ph.ft-image { color:var(--seti-teal); }
+body :is(#sbr-thread, #threads-sidebar, .chat-file-panel, .tg-chat-view) i.ph:is(.ft-jvm, .ft-rb, .ft-pdf, .ft-svelte) { color:var(--seti-red); }
+body :is(#sbr-thread, #threads-sidebar, .chat-file-panel, .tg-chat-view) i.ph:is(.ft-php, .ft-config, .ft-media) { color:var(--seti-purple); }
+body :is(#sbr-thread, #threads-sidebar, .chat-file-panel, .tg-chat-view) i.ph.ft-other { color:var(--seti-grey); }
+body :is(#sbr-thread, #threads-sidebar, .chat-file-panel, .tg-chat-view) i.ph.ft-folder { color:var(--seti-folder); }
 body #sidebar.expanded .ws-folder-row:not([data-color]) .ws-folder-icon { color:var(--seti-folder); }
 
 /* ── Chat markdown links: native inline text selection (like T3 Code); icons stay user-select:none via line 2279. ── */
@@ -3762,8 +3810,8 @@ body .pp-avatar-ph .pp-identicon { display:block; width:35px; height:35px; flex-
 #sbr-thread .thr-turn-live > .thr-turn-scroll { display:flex; flex-direction:column-reverse; }
 
 /* ── Right panel: an image file opened from Files (or a link) shows whole, centered, never upscaled. ── */
-.chat-file-panel .cfp-image { display:grid; place-items:center; padding:16px; cursor:default; }
-.chat-file-panel .cfp-image > img { display:block; max-width:100%; height:auto; border-radius:10px !important; }
+.chat-file-panel .cfp-image { display:grid; place-items:center; min-height:100%; box-sizing:border-box; padding:16px; cursor:default; }
+.chat-file-panel .cfp-image > img { display:block; max-width:100%; max-height:calc(100vh - 140px); height:auto; border-radius:10px !important; }
 
 /* ── Usage modal: Cost and Tokens tabs (filters as breadcrumb menus, range + view segmented groups,
    summary + daily area chart, totals, by-type bar, breakdown table). Series colors arrive as --c. ── */
@@ -4129,17 +4177,17 @@ body #secret-request-modal .prompt-actions button:focus-visible {
    the bubble instead of a link chip (user pick A over a headless card, a card above the bubble and a bare quote).
    It keeps .thr-cite for copy, select and the chip menu; a click scrolls to the replied message (scrollToRepliedMessage).
    :is() with an id outranks the chip's #sbr-thread rules and still reaches cloned chat surfaces. ── */
-:is(#sbr-thread, .thr-flow) .thr-msg-text a.thr-cite.thr-cite-reply { position:relative; display:flex; flex-direction:column; align-items:stretch; gap:2px; max-width:none; margin-bottom:4px; text-align:left;
+:is(#sbr-thread, .thr-flow) :is(.thr-msg-text, .thr-queued-text) a.thr-cite.thr-cite-reply { position:relative; display:flex; flex-direction:column; align-items:stretch; gap:2px; max-width:none; margin-bottom:4px; text-align:left;
   padding:6px 8px 8px 12px; background:color-mix(in srgb,var(--bg) 82%,var(--fg)); border-radius:13px !important; font:400 12px/16px var(--ui-font); color:var(--muted-text);
   white-space:normal; vertical-align:baseline; }
-:is(#sbr-thread, .thr-flow) .thr-msg-text a.thr-cite.thr-cite-reply::before { content:''; position:absolute; left:5px; top:8px; bottom:8px; width:2px; border-radius:2px !important; background:var(--muted-text); }
-:is(#sbr-thread, .thr-flow) .thr-msg-text a.thr-cite.thr-cite-reply > span { overflow:hidden; white-space:normal; text-decoration:none; }
-:is(#sbr-thread, .thr-flow) .thr-msg-text .thr-cite-reply-head { display:flex; align-items:center; justify-content:flex-start; gap:6px; font-weight:500; }
-:is(#sbr-thread, .thr-flow) .thr-msg-text .thr-cite-reply-head > i { font-size:14px; color:var(--muted-text); }
-:is(#sbr-thread, .thr-flow) .thr-msg-text .thr-cite-reply-text { display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow-wrap:anywhere; transition:color 140ms; }
-:is(#sbr-thread, .thr-flow) .thr-msg-text a.thr-cite.thr-cite-reply:hover .thr-cite-reply-text { color:var(--fg); }
-:is(#sbr-thread, .thr-flow) .thr-msg-text a.thr-cite.thr-cite-reply:focus-visible { outline:none; box-shadow:0 0 0 2px color-mix(in srgb,var(--accent) 60%,transparent); }
-@media (prefers-reduced-motion: reduce) { :is(#sbr-thread, .thr-flow) .thr-msg-text .thr-cite-reply-text { transition:none; } }
+:is(#sbr-thread, .thr-flow) :is(.thr-msg-text, .thr-queued-text) a.thr-cite.thr-cite-reply::before { content:''; position:absolute; left:5px; top:8px; bottom:8px; width:2px; border-radius:2px !important; background:var(--muted-text); }
+:is(#sbr-thread, .thr-flow) :is(.thr-msg-text, .thr-queued-text) a.thr-cite.thr-cite-reply > span { overflow:hidden; white-space:normal; text-decoration:none; }
+:is(#sbr-thread, .thr-flow) :is(.thr-msg-text, .thr-queued-text) .thr-cite-reply-head { display:flex; align-items:center; justify-content:flex-start; gap:6px; font-weight:500; }
+:is(#sbr-thread, .thr-flow) :is(.thr-msg-text, .thr-queued-text) .thr-cite-reply-head > i { font-size:14px; color:var(--muted-text); }
+:is(#sbr-thread, .thr-flow) :is(.thr-msg-text, .thr-queued-text) .thr-cite-reply-text { display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow-wrap:anywhere; transition:color 140ms; }
+:is(#sbr-thread, .thr-flow) :is(.thr-msg-text, .thr-queued-text) a.thr-cite.thr-cite-reply:hover .thr-cite-reply-text { color:var(--fg); }
+:is(#sbr-thread, .thr-flow) :is(.thr-msg-text, .thr-queued-text) a.thr-cite.thr-cite-reply:focus-visible { outline:none; box-shadow:0 0 0 2px color-mix(in srgb,var(--accent) 60%,transparent); }
+@media (prefers-reduced-motion: reduce) { :is(#sbr-thread, .thr-flow) :is(.thr-msg-text, .thr-queued-text) .thr-cite-reply-text { transition:none; } }
 
 /* Annotate › tool shortcut number in the button's bottom-right corner (Excalidraw-style) */
 body .claude-image-viewer .civ-edit-bar .civ-tools button { position:relative; }
@@ -4152,8 +4200,8 @@ body .browser-btn.browser-zoom[hidden] { display:none !important; }
 
 /* File tab: audio/video player (openChatFileLink) */
 .chat-file-panel .cfp-image > .cfp-media { display:block; max-width:100%; }
-.chat-file-panel .cfp-image > audio.cfp-media { width:100%; }
-.chat-file-panel .cfp-image > video.cfp-media { height:auto; border-radius:10px !important; }
+.chat-file-panel .cfp-image > audio.cfp-media { width:100%; max-width:440px; }
+.chat-file-panel .cfp-image > video.cfp-media { max-height:calc(100vh - 140px); height:auto; border-radius:10px !important; }
 
 
 #sbr-thread .thr-diff { border-width:1px; border-radius:21px !important; } /* was square with side borders only */

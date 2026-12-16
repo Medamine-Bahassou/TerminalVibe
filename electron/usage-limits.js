@@ -112,10 +112,13 @@ function parseAgyUsage(res) {
     // Quota-summary buckets all share a displayName like "Weekly Limit Remaining": name them by bucketId/id and window,
     // as t3code does (gemini-* → Gemini, 3p-* → Claude & GPT, one shared pool).
     const bucketId = typeof o.bucketId === 'string' ? o.bucketId : (typeof o.window === 'string' && typeof o.id === 'string' ? o.id : null);
+    let mins = null, group = null;
     if (bucketId) {
       const id = bucketId;
       const family = /^gemini-(argon|carbon)-/.test(id) ? `Gemini ${cap(id.split('-')[1])}` : id.startsWith('gemini-') ? 'Gemini' : id.startsWith('3p-') ? 'Claude & GPT' : null;
       const span = o.window === 'weekly' ? 'Weekly' : o.window === '5h' ? 'Session' : own || 'Quota';
+      mins = o.window === '5h' ? 300 : o.window === 'weekly' ? 10080 : null;
+      group = id.startsWith('gemini-') ? 'gemini' : id.startsWith('3p-') ? '3p' : null;
       name = family ? `${family} · ${span}` : `${own || id}`;
     }
     const frac = pick(o, 'remaining_fraction', 'remainingFraction'), left = pick(o, 'remaining_percentage', 'remainingPercentage');
@@ -126,7 +129,7 @@ function parseAgyUsage(res) {
       : pick(o, 'used_percentage', 'usedPercentage'));
     if (used != null && name && !windows.has(name)) {
       const seconds = number(secs);
-      windows.set(name, { label: name, used, resetsAt: resetTime(reset) || (seconds != null && seconds >= 0 ? Date.now() + seconds * 1000 : null), mins: null });
+      windows.set(name, { label: name, used, resetsAt: resetTime(reset) || (seconds != null && seconds >= 0 ? Date.now() + seconds * 1000 : null), mins, ...(group ? { group } : {}) });
     }
     // A models map is keyed by model id ({ models: { 'gpt-5': { quotaInfo, weeklyQuotaInfo } } }): the key names the
     // child, and the weekly quota is its own window instead of a duplicate of the model's name.
@@ -310,8 +313,8 @@ if (require.main === module) {
     { name: 'Claude and GPT models', buckets: [
       { id: '3p-weekly', name: 'Weekly Limit Remaining', window: 'weekly', remaining_fraction: 1 },
       { id: '3p-5h', name: 'Five Hour Limit Remaining', window: '5h', remaining_fraction: 0.8 }] }] } } });
-  assert.deepStrictEqual(v15.windows.map(w => [w.label, w.used]), [
-    ['Gemini · Weekly', 1], ['Gemini · Session', 5], ['Claude & GPT · Weekly', 0], ['Claude & GPT · Session', 20]]);
+  assert.deepStrictEqual(v15.windows.map(w => [w.label, w.used, w.mins, w.group]), [
+    ['Gemini · Weekly', 1, 10080, 'gemini'], ['Gemini · Session', 5, 300, 'gemini'], ['Claude & GPT · Weekly', 0, 10080, '3p'], ['Claude & GPT · Session', 20, 300, '3p']]);
   assert.strictEqual(parseAgyLogEmail('I1209 20:59:42.731045 1 server_oauth.go:251] applyAuthResult: email=user@example.com, authMethod=consumer'), 'user@example.com');
   assert.strictEqual(parseAgyLogEmail('I1209 20:59:42.731057 1 server_oauth.go:258] OAuth: authenticated successfully as dev@example.org\n'), 'dev@example.org');
   assert.strictEqual(parseAgyLogEmail('applyAuthResult: email=, authMethod=consumer'), null);

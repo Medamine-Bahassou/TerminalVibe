@@ -237,6 +237,21 @@ function createHelpRunner(execFileImpl, env) {
     } catch { finish('', ''); }
   });
 }
+// An agent already installed on this PC runs instead of a registry download when its command is on
+// PATH under the registry's name (or the agent id) and its --help knows the registry's leading ACP
+// args: a same-named other program (Antigravity's IDE launcher) or a CLI too old for them (gemini
+// with only --experimental-acp) falls back to the registry distribution.
+function localCommandNames(agent) {
+  const names = Object.values(agent.distribution.binary || {}).map(e => path.basename(String(e.cmd || '').replaceAll('\\', '/')).replace(/\.exe$/i, ''));
+  return [...new Set([...names, agent.id])].filter(n => /^[\w.-]+$/.test(n));
+}
+function helpKnowsAcpArgs(help, args = [], name = '') {
+  const text = String(help || '').replace(ANSI_RE, '');
+  const esc = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  if (!args.length) return /acp/i.test(name); // ACP-only adapters (claude-agent-acp, vibe-acp) take no args
+  // The first arg turns the CLI into an ACP agent: a subcommand (`kilo acp`) or a flag (`gemini --acp`).
+  return new RegExp(`(^|[^\\w-])${esc(args[0].split('=')[0])}(?![\\w-])`, 'm').test(text);
+}
 async function detectLoginArgs(runHelp, file, prefix = []) {
   const topText = await runHelp(file, prefix, []);
   const program = path.basename(file);
@@ -269,6 +284,7 @@ function createCatalog(opts = {}) {
   const installing = new Map(); // agent id -> in-flight prepare
   const helpRunner = createHelpRunner(opts.execFileImpl || execFile, opts.env || process.env);
   const loginCache = new Map(); // `${file}\0${prefix}` -> args | null
+  const localProbe = new Map(); // `${agent id}\0${version}\0${path}` -> boolean, or the in-flight probe
 
   const runFile = (file, args, options = {}) => new Promise((resolve, reject) => {
     exec(file, args, { timeout: ARCHIVE_TIMEOUT_MS, windowsHide: true, maxBuffer: 64 * 1024 * 1024, ...options },
@@ -346,7 +362,35 @@ function createCatalog(opts = {}) {
     return segments && dist.target ? path.join(binaryInstallRoot(agent, dist.target), ...segments) : null;
   };
 
+  const autoDist = settings => !settings.distribution || settings.distribution === 'auto';
+  const hasOverride = settings => !!String(settings.commandPath || settings.bin || '').trim();
+  // The PC's own copy, once a probe has vouched for it (sync); probeLocal runs the --help checks.
+  function localFor(agent, env) {
+    for (const n of localCommandNames(agent)) {
+      const p = resolveExecutable(n, env);
+      if (p && localProbe.get(`${agent.id}\0${agent.version}\0${p}`) === true) return p;
+    }
+    return null;
+  }
+  async function probeLocal(agent, settings, env) {
+    if (!agent || !autoDist(settings) || hasOverride(settings)) return null;
+    const dist = resolveDistribution(agent, { target });
+    if (!dist) return null;
+    for (const n of localCommandNames(agent)) {
+      const p = resolveExecutable(n, env);
+      if (!p || p.startsWith(toolsDir + path.sep)) continue;
+      const key = `${agent.id}\0${agent.version}\0${p}`;
+      if (!localProbe.has(key)) {
+        localProbe.set(key, helpRunner(p, [], []).then(help => helpKnowsAcpArgs(help, dist.args, n), () => false)
+          .then(ok => { localProbe.set(key, ok); return ok; }));
+      }
+      if (await localProbe.get(key)) return p;
+    }
+    return null;
+  }
+
   // Sync inspection against the cached index only (no network): the providers-status path.
+  // An unprobed PC copy is checked in the background; the next status read sees it.
   function inspectSync(settings = {}, env = process.env) {
     const source = settings.source === 'local' ? 'local' : 'acp-registry';
     if (source === 'local') {
@@ -361,6 +405,7 @@ function createCatalog(opts = {}) {
     if (!agentId) return { status: 'unconfigured', agentId };
     const index = cachedIndex();
     if (!index) return { status: 'unknown', agentId, path: null };
+    void probeLocal(index.agents.find(a => a.id === agentId), settings, env).catch(() => {});
     return inspectAgainst(index, agentId, settings, env);
   }
   function inspectAgainst(index, agentId, settings, env) {
@@ -374,6 +419,8 @@ function createCatalog(opts = {}) {
       const p = resolveExecutable(override, env);
       return p ? { ...base, status: 'ready', path: p } : { ...base, status: 'missing_runner', runner: override, path: null };
     }
+    const pc = autoDist(settings) && localFor(agent, env);
+    if (pc) return { ...base, distribution: 'installed on this PC', version: null, status: 'ready', path: pc, local: true };
     if (dist.kind === 'binary') {
       const exe = binaryExePath(agent, dist);
       return exe && fs.existsSync(exe) ? { ...base, status: 'ready', path: exe } : { ...base, status: 'unprepared', path: null };
@@ -389,6 +436,7 @@ function createCatalog(opts = {}) {
     if (!agentId) return { status: 'unconfigured', agentId };
     let index;
     try { index = await recentIndex(); } catch (err) { return { status: 'unavailable', agentId, path: null, error: err.message }; }
+    await probeLocal(index.agents.find(a => a.id === agentId), settings, env);
     return inspectAgainst(index, agentId, settings, env);
   }
 
@@ -425,6 +473,7 @@ function createCatalog(opts = {}) {
       if (settings.source === 'local') return inspectSync(settings, env);
       let index;
       try { index = await refreshIndex({ force: true }); } catch (err) { return { status: 'unavailable', agentId, path: null, error: err.message }; }
+      await probeLocal(index.agents.find(a => a.id === agentId), settings, env); // a PC copy needs no download
       const insp = inspectAgainst(index, agentId, settings, env);
       if (insp.status !== 'unprepared') return insp;
       const agent = index.agents.find(a => a.id === agentId);
@@ -497,8 +546,8 @@ function createCatalog(opts = {}) {
     const agent = index.agents.find(a => a.id === agentId);
     const dist = resolveDistribution(agent, { preference: settings.distribution || 'auto', target, commandOverride: !!String(settings.bin || '').trim() });
     const args = [...dist.args];
-    if (dist.kind === 'npx') args.unshift('-y', dist.package);
-    if (dist.kind === 'uvx') args.unshift(dist.package);
+    if (dist.kind === 'npx' && !insp.local) args.unshift('-y', dist.package);
+    if (dist.kind === 'uvx' && !insp.local) args.unshift(dist.package);
     return { file: insp.path, args: [...args, ...extra], env: { ...dist.env } };
   }
 
@@ -516,7 +565,7 @@ function createCatalog(opts = {}) {
       if (insp.status !== 'ready' || !insp.path) return null;
       file = insp.path;
       const override = String(settings.commandPath || settings.bin || '').trim();
-      if (!override) {
+      if (!override && !insp.local) {
         const agentId = String(settings.agentId || settings.id || '').trim();
         const agent = cachedIndex()?.agents.find(a => a.id === agentId);
         const dist = agent && resolveDistribution(agent, { preference: settings.distribution || 'auto', target });
@@ -552,7 +601,7 @@ module.exports = {
   login: (...a) => catalog.login(...a),
   normalizeAgent, normalizeRegistryIndex, searchRank, searchAgents, agentSummary,
   platformTargetFor, platformCandidates, resolveDistribution, normalizeCommandPath, archiveKind,
-  helpCommands, detectLoginArgs,
+  helpCommands, detectLoginArgs, localCommandNames, helpKnowsAcpArgs,
 };
 
 if (require.main === module) {
@@ -626,6 +675,22 @@ if (require.main === module) {
       const local = await cat.resolveLaunch({ source: 'local', bin: exe, args: ['acp', '--profile', 'x'] });
       assert.deepStrictEqual([local.file, ...local.args], [exe, 'acp', '--profile', 'x']);
       assert.equal((await cat.inspect({ source: 'local', bin: path2.join(tmp, 'nope') })).status, 'missing_runner');
+      // A PC copy whose --help knows the ACP arg runs in place of the download / npx; one that
+      // doesn't (a same-named other program) falls back to the registry distribution.
+      const helpExec = text => (file, args, opts, cb) => cb(null, text, '');
+      const pcIndex = { version: '1', agents: [{ id: 'tiny', name: 'Tiny', version: '0.1.0', description: '', distribution: { npx: { package: 'tiny@0.1.0', args: ['--acp'] } } }] };
+      const fetchPc = async () => ({ ok: true, arrayBuffer: async () => Buffer.from(JSON.stringify(pcIndex)) });
+      const detectPc = name => ({ tiny: '/usr/bin/tiny', npx: '/usr/bin/npx' })[name] || null;
+      const pcCat = createCatalog({ cacheDir: path2.join(tmp, 'c5'), toolsDir: path2.join(tmp, 't5'), target: 'linux-x86_64', fetchImpl: fetchPc, detectImpl: detectPc, execFileImpl: helpExec('  --acp   Start in ACP mode') });
+      const pcLaunch = await pcCat.resolveLaunch({ agentId: 'tiny' });
+      assert.deepStrictEqual([pcLaunch.file, ...pcLaunch.args], ['/usr/bin/tiny', '--acp']);
+      assert.equal(pcCat.inspectSync({ agentId: 'tiny' }).local, true);
+      const oldCat = createCatalog({ cacheDir: path2.join(tmp, 'c6'), toolsDir: path2.join(tmp, 't6'), target: 'linux-x86_64', fetchImpl: fetchPc, detectImpl: detectPc, execFileImpl: helpExec('  --experimental-acp   Old ACP mode') });
+      const oldLaunch = await oldCat.resolveLaunch({ agentId: 'tiny' });
+      assert.deepStrictEqual([oldLaunch.file, ...oldLaunch.args], ['/usr/bin/npx', '-y', 'tiny@0.1.0', '--acp']);
+      assert.equal((await pcCat.inspect({ agentId: 'tiny', distribution: 'npx' })).path, '/usr/bin/npx'); // an explicit distribution wins
+      assert.equal(helpKnowsAcpArgs('Commands:\n  kilo acp   start the ACP server', ['acp'], 'kilo'), true);
+      assert.equal(helpKnowsAcpArgs('  --experimental-acp', ['acp'], 'x'), false);
     } finally { fs2.rmSync(tmp, { recursive: true, force: true }); }
     console.log('acp-registry ok');
   })().catch(err => { console.error(err); process.exit(1); });

@@ -122,9 +122,15 @@
       }
       if (rows) {
         for (const r of rows) {
-          const row = document.createElement('div'); row.className = 'ws-process-tooltip-row';
+          if (r.sep) { const sep = document.createElement('div'); sep.className = 'ui-tip-sep'; tip.append(sep); continue; }
+          const row = document.createElement('div');
+          row.className = 'ws-process-tooltip-row' + (r.agent ? ' ui-tip-agent' : '');
           row.innerHTML = r.proc ? procIconHtml(r.proc, 'ph-robot') : `<i class="ph ${/^ph-[\w-]+$/.test(r.icon || '') ? r.icon : 'ph-dot'}" aria-hidden="true"></i>`;
-          const text = document.createElement('span'); text.textContent = r.text; row.append(text);
+          const text = document.createElement('span');
+          if (r.mono) text.className = 'ui-tip-mono';
+          text.textContent = r.text;
+          row.append(text);
+          if (r.right) { const right = document.createElement('span'); right.className = 'ui-tip-right'; right.textContent = r.right; row.append(right); }
           tip.append(row);
         }
       }
@@ -1563,12 +1569,13 @@
   }
 
   function watchBrowserModalLayers() {
-    const layers = 'dialog, #prompt-overlay, #settings-overlay, #tab-search, #usage-overlay, #pulls-overlay, #task-manager, #profile-picker, .claude-image-viewer';
+    const layers = 'dialog, #splash, #prompt-overlay, #settings-overlay, #tab-search, #usage-overlay, #pulls-overlay, #task-manager, #profile-picker, .claude-image-viewer';
     let previewRequest = null;
     const images = new Set();
     const update = () => {
       const open = [...document.querySelectorAll(layers)].some(layer =>
         (layer.matches('dialog') ? layer.open
+          : layer.matches('#splash') ? !layer.classList.contains('hide')
           : layer.matches('#prompt-overlay, #settings-overlay') ? layer.classList.contains('open')
           : layer.style.display !== 'none' && layer.getClientRects().length > 0) &&
         getComputedStyle(layer).visibility !== 'hidden');
@@ -3617,12 +3624,13 @@
     chatBackgroundImage = ''; chatBackgroundOpacity = 0.85;
   }
 
-  function apiProfilesSwitch(p) {
+  async function apiProfilesSwitch(p) {
     applyProfileKey(p);
     _profileSwitching = true; // block any accidental saveState flush mid-transition
-    // Cover the old profile synchronously so it doesn't flash during the swap.
+    // Cover the old profile and let the splash paint before synchronous teardown blocks the main thread.
     const splash = document.getElementById('splash');
     splash?.classList.remove('hide');
+    await new Promise(r => requestAnimationFrame(() => setTimeout(r, 0)));
     teardownAllWorkspaces();
     return profilesApi().profilesSwitchInPlace(p.id).then(async ok => {
       try {
@@ -10223,16 +10231,42 @@
   }
   function queuedMessageTextHtml(message) {
     let text = message.typed || '';
-    const links = [];
+    const links = [], head = [];
     for (const [i, file] of (message.files || []).entries()) {
       const attachment = !!file.path && !file.cite && !file.at && !file.thread;
-      const replacement = attachment ? `\u0000I${links.length}\u0000` : file.cite ? '“' + file.cite.replace(/\s+/g, ' ').slice(0, 80) + '”' : file.name;
+      if (file.cite && file.reply) {
+        const q = file.cite;
+        head.push(`<a href="#" class="thr-cite thr-cite-reply" title="${escHtml(q)}"><span class="thr-cite-reply-head"><i class="ph ph-reply" aria-hidden="true"></i>Reply</span>`
+          + `<span class="thr-cite-reply-text">${escHtml(q.replace(/\s+/g, ' '))}</span></a>`);
+        continue;
+      }
+      if (file.cite) {
+        const html = `<a href="#" class="thr-cite" title="${escHtml(file.cite)}"><i class="ph ph-quotes" aria-hidden="true"></i><span>${escHtml(file.cite.replace(/\s+/g, ' '))}</span></a>`;
+        if (file.mention && text.includes(file.mention)) {
+          const token = `\u0000I${links.length}\u0000`;
+          links.push(html);
+          text = text.split(file.mention).join(token);
+        } else head.push(html);
+        continue;
+      }
+      if (file.thread) {
+        const key = (file.path || '').split(/[\\/]/).slice(-2, -1)[0] || '';
+        const html = `<a href="#" class="thr-thread-mention" data-thread-key="${escHtml(key)}" title="Thread: ${escHtml(file.name || '')}"><i class="ph ph-chats-circle" aria-hidden="true"></i><span>${escHtml(file.name || '')}</span></a>`;
+        if (file.mention && text.includes(file.mention)) {
+          const token = `\u0000I${links.length}\u0000`;
+          links.push(html);
+          text = text.split(file.mention).join(token);
+        } else head.push(html);
+        continue;
+      }
+      const replacement = attachment ? `\u0000I${links.length}\u0000` : file.name;
       if (attachment) links.push(`<span class="thr-inline-ref">${chatImageLinkHtml(file, `data-queue-act="preview" data-file-i="${i}"`)}</span>`);
       if (file.mention && text.includes(file.mention)) text = text.split(file.mention).join(replacement);
       else if (attachment) text += (text ? ' ' : '') + replacement;
     }
-    if (!text) text = message.files?.map(f => f.name || f.cite).join(', ') || message.text || '';
-    return chipEdgesHtml(escHtml(text).replace(/\u0000I(\d+)\u0000/g, (_, i) => links[i] || ''));
+    if (!text && !head.length) text = message.files?.map(f => f.name || f.cite).join(', ') || message.text || '';
+    const body = escHtml(text).replace(/\u0000I(\d+)\u0000/g, (_, i) => links[i] || '');
+    return head.join('') + chipEdgesHtml(body);
   }
   // A chip at the very start or end of a message has no text beyond it for a drag to reach, so it could never be
   // selected: a zero-width space gives the selection somewhere to land. mdFromDom drops it from copies.
@@ -11451,7 +11485,7 @@
     if (e.target.closest('.thr-context-discard')) { const c = curChat(); if (c) settleBringBack(c, 'discarded'); }
   });
   let observeThreadPage = () => {};
-  let _curChat = null, _preferChat = null, _warmChatSlot = null, stopDictation = () => {}, syncDictationLabel = () => {}, syncDictationLock = () => {};
+  let _curChat = null, _preferChat = null, _warmChatSlot = null, stopDictation = () => {}, stopDictationAndRun = null, syncDictationLabel = () => {}, syncDictationLock = () => {};
   // Safety net (startup restores and starts tabs in an order that can miss the move): a Chat tab in view
   // that doesn't hold the page gets it. The common, consistent case is checked with cheap state only;
   // reading offsetParent on every chat twice a second forced a layout between switches and caused jank.
@@ -12440,17 +12474,41 @@
   }).observe(thrPage, { childList: true, subtree: true });
   // A linked file: shown read-only beside the chat when it reads as text (at its #L line), else in the file manager.
   // attachment: a file that can't be shown as text gets a tab saying why (with Show in folder) instead.
-  async function openChatFileLink(owner, path, line, attachment = false) {
+  async function openChatFileLink(owner, path, line, attachment = false, targetPage = null) {
+    if (!targetPage && window.electronAPI?.listDir) {
+      openChatFilesPanel(owner, null, { path, line, attachment });
+      return;
+    }
     let r = await window.electronAPI?.readAttachmentPreview?.(path).catch(() => null);
-    const panelOf = rows => openChatPanel(owner, { title: path.split(/[\\/]/).pop(), path, sub: path.split(/[\\/]/).slice(-2).join('/'), icon: linkFileIcon(path), rows });
-    // Excel: its sheets as grids, read from the file's XML. Word and slide files aren't previewed here (a text
-    // approximation was rejected): the tab says so and offers to open them in their own app.
-    const office = /\.(xlsx|docx?|odt|rtf|pptx?|odp)$/i.test(path); // .rtf reads as text, but its markup isn't the document
-    if (/\.xlsx$/i.test(path)) {
+    const panelOf = rows => {
+      if (targetPage) {
+        targetPage._cfpGen = (targetPage._cfpGen || 0) + 1;
+        targetPage.dataset.path = path;
+        const body = targetPage.querySelector('.cfp-body');
+        body.classList.remove('cfx-body');
+        body.innerHTML = `<div class="cfp-code">${rows}</div>`;
+        body.scrollTop = 0;
+        targetPage.classList.toggle('cfp-page-pdf', !!targetPage.querySelector('.cfp-pdf'));
+        targetPage.classList.toggle('cfp-page-sheet', !!targetPage.querySelector('.cfp-sheet'));
+        const officeEl = targetPage.querySelector('.cfp-office');
+        officeEl?.classList.toggle('cfp-office-sheet', !!officeEl.querySelector(':scope > .cfp-sheet'));
+        return targetPage;
+      }
+      return openChatPanel(owner, { title: path.split(/[\\/]/).pop(), path, sub: path.split(/[\\/]/).slice(-2).join('/'), icon: linkFileIcon(path), rows });
+    };
+    // Excel (.xlsx/.xlsm): its sheets as grids, read from the file's XML. Word and slide files aren't previewed
+    // here (a text approximation was rejected): the tab says so and offers to open them in their own app.
+    const office = /\.(xlsx|xlsm|xlsb|xls|ods|numbers|docx?|docm|odt|rtf|pages|pptx?|pptm|odp|key)$/i.test(path); // .rtf reads as text, but its markup isn't the document
+    if (/\.(xlsx|xlsm)$/i.test(path)) {
       const o = await window.electronAPI?.readOfficePreview?.(path).catch(() => null);
       if (o?.parts) { panelOf(`<div class="cfp-office">${officePreviewHtml(o)}</div>`); return; }
       r = o?.error ? o : null;
     } else if (office) r = { error: `.${path.split('.').pop().toLowerCase()} files can’t be previewed here`, external: true };
+    // CSV / TSV: render as the same edge-to-edge spreadsheet grid as Excel.
+    if (/\.(csv|tsv)$/i.test(path) && r?.text != null) {
+      panelOf(`<div class="cfp-office">${delimitedPreviewHtml(r.text, path)}</div>`);
+      return;
+    }
     // Not text: an image (sniffed by content) shows as itself in the tab.
     // Audio/video (by extension) plays in the tab with the native controls, a PDF in Chromium's viewer.
     const img = !office && r?.text == null && r?.error !== 'Not a file' ? await window.electronAPI?.readImageFile?.(path, { media: true }).catch(() => null) : null;
@@ -12465,7 +12523,8 @@
       panelOf(`<div class="cfp-image">${tag === 'image' ? `<img src="${src}" alt="${escHtml(path.split(/[\\/]/).pop())}">` : `<${tag} class="cfp-media" src="${src}" controls preload="metadata"></${tag}>`}</div>`);
       return;
     }
-    if (r?.text == null && !office && (!attachment || r?.error === 'Not a file')) { window.electronAPI?.showInFolder?.(path); return; }
+    if (img?.error === 'too-large') r = { error: 'File is too large to preview (20 MB limit)', external: /\.pdf$/i.test(path) };
+    if (r?.text == null && !office && r?.error === 'Not a file') { window.electronAPI?.showInFolder?.(path); return; }
     if (r?.text == null) {
       // A document that can't be shown here opens in its own app (documents only, see shell:open-document).
       const open = r?.external && window.electronAPI?.openDocument ? '<button type="button" class="cfp-empty-btn" data-act="open-external">Open in default app</button>' : '';
@@ -12474,7 +12533,7 @@
         + (open || reveal ? `<div class="cfp-empty-actions">${open}${reveal}</div>` : '') + '</div>');
       return;
     }
-    openChatFilePanel(owner, path, path.split(/[\\/]/).pop(), r.text, Number(line) || 0);
+    openChatFilePanel(owner, path, path.split(/[\\/]/).pop(), r.text, Number(line) || 0, targetPage);
   }
   // A .xlsx as one grid per sheet (A, B, … across, row numbers down).
   // ponytail: text only. No images or number formats; dates show as YYYY-MM-DD (HH:MM), not in the cell's own format.
@@ -12526,6 +12585,36 @@
       return `<section class="cfp-sheet"><div class="cfp-sheet-name">${escHtml(sheet.getAttribute('name') || 'Sheet')}</div>`
         + (used ? `<div class="cfp-table-scroll"><table><thead>${head}</thead><tbody>${body}</tbody></table></div>` : '<div class="cfp-sheet-empty">Empty sheet</div>') + '</section>';
     }).join('');
+  }
+  // CSV / TSV as the same spreadsheet grid as .xlsx (A, B, … across, row numbers down).
+  function delimitedPreviewHtml(text, path) {
+    const sep = /\.tsv$/i.test(path) ? '\t' : ',', MAX_ROWS = 2000, MAX_COLS = 100;
+    const colName = i => { let s = ''; for (i++; i; i = (i - 1) / 26 | 0) s = String.fromCharCode(65 + (i - 1) % 26) + s; return s; };
+    const rows = []; let row = [], cell = '', q = false;
+    for (let i = 0; i < text.length && rows.length < MAX_ROWS; i++) {
+      const ch = text[i];
+      if (q) { if (ch === '"' && text[i + 1] === '"') { cell += '"'; i++; } else if (ch === '"') q = false; else cell += ch; }
+      else if (ch === '"' && !cell) q = true;
+      else if (ch === sep) { if (row.length < MAX_COLS) row.push(cell); cell = ''; }
+      else if (ch === '\r' || ch === '\n') {
+        if (ch === '\r' && text[i + 1] === '\n') i++;
+        if (row.length < MAX_COLS) row.push(cell); cell = '';
+        if (row.some(c => c !== '')) rows.push(row);
+        row = [];
+      } else cell += ch;
+    }
+    if ((cell !== '' || row.length) && rows.length < MAX_ROWS) { if (row.length < MAX_COLS) row.push(cell); if (row.some(c => c !== '')) rows.push(row); }
+    const width = rows.reduce((w, r) => Math.max(w, r.length), 0), used = rows.length;
+    const grid = rows.map((r, idx) => ({ rowNo: idx + 1, cells: r }));
+    for (let n = grid.length + 1; used && grid.length < 60; n++) grid.push({ rowNo: n, cells: [] });
+    const head = `<tr><th></th>${Array.from({ length: width }, (_, i) => `<th>${colName(i)}</th>`).join('')}</tr>`;
+    const body = grid.map(r => `<tr><th>${r.rowNo}</th>${Array.from({ length: width }, (_, i) => {
+      const v = r.cells[i] || '', num = v !== '' && /^-?\d+(?:\.\d+)?$/.test(v.trim());
+      return `<td${num ? ' class="num"' : ''}>${escHtml(v)}</td>`;
+    }).join('')}</tr>`).join('');
+    const title = path.split(/[\\/]/).pop();
+    return `<section class="cfp-sheet"><div class="cfp-sheet-name">${escHtml(title)}</div>`
+      + (used ? `<div class="cfp-table-scroll"><table><thead>${head}</thead><tbody>${body}</tbody></table></div>` : '<div class="cfp-sheet-empty">Empty sheet</div>') + '</section>';
   }
   // Right-click in the chat: a link, an image, or a message (its text).
   onThreadPage('contextmenu', e => {
@@ -14575,7 +14664,7 @@
   // the language itself (segments split on pauses, transcribed in a worker). threadSettings.dictation
   // names the model; a missing one opens the #stt-models picker, which downloads it in the open (Vosk
   // into ~/.terminalvibe/models as tvmodel://, Whisper via transformers.js into the browser cache).
-  // Claude chats can use Claude Code's own /voice instead (threadSettings.claudeVoice, electron/claude-voice.js).
+  // Any chat can use Claude Code's own /voice instead (threadSettings.claudeVoice, electron/claude-voice.js).
   {
     const mic = thrChip('mic'), editor = threadPart(thrPage, 'input-links');
     let voskLib = null, loaded = null, run = null, idle = 0;
@@ -14696,22 +14785,33 @@
     // Composer wave while live: a scrolling history of the measured level (set in onaudioprocess), eased
     // per frame, taking the text area's place. Hidden in every other state.
     const micStrip = document.getElementById('sbr-thread-mic-strip');
-    let waveBars = [], waveHist = [], waveRaf = 0;
+    let waveBars = [], waveHist = [], waveRaf = 0, waveRo = null;
     function renderWave() {
       waveBars.forEach((bar, i) => {
         const v = waveHist[i] ?? 0;
         bar.style.height = `${Math.max(3, Math.min(32, 3 + v * 29))}px`;
       });
     }
-    function cancelWave() { cancelAnimationFrame(waveRaf); waveRaf = 0; }
+    function syncWaveBars() {
+      if (!micStrip || micStrip.hidden) return;
+      const count = Math.max(8, Math.floor((micStrip.clientWidth - 12) / 5));
+      if (count === waveBars.length) return;
+      while (waveBars.length < count) { const bar = document.createElement('i'); micStrip.append(bar); waveBars.push(bar); }
+      while (waveBars.length > count) waveBars.pop().remove();
+      if (waveHist.length > count) waveHist.splice(0, waveHist.length - count);
+      renderWave();
+    }
+    function cancelWave() { cancelAnimationFrame(waveRaf); waveRaf = 0; waveRo?.disconnect(); waveRo = null; }
     function startWave() {
       cancelWave();
       if (!micStrip) return;
       micStrip.hidden = false;
-      const count = Math.max(8, Math.floor((micStrip.clientWidth - 12) / 5));
-      micStrip.replaceChildren(...Array.from({ length: count }, () => document.createElement('i')));
-      waveBars = [...micStrip.children];
+      waveBars = [];
       waveHist = [];
+      micStrip.replaceChildren();
+      syncWaveBars();
+      waveRo = new ResizeObserver(syncWaveBars);
+      waveRo.observe(micStrip);
       const still = matchMedia('(prefers-reduced-motion: reduce)').matches; // no scrolling: a fixed shape that rises with the level
       let shown = 0;
       const tick = () => {
@@ -14743,9 +14843,11 @@
     ].map(([name, label, size]) => ({ name, label, size, title: name === WHISPER_MODEL ? WHISPER_ID : name })); // title: the model's exact name
     const DEF_MODEL = 'vosk-model-small-en-us-0.15';
     const CLAUDE_VOICE = { name: 'claude-voice', label: 'Claude Code voice' };
-    const inClaudeChat = () => !!window.electronAPI?.claudeVoiceStart && !!curChat() && chatOpts(curChat()).harness === 'claude';
-    const dictationChoices = () => inClaudeChat() ? [CLAUDE_VOICE, ...DICTATION_MODELS] : DICTATION_MODELS;
-    const currentModel = () => inClaudeChat() && threadSettings.claudeVoice ? CLAUDE_VOICE.name : threadSettings.dictation || DEF_MODEL;
+    // Claude Code's voice runs in its own hidden session, so any harness's chat can dictate with it
+    // while Claude Code is installed (unknown until the agent scan lands: offered meanwhile).
+    const claudeVoiceOn = () => !!window.electronAPI?.claudeVoiceStart && (!_chatAgentsFound || !!_chatAgentsFound.claude);
+    const dictationChoices = () => claudeVoiceOn() ? [CLAUDE_VOICE, ...DICTATION_MODELS] : DICTATION_MODELS;
+    const currentModel = () => claudeVoiceOn() && threadSettings.claudeVoice ? CLAUDE_VOICE.name : threadSettings.dictation || DEF_MODEL;
     const isReady = name => name === CLAUDE_VOICE.name || downloaded.has(name);
     const modelLabel = name => [CLAUDE_VOICE, ...DICTATION_MODELS].find(m => m.name === name)?.label || name;
     const sttDialog = document.getElementById('stt-models');
@@ -14796,7 +14898,7 @@
     function selectModel(name) {
       if (loaded && loaded.name !== name) dropModel();
       threadSettings = name === CLAUDE_VOICE.name ? { ...threadSettings, claudeVoice: true }
-        : { ...threadSettings, dictation: name, ...(inClaudeChat() ? { claudeVoice: false } : {}) }; // other agents' pick leaves Claude's alone
+        : { ...threadSettings, dictation: name, claudeVoice: false };
       saveState();
       syncDictationLabel();
     }
@@ -14893,6 +14995,7 @@
     // Claude Code asks once whether to trust the (empty) folder its hidden session runs in: the user answers it here.
     async function startClaudeVoice() {
       const bin = (await loadChatAgents()).found?.claude;
+      if (!bin) throw new Error('Claude Code voice needs Claude Code installed.');
       let r = await window.electronAPI.claudeVoiceStart(bin, false);
       if (r.trust) {
         const ok = await new Promise(resolve => showConfirm(`Claude Code asks if you trust ${r.dir}, the empty folder TerminalVibe runs its voice dictation in.`, () => resolve(true), () => resolve(false), { okLabel: 'Trust folder' }));
@@ -15017,10 +15120,11 @@
       if (editor) editor.contentEditable = on ? 'false' : 'true';
       thrInput.disabled = on;
       composerForm?.querySelectorAll('.thr-composer-bar button').forEach(b => {
+        if (b === thrSend) return;
         if (on && !b.disabled) { b.disabled = true; b.dataset.wasEnabled = '1'; }
         else if (!on && b.dataset.wasEnabled) { b.disabled = false; delete b.dataset.wasEnabled; }
       });
-      syncSendBtn(); // Send's own rule: disabled while transcribing, then from the text that landed
+      syncSendBtn();
     }
     syncDictationLock = () => setComposerTranscribing(!!run?.stopping);
     // keepTail: wait for the last segment's transcription. Typing or sending stops at once, so nothing lands after.
@@ -15039,16 +15143,18 @@
       setComposerTranscribing(true);
       if (run.claude) {
         const r = run;
-        void window.electronAPI.claudeVoiceStop(true).then(res => {
+        run.timer = setTimeout(() => { if (run === r) finish(); }, 12000);
+        void window.electronAPI.claudeVoiceStop(true).catch(err => ({ error: err?.message || 'Dictation failed' })).then(res => {
           if (run !== r) return;
-          // Nothing said (the mic stayed quiet): end quietly. Claude Code returns no transcript then, which isn't a failure.
-          // ponytail: a level threshold; a loud room can pass it, and then the error shows as before.
-          const spoke = (r.peak || 0) >= 0.1;
-          if (res.text) { r.done = res.text; write(); }
-          else if (!spoke) { /* silence: no text, no error */ }
-          else if (res.error) zoomBadge.error('Dictation failed', { description: res.error });
-          else zoomBadge.error('No speech heard', { description: 'Claude Code heard no words. Check which microphone your system uses, and its volume.' });
-          finish();
+          try {
+            // Nothing said (the mic stayed quiet): end quietly. Claude Code returns no transcript then, which isn't a failure.
+            // ponytail: a level threshold; a loud room can pass it, and then the error shows as before.
+            const spoke = (r.peak || 0) >= 0.1;
+            if (res?.text) { r.done = res.text; write(); }
+            else if (!spoke) { /* silence: no text, no error */ }
+            else if (res?.error) zoomBadge.error('Dictation failed', { description: res.error });
+            else zoomBadge.error('No speech heard', { description: 'Claude Code heard no words. Check which microphone your system uses, and its volume.' });
+          } finally { finish(); }
         });
         return;
       }
@@ -15061,17 +15167,24 @@
       run.timer = setTimeout(finish, 30000); // safety net only: a long dictation can leave seconds of backlog
     }
     stopDictation = stop;
+    stopDictationAndRun = cb => {
+      if (!run) return false;
+      run.onFinish = cb;
+      if (!run.stopping) stop(true);
+      return true;
+    };
     window.electronAPI?.onClaudeVoiceEnded?.(() => { if (run?.claude) stop(); }); // it stops itself after a minute of silence
     function finish() {
       if (!run) return;
       cancelWave();
       clearTimeout(run.timer);
-      const sameChat = curChat() === run.tab;
+      const sameChat = curChat() === run.tab, onFinish = run.onFinish;
       run.rec?.remove();
       run = null;
       setComposerTranscribing(false);
       if (sameChat) thrInput.focus({ preventScroll: true });
       idle = setTimeout(() => { dropModel(); dropWhisper(); }, 5 * 60000); // unused for 5 minutes: give their memory back
+      if (onFinish) onFinish();
     }
     if (mic) {
       mic.addEventListener('mousedown', e => e.preventDefault()); // keep the caret in the draft
@@ -15092,9 +15205,9 @@
       editor?.addEventListener('keydown', e => {
         if (!run || ['Shift', 'Control', 'Alt', 'Meta'].includes(e.key)) return;
         if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); stop(); return; }
+        if (e.key === 'Enter' && !e.shiftKey) return; // Enter submits via stopDictationAndRun (keeps & sends transcript)
         stop(false);
       }, true);
-      thrPage.querySelector('#sbr-thread-composer')?.addEventListener('submit', () => stop(false), true);
       // While live the text area is hidden, so Escape arrives at the document instead of the editor.
       document.addEventListener('keydown', e => { if (run && !run.stopping && e.key === 'Escape') { e.preventDefault(); stop(); } }, true);
     }
@@ -15112,7 +15225,7 @@
   };
   let _complete = null; // { kind, start, end, query, items, index }
   const chatCompleteHarness = ws => chatWorking(ws) && liveThreadAgent(ws) ? _tabAgent.get(ws.id) : chatOpts(ws).harness;
-  const chatHasSkills = harness => ['codex', 'claude', 'opencode', 'antigravity', 'zcode'].includes(harness);
+  const chatHasSkills = harness => !!harness;
   const SKILL_SOURCES = {
     personal: ['ph-user', 'Personal'], app: ['ph-squares-four', 'App'], system: ['ph-gear', 'System'],
     project: ['ph-folder', 'Project'], account: ['ph-cloud', 'Account'],
@@ -15365,42 +15478,107 @@
   }
   // A file shown read-only beside the chat, inside its tab (openChatPanel): line numbers, wrapped lines,
   // highlighted by its type (a Markdown file's YAML front matter as YAML).
-  function openChatFilePanel(owner, file, title, text, line = 0) {
-    // ponytail: no colors past 300 KB (highlighting a big file blocks the window); plain text there.
-    const hl = (code, lang) => text.length < 300000 && window.hljs?.getLanguage(lang) ? hljs.highlight(code, { language: lang, ignoreIllegals: true }).value : escHtml(code);
-    const ext = (file.match(/\.(\w+)$/)?.[1] || '').toLowerCase(), lang = ext === 'md' ? 'markdown' : ext;
+  function openChatFilePanel(owner, file, title, text, line = 0, targetPage = null) {
+    // Large files (>= 300 KB) highlight lazily per visible 80-line chunk so opening and scrolling stay smooth.
+    const ext = (file.match(/\.(\w+)$/)?.[1] || '').toLowerCase();
+    const lang = { md: 'markdown', mjs: 'javascript', cjs: 'javascript', jsx: 'javascript', mts: 'typescript', cts: 'typescript', tsx: 'typescript' }[ext] || ext;
+    const hl = (code, l) => window.hljs?.getLanguage(l) ? hljs.highlight(code, { language: l, ignoreIllegals: true }).value : escHtml(code);
     const front = lang === 'markdown' ? text.match(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/)?.[0] || '' : '';
     const row = (index, html) => `<div class="cfp-row"><span class="cfp-ln">${index + 1}</span><span class="cfp-text">${html}</span></div>`;
+    // One row per line: a token spanning lines is closed at each line's end and reopened on the next.
+    const splitHl = html => {
+      let open = [];
+      return html.split('\n').map(l => {
+        const pre = open.join('');
+        for (const [tag] of l.matchAll(/<span[^>]*>|<\/span>/g)) tag[1] === '/' ? open.pop() : open.push(tag);
+        return pre + l + '</span>'.repeat(open.length);
+      });
+    };
     const plain = text.length >= 300000;
     const lines = (plain ? text : (front ? hl(front, 'yaml') : '') + hl(text.slice(front.length), lang)).split('\n');
-    // One row per line: a token spanning lines is closed at each line's end and reopened on the next.
-    let open = [];
-    const rows = plain ? null : lines.map((line, i) => {
-      const pre = open.join('');
-      for (const [tag] of line.matchAll(/<span[^>]*>|<\/span>/g)) tag[1] === '/' ? open.pop() : open.push(tag);
-      return row(i, pre + line + '</span>'.repeat(open.length));
-    });
-    const renderRows = (from, to) => (rows ? rows.slice(from, to)
-      : lines.slice(from, to).map((line, i) => row(from + i, escHtml(line)))).join('');
+    const rows = plain ? null : splitHl(lines.join('\n')).map((l, i) => row(i, l));
+    const CHUNK = 80;
+    const renderRows = (from, to) => {
+      let out = '';
+      for (let start = from; start < to; start += CHUNK) {
+        const end = Math.min(to, start + CHUNK);
+        const body = (rows ? rows.slice(start, end)
+          : lines.slice(start, end).map((l, i) => row(start + i, escHtml(l)))).join('');
+        const attrs = plain ? ` data-from="${start}" data-to="${end}"` : '';
+        out += `<div class="cfp-chunk"${attrs} style="contain-intrinsic-size:auto ${(end - start) * 20}px">${body}</div>`;
+      }
+      return out;
+    };
     const maxLn = lines.length;
     const linked = line > 0 && line <= maxLn;
     // Mount only the linked region before opening the split. Scroll anchoring keeps it in place as earlier rows arrive.
     const initialRows = 200, batchSize = 600;
     let first = maxLn > 1000 && linked ? Math.max(0, line - 1 - initialRows / 2) : 0;
     let last = maxLn > 1000 ? Math.min(maxLn, first + initialRows) : maxLn;
-    const page = openChatPanel(owner, { title, path: file, sub: file.split(/[\\/]/).slice(-2).join('/'), icon: linkFileIcon(file),
-      rows: renderRows(first, last), line: linked ? line - first : 0, maxLn });
-    // Highlight.js is lazy: if it lands after this plain render (and the panel
-    // is still open), swap the same-key page for the highlighted one.
-    if (!window.hljs && !plain) ensureHljs().then(() => { if (window.hljs && page?.isConnected) openChatFilePanel(owner, file, title, text, line); });
-    if (!page || (first === 0 && last === maxLn)) return;
+    let page;
+    if (targetPage) {
+      page = targetPage;
+      page.dataset.path = file;
+      page.style.setProperty('--cfp-digits', Math.max(3, String(maxLn).length));
+      page.classList.remove('cfp-page-pdf', 'cfp-page-sheet');
+      const bodyEl = page.querySelector('.cfp-body');
+      bodyEl.classList.remove('cfx-body');
+      bodyEl.innerHTML = `<div class="cfp-code">${renderRows(first, last)}</div>`;
+      const targetRow = linked && bodyEl.querySelectorAll('.cfp-row')[line - first - 1];
+      if (targetRow) {
+        targetRow.classList.add('cfp-target');
+        const tr = targetRow.getBoundingClientRect(), br = bodyEl.getBoundingClientRect();
+        bodyEl.scrollTop += tr.top - br.top - (bodyEl.clientHeight - tr.height) / 2;
+      } else bodyEl.scrollTop = 0;
+    } else {
+      page = openChatPanel(owner, { title, path: file, sub: file.split(/[\\/]/).slice(-2).join('/'), icon: linkFileIcon(file),
+        rows: renderRows(first, last), line: linked ? line - first : 0, maxLn });
+    }
+    if (!page) return;
+    const gen = (page._cfpGen = (page._cfpGen || 0) + 1);
+    const alive = () => page.isConnected && page._cfpGen === gen;
     const code = page.querySelector('.cfp-code');
+    let chunkObs = null;
+    const observePending = () => {
+      if (!chunkObs || !alive()) return;
+      for (const el of code.querySelectorAll('.cfp-chunk[data-from]')) {
+        if (!el._cfpObs) { el._cfpObs = true; chunkObs.observe(el); }
+      }
+    };
+    if (plain) {
+      const startLazyHl = () => {
+        if (!alive() || !window.hljs?.getLanguage(lang)) return;
+        const bodyEl = page.querySelector('.cfp-body');
+        chunkObs = new IntersectionObserver(entries => {
+          if (!alive()) { chunkObs.disconnect(); return; }
+          for (const entry of entries) {
+            if (!entry.isIntersecting) continue;
+            const el = entry.target, s = +el.dataset.from, e = +el.dataset.to;
+            if (!Number.isFinite(s) || !Number.isFinite(e)) continue;
+            delete el.dataset.from; delete el.dataset.to;
+            chunkObs.unobserve(el);
+            const hlLines = splitHl(hljs.highlight(lines.slice(s, e).join('\n'), { language: lang, ignoreIllegals: true }).value);
+            const texts = el.querySelectorAll('.cfp-text');
+            for (let k = 0; k < texts.length && k < hlLines.length; k++) texts[k].innerHTML = hlLines[k];
+          }
+        }, { root: bodyEl, rootMargin: '400px 0px' });
+        observePending();
+      };
+      if (window.hljs) startLazyHl();
+      else ensureHljs().then(startLazyHl);
+    } else if (!window.hljs) {
+      // Highlight.js is lazy: if it lands after this plain render (and the panel
+      // is still open), swap the same-key page for the highlighted one.
+      ensureHljs().then(() => { if (window.hljs && alive()) openChatFilePanel(owner, file, title, text, line, targetPage); });
+    }
+    if (first === 0 && last === maxLn) return;
     const fill = () => {
-      if (!page.isConnected) return; // closed or replaced while loading
+      if (!alive()) { chunkObs?.disconnect(); return; } // closed or navigated away while loading
       const before = Math.max(0, first - batchSize), after = Math.min(maxLn, last + batchSize);
       if (before < first) code.insertAdjacentHTML('afterbegin', renderRows(before, first));
       if (last < after) code.insertAdjacentHTML('beforeend', renderRows(last, after));
       first = before; last = after;
+      observePending();
       if (first > 0 || last < maxLn) requestIdleCallback(fill, { timeout: 50 });
     };
     requestAnimationFrame(() => requestIdleCallback(fill, { timeout: 50 }));
@@ -15597,10 +15775,28 @@
     page.setAttribute('role', 'tabpanel');
     page.setAttribute('aria-label', title);
     // A diff's icon and title are already its tab's: its head keeps only the +/- counts.
-    page.innerHTML = `<div class="cfp-head">${diff ? '' : `<i class="ph ${icon}" aria-hidden="true"></i><span class="cfp-title">${escHtml(title)}</span>`}`
-      + `<span class="cfp-path"${path ? ` title="${escHtml(title)}"` : ''}>${escHtml(sub)}</span>`
-      + (path && window.electronAPI?.showInFolder ? '<button type="button" class="cfp-icon" data-act="reveal" aria-label="Show in folder" data-tip="Show in folder"><i class="ph ph-folder-open" aria-hidden="true"></i></button>' : '')
-      + '</div>' // closing is on the tab (and Esc closes the panel)
+    // A file's icon and title are already its tab's too: its head is a slim breadcrumb strip + Copy path / Show in folder.
+    let headHtml;
+    if (!diff && path) {
+      const sep = path.includes('\\') && !path.includes('/') ? '\\' : '/';
+      const dirPath = path.replace(/[\\/][^\\/]+$/, '');
+      const crumbs = (sub || title).split(/[\\/]/).filter(Boolean);
+      const crumbHtml = crumbs.map((s, idx) =>
+        (idx ? '<i class="ph ph-caret-right cfp-crumb-sep" aria-hidden="true"></i>' : '')
+        + (idx === crumbs.length - 1
+          ? `<span class="cfp-crumb-leaf">${escHtml(s)}</span>`
+          : `<button type="button" class="cfp-crumb-btn" data-crumb-dir="${escHtml(dirPath || sep)}">${escHtml(s)}</button>`)
+      ).join('');
+      headHtml = `<div class="cfp-head cfp-head-crumb"><span class="cfp-crumbs" title="${escHtml(path)}">${crumbHtml}</span>`
+        + '<button type="button" class="cfp-icon" data-act="copy-path" aria-label="Copy path" data-tip="Copy path"><i class="ph ph-copy" aria-hidden="true"></i></button>'
+        + (window.electronAPI?.showInFolder ? '<button type="button" class="cfp-icon" data-act="reveal" aria-label="Show in folder" data-tip="Show in folder"><i class="ph ph-folder-open" aria-hidden="true"></i></button>' : '')
+        + '</div>';
+    } else {
+      headHtml = `<div class="cfp-head">${diff ? '' : `<i class="ph ${icon}" aria-hidden="true"></i><span class="cfp-title">${escHtml(title)}</span>`}`
+        + `<span class="cfp-path"${path ? ` title="${escHtml(title)}"` : ''}>${escHtml(sub)}</span>`
+        + '</div>';
+    }
+    page.innerHTML = headHtml // closing is on the tab (and Esc closes the panel)
       + `<div class="cfp-body" tabindex="0" aria-label="${escHtml(title)} (read-only)"><div class="cfp-code">${rows}</div></div>`;
     if (html) page.innerHTML = html; // a page of its own kind (a browser page brings its toolbar and body)
     page.classList.toggle('cfp-page-pdf', !!page.querySelector('.cfp-pdf'));
@@ -15636,28 +15832,184 @@
     }
     return page;
   }
-  // Files: the chat's folder as a tree in its right panel. Folders load when opened; a file opens as a read-only tab.
-  // Git status letters (M/A/D/U) sit on the right of changed files.
-  function openChatFilesPanel(owner) {
-    const root = chatCwd(owner);
+  // Files: tree-based folder explorer + in-place file viewer in one Files tab, with clickable breadcrumbs,
+  // toggleable quick filter, New file/folder, hover @ mention, indent guides, dimmed noise dirs, and keyboard nav.
+  const CFX_DIM_DIRS = new Set(['node_modules', 'dist', 'release', 'build', '.git', '.next', '.nuxt', '.cache', 'out', 'coverage', '__pycache__', 'target', '.venv', 'venv']);
+  function openChatFilesPanel(owner, initialDir = null, openFile = null) {
+    owner = chatRightPanelHost(owner) || owner;
+    const root = (chatCwd(owner) || '').replace(/[\\/]+$/, '') || '/';
     if (!root || !window.electronAPI?.listDir) return;
-    const name = root.split(/[\\/]/).filter(Boolean).pop() || root;
-    const page = openChatPanel(owner, { key: 'files', title: 'Files', icon: 'ph-folder ft-folder', sub: root,
-      html: `<div class="cfp-head cfx-head"><span class="cfp-title">${escHtml(name)}</span><span class="cfp-path" title="${escHtml(root)}"><bdi>${escHtml(root)}</bdi></span>`
-        + '<button type="button" class="cfp-icon" data-fx="collapse" aria-label="Collapse folders" data-tip="Collapse folders"><i class="ph ph-arrows-in-line-vertical" aria-hidden="true"></i></button>'
-        + '<button type="button" class="cfp-icon" data-fx="refresh" aria-label="Refresh" data-tip="Refresh"><i class="ph ph-arrow-clockwise" aria-hidden="true"></i></button></div>'
+    const existing = owner._filePanel?.isConnected && owner._filePanel.querySelector(':scope > .cfp-page[data-key="files"]');
+    if (existing?._cfxNav) {
+      activateChatPanelTab(existing);
+      owner._rightHidden = false;
+      const wsp = wsOf(owner);
+      if (wsp && owner._panelGuest) { owner._panelGuest = null; activateTerminal(wsp.id, owner.id); }
+      else if (wsp) syncChatPanels(wsp);
+      if (openFile?.path) void existing._cfxNav.showFile(openFile.path, openFile.line || 0, openFile.attachment ?? true);
+      else void existing._cfxNav.showTree(initialDir);
+      return;
+    }
+    const sep = root.includes('\\') && !root.includes('/') ? '\\' : '/';
+    const norm = p => String(p || '').replace(/[\\/]+$/, '') || sep;
+    const rootNorm = norm(root);
+    const rootName = rootNorm.split(/[\\/]/).filter(Boolean).pop() || rootNorm;
+    const relOf = p => {
+      const n = norm(p);
+      return n.startsWith(rootNorm + sep) || n.startsWith(rootNorm + '/') ? n.slice(rootNorm.length + 1) : n;
+    };
+    const mentionInChat = filePath => {
+      const rel = relOf(filePath);
+      if (!rel || !thrInput) return;
+      const cur = thrInput.value, needSpace = cur && !/\s$/.test(cur);
+      thrInput.value = `${cur}${needSpace ? ' ' : ''}@${rel} `;
+      thrInput.selectionStart = thrInput.selectionEnd = thrInput.value.length;
+      if (curChat()) { curChat()._draft = thrInput.value; if (curChat().chat) curChat().chat.draft = thrInput.value; }
+      autosizeThreadInput(); syncSendBtn(); thrInput.focus({ preventScroll: true });
+    };
+    const page = openChatPanel(owner, { key: 'files', title: 'Files', icon: 'ph-folder ft-folder', sub: rootNorm,
+      html: '<div class="cfp-head cfp-head-crumb cfx-head"></div>'
+        + '<div class="cfx-search-bar" hidden><label class="cfx-search-box"><i class="ph ph-magnifying-glass" aria-hidden="true"></i>'
+        + '<input type="text" class="cfx-search-input" placeholder="Filter files…" aria-label="Filter files" autocomplete="off" spellcheck="false">'
+        + '<button type="button" class="cfx-search-x" aria-label="Clear filter" hidden><i class="ph ph-x" aria-hidden="true"></i></button></label></div>'
         + '<div class="cfp-body cfx-body" tabindex="0" role="tree" aria-label="Files"></div>' });
     if (!page) return;
-    const body = page.querySelector('.cfx-body');
-    let status = {};
-    const rowHtml = (e, depth) => `<div class="cfx-item" role="treeitem"${e.dir ? ' aria-expanded="false"' : ''} data-path="${escHtml(e.path)}" style="--d:${depth}" title="${escHtml(e.path)}">`
-      + `<i class="ph ${e.dir ? 'ph-caret-right' : ''} cfx-caret" aria-hidden="true"></i><i class="ph ${e.dir ? 'ph-folder ft-folder' : linkFileIcon(e.name)}" aria-hidden="true"></i>`
-      + `<span class="cfx-name">${escHtml(e.name)}</span>${status[e.path] ? `<span class="cfx-git" data-git="${status[e.path]}">${status[e.path]}</span>` : ''}</div>`;
-    const load = async (dir, after, depth) => {
+    const head = page.querySelector('.cfx-head'), body = page.querySelector('.cfp-body');
+    const searchBar = page.querySelector('.cfx-search-bar'), searchInput = page.querySelector('.cfx-search-input'), searchClear = page.querySelector('.cfx-search-x');
+    const treeEl = document.createElement('div');
+    treeEl.className = 'cfx-tree';
+    let curFile = null, status = {}, dirStatus = {}, treeLoaded = false, treeScroll = 0, searchOpen = false, allFilesCache = null;
+    const computeDirStatus = map => {
+      const out = {};
+      for (const [fp, st] of Object.entries(map || {})) {
+        let d = norm(fp).replace(/[\\/][^\\/]+$/, '');
+        while (d && d.length >= rootNorm.length && d !== rootNorm) {
+          if (!out[d] || st === 'M') out[d] = st;
+          const next = d.replace(/[\\/][^\\/]+$/, '');
+          if (next === d) break;
+          d = next;
+        }
+      }
+      return out;
+    };
+    const promptCreate = (targetDir, isDir) => {
+      if (!window.electronAPI?.createPath) return;
+      const baseDir = norm(targetDir || rootNorm);
+      showPrompt(isDir ? 'New folder' : 'New file', '', { labelIcon: isDir ? 'ph-folder-simple-plus' : 'ph-plus', placeholder: isDir ? 'folder-name' : 'file.js' }, async name => {
+        name = (name || '').trim();
+        if (!name) return;
+        const created = await window.electronAPI.createPath(baseDir, name, isDir);
+        if (!created) { zoomBadge(`Could not create ${name}`); return; }
+        allFilesCache = null;
+        await refreshTree();
+        if (isDir) await revealInTree(created);
+        else void showFile(created);
+      });
+    };
+    const selectedDir = () => {
+      const sel = treeEl.querySelector('.cfx-item.sel');
+      if (!sel) return rootNorm;
+      return sel.hasAttribute('aria-expanded') ? sel.dataset.path : norm(sel.dataset.path).replace(/[\\/][^\\/]+$/, '') || rootNorm;
+    };
+    const toggleSearch = (open = !searchOpen) => {
+      if (curFile) return;
+      searchOpen = !!open;
+      searchBar.hidden = !searchOpen;
+      head.querySelector('[data-fx="search"]')?.setAttribute('aria-pressed', String(searchOpen));
+      if (searchOpen) {
+        searchInput.focus(); searchInput.select();
+        if (!allFilesCache && window.electronAPI?.chatFiles) {
+          void window.electronAPI.chatFiles(rootNorm).then(list => { allFilesCache = Array.isArray(list) ? list : []; if (searchOpen && searchInput.value.trim()) renderSearch(); }).catch(() => {});
+        }
+      } else {
+        searchInput.value = ''; searchClear.hidden = true;
+        if (!curFile && body.firstElementChild !== treeEl) { body.replaceChildren(treeEl); body.scrollTop = treeScroll; }
+      }
+    };
+    const renderSearch = () => {
+      const q = searchInput.value.trim().toLowerCase();
+      searchClear.hidden = !q;
+      if (!q) { body.replaceChildren(treeEl); body.scrollTop = treeScroll; return; }
+      const list = (allFilesCache || []).filter(f => !f.dir && f.rel.toLowerCase().includes(q)).slice(0, 80);
+      if (!list.length) {
+        body.innerHTML = '<div class="cfp-empty"><i class="ph ph-magnifying-glass" aria-hidden="true"></i><span>No matching files</span></div>';
+        return;
+      }
+      body.innerHTML = `<div class="cfx-group">${list.map(f => {
+        const full = rootNorm + sep + f.rel.replace(/\//g, sep);
+        const name = f.rel.split('/').pop(), dir = f.rel.includes('/') ? f.rel.slice(0, f.rel.lastIndexOf('/')) : '';
+        const st = status[full];
+        return `<div class="cfx-item" role="treeitem" data-path="${escHtml(full)}" style="--d:0" title="${escHtml(full)}">`
+          + `<i class="ph ${linkFileIcon(name)}" aria-hidden="true"></i>`
+          + `<span class="cfx-name">${escHtml(name)}${dir ? `<span class="cfx-rel">${escHtml(dir)}</span>` : ''}</span>`
+          + '<button type="button" class="cfx-at" data-at-path="' + escHtml(full) + '" aria-label="Mention in chat" data-tip="Mention in chat">@</button>'
+          + (st ? `<span class="cfx-git" data-git="${st}">${st}</span>` : '') + '</div>';
+      }).join('')}</div>`;
+    };
+    const syncHead = () => {
+      const target = curFile || rootNorm;
+      if (curFile) {
+        searchBar.hidden = true;
+        const underRoot = curFile === rootNorm || curFile.startsWith(rootNorm + sep) || curFile.startsWith(rootNorm + '/');
+        const segs = [];
+        if (underRoot) {
+          segs.push({ name: rootName, path: rootNorm });
+          const rel = curFile.slice(rootNorm.length).replace(/^[\\/]+/, '');
+          let acc = rootNorm;
+          for (const part of rel ? rel.split(/[\\/]/) : []) {
+            acc = acc === sep ? sep + part : acc + sep + part;
+            segs.push({ name: part, path: acc });
+          }
+        } else {
+          const parts = curFile.split(/[\\/]/).filter(Boolean);
+          let acc = '';
+          for (const part of parts) {
+            acc = acc ? acc + sep + part : (curFile.startsWith('/') ? '/' + part : part);
+            segs.push({ name: part, path: acc });
+          }
+        }
+        const crumbHtml = segs.map((s, idx) =>
+          (idx ? '<i class="ph ph-caret-right cfp-crumb-sep" aria-hidden="true"></i>' : '')
+          + (idx === segs.length - 1
+            ? `<span class="cfp-crumb-leaf">${escHtml(s.name)}</span>`
+            : `<button type="button" class="cfp-crumb-btn" data-fx="crumb" data-path="${escHtml(s.path)}">${escHtml(s.name)}</button>`)
+        ).join('');
+        head.innerHTML = `<span class="cfp-crumbs" title="${escHtml(curFile)}">${crumbHtml}</span>`
+          + '<button type="button" class="cfp-icon" data-act="copy-path" aria-label="Copy path" data-tip="Copy path"><i class="ph ph-copy" aria-hidden="true"></i></button>'
+          + (window.electronAPI?.showInFolder ? '<button type="button" class="cfp-icon" data-act="reveal" aria-label="Show in folder" data-tip="Show in folder"><i class="ph ph-folder-open" aria-hidden="true"></i></button>' : '');
+      } else {
+        searchBar.hidden = !searchOpen;
+        head.innerHTML = `<span class="cfp-crumbs" title="${escHtml(rootNorm)}"><span class="cfp-crumb-leaf">${escHtml(rootName)}</span></span>`
+          + `<button type="button" class="cfp-icon" data-fx="search" aria-pressed="${searchOpen}" aria-label="Filter files" data-tip="Filter files (Ctrl+F)"><i class="ph ph-magnifying-glass" aria-hidden="true"></i></button>`
+          + (window.electronAPI?.createPath ? '<button type="button" class="cfp-icon" data-fx="new-file" aria-label="New file" data-tip="New file"><i class="ph ph-plus" aria-hidden="true"></i></button>'
+            + '<button type="button" class="cfp-icon" data-fx="new-folder" aria-label="New folder" data-tip="New folder"><i class="ph ph-folder-simple-plus" aria-hidden="true"></i></button>' : '')
+          + '<button type="button" class="cfp-icon" data-fx="collapse" aria-label="Collapse folders" data-tip="Collapse folders"><i class="ph ph-arrows-in-line-vertical" aria-hidden="true"></i></button>'
+          + '<button type="button" class="cfp-icon" data-fx="refresh" aria-label="Refresh" data-tip="Refresh"><i class="ph ph-arrow-clockwise" aria-hidden="true"></i></button>';
+      }
+      const tab = page._tab;
+      if (tab) {
+        const label = curFile ? curFile.split(/[\\/]/).pop() : 'Files';
+        const iconCls = curFile ? linkFileIcon(curFile) : 'ph-folder ft-folder';
+        tab.title = target;
+        tab.querySelector(':scope > i').className = `ph ${iconCls}`;
+        tab.querySelector('.cfp-tab-name').textContent = label;
+        page.setAttribute('aria-label', label);
+      }
+    };
+    const rowHtml = (e, depth) => {
+      const st = e.dir ? dirStatus[norm(e.path)] : status[e.path];
+      const dim = e.dir && CFX_DIM_DIRS.has(e.name) ? ' cfx-dim' : '';
+      return `<div class="cfx-item${dim}" role="treeitem"${e.dir ? ' aria-expanded="false"' : ''}${depth > 0 ? ' data-guide="1"' : ''} data-path="${escHtml(e.path)}" style="--d:${depth}" title="${escHtml(e.path)}">`
+        + `<i class="ph ${e.dir ? 'ph-caret-right' : ''} cfx-caret" aria-hidden="true"></i><i class="ph ${e.dir ? 'ph-folder ft-folder' : linkFileIcon(e.name)}" aria-hidden="true"></i>`
+        + `<span class="cfx-name">${escHtml(e.name)}</span>`
+        + (e.dir ? '' : `<button type="button" class="cfx-at" data-at-path="${escHtml(e.path)}" aria-label="Mention in chat" data-tip="Mention in chat">@</button>`)
+        + (st ? `<span class="cfx-git" data-git="${st}">${st}</span>` : '') + '</div>';
+    };
+    const loadDir = async (dir, after, depth) => {
       const list = await window.electronAPI.listDir(dir).catch(() => null);
-      if (!list) { if (!after) body.innerHTML = '<div class="cfp-empty"><i class="ph ph-warning-circle" aria-hidden="true"></i><span>Couldn’t read this folder</span></div>'; return; }
+      if (!list) { if (!after) treeEl.innerHTML = '<div class="cfp-empty"><i class="ph ph-warning-circle" aria-hidden="true"></i><span>Couldn’t read this folder</span></div>'; return; }
       const html = `<div class="cfx-group">${list.map(e => rowHtml(e, depth)).join('')}</div>`;
-      after ? after.insertAdjacentHTML('afterend', html) : (body.innerHTML = html);
+      after ? after.insertAdjacentHTML('afterend', html) : (treeEl.innerHTML = html);
     };
     const toggle = async item => {
       const open = item.getAttribute('aria-expanded') === 'true';
@@ -15665,37 +16017,145 @@
       item.querySelector('.cfx-caret').className = `ph ${open ? 'ph-caret-right' : 'ph-caret-down'} cfx-caret`;
       item.querySelector('.cfx-caret + i').className = `ph ${open ? 'ph-folder' : 'ph-folder-open'} ft-folder`;
       if (open) item.nextElementSibling?.classList.contains('cfx-group') && item.nextElementSibling.remove();
-      else await load(item.dataset.path, item, +item.style.getPropertyValue('--d') + 1);
+      else await loadDir(item.dataset.path, item, +item.style.getPropertyValue('--d') + 1);
     };
-    const refresh = async () => {
-      const opened = [...body.querySelectorAll('.cfx-item[aria-expanded="true"]')].map(i => i.dataset.path);
-      status = await window.electronAPI.gitStatus?.(root).catch(() => ({})) || {};
-      await load(root, null, 0);
-      for (const p of opened) { const it = [...body.querySelectorAll('.cfx-item')].find(i => i.dataset.path === p); if (it) await toggle(it); }
+    const refreshTree = async () => {
+      const opened = [...treeEl.querySelectorAll('.cfx-item[aria-expanded="true"]')].map(i => i.dataset.path);
+      status = await window.electronAPI.gitStatus?.(rootNorm).catch(() => ({})) || {};
+      dirStatus = computeDirStatus(status);
+      allFilesCache = null;
+      await loadDir(rootNorm, null, 0);
+      treeLoaded = true;
+      for (const p of opened) { const it = [...treeEl.querySelectorAll('.cfx-item')].find(i => i.dataset.path === p); if (it) await toggle(it); }
+      if (searchOpen && searchInput.value.trim() && window.electronAPI?.chatFiles) {
+        allFilesCache = await window.electronAPI.chatFiles(rootNorm).catch(() => []) || [];
+        renderSearch();
+      }
     };
-    page.querySelector('.cfx-head').addEventListener('click', e => {
-      const act = e.target.closest('[data-fx]')?.dataset.fx;
-      if (act === 'refresh') void refresh();
-      else if (act === 'collapse') body.querySelectorAll('.cfx-item[aria-expanded="true"]').forEach(i => { if (i.isConnected) void toggle(i); });
+    const revealInTree = async dirPath => {
+      const target = norm(dirPath);
+      if (!target || target === rootNorm || !(target.startsWith(rootNorm + sep) || target.startsWith(rootNorm + '/'))) return;
+      const parts = target.slice(rootNorm.length).replace(/^[\\/]+/, '').split(/[\\/]/).filter(Boolean);
+      let acc = rootNorm, lastEl = null;
+      for (const part of parts) {
+        acc = acc === sep ? sep + part : acc + sep + part;
+        const el = [...treeEl.querySelectorAll('.cfx-item[aria-expanded]')].find(i => norm(i.dataset.path) === acc);
+        if (!el) break;
+        if (el.getAttribute('aria-expanded') !== 'true') await toggle(el);
+        lastEl = el;
+      }
+      if (lastEl) {
+        treeEl.querySelector('.cfx-item.sel')?.classList.remove('sel');
+        lastEl.classList.add('sel');
+        lastEl.scrollIntoView({ block: 'nearest' });
+      }
+    };
+    const showTree = async (focusDir = null) => {
+      page._cfpGen = (page._cfpGen || 0) + 1;
+      curFile = null;
+      page.dataset.path = rootNorm;
+      page.classList.remove('cfp-page-pdf', 'cfp-page-sheet');
+      body.classList.add('cfx-body');
+      if (searchOpen && searchInput.value.trim()) renderSearch();
+      else body.replaceChildren(treeEl);
+      syncHead();
+      if (!treeLoaded) await refreshTree();
+      if (focusDir && norm(focusDir) !== rootNorm) {
+        if (searchOpen) toggleSearch(false);
+        await revealInTree(focusDir);
+      } else if (!searchOpen) body.scrollTop = treeScroll;
+    };
+    const showFile = async (filePath, line = 0, attachment = true) => {
+      if (!curFile && !searchOpen) treeScroll = body.scrollTop;
+      curFile = filePath;
+      syncHead();
+      await openChatFileLink(owner, filePath, line, attachment, page);
+    };
+    page._cfxNav = { showTree, showFile };
+    searchInput.addEventListener('input', renderSearch);
+    searchInput.addEventListener('keydown', e => {
+      if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); toggleSearch(false); body.focus({ preventScroll: true }); }
+      else if (e.key === 'ArrowDown') { e.preventDefault(); const first = body.querySelector('.cfx-item'); if (first) { body.querySelector('.cfx-item.sel')?.classList.remove('sel'); first.classList.add('sel'); body.focus(); } }
+      else if (e.key === 'Enter') { const first = body.querySelector('.cfx-item'); if (first) { e.preventDefault(); void showFile(first.dataset.path); } }
+    });
+    searchClear.addEventListener('click', () => { searchInput.value = ''; searchClear.hidden = true; renderSearch(); searchInput.focus(); });
+    head.addEventListener('click', e => {
+      const btn = e.target.closest('[data-fx]');
+      if (!btn) return;
+      const fx = btn.dataset.fx;
+      if (fx === 'crumb') void showTree(btn.dataset.path);
+      else if (fx === 'search') toggleSearch();
+      else if (fx === 'new-file') promptCreate(selectedDir(), false);
+      else if (fx === 'new-folder') promptCreate(selectedDir(), true);
+      else if (fx === 'refresh') void refreshTree();
+      else if (fx === 'collapse') treeEl.querySelectorAll('.cfx-item[aria-expanded="true"]').forEach(i => { if (i.isConnected) void toggle(i); });
     });
     body.addEventListener('click', e => {
+      if (curFile) return;
+      const atBtn = e.target.closest('.cfx-at[data-at-path]');
+      if (atBtn) { e.stopPropagation(); mentionInChat(atBtn.dataset.atPath); return; }
       const item = e.target.closest('.cfx-item');
       if (!item) return;
       body.querySelector('.cfx-item.sel')?.classList.remove('sel');
       item.classList.add('sel');
       if (item.hasAttribute('aria-expanded')) void toggle(item);
-      else void openChatFileLink(owner, item.dataset.path, 0, true);
+      else void showFile(item.dataset.path);
+    });
+    body.addEventListener('keydown', e => {
+      if (e.target.closest('input, textarea')) return;
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f' && !curFile) { e.preventDefault(); toggleSearch(true); return; }
+      if (e.key === 'Backspace' && curFile) { e.preventDefault(); void showTree(); return; }
+      if (curFile) return;
+      const items = [...body.querySelectorAll('.cfx-item')];
+      if (!items.length) return;
+      const cur = body.querySelector('.cfx-item.sel'), idx = items.indexOf(cur);
+      const pick = el => { if (!el) return; cur?.classList.remove('sel'); el.classList.add('sel'); el.scrollIntoView({ block: 'nearest' }); };
+      if (e.key === 'ArrowDown') { e.preventDefault(); pick(items[Math.min(items.length - 1, idx + 1)]); }
+      else if (e.key === 'ArrowUp') { e.preventDefault(); pick(items[Math.max(0, idx <= 0 ? 0 : idx - 1)]); }
+      else if (e.key === 'ArrowRight' && cur?.hasAttribute('aria-expanded')) {
+        e.preventDefault();
+        if (cur.getAttribute('aria-expanded') !== 'true') void toggle(cur);
+        else pick(items[idx + 1]);
+      } else if (e.key === 'ArrowLeft' && cur) {
+        e.preventDefault();
+        if (cur.getAttribute('aria-expanded') === 'true') void toggle(cur);
+        else {
+          const grp = cur.parentElement;
+          if (grp?.classList.contains('cfx-group') && grp.previousElementSibling?.classList.contains('cfx-item')) pick(grp.previousElementSibling);
+        }
+      } else if (e.key === 'Enter' && cur) {
+        e.preventDefault();
+        if (cur.hasAttribute('aria-expanded')) void toggle(cur);
+        else void showFile(cur.dataset.path);
+      } else if (e.key === 'F2' && cur && window.electronAPI?.renamePath) {
+        e.preventDefault();
+        const p = cur.dataset.path, base = p.split(/[\\/]/).pop();
+        showPrompt('Rename', base, { labelIcon: 'ph-pencil-simple' }, async name => {
+          name = (name || '').trim();
+          if (name && name !== base) await window.electronAPI.renamePath(p, name);
+          void refreshTree();
+        });
+      } else if (e.key === 'Delete' && cur && window.electronAPI?.trashPath) {
+        e.preventDefault();
+        const p = cur.dataset.path, base = p.split(/[\\/]/).pop();
+        showConfirm(`Move “${base}” to the trash?`, async () => { await window.electronAPI.trashPath(p); void refreshTree(); }, null, { okLabel: 'Move to trash', danger: true });
+      }
     });
     body.addEventListener('contextmenu', e => {
+      if (curFile) return;
       const item = e.target.closest('.cfx-item');
       if (!item) return;
       e.preventDefault();
       body.querySelector('.cfx-item.sel')?.classList.remove('sel');
       item.classList.add('sel');
-      showCtxMenu(e, 'files-item', { path: item.dataset.path, dir: item.hasAttribute('aria-expanded'), root,
-        open: () => item.click(), refresh });
+      const isDir = item.hasAttribute('aria-expanded');
+      showCtxMenu(e, 'files-item', { path: item.dataset.path, dir: isDir, root: rootNorm,
+        open: () => item.click(), refresh: refreshTree, mention: !isDir ? () => mentionInChat(item.dataset.path) : null,
+        newFile: isDir ? () => promptCreate(item.dataset.path, false) : null,
+        newFolder: isDir ? () => promptCreate(item.dataset.path, true) : null });
     });
-    void refresh();
+    if (openFile?.path) void showFile(openFile.path, openFile.line || 0, openFile.attachment ?? true);
+    else void showTree(initialDir);
   }
   // A web page in the chat's right panel, a tab in its strip beside side chats and files (desktop: a <webview>).
   // Its bar: back, forward, reload, the address, and "Open as tab" to move it to a full browser tab.
@@ -15705,7 +16165,7 @@
     const page = openChatPanel(owner, { key: 'web:' + Date.now(), title: url ? host(url) : 'New page', icon: 'ph-globe',
       html: `<div class="cfp-head cfp-web-bar">${btn('back', 'ph-caret-left', 'Back')}${btn('forward', 'ph-caret-right', 'Forward')}${btn('reload', 'ph-arrow-clockwise', 'Reload')}`
         + `<input class="cfp-web-url" type="text" spellcheck="false" autocomplete="off" aria-label="Address">`
-        + `${btn('pick', 'ph-square-dashed-mouse-pointer', 'Pick an element')}${btn('tab', 'ph-arrow-square-out', 'Open as tab')}${btn('more', 'ph-dots-three-vertical', 'More')}</div>`
+        + `${btn('pick', 'ph-square-dashed-mouse-pointer', 'Pick an element')}${btn('float', 'ph-picture-in-picture', 'Float')}${btn('tab', 'ph-arrow-square-out', 'Open as tab')}${btn('more', 'ph-dots-three-vertical', 'More')}</div>`
         + '<div class="cfp-body cfp-web-body"></div>' });
     if (!page) return;
     page.classList.add('cfp-web');
@@ -15783,7 +16243,8 @@
           ctxEl._owner = b;
         }
       } catch {} // the webview API throws before its page is attached
-      if (act === 'tab') { const ws = wsOf(owner); if (ws) { addBrowserTab(ws.id, null, wv.getURL?.() || input.value); closeChatPanelTab(owner, page); } }
+      if (act === 'float') floatChatBrowser(page);
+      else if (act === 'tab') { const ws = wsOf(owner); if (ws) { addBrowserTab(ws.id, null, wv.getURL?.() || input.value); closeChatPanelTab(owner, page); } }
     });
     return page;
   }
@@ -15990,8 +16451,20 @@
       panel.querySelector(':scope > .cfp-page:not([hidden]) .cfp-body')?.focus({ preventScroll: true });
     });
     panel.addEventListener('click', e => {
+      const crumbDir = e.target.closest('.cfp-crumb-btn[data-crumb-dir]')?.dataset.crumbDir;
+      if (crumbDir) { openChatFilesPanel(owner, crumbDir); return; }
       const act = e.target.closest('.cfp-icon, .cfp-empty-btn')?.dataset.act, tab = e.target.closest('.cfp-tab');
       if (act === 'hide') toggleChatRightPanel(owner);
+      else if (act === 'copy-path') {
+        const btn = e.target.closest('.cfp-icon'), p = e.target.closest('.cfp-page')?.dataset.path;
+        if (p) {
+          navigator.clipboard?.writeText(p).catch(() => {});
+          if (btn) {
+            btn.innerHTML = '<i class="ph ph-check" aria-hidden="true"></i>'; btn.classList.add('copied');
+            setTimeout(() => { if (btn.isConnected) { btn.innerHTML = '<i class="ph ph-copy" aria-hidden="true"></i>'; btn.classList.remove('copied'); } }, 1500);
+          }
+        }
+      }
       else if (act === 'reveal') window.electronAPI.showInFolder(e.target.closest('.cfp-page').dataset.path);
       else if (act === 'open-external') window.electronAPI.openDocument(e.target.closest('.cfp-page').dataset.path);
       else if (tab?.dataset.side && e.target.closest('.cfp-tab-x')) closeSideChatTab(owner, tab.dataset.side);
@@ -16910,7 +17383,8 @@
   window.addEventListener('blur', () => { _chatCtrl = _chatAlt = false; syncSendBtn(); });
   // Enter steers an active turn; Ctrl+Enter queues for the next turn, and holding Ctrl shows the queue icon.
   function syncSendBtn() {
-    const c = curChat(), typed = !!(thrInput.value.trim() || _chatFiles.length);
+    const dictating = !!thrSend.closest('.thr-composer')?.matches('.recording, .transcribing');
+    const c = curChat(), typed = !!(thrInput.value.trim() || _chatFiles.length || dictating);
     const editing = !!c?._editingQueued;
     syncQueuedEditUI(c);
     // A pending question with a free-text choice: typed text answers it (like a send), it doesn't steer a running turn.
@@ -16920,9 +17394,7 @@
     const queue = !scheduling && !editing && typed && ((working && (_chatCtrl || _chatStarting.has(c.id))) || (!working && _chatCtrl && !!c?.chat?.queuedMessages?.length)), stop = !editing && working && !typed && !queue;
     thrSend.classList.toggle('stop', stop);
     const resume = !editing && !working && !typed && !!c?.chat?.interruptedAt && !c._resuming && !_chatSending.has(c.id);
-    // Dictating (live or transcribing its last segment): Send waits for the text; Stop still works.
-    const dictating = !stop && !!thrSend.closest('.thr-composer')?.matches('.recording, .transcribing');
-    thrSend.disabled = (!!c?._elsewhere && !stop) || (!stop && !typed && !resume) || dictating;
+    thrSend.disabled = (!!c?._elsewhere && !stop) || (!stop && !typed && !resume);
     const scheduled = !editing && !typed && !working && !resume && c?.chat?.queuedMessages?.some(message => message.sendAt);
     const label = scheduling ? 'Schedule message' : scheduled ? 'Message scheduled' : editing ? 'Save queued message' : queue ? 'Queue message' : stop ? 'Stop' : working ? 'Steer' : resume ? 'Continue' : 'Send';
     const sameTab = thrSend._tab === c;
@@ -17088,12 +17560,29 @@
   thrInput?.addEventListener('keydown', e => {
     if (e.key !== 'Enter' || e.shiftKey || e.isComposing) return;
     e.preventDefault(); e.stopPropagation();
-    if (e.altKey) { if (!chatWorking(curChat())?.ask?.options.some(o => o.input)) openChatSchedule(curChat()); return; } // a question's answer isn't scheduled
+    if (e.altKey) {
+      if (thrSend.closest('.thr-composer')?.matches('.recording, .transcribing') && stopDictationAndRun) {
+        const tab = curChat();
+        stopDictationAndRun(() => { if (curChat() === tab && (thrInput.value.trim() || _chatFiles.length) && !chatWorking(tab)?.ask?.options.some(o => o.input)) openChatSchedule(tab); });
+        return;
+      }
+      if (!chatWorking(curChat())?.ask?.options.some(o => o.input)) openChatSchedule(curChat()); return;
+    } // a question's answer isn't scheduled
     _chatCtrl = e.ctrlKey; syncSendBtn(); thrInput.form.requestSubmit();
   });
   thrPage.querySelector('#sbr-thread-composer')?.addEventListener('submit', async e => {
     e.preventDefault();
     if (curChat()?._elsewhere && !thrSend.classList.contains('stop')) { zoomBadge('This thread is working in another app'); return; }
+    // Clicking Send / Steer / Queue / Schedule while dictating stops the mic, waits for the final transcript,
+    // and then runs the chosen action once the full text lands in the draft.
+    if (thrSend.closest('.thr-composer')?.matches('.recording, .transcribing') && stopDictationAndRun) {
+      const tab = curChat(), mode = thrSend.dataset.mode, ctrl = _chatCtrl;
+      if (stopDictationAndRun(() => {
+        if (curChat() !== tab || (!thrInput.value.trim() && !_chatFiles.length)) return;
+        if (mode === 'Schedule message') { openChatSchedule(tab); return; }
+        _chatCtrl = ctrl; syncSendBtn(); thrInput.form.requestSubmit();
+      })) return;
+    }
     if (thrSend.dataset.mode === 'Schedule message') { openChatSchedule(curChat()); return; }
     if (thrSend.dataset.mode === 'Continue' && !thrInput.value.trim() && !_chatFiles.length) { void continueInterruptedChat(curChat()); return; }
     if (e.submitter === thrSend && thrSend.classList.contains('stop')) { if (curChat()) stopChatTurn(curChat()); return; }
@@ -17700,13 +18189,29 @@
     const segs = threadSegments(w), last = segs[segs.length - 1], h = harnessOf(last?.harness);
     const cwd = chatCwd(w);
     void refreshChatGitBranch(cwd);
-    // "Claude Haiku · Low": a session's model and effort (the agent's name when it ran its default).
-    const modelLabel = seg => [seg?.model && seg.model !== 'default' ? modelName({ harness: seg.harness, model: seg.model }, false) : harnessOf(seg?.harness)?.name || '',
-      seg?.effort && seg.effort !== 'default' ? EFFORT_NAMES[seg.effort] || seg.effort : ''].filter(Boolean).join(' · ');
+    // "Opus · Low": a session's short model name (without provider prefixes) and effort.
+    const shortModel = seg => {
+      if (!seg?.model || seg.model === 'default') return harnessOf(seg?.harness)?.name || '';
+      let name = modelName({ harness: seg.harness, model: seg.model }, true, w);
+      name = name.replace(/\s+·\s+[^·]+$/, '');
+      const slash = name.lastIndexOf('/');
+      if (slash >= 0 && slash < name.length - 1) name = name.slice(slash + 1).trim();
+      return name || harnessOf(seg?.harness)?.name || '';
+    };
+    const modelLabel = seg => {
+      const name = shortModel(seg);
+      const effort = seg?.effort && seg.effort !== 'default' ? EFFORT_NAMES[seg.effort] || seg.effort : '';
+      return name && effort ? `${name} ·\u00A0${effort}` : name || effort;
+    };
     const used = [...new Set([...segs.filter(x => x.used).map(x => x.harness), ...(!w._closed && _tabAgent.get(w.id) ? [_tabAgent.get(w.id)] : [])])];
     const hs = (used.length ? used : last ? [last.harness] : []).map(harnessOf).filter(Boolean);
     // One per agent the thread used, with its latest session's model (the card shows the same agents).
-    const models = hs.map(x => ({ h: x, text: modelLabel(segs.findLast(sg => sg.harness === x.id)) || x.name }));
+    const models = hs.map(x => {
+      const seg = segs.findLast(sg => sg.harness === x.id);
+      const name = shortModel(seg) || x.name;
+      const effort = seg?.effort && seg.effort !== 'default' ? EFFORT_NAMES[seg.effort] || seg.effort : '';
+      return { h: x, name, effort, text: effort ? `${name} · ${effort}` : name };
+    });
     const draft = threadDraft(w);
     return { w, ws: wsOf(w) || findWs(w.workspaceId), h, hs, cwd, project: chatProject(w), folder: chatFolderName(cwd), branch: w.chat?.branch || _gitBranch.get(cwd) || '',
       draft: !!(w._closed && draft), unsent: !!w.chat.draft?.trim(), title: w.chat.title || draft.split('\n')[0].slice(0, 80) || w.label, updated: w.chat.updatedAt || last?.since || w.chat.createdAt || 0, work: chatWorking(w),
@@ -17754,9 +18259,16 @@
     const row = (x, shelf) => {
       const quota = !x.draft && !x.work && threadQuotaError(x.w.chat);
       const quotaStatus = quota ? '<span class="ts-status quota"><i class="ph ph-warning-circle" aria-hidden="true"></i>Quota</span>' : '';
-      const tipRows = [...(quota ? [{ icon: 'ph-warning-circle', text: quota }] : []), ...(x.updated ? [{ icon: 'ph-clock', text: tipDateTime.format(x.updated) }] : []), { icon: 'ph-folder', text: x.cwd || 'No project' }, ...(x.openIn ? [{ icon: 'ph-squares-four', text: x.openIn.label }] : []),
-        ...(x.branch ? [{ icon: 'ph-git-branch', text: x.branch }] : []), ...x.models.map(m => ({ proc: m.h.bin, text: m.text })),
-        ...(x.w.chat.forkOf ? [{ icon: 'ph-git-fork', text: `Forked from ${findThreadByKey(x.w.chat.forkOf)?.chat?.title || 'a deleted thread'}` }] : [])];
+      const metaRows = [
+        ...(quota ? [{ icon: 'ph-warning-circle', text: quota }] : []),
+        ...(x.updated ? [{ icon: 'ph-clock', text: tipDateTime.format(x.updated) }] : []),
+        { icon: 'ph-folder', text: x.cwd || 'No project', mono: !!x.cwd },
+        ...(x.openIn ? [{ icon: 'ph-squares-four', text: x.openIn.label }] : []),
+        ...(x.branch ? [{ icon: 'ph-git-branch', text: x.branch, mono: true }] : []),
+        ...(x.w.chat.forkOf ? [{ icon: 'ph-git-fork', text: `Forked from ${findThreadByKey(x.w.chat.forkOf)?.chat?.title || 'a deleted thread'}` }] : []),
+      ];
+      const agentRows = x.models.map(m => ({ proc: m.h.bin, text: m.name, right: m.effort, agent: true }));
+      const tipRows = agentRows.length ? [...metaRows, { sep: true }, ...agentRows] : metaRows;
       const parent = x.w.chat.forkOf && findThreadByKey(x.w.chat.forkOf);
       const forkBtn = parent ? `<button type="button" class="ts-pin ts-fork" data-act="parent" aria-label="Open parent thread" data-tip="Open parent: ${escHtml(parent.chat?.title || parent.label || 'thread')}"><i class="ph ph-git-fork" aria-hidden="true"></i></button>` : '';
       const end = x.work ? (x.work.wait ? 'Waiting' : fmtSecs(Math.max(0, Math.round((Date.now() - x.work.since) / 1000)))) : ago(x.updated);
@@ -17784,7 +18296,7 @@
           + '<i class="ph ph-chat-circle-dots" aria-hidden="true"></i></button>' : '';
         return (sides.length ? '<div class="ts-thread">' : '') + `<div role="button" tabindex="0" class="ts-card${x.draft ? ' draft' : ''}${unsent}${x.work ? ' working' : ''}" draggable="${!x.draft}" data-tab="${x.w.id}"`
           + ` aria-label="${escHtml(x.title)}${statusLabel}" data-tip="${escHtml(x.draft ? 'Draft' : x.title)}" data-tip-rows="${escHtml(JSON.stringify(tipRows))}">`
-          + `<span class="ts-row">${heading}${pin}${quotaStatus}<span class="ts-end${action ? ' ts-end-act' : ''}"${done}${x.draft || x.work ? '' : '<span class="ts-time"></span>'}${action}</span>${status}</span>`
+          + `<span class="ts-row">${heading}${pin}${quotaStatus}<span class="ts-end${action ? ' ts-end-act' : ''}">${done}${x.draft || x.work ? '' : '<span class="ts-time"></span>'}${action}</span>${status}</span>`
           + (shelf === 'project' ? '' : title)
           + (x.draft ? '' : `<span class="ts-row ts-meta">${x.branch ? `<span class="ts-branch"><i class="ph ph-git-branch" aria-hidden="true"></i><span>${escHtml(x.branch)}</span></span>` : '<span></span>'}`
             + (x.hs.length || forkBtn || kidsBtn ? `<span class="ts-agents">${forkBtn}${x.hs.map(h => `<span class="ts-agent" title="${escHtml(h.name)}"${h.color ? ` style="color:${h.color}"` : ''}>${procIconHtml(h.bin, 'ph-robot')}</span>`).join('')}${kidsBtn}</span>` : '') + '</span>')
@@ -17796,7 +18308,7 @@
       return `<div role="button" tabindex="0" class="ts-card slim${unsent}" draggable="true" data-tab="${x.w.id}"`
         + ` aria-label="${escHtml(x.title)}${statusLabel}" data-tip="${escHtml(x.draft ? 'Draft' : x.title)}" data-tip-rows="${escHtml(JSON.stringify(tipRows))}">`
         + `<span class="ts-lead">${lead}</span>${draftIcon}${title}${pin}${quotaStatus}`
-        + `<span class="ts-end${action ? ' ts-end-act' : ''}"${done}<span class="ts-time"></span>${action}</span></div>`;
+        + `<span class="ts-end${action ? ' ts-end-act' : ''}">${done}<span class="ts-time"></span>${action}</span></div>`;
     };
     const section = (id, label, count, body, folded = false) => {
       if (!count) return '';
@@ -18267,23 +18779,43 @@
     return out + escHtml(text.slice(last));
   }
   // A file link's type icon, from its extension.
-  const FILE_ICONS = { js: 'js', mjs: 'js', cjs: 'js', jsx: 'jsx', ts: 'ts', mts: 'ts', cts: 'ts', tsx: 'tsx', html: 'html', htm: 'html', css: 'css', scss: 'css',
-    py: 'py', rs: 'rs', c: 'c', h: 'c', cpp: 'cpp', cc: 'cpp', hpp: 'cpp', md: 'md', csv: 'csv', sql: 'sql', svg: 'svg', vue: 'vue', pdf: 'pdf', txt: 'txt', xlsx: 'csv', xls: 'csv', docx: 'txt', doc: 'txt',
-    ini: 'ini', toml: 'ini', yml: 'ini', yaml: 'ini', png: 'png', jpg: 'jpg', jpeg: 'jpg', gif: 'image', webp: 'image', bmp: 'image', zip: 'archive', gz: 'archive', tar: 'archive' };
-  // Its color group (an ft-* class, colored in workspace.css); any other file gets ft-other.
+  const FILE_ICONS = {
+    js: 'js', mjs: 'js', cjs: 'js', jsx: 'jsx', ts: 'ts', mts: 'ts', cts: 'ts', tsx: 'tsx',
+    html: 'html', htm: 'html', xml: 'xml', css: 'css', scss: 'css', sass: 'css', less: 'css',
+    md: 'md', mdx: 'md', rst: 'md', json: 'json', jsonc: 'json', json5: 'json',
+    yml: 'yml', yaml: 'yml', env: 'env', ini: 'env', toml: 'env', conf: 'env', cfg: 'env',
+    py: 'py', rs: 'rs', go: 'go', c: 'c', h: 'c', cpp: 'cpp', cc: 'cpp', hpp: 'cpp', cs: 'cs',
+    java: 'java', kt: 'java', kts: 'java', scala: 'java', rb: 'rb', php: 'php',
+    sh: 'sh', bash: 'sh', zsh: 'sh', fish: 'sh', ps1: 'sh', bat: 'sh', cmd: 'sh',
+    vue: 'vue', svelte: 'svelte', csv: 'csv', tsv: 'csv',
+    sql: 'sql', db: 'sql', sqlite: 'sql', sqlite3: 'sql', parquet: 'sql',
+    svg: 'svg', pdf: 'pdf', txt: 'txt', log: 'txt',
+    xlsx: 'xls', xls: 'xls', xlsm: 'xls', xlsb: 'xls', ods: 'xls', numbers: 'xls',
+    docx: 'doc', doc: 'doc', docm: 'doc', odt: 'doc', rtf: 'doc', pages: 'doc',
+    ppt: 'ppt', pptx: 'ppt', pptm: 'ppt', odp: 'ppt', key: 'ppt',
+    mp3: 'audio', wav: 'audio', ogg: 'audio', oga: 'audio', opus: 'audio', flac: 'audio', m4a: 'audio', aac: 'audio',
+    mp4: 'video', m4v: 'video', mov: 'video', webm: 'video', mkv: 'video', avi: 'video', ogv: 'video',
+    png: 'png', jpg: 'jpg', jpeg: 'jpg', gif: 'image', webp: 'image', bmp: 'image', avif: 'image', ico: 'image',
+    zip: 'archive', gz: 'archive', tar: 'archive', tgz: 'archive', rar: 'archive', '7z': 'archive', xz: 'archive', bz2: 'archive',
+  };
+  // Its color group (an ft-* class, colored in workspace-late.css); any other file gets ft-other.
   const FILE_COLORS = Object.fromEntries(Object.entries({
     js: 'js mjs cjs', ts: 'ts mts cts', react: 'jsx tsx', html: 'html htm xml', css: 'css scss sass less', py: 'py', rs: 'rs',
     c: 'c h cpp cc hpp cs', go: 'go', jvm: 'java kt kts scala', rb: 'rb', php: 'php', shell: 'sh bash zsh fish ps1 bat cmd',
     json: 'json jsonc json5', config: 'yml yaml toml ini env conf lock cfg npmrc nvmrc eslintrc prettierrc babelrc editorconfig dockerignore',
-    git: 'gitignore gitattributes gitmodules gitkeep', md: 'md mdx txt rst', data: 'csv tsv sql db sqlite',
-    vue: 'vue', svelte: 'svelte', pdf: 'pdf', svg: 'svg', image: 'png jpg jpeg gif webp bmp ico', archive: 'zip gz tar rar 7z',
+    git: 'gitignore gitattributes gitmodules gitkeep', md: 'md mdx txt rst log',
+    xls: 'xls xlsx xlsm xlsb ods numbers', csv: 'csv tsv', doc: 'doc docx docm odt rtf pages', ppt: 'ppt pptx pptm odp key',
+    data: 'sql db sqlite sqlite3 parquet',
+    vue: 'vue', svelte: 'svelte', pdf: 'pdf', svg: 'svg', image: 'png jpg jpeg gif webp bmp ico avif heic',
+    media: 'mp3 wav ogg flac m4a aac mp4 mov webm mkv avi ogv m4v',
+    archive: 'zip gz tar tgz rar 7z xz bz2',
   }).flatMap(([group, exts]) => exts.split(' ').map(ext => [ext, group])));
   const linkFileIcon = href => {
     const path = href.replace(/#.*$/, '').replace(/:\d+(:\d+)?$/, '');
     if (/[\\/]$/.test(path)) return 'ph-folder ft-folder';
     const base = path.split(/[\\/]/).pop().toLowerCase();
     const ext = (base.match(/\.(\w+)$/) || [])[1];
-    const icon = /^json[c5]?$/.test(ext) ? 'ph-brackets-curly' : FILE_ICONS[ext] ? 'ph-file-' + FILE_ICONS[ext] : ext ? 'ph-file-code' : 'ph-file';
+    const icon = /^\.env(\.|$)/.test(base) ? 'ph-file-env' : FILE_ICONS[ext] ? 'ph-file-' + FILE_ICONS[ext] : ext ? 'ph-file-code' : 'ph-file';
     const group = FILE_COLORS[ext]
       || (/^\.env(\.|$)|(?:^|[.-])lock$/.test(base) ? 'config'
         : /^dockerfile(\.|$)/.test(base) ? 'ts'
@@ -19312,13 +19844,13 @@
   function syncUsageRing(ws, surface = thrPage) {
     const el = threadPart(surface, 'ctx');
     if (!el) return;
-    const h = harnessOf(chatOpts(ws).harness), u = h && _usageLimits?.[h.id];
+    const opts = chatOpts(ws), h = harnessOf(opts.harness), u = h && _usageLimits?.[h.id];
     if (window.electronAPI?.usageLimits && h && usageProviderIds.includes(h.id) && Date.now() - _usageRingAskAt > 60000) {
       _usageRingAskAt = Date.now();
       void refreshUsageLimits();
     }
     const windows = (u?.windows || []).filter(w => Number.isFinite(w.used));
-    setUsageMeter(el, 'meterPlan', windows.length ? { name: h.name, bin: h.bin, plan: u.plan || '', windows } : null);
+    setUsageMeter(el, 'meterPlan', windows.length ? { name: h.name, bin: h.bin, plan: u.plan || '', model: opts.model || '', windows } : null);
   }
   // Markdown images and SVG previews open full screen in the image viewer (zoom, pan, rotate), like attached images.
   onThreadPage('click', e => {
@@ -19345,9 +19877,19 @@
     el.hidden = !ctx && !plan;
     if (el.hidden) { if (_skillPop?.anchor === el) _skillPop.close(); return; }
     const pct = v => Math.min(100, Math.max(0, Math.round(v)));
-    // The plan row shows the shortest window (the session limit); per-model quotas without a length show the fullest one.
-    const cp = ctx && pct(ctx.max ? ctx.used / ctx.max * 100 : 0), top = plan?.windows.reduce((a, b) => (
-      a.mins && b.mins ? (b.mins < a.mins ? b : a) : a.mins ? a : b.mins ? b : b.used > a.used ? b : a));
+    // The plan row shows the picked model's shortest window (session limit); per-model quotas without a length show the fullest one.
+    const planPool = (() => {
+      if (!plan?.windows?.length) return [];
+      const m = String(plan.model || '').toLowerCase();
+      if (plan.windows.some(w => w.group)) {
+        const want = /claude|gpt|codex|\bo[134]\b/.test(m) ? '3p' : 'gemini';
+        const matched = plan.windows.filter(w => w.group === want);
+        if (matched.length) return matched;
+      }
+      return plan.windows;
+    })();
+    const cp = ctx && pct(ctx.max ? ctx.used / ctx.max * 100 : 0), top = planPool.length ? planPool.reduce((a, b) => (
+      a.mins && b.mins ? (b.mins < a.mins ? b : a) : a.mins ? a : b.mins ? b : b.used > a.used ? b : a)) : null;
     el.style.setProperty('--ctx-cells', ctx ? meterCells(cp, 8) : 0);
     el.style.setProperty('--plan-cells', top ? meterCells(usagePercent(top.used), 8) : 0);
     el.classList.toggle('no-ctx', !ctx);
@@ -20813,15 +21355,31 @@
     }
     host.replaceChildren(el);
   }
-  // A submitted OpenUI form in the user's message: label / answer rows (textContent: the values are user input).
+  // A submitted OpenUI form in the user's message: stacked label over quiet pills (choices) or a text block (free text).
   function fillOpenuiAnswer(el) {
     const rows = window.OpenUIView?.answer(el.dataset.src || '');
     if (!rows?.length) { el.remove(); return; }
-    el.replaceChildren(...rows.flatMap(([label, value]) => {
-      const k = document.createElement('span'), v = document.createElement('span');
-      k.className = 'thr-oui-answer-label'; k.textContent = label;
-      v.className = 'thr-oui-answer-value'; v.textContent = value;
-      return [k, v];
+    el.replaceChildren(...rows.map(([label, raw]) => {
+      const grp = document.createElement('div'); grp.className = 'thr-oui-answer-group';
+      const k = document.createElement('span'); k.className = 'thr-oui-answer-label'; k.textContent = label;
+      grp.append(k);
+      const text = String(raw ?? '').trim();
+      const parts = !text.includes('\n') ? text.split(', ').map(s => s.trim()).filter(Boolean) : [];
+      const isPills = parts.length > 1
+        ? parts.every(p => p.length <= 48)
+        : (parts.length === 1 && parts[0].length <= 48);
+      if (isPills) {
+        const pills = document.createElement('div'); pills.className = 'thr-oui-answer-pills';
+        for (const p of parts) {
+          const pill = document.createElement('span'); pill.className = 'thr-oui-answer-pill'; pill.textContent = p;
+          pills.append(pill);
+        }
+        grp.append(pills);
+      } else {
+        const v = document.createElement('div'); v.className = 'thr-oui-answer-text'; v.textContent = text;
+        grp.append(v);
+      }
+      return grp;
     }));
   }
   // A form whose turn has passed (a user message follows it) is answered: the user moved on without its button, or
@@ -21453,17 +22011,20 @@
     return '<i class="ws-mini ph ph-squares-four" aria-hidden="true"></i>';
   }
 
-  function procIconHtml(name, fallback = 'ph-terminal-window') {
+  function procIconHtml(name, fallback = 'ph-terminal-window', mono = false) {
     const key = String(name).toLowerCase().replace(/[\d.]+$/, '');
     const img = window.PROC_ICON_IMAGES?.[key];
     // One-color logos are masks filled with currentColor, so they follow the theme / tint like the SVG paths.
-    if (img) return window.PROC_ICON_MONO?.includes(key)
-      ? `<span class="ws-proc-icon ws-proc-mono" style="--proc-icon:url(${img})" aria-hidden="true"></span>`
+    if (img) return (mono || window.PROC_ICON_MONO?.includes(key))
+      ? `<span class="ws-proc-icon ws-proc-mono" style="--proc-icon:url('${img}')" aria-hidden="true"></span>`
       : `<img class="ws-proc-icon" src="${img}" alt="" aria-hidden="true">`;
     const slug = window.PROC_ICON_ALIAS?.[key];
     const d = slug && window.PROC_ICON_PATHS?.[slug];
-    return d ? `<svg class="ws-proc-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="${d}"/></svg>`
-             : `<i class="ws-proc-icon ph ${fallback}"></i>`;
+    if (d) return `<svg class="ws-proc-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="${d}"/></svg>`;
+    // Dynamic ACP providers use their registry id as bin: draw the registry's currentColor logo.
+    const acp = window.ACP_ICON_SVG?.[String(name).toLowerCase()];
+    return acp ? `<span class="ws-proc-icon ws-proc-svg" aria-hidden="true">${acp}</span>`
+               : `<i class="ws-proc-icon ph ${fallback}"></i>`;
   }
 
   function renderWsProcs(procsEl, processes) {
@@ -21811,6 +22372,12 @@
       // Files tab row: data = { path, dir, root, open, refresh }.
       const api = window.electronAPI, p = data.path, copy = text => navigator.clipboard.writeText(text).catch(() => {});
       item(`<i class="ph ${data.dir ? 'ph-folder-open' : 'ph-file-text'}"></i>`, data.dir ? 'Expand / collapse' : 'Open', '', data.open);
+      if (data.mention) item('<i class="ph ph-at"></i>', 'Mention in chat', '', data.mention);
+      if (data.newFile && api?.createPath) {
+        sep();
+        item('<i class="ph ph-plus"></i>', 'New file', '', data.newFile);
+        item('<i class="ph ph-folder-simple-plus"></i>', 'New folder', '', data.newFolder);
+      }
       if (api?.openInVSCode) item('<img class="ctx-logo" src="icons/vscode.svg" alt="">', 'Open in VS Code', '', () => api.openInVSCode(p));
       if (api?.showInFolder) item('<i class="ph ph-folder-open"></i>', 'Show in folder', '', () => api.showInFolder(p));
       sep();
@@ -22086,6 +22653,10 @@
       item('<i class="ph ph-trash"></i>', 'Delete side chat', '', () => confirmDeleteThread(t, undefined, 'side chat'), true);
     } else if (type === 'chat-file-tab') {
       const { owner, page } = data, pages = [...page.parentElement.querySelectorAll(':scope > .cfp-page')], i = pages.indexOf(page), path = page.dataset.path;
+      if (page.classList.contains('cfp-web')) {
+        item('<i class="ph ph-picture-in-picture"></i>', 'Float', '', () => floatChatBrowser(page));
+        sep();
+      }
       item('<i class="ph ph-x"></i>', 'Close tab', 'Ctrl+W', () => closeChatPanelTab(owner, page));
       const others = item('<i class="ph ph-x-circle"></i>', 'Close other tabs', '', () => pages.filter(p => p !== page).forEach(p => closeChatPanelTab(owner, p)));
       const right = item('<i class="ph ph-arrow-line-right"></i>', 'Close tabs to the right', '', () => pages.slice(i + 1).forEach(p => closeChatPanelTab(owner, p)));
@@ -23091,10 +23662,12 @@
   function confirmProfileSwitch(p) {
     // No-op when re-selecting the already-active profile
     if (_activeProfile && p.id === _activeProfile.id) return;
-    // Await the disk write: config:writeState is routed by _activeProfileId,
-    // so switching before the commit resolves lands the old profile's state in
-    // the NEW profile's file (all profiles end up showing the default content).
-    const doSwitch = () => saveState().then(() => apiProfilesSwitch(p));
+    // Show the splash immediately on switch and flush state right away (no coalesce delay)
+    // so config:writeState lands on the old profile before _activeProfileId changes.
+    const doSwitch = () => {
+      document.getElementById('splash')?.classList.remove('hide');
+      return flushSaveState().then(() => apiProfilesSwitch(p));
+    };
     gatherRunningProcesses().then(running => {
       if (running.length === 0) { doSwitch(); return; }
       showDangerConfirm('Switch profile?', runningMsg(running, 'Switching profiles will terminate them.'), 'Switch', doSwitch);
@@ -25703,6 +26276,7 @@
         svg.removeAttribute('width'); svg.removeAttribute('height');
         const html = new XMLSerializer().serializeToString(svg);
         _provAddIconCache.set(a.id, html);
+        (window.ACP_ICON_SVG ||= {})[a.id] ||= html; // so procIconHtml (rail, tabs, provider rows) finds it too
         document.querySelectorAll(`#prov-add-dialog [data-icon-for="${CSS.escape(a.id)}"]`).forEach(el => { el.innerHTML = html; });
       } catch {}
     };
@@ -25710,7 +26284,7 @@
     else fetch(a.icon).then(r => r.ok ? r.text() : null).then(done).catch(() => done(null));
   }
   function provAddIconHtml(a) {
-    if (window.PROC_ICON_IMAGES?.[a.id] || window.PROC_ICON_PATHS?.[window.PROC_ICON_ALIAS?.[a.id]]) return procIconHtml(a.id, 'ph-robot');
+    if (window.PROC_ICON_IMAGES?.[a.id] || window.PROC_ICON_PATHS?.[window.PROC_ICON_ALIAS?.[a.id]]) return procIconHtml(a.id, 'ph-robot', true);
     const bundled = window.ACP_ICON_SVG?.[a.id]; // official registry logos, bundled in acp-icons.js: instant
     if (bundled) return `<span class="prov-add-reg">${bundled}</span>`;
     const cached = _provAddIconCache.get(a.id);
@@ -25752,7 +26326,7 @@
       `<div class="prov-add-d-meta"><span>${k}</span><span class="prov-add-d-value">${escHtml(v)}</span></div>`).join('');
     if (_provAddSel.kind === 'builtin') {
       const h = harnessOf(_provAddSel.id), st = provState(h);
-      pane.innerHTML = `<span class="prov-add-d-icon" style="--prov-color:${h.color || 'var(--fg)'}">${procIconHtml(h.bin, 'ph-robot')}</span>`
+      pane.innerHTML = `<span class="prov-add-d-icon" style="--prov-color:var(--fg)">${procIconHtml(h.bin, 'ph-robot', true)}</span>`
         + `<span class="prov-add-d-name">${escHtml(h.name)}</span>`
         + `<p class="prov-add-d-desc"><i class="ph ${st.icon} prov-${st.tone}" aria-hidden="true"></i>${escHtml(st.text)} — a TerminalVibe built-in provider.</p>`
         + meta([['ID', h.id], ['Binary', h.bin], ['Source', 'TerminalVibe built-in']]);
@@ -25802,21 +26376,22 @@
     builtinsEl.hidden = !builtins.length;
     builtinsEl.innerHTML = builtins.map(({ h }) =>
       `<li class="prov-add-row${sel({ kind: 'builtin', id: h.id }) ? ' sel' : ''}" data-kind="builtin" data-row-id="${h.id}" tabindex="-1">`
-      + `<span class="prov-logo" style="--prov-color:${h.color || 'var(--fg)'}">${procIconHtml(h.bin, 'ph-robot')}</span>`
+      + `<span class="prov-logo" style="--prov-color:var(--fg)">${procIconHtml(h.bin, 'ph-robot', true)}</span>`
       + `<span class="prov-add-text"><strong>${escHtml(h.name)}</strong></span>`
       + `<span class="prov-add-id">${escHtml(h.id)}</span></li>`).join('');
     const statusEl = dlg.querySelector('.prov-add-status');
     statusEl.textContent = _provAcpError || (_provAcpSearching ? 'Searching the ACP Registry…' : '');
     statusEl.classList.toggle('prov-error', !!_provAcpError);
     const registry = rows.filter(r => r.kind === 'registry');
-    dlg.querySelector('.prov-add-acp').innerHTML = registry.map(({ a }) => {
-      const busy = _provAcpBusyId === a.id;
-      return `<li class="prov-add-row${sel({ kind: 'registry', id: a.id }) ? ' sel' : ''}" data-kind="registry" data-row-id="${escHtml(a.id)}" tabindex="-1">`
-        + `<span class="prov-logo" style="--prov-color:var(--fg)">${busy ? '<span class="prov-add-busy-icon" aria-hidden="true"></span>' : provAddIconHtml(a)}</span>`
-        + `<span class="prov-add-text"><strong>${escHtml(a.name)}</strong></span>`
-        + `<span class="prov-add-id">${busy ? 'Preparing…' : escHtml(a.id)}</span></li>`;
-    }).join('')
+    // The whole registry comes back; rows render a page at a time, more as the list scrolls
+    // (a keyboard selection past the rendered rows grows the page to reach it).
+    const selAt = _provAddSel?.kind === 'registry' ? registry.findIndex(r => r.id === _provAddSel.id) : -1;
+    if (selAt >= _provAcpShown) _provAcpShown = Math.ceil((selAt + 1) / PROV_ACP_PAGE) * PROV_ACP_PAGE;
+    const acpEl = dlg.querySelector('.prov-add-acp');
+    acpEl.innerHTML = registry.slice(0, _provAcpShown).map(({ a }) => provAcpRowHtml(a, sel)).join('')
+      + (registry.length > _provAcpShown ? '<li class="prov-add-more" aria-hidden="true"></li>' : '')
       || (_provAcpResults ? '<li class="prov-add-empty">No agents match your search.</li>' : '');
+    observeProvAcpMore(acpEl);
     dlg.querySelector('.prov-add-localrow').innerHTML =
       `<li class="prov-add-row${sel({ kind: 'local', id: 'local' }) ? ' sel' : ''}" data-kind="local" data-row-id="local" tabindex="-1">`
       + `<span class="prov-logo" style="--prov-color:var(--fg)"><i class="ph ph-terminal-window" aria-hidden="true"></i></span>`
@@ -25827,6 +26402,34 @@
     drawProvAddDetail();
     dlg.querySelector('.prov-add-row.sel')?.scrollIntoView({ block: 'nearest' });
   }
+  const PROV_ACP_PAGE = 30;
+  let _provAcpShown = PROV_ACP_PAGE, _provAcpMoreObs = null;
+  function provAcpRowHtml(a, sel) {
+    const busy = _provAcpBusyId === a.id;
+    return `<li class="prov-add-row${sel({ kind: 'registry', id: a.id }) ? ' sel' : ''}" data-kind="registry" data-row-id="${escHtml(a.id)}" tabindex="-1">`
+      + `<span class="prov-logo" style="--prov-color:var(--fg)">${busy ? '<span class="prov-add-busy-icon" aria-hidden="true"></span>' : provAddIconHtml(a)}</span>`
+      + `<span class="prov-add-text"><strong>${escHtml(a.name)}</strong></span>`
+      + `<span class="prov-add-id">${busy ? 'Preparing…' : escHtml(a.id)}</span></li>`;
+  }
+  // Appends the next page in place when the end-of-list sentinel scrolls into view (no full
+  // redraw, so the scroll position and the detail pane stay put).
+  function observeProvAcpMore(acpEl) {
+    const more = acpEl.querySelector('.prov-add-more');
+    _provAcpMoreObs?.disconnect();
+    if (!more) return;
+    _provAcpMoreObs ||= new IntersectionObserver(entries => {
+      if (!entries.some(e => e.isIntersecting)) return;
+      const list = document.querySelector('#prov-add-dialog .prov-add-acp');
+      const registry = provAddRows().filter(r => r.kind === 'registry');
+      const sel = r => _provAddSel && r.kind === _provAddSel.kind && r.id === _provAddSel.id;
+      const from = _provAcpShown;
+      _provAcpShown += PROV_ACP_PAGE;
+      list.querySelector('.prov-add-more')?.insertAdjacentHTML('beforebegin', registry.slice(from, _provAcpShown).map(({ a }) => provAcpRowHtml(a, sel)).join(''));
+      if (registry.length <= _provAcpShown) list.querySelector('.prov-add-more')?.remove();
+      observeProvAcpMore(list);
+    }, { root: document.querySelector('#prov-add-dialog .prov-add-listcol'), rootMargin: '0px 0px 200px 0px' });
+    _provAcpMoreObs.observe(more);
+  }
   async function runAcpSearch(query) {
     _provAcpQuery = query;
     const api = window.electronAPI;
@@ -25836,6 +26439,7 @@
       const res = await api.acpRegistrySearch(query);
       if (_provAcpQuery !== query) return; // a newer query owns the list now
       _provAcpResults = res;
+      _provAcpShown = PROV_ACP_PAGE;
     } catch (e) {
       if (_provAcpQuery !== query) return;
       _provAcpResults = null; _provAcpError = `Could not read the ACP Registry: ${e.message}`;

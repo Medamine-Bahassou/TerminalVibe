@@ -67,6 +67,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   listDir: (dir) => ipcRenderer.invoke('fs:list-dir', dir),
   gitStatus: (cwd) => ipcRenderer.invoke('git:status', cwd),
   renamePath: (file, name) => ipcRenderer.invoke('fs:rename', file, name),
+  createPath: (dir, name, isDir) => ipcRenderer.invoke('fs:create', dir, name, !!isDir),
   trashPath: (file) => ipcRenderer.invoke('fs:trash', file),
   openInVSCode: (target) => ipcRenderer.invoke('shell:open-in-vscode', target),
   agentSettings: (id, harness) => ipcRenderer.invoke('terminal:agent-settings', id, harness),

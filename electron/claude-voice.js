@@ -111,10 +111,10 @@ function setupClaudeVoice({ ipcMain, dir, env, spawn = (...a) => require('node-p
     if (!keep) { close(s); return { text: '' }; }
     s.stopping = true; s.out = '';
     if (!s.ended) s.pty.write(' ');
-    const done = () => s.text !== null || /No speech detected|No audio detected/i.test(plain(s.out));
+    const done = () => s.text !== null || /No speech|No audio|Nothing heard|Dictation (stopped|cancelled|failed)/i.test(plain(s.out));
     // Three words or more submit themselves. Fewer, or words kept after Claude Code stopped by itself, wait for Enter.
-    let hit = await until(s, s.ended ? 50 : 4000, done);
-    for (let i = 0; i < 6 && !hit && !s.closed; i++) { s.pty.write('\r'); hit = await until(s, 1500, done); }
+    let hit = await until(s, s.ended ? 50 : 2500, done);
+    for (let i = 0; i < 3 && !hit && !s.closed; i++) { s.pty.write('\r'); hit = await until(s, 1000, done); }
     const { text } = s;
     if (text !== null) await wait(200); // let Claude Code take the block before it goes
     close(s);

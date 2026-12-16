@@ -20,6 +20,17 @@ function expandSlashSkill(text, references, skills) {
   // The whole message as args, $skill included: the transcript then still holds what was typed (threads.js shows it once).
   return '/' + first[1] + ' ' + text;
 }
+function appendSkillPaths(text, references, skills) {
+  const byName = new Map((skills || []).filter(s => s?.name && s?.path).map(s => [s.name, s.path]));
+  const seen = new Set(), notes = [];
+  for (const m of references) {
+    const name = m[1], p = byName.get(name);
+    if (!p || seen.has(name)) continue;
+    seen.add(name);
+    notes.push(`"${name}" (${p})`);
+  }
+  return notes.length ? `${text}\n\n(Read and follow the skill${notes.length > 1 ? 's' : ''} ${notes.join(', ')}.)` : text;
+}
 
 // A Windows npm shim (.cmd) can't be spawned directly. It wraps `node <script>`: run that instead, so
 // arguments (JSON settings, paths) are passed as-is, never re-parsed by cmd.exe.
@@ -335,8 +346,15 @@ class ClaudeSession extends Session {
     if (!/^\s*\//.test(text) && text.includes('$')) {
       const references = [...skillReferences(text)];
       if (references.length) {
-        const skills = require('./chat-complete').listClaudeSkills(this.cwd, undefined, this.env);
-        text = expandSlashSkill(text, references, skills);
+        const { listClaudeSkills, listAgentSkills } = require('./chat-complete');
+        const skills = listClaudeSkills(this.cwd, undefined, this.env);
+        const agentSkills = listAgentSkills(this.cwd);
+        const expanded = expandSlashSkill(text, references, skills);
+        // Skills that live only in .agents/skills (not ~/.claude/skills) aren't registered as Claude slash commands:
+        // include their SKILL.md path so Claude Code can read and follow them directly.
+        const sharedOnly = agentSkills.filter(s => s.path && !/[\\/]\.claude[\\/]/.test(s.path));
+        const sharedRefs = references.filter(m => sharedOnly.some(s => s.name === m[1]));
+        text = sharedRefs.length ? appendSkillPaths(expanded, sharedRefs, sharedOnly) : expanded;
       }
     }
     const content = images.length ? [{ type: 'text', text }, ...images.map(({ mediaType, data }) => ({
@@ -776,9 +794,18 @@ class AcpSession extends Session {
       try {
         await this.apply(this.options);
         const references = /^\s*\//.test(text) ? [] : [...skillReferences(text)];
-        const { listAntigravitySkills, dedupeSkills } = require('./chat-complete');
-        const ownSkills = this.harness === 'antigravity' ? listAntigravitySkills(this.cwd, undefined, this.env) : [];
-        const prompt = references.length ? expandSlashSkill(text, references, dedupeSkills([...(await this.listSkills()), ...ownSkills])) : text;
+        const { listAntigravitySkills, listAgentSkills, dedupeSkills } = require('./chat-complete');
+        const nativeSkills = await this.listSkills();
+        const ownSkills = this.harness === 'antigravity'
+          ? listAntigravitySkills(this.cwd, undefined, this.env)
+          : listAgentSkills(this.cwd);
+        const allSkills = dedupeSkills([...nativeSkills, ...ownSkills]);
+        let prompt = references.length ? expandSlashSkill(text, references, allSkills) : text;
+        if (references.length && this.harness !== 'antigravity') {
+          const nativeNames = new Set(nativeSkills.map(s => s.name));
+          const extraRefs = references.filter(m => !nativeNames.has(m[1]));
+          if (extraRefs.length) prompt = appendSkillPaths(prompt, extraRefs, ownSkills);
+        }
         if (!this.alive || rev !== (this.interruptRevision || 0) || token.steered) { this.endTurn(null); return; }
         const r = await this.rpc('session/prompt', { sessionId: this.sessionId, prompt: [{ type: 'text', text: prompt }] });
         if (r?.usage && typeof r.usage === 'object') {
