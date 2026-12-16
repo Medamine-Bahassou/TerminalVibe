@@ -542,6 +542,12 @@ function createWindow() {
   } else {
     mainWindow.loadFile(path.join(__dirname, '..', 'dist', 'index.html'));
   }
+  // Warm the node-pty native load while the renderer parses app.js, so the
+  // first terminal:create doesn't pay it. Deliberately NOT spawning the first
+  // PTY here: the renderer owns its id/cols/rows/cwd and the data listener, and
+  // main has no output buffer — a pre-spawned shell's early output would be
+  // dropped, and a fresh create would kill+respawn it anyway (createTerminal).
+  mainWindow.webContents.once('did-start-loading', () => { try { pty ??= require('node-pty'); } catch {} });
 
   // Strip X-Frame-Options and CSP frame-ancestors so <webview> guests can
   // load sites like YouTube that block embedding by default.

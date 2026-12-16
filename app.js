@@ -1609,16 +1609,19 @@
       if (agentBrowserReady) ws.send(JSON.stringify({ type: 'agent:ready' }));
 
       if (workspaces.length) {
-        for (const ws of workspaces) {
-          const terms = getWorkspaceTerminals(ws);
-          for (const t of terms) {
-            if (t.pending) {
-              const slot = getSlotDimensions(t);
-              sendControl({ type: 'create', id: t.id, cols: slot.cols, rows: slot.rows, cwd: t.cwd || null, argv: t.argv || [] });
-              t.pending = false;
+        const endPrefetch = typeof prefetchSlotDimensions === 'function' ? prefetchSlotDimensions(workspaces.flatMap(ws => getWorkspaceTerminals(ws))) : (() => {});
+        try {
+          for (const ws of workspaces) {
+            const terms = getWorkspaceTerminals(ws);
+            for (const t of terms) {
+              if (t.pending) {
+                const slot = getSlotDimensions(t);
+                sendControl({ type: 'create', id: t.id, cols: slot.cols, rows: slot.rows, cwd: t.cwd || null, argv: t.argv || [] });
+                t.pending = false;
+              }
             }
           }
-        }
+        } finally { endPrefetch(); }
       } else {
         try { createWorkspace('Main'); } catch (e) { console.error('createWorkspace failed:', e); }
       }
@@ -1973,14 +1976,20 @@
       try { createWorkspace('Main'); } catch (e) { console.error('createWorkspace failed:', e); }
       return;
     }
-    const background = [];
+    const background = [], immediate = [];
     for (const wsp of workspaces) {
       for (const entry of getWorkspaceTerminals(wsp)) {
         if (!entry.pending) continue;
-        if (!nativePtyReady || isTermOnScreen(wsp, entry.id) || entry.runCmd || entry.argv?.length) restorePendingTerminal(entry);
+        if (!nativePtyReady || isTermOnScreen(wsp, entry.id) || entry.runCmd || entry.argv?.length) immediate.push(entry);
         else background.push(entry);
       }
     }
+    // One layout pass for every visible restore below, instead of a forced
+    // reflow per terminal interleaved with its create. (typeof guard: tests
+    // extract this function with stubbed globals.)
+    const endPrefetch = typeof prefetchSlotDimensions === 'function' ? prefetchSlotDimensions(immediate) : (() => {});
+    try { for (const entry of immediate) restorePendingTerminal(entry); }
+    finally { endPrefetch(); }
     const startNext = () => {
       while (background.length) {
         const entry = background.shift();
@@ -3824,9 +3833,38 @@
       "'Cascadia Mono', 'Menlo', 'DejaVu Sans Mono', 'Liberation Mono', monospace");
   }
 
+  // The WebGL/Canvas renderer scripts are no longer <script> tags in index.html:
+  // their parse cost is only paid on the first terminal that needs a GPU/canvas
+  // renderer (the DOM renderer paints until then). Loads are deduped per addon;
+  // resolves false (never rejects) when the script or its global is missing, so
+  // callers fall back to the DOM renderer instead of retrying every sync.
+  const _rendererAddonLoads = {};
+  function _ensureRendererAddon(kind) {
+    const present = () => kind === 'webgl' ? typeof WebglAddon !== 'undefined' : typeof CanvasAddon !== 'undefined';
+    if (present()) return Promise.resolve(true);
+    if (!_rendererAddonLoads[kind]) {
+      _rendererAddonLoads[kind] = new Promise(resolve => {
+        const s = document.createElement('script');
+        s.src = `vendor/xterm/xterm-addon-${kind}.js`;
+        s.onload = () => resolve(present());
+        s.onerror = () => resolve(false);
+        document.head.append(s);
+      });
+    }
+    return _rendererAddonLoads[kind];
+  }
+
   function _useCanvas(entry) {
     const term = entry.term;
-    if (term._canvasAddon) return;
+    if (term._canvasAddon || entry._canvasFailed) return;
+    if (typeof CanvasAddon === 'undefined') {
+      _ensureRendererAddon('canvas').then(ok => {
+        if (!ok) { entry._canvasFailed = true; return; }
+        // Still wanted (no WebGL won the race, terminal not disposed meanwhile)?
+        if (entry.term === term && !term._webglAddon) _useCanvas(entry);
+      });
+      return;
+    }
     try {
       const addon = new CanvasAddon.CanvasAddon();
       term.loadAddon(addon);
@@ -3910,6 +3948,20 @@
       };
       if (window.requestIdleCallback) requestIdleCallback(attach, { timeout: 600 });
       else requestAnimationFrame(() => setTimeout(attach, 0));
+      return;
+    }
+    if (typeof WebglAddon === 'undefined') {
+      // Renderer script not fetched yet: load it async (DOM renderer paints
+      // meanwhile) and re-sync once it lands, instead of throwing into the
+      // WebGL-unavailable path below. Guarded so parallel syncs queue one load.
+      if (!entry._webglLoadQueued) {
+        entry._webglLoadQueued = true;
+        _ensureRendererAddon('webgl').then(ok => {
+          entry._webglLoadQueued = false;
+          if (!ok) { entry._webglUnavailable = true; if (entry.term === term) _useCanvas(entry); return; }
+          if (entry.term === term && !entry.dead) _syncWebgl(entry, true);
+        });
+      }
       return;
     }
     let live = 0, oldest = null, oldestT = Infinity;
@@ -5538,7 +5590,7 @@
     return entry;
   }
 
-  function getSlotDimensions(entry) {
+  function computeSlotDimensions(entry) {
     if (entry && entry.fit && typeof entry.fit.proposeDimensions === 'function') {
       try {
         const d = entry.fit.proposeDimensions();
@@ -5552,6 +5604,22 @@
       return { cols: Math.max(1, Math.floor(w / cw)), rows: Math.max(1, Math.floor(h / ch)) };
     }
     return { cols: 80, rows: 24 };
+  }
+
+  // Boot/layout loops measure many slots back-to-back; interleaving each read
+  // with the creates that follow forces a fresh layout per terminal. Batch
+  // callers prefetch every entry's dimensions up front (one layout pass), then
+  // getSlotDimensions serves the prefetched values until the batch ends.
+  let _slotPrefetch = null;
+  function getSlotDimensions(entry) {
+    if (_slotPrefetch && entry && _slotPrefetch.has(entry)) return _slotPrefetch.get(entry);
+    return computeSlotDimensions(entry);
+  }
+  function prefetchSlotDimensions(entries) {
+    const prev = _slotPrefetch;
+    _slotPrefetch = new Map();
+    for (const e of entries) if (e && !_slotPrefetch.has(e)) _slotPrefetch.set(e, computeSlotDimensions(e));
+    return () => { _slotPrefetch = prev; };
   }
 
   // The tab bar's chat button used to rely on :has() rules that re-styled the whole group (and every

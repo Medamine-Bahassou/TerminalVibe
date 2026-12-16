@@ -1149,14 +1149,13 @@ Examples:
   <script defer src="vendor/xterm/xterm-addon-web-links.js"></script>
   <script defer src="vendor/xterm/xterm-addon-search.js"></script>
   <script defer src="vendor/xterm/xterm-addon-unicode11.js"></script>
-  <script defer src="vendor/xterm/xterm-addon-webgl.js"></script>
-  <script defer src="vendor/xterm/xterm-addon-canvas.js"></script>
   <script defer src="vendor/coloris.min.js"></script>
   <script defer src="vendor/split.min.js"></script>
   <!-- highlight.min.js, qrcode.js, git-diff-view-core.min.js, vendor/openui.min.js,
-       openui.js and xterm-addon-image.js are NOT loaded here: app.js fetches them on
-       first use (chat code highlighting, OpenUI blocks, diff panel, mobile pairing
-       QR, first terminal image) so their parse cost isn't paid at boot. -->
+       openui.js, xterm-addon-image.js and the xterm webgl/canvas renderers are NOT
+       loaded here: app.js fetches them on first use (chat code highlighting, OpenUI
+       blocks, diff panel, mobile pairing QR, first terminal image/renderer) so their
+       parse cost isn't paid at boot. -->
   <script defer src="browser-snapshot.js"></script>
   <script defer src="proc-icons.js"></script>
   <script defer src="app.js"></script>

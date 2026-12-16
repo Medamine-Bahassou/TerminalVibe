@@ -74,6 +74,20 @@ for (const a of assets) {
   fs.copyFileSync(path.join(root, a), path.join(dist, a));
 }
 
+// Minify the shipped app.js (the packaged app parses it at boot; the repo copy
+// stays readable for the slice-based tests). esbuild is a devDependency; when
+// it is absent (e.g. a production-only install) this is a no-op and the plain
+// copy ships instead.
+let esbuild = null;
+try { esbuild = require('esbuild'); } catch { console.warn('[build] esbuild not available; dist/app.js left unminified'); }
+if (esbuild) {
+  const appJs = path.join(dist, 'app.js');
+  const { code } = esbuild.transformSync(fs.readFileSync(appJs, 'utf8'),
+    { loader: 'js', minify: true, keepNames: true, target: 'es2022' });
+  fs.writeFileSync(appJs, code);
+  console.log('[build] dist/app.js minified with esbuild');
+}
+
 fs.cpSync(path.join(root, 'fonts'), path.join(dist, 'fonts'), { recursive: true });
 fs.cpSync(path.join(root, 'sounds'), path.join(dist, 'sounds'), { recursive: true });
 fs.cpSync(path.join(root, 'icons'), path.join(dist, 'icons'), { recursive: true });
