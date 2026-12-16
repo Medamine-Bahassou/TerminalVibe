@@ -27416,6 +27416,15 @@
   function nextTab() { stepTab(1); }
   // Ctrl+Tab / Ctrl+PageDown and back: through the pane's visible tabs. A side chat shown in its thread's tab has no
   // tab of its own (syncChatPanels): it's skipped, and counts as its thread's tab when it has focus.
+  //
+  // Rapid presses coalesce: measured live, hammering Ctrl+PageUp queued a full
+  // activateTerminal (sync + style recalc) per press — key-to-paint hit 3.3s
+  // while the handler worked through intermediate tabs nobody saw. Steps now
+  // accumulate against a virtual target and flush once per frame, so a burst
+  // pays for exactly one flip, to the latest requested tab. State (active id,
+  // MRU, history) is only mutated by the single flush.
+  let _tabStepVirtualId = null;
+  let _tabStepQueued = false;
   function stepTab(dir) {
     const wsp = activeWs();
     if (!wsp) return;
@@ -27425,8 +27434,22 @@
     if (!group) return;
     const tabs = group.terminals.filter(t => !chatPanelHost(t, group));
     if (tabs.length <= 1) return;
-    const idx = tabs.indexOf(chatPanelHost(active, group) || active);
-    activateTerminal(wsp.id, tabs[(idx + dir + tabs.length) % tabs.length].id);
+    const virtual = _tabStepVirtualId ? tabs.find(t => t.id === _tabStepVirtualId) : null;
+    const from = virtual || chatPanelHost(active, group) || active;
+    const idx = tabs.indexOf(from);
+    if (idx === -1) return;
+    _tabStepVirtualId = tabs[(idx + dir + tabs.length) % tabs.length].id;
+    if (_tabStepQueued) return;
+    _tabStepQueued = true;
+    const wsId = wsp.id;
+    const baseId = active.id;
+    requestAnimationFrame(() => {
+      _tabStepQueued = false;
+      const targetId = _tabStepVirtualId;
+      _tabStepVirtualId = null;
+      // A click/other activation meanwhile wins over the queued steps.
+      if (targetId && activeWsId === wsId && activeTerminal()?.id === baseId) activateTerminal(wsId, targetId);
+    });
   }
 
   // Block middle-click paste on tabs (prevents xterm.js from seeing it)
