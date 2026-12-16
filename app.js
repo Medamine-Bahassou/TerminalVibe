@@ -28,6 +28,59 @@
     syncBrowserSlots();
   }
 
+  // ── P6 shared 1s ticker ──
+  // One interval drives the renderer's 1s pollers (tickBgTimes, workspace
+  // procs, agent proc cards, threads sidebar, watchThreadAgents). Each entry
+  // may throttle (`every`, ms), gate on a visible panel (`when`), and skip
+  // unchanged work (`sig`: if the signature matches the last run's, fn is not
+  // called). A hidden window runs nothing; `lastAt` is stamped only on an
+  // actual run, so gated entries fire on the first tick after they reopen.
+  const _pollers = [];
+  let _tickerTimer = null;
+  function poll1s(fn, opts = {}) {
+    _pollers.push({ fn, every: opts.every || 1000, when: opts.when || null, sig: opts.sig || null, lastSig: undefined, lastAt: 0 });
+    if (!_tickerTimer) _tickerTimer = setInterval(tickPollers, 1000);
+  }
+  function tickPollers() {
+    _syncBrowserFocusPoll();
+    if (document.hidden) return;
+    const now = Date.now();
+    for (const p of _pollers) {
+      if (p.when && !p.when()) continue;
+      if (now - p.lastAt < p.every) continue;
+      if (p.sig) { const s = p.sig(); if (s === p.lastSig) continue; p.lastSig = s; }
+      p.lastAt = now;
+      p.fn();
+    }
+  }
+
+  // Browser focus tracker (100ms): the poll exists only while a browser tab
+  // exists. Synced every ticker tick, on browser-tab creation, and at boot;
+  // the poll also stops itself if the last browser tab was closed.
+  let _lastActiveIframe = null, _browserFocusTimer = null;
+  function _browserTabExists() { return workspaces.some(ws => getWorkspaceTerminals(ws).some(t => t.type === 'browser')); }
+  function _syncBrowserFocusPoll() {
+    if (!_browserTabExists()) {
+      if (_browserFocusTimer) { clearInterval(_browserFocusTimer); _browserFocusTimer = null; _lastActiveIframe = null; }
+      return;
+    }
+    if (_browserFocusTimer) return;
+    _browserFocusTimer = setInterval(() => {
+      if (document.hidden) return;
+      if (!_browserTabExists()) { _syncBrowserFocusPoll(); return; }
+      const ae = document.activeElement;
+      if (ae && (ae.tagName === 'IFRAME' || ae.tagName === 'WEBVIEW')) {
+        if (ae !== _lastActiveIframe) {
+          _lastActiveIframe = ae;
+          const bc = ae.closest('.browser-slot');
+          if (bc) bc.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+        }
+      } else {
+        _lastActiveIframe = null;
+      }
+    }, 100);
+  }
+
   // Permanently remove native tooltip sources before any settings boot.
   function setupAppTooltips() {
     const DELAY = 700, SKIP_DELAY = 100, SKIP_WINDOW = 300;
@@ -5535,6 +5588,7 @@
 
     renderSidebar();
     saveState();
+    _syncBrowserFocusPoll(); // first browser tab: start the 100ms focus poll now (ticker syncs the rest)
     return entry;
   }
 
@@ -9023,7 +9077,9 @@
       }
     } finally { _watching = false; }
   }
-  setInterval(() => { if (!SETTINGS_ONLY) watchThreadAgents(); }, 1500);
+  // Was its own 1500ms interval; on the shared 1s ticker the 1500ms throttle
+  // lands on ~2s ticks, the closest cadence without extra wakeups.
+  poll1s(() => watchThreadAgents(), { every: 1500, when: () => !SETTINGS_ONLY });
   // Claude Code's permission mode, read from its footer: "⏵⏵ auto mode on", "⏸ plan mode on", "⏸ manual mode on"
   // (asks first). The footer is the last mode line on the screen: it sits mid-screen while the conversation is
   // short, so the whole screen is read. null when no footer is showing (a dialog covers it).
@@ -17297,14 +17353,15 @@
   // chatWorking still runs for every tab on idle ticks (some() only short-circuits into a
   // render, which then re-checks every tab), keeping its turn bookkeeping on the old cadence.
   let _tsTickWasWorking = false, _tsTickMinute = -1;
-  setInterval(() => {
-    if (document.hidden || !tsOpen) return;
+  // Hidden/closed panel skipped by the ticker's `when`; the working/minute
+  // check below is the unchanged-signature skip for idle ticks.
+  poll1s(() => {
     const minute = Math.floor(Date.now() / 60000);
     const working = allChatTabs().some(t => chatWorking(t));
     if (working || _tsTickWasWorking || minute !== _tsTickMinute) renderThreadsSidebar();
     _tsTickWasWorking = working;
     _tsTickMinute = minute;
-  }, 1000); // working timers and statuses; selection updates on activation
+  }, { when: () => tsOpen }); // working timers and statuses; selection updates on activation
 
   // ── Syntax highlighting (shell, JSON) for tool calls and code blocks: escaped spans, colors from the terminal theme ──
   const tk = (cls, t) => `<span class="tk-${cls}">${escHtml(t)}</span>`;
@@ -20731,8 +20788,9 @@
   }
   // Times are filled in place, never part of the markup: a changing string would rebuild the tray on every composer
   // sync, recreating its buttons (hover and tooltips blink).
-  function tickBgTimes(root = document) { for (const el of root.querySelectorAll('.thr-bg-time[data-since]')) el.textContent = bgElapsed(Number(el.dataset.since)); }
-  setInterval(() => { if (!document.hidden) tickBgTimes(); }, 1000);
+  function tickBgTimes(root = document) { for (const el of root.querySelectorAll('.thr-bg-time[data-since]')) { const txt = bgElapsed(Number(el.dataset.since)); if (el.textContent !== txt) el.textContent = txt; } }
+  // Skipped entirely while no background-task clock is on screen (the common case).
+  poll1s(() => tickBgTimes(), { when: () => document.querySelector('.thr-bg-time[data-since]') !== null });
 
   /* ═══════════════════════════════════════════════════════════════
    C O*NTEXT MENU
@@ -27111,13 +27169,26 @@
       }
     });
 
-    // Auto-save every 30 seconds
-    setInterval(saveState, 30000);
+    // Auto-save every 5 minutes (was 30s — saveState serializes all
+    // workspaces). Hidden/blur saves below cover the gaps the longer
+    // interval opens; explicit saves on edits are unchanged.
+    setInterval(saveState, 5 * 60 * 1000);
+    document.addEventListener('visibilitychange', () => { if (document.hidden) saveState(); });
+    window.addEventListener('blur', saveState);
 
-    // Keep the workspace buttons' running-process lists up to date
-    setInterval(() => { if (!document.hidden) refreshAllWorkspaceProcs(); }, 1000);
+    // Keep the workspace buttons' running-process lists up to date. The
+    // signature is the live-terminal set bucketed to the 3s backend TTL in
+    // updateWorkspaceProcs: unchanged within a bucket the poll is skipped,
+    // and a process starting/stopping in the same terminal is still seen
+    // when the bucket rolls (Enter/Ctrl+C still force an immediate re-check).
+    poll1s(() => refreshAllWorkspaceProcs(), {
+      when: () => showWsProcs,
+      sig: () => workspaces.flatMap(ws => getWorkspaceTerminals(ws).filter(t => t._sdk?.alive || isLiveTerminal(t)).map(t => `${t.id}:${t._sdk?.alive ? t._sdk.harness : 'pty'}`)).sort().join(',') + '@' + Math.floor(Date.now() / _WS_PROCS_TTL),
+    });
     scheduleIdleWarmup(); // after first interaction: hidden xterms / pre-render chats during idle, MRU workspace only
-    setInterval(() => { if (!document.hidden) refreshAgentProcCards(); }, 1000);
+    // Agent proc cards: only when a chat is open or known procs are still
+    // running; the poll's own per-chat signature + idle throttle still apply.
+    poll1s(() => refreshAgentProcCards(), { when: () => !!window.electronAPI?.chatBgProcs && (!!_chatProcs.size || !!curChat()?.chat) });
 
     // Save on close (browser)
     window.addEventListener('beforeunload', (e) => {
@@ -27137,20 +27208,10 @@
     // Robust Cross-Origin & Local Asset Iframe Focus Tracker. Also watches the
     // <webview> tag: its guest holds focus while clicking a browser tab, so
     // the slot must be highlighted even though the host DOM sees no mousedown.
-    let _lastActiveIframe = null;
-    setInterval(() => {
-      if (document.hidden) return;
-      const ae = document.activeElement;
-      if (ae && (ae.tagName === 'IFRAME' || ae.tagName === 'WEBVIEW')) {
-        if (ae !== _lastActiveIframe) {
-          _lastActiveIframe = ae;
-          const bc = ae.closest('.browser-slot');
-          if (bc) bc.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
-        }
-      } else {
-        _lastActiveIframe = null;
-      }
-    }, 100);
+    // The 100ms poll (_syncBrowserFocusPoll, top of file) runs only while a
+    // browser tab exists; start/stop is synced here, on the 1s ticker, and
+    // in addBrowserTab.
+    _syncBrowserFocusPoll();
 
     // Keep blur for instant reaction and Electron native child webviews
     window.addEventListener('blur', () => {
