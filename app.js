@@ -2114,6 +2114,11 @@
           }
         }
       }
+      // Chat warmth is splash readiness too: hidden tabs' histories are
+      // prefetched and snapshots pre-rendered under the splash (bounded by
+      // the warm caps and the 8s splash deadline), so the first click/tab
+      // switch doesn't pay syncChatPanels/syncThreadPanel. See _warmChatReady.
+      if (!SETTINGS_ONLY && typeof _warmChatReady === 'function' && !_warmChatReady()) return false;
       if (typeof _ensureRendererAddon === 'function') {
         if (_bootWebglLoaded === null) return false; // splash (8s-capped) waits for the preload
         if (_bootWebglLoaded && typeof _syncWebgl === 'function') {
@@ -19003,14 +19008,14 @@
   // histories into snapshots, so syncThreadPanel's existing snapshot adoption
   // finds them ready. Showing a tab meanwhile always wins: every step re-checks.
   const _WARM_MAX_TERMS = 12, _WARM_MAX_PREFETCH = 8, _WARM_MAX_RENDERS = 4;
-  let _warmQueued = false, _warmQueue = [];
-  // Hidden xterms are only created after the user's first interaction:
-  // boot-to-interactive must not compete with hidden-tab creation (CPU/RAM
-  // per hidden tab). The show path (ensureTerminal on tab switch) is always
-  // correct without warm-up; this only trades first-switch latency after
-  // interaction. Tab/workspace activation calls scheduleIdleWarmup too, but
-  // those are themselves interactions — the capture listeners below fire
-  // first for pointer/keyboard activation.
+  let _warmQueued = false, _warmQueue = [], _warmChatPending = 0, _bootChatWarmFor = null;
+  // Hidden-tab warm-up waits for the first interaction — except the boot
+  // splash, which counts as one (_warmChatReady from bootTabsReady): chat
+  // prefetch/render then happens under the splash instead of landing on the
+  // first click. Xterm warming in bootTabsReady itself is unchanged.
+  // The show path (ensureTerminal / syncThreadPanel on tab switch) is always
+  // correct without warm-up. Tab/workspace activation calls scheduleIdleWarmup
+  // too, and the capture listeners below fire first for pointer/keyboard.
   let _warmInteracted = false;
   function _warmOnFirstInteraction() {
     if (_warmInteracted) return;
@@ -19055,9 +19060,9 @@
         terms++; const e = t; q.push({ run: () => warmTerminal(e) });
       }
       if (t.threadHistory && t.chat && threadSegments(t).length) {
-        if (prefetches < _WARM_MAX_PREFETCH) { prefetches++; const e = t; q.push({ run: () => prefetchThread(e, true) }); }
+        if (prefetches < _WARM_MAX_PREFETCH) { prefetches++; const e = t; q.push({ chat: true, run: () => prefetchThread(e, true) }); }
         if (renders < _WARM_MAX_RENDERS && t.el?.isConnected && curChat() !== t && !t._cliView) {
-          renders++; const e = t; q.push({ render: true, run: () => { void warmChatRender(e); } });
+          renders++; const e = t; q.push({ chat: true, render: true, run: () => warmChatRender(e) });
         }
       }
     }
@@ -19072,10 +19077,28 @@
       if (ran && task.render && didRender) break;
       if (ran > 6 && !deadline) break;
       _warmQueue.shift(); ran++;
-      try { task.run(); } catch { }
+      try {
+        const r = task.run();
+        if (task.render && r?.then) { _warmChatPending++; r.then(() => { _warmChatPending--; }, () => { _warmChatPending--; }); }
+      } catch { }
       if (task.render) didRender = true;
     }
     if (_warmQueue.length) scheduleIdleWarmup();
+  }
+  // Boot-splash gate (called from bootTabsReady): the splash counts as the
+  // first interaction, so warm-up is not deferred to the user's first click.
+  // Drives slices synchronously per splash poll and reports ready only once
+  // no chat prefetch/render task is queued or in flight for the active
+  // workspace (warm queue is active-workspace-only, capped by _WARM_MAX_*;
+  // the splash's own 8s deadline bounds a wedged fetch/render).
+  function _warmChatReady() {
+    if (SETTINGS_ONLY) return true;
+    _warmOnFirstInteraction(); // idempotent; sets _warmInteracted + schedules idle warm-up
+    if (_bootChatWarmFor !== activeWsId) { _bootChatWarmFor = activeWsId; warmIdleSlice({ timeRemaining: () => 50 }); }
+    else if (_warmQueue.length) warmIdleSlice({ timeRemaining: () => 50 });
+    if (_warmQueue.some(t => t.chat) || _warmChatPending) return false;
+    for (const p of _threadPrefetch.values()) if (!p.fullDone) return false;
+    return true;
   }
   function warmTerminal(entry) {
     if (!entry || entry.term || entry.type === 'browser' || entry.dead) return;
