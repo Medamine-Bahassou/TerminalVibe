@@ -2087,8 +2087,21 @@
   // buffer included) so a tab switch never pays creation cost. Inactive
   // workspaces warm on first switch to them, as before. 8s cap so a wedged
   // spawn can never strand the app on the splash.
+  // The WebGL addon script also preloads here (once, in parallel with the
+  // warming above): otherwise the first tab show pays the lazy script load
+  // plus fit/attach. Once it lands, on-screen entries are sync-attached so
+  // the first visible frame is already WebGL; hidden entries stay parked.
+  let _bootWebglLoad = null;
+  let _bootWebglLoaded = null; // null = pending, boolean once settled
+  function _kickBootWebglPreload() {
+    if (_bootWebglLoaded !== null || _bootWebglLoad || typeof _ensureRendererAddon !== 'function') return;
+    try { _bootWebglLoad = Promise.resolve(_ensureRendererAddon('webgl')); }
+    catch { _bootWebglLoad = Promise.resolve(false); }
+    _bootWebglLoad.then(ok => { _bootWebglLoaded = !!ok; }, () => { _bootWebglLoaded = false; });
+  }
   function bootTabsReady() {
     try {
+      _kickBootWebglPreload();
       const ws = activeWs();
       for (const wsp of workspaces) {
         const isActive = ws && wsp.id === ws.id;
@@ -2098,6 +2111,16 @@
           if (isActive && entry.type !== 'browser') {
             if (!entry.term) warmTerminal(entry);
             if (!entry.term) return false;
+          }
+        }
+      }
+      if (typeof _ensureRendererAddon === 'function') {
+        if (_bootWebglLoaded === null) return false; // splash (8s-capped) waits for the preload
+        if (_bootWebglLoaded && typeof _syncWebgl === 'function') {
+          for (const entry of getWorkspaceTerminals(ws || {})) {
+            if (!entry.term || entry.dead || entry.type === 'browser' || entry.term._webglAddon) continue;
+            if (!entry.el || entry.el.offsetParent === null || entry.el.style.display === 'none') continue;
+            try { _syncWebgl(entry, true); } catch { }
           }
         }
       }
