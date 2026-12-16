@@ -338,7 +338,7 @@ body.show-emails .xterm .xterm-decoration.term-email-blur { display:none !import
 .tv-model-picker .mp-access .mp-caret { margin-left:auto; font-size:10px; color:var(--dim-text); }
 
 /* ── Chat tab showing its agent's terminal: the tab bar's chat button brings the chat back ── */
-/* The active slot's state is mirrored on the group by syncGroupChatButton(). A :has() here forced a
+/* The active slot's state is mirrored on the group by syncGroupChatButton(). A :has selector here forced a
    style recalculation of the entire group (every transcript summary) on each slot display toggle. */
 .term-group .tg-chat-back { display:none; }
 .term-group .tg-side-panel { display:none; }
@@ -395,7 +395,7 @@ body.show-emails .xterm .xterm-decoration.term-email-blur { display:none !import
 #sbr-thread .thr-changes { position:relative; margin:4px 0 6px; padding:4px; background:color-mix(in srgb,var(--fg) 3%,var(--bg)); border:1px solid var(--ui-line); border-radius:16px !important; }
 #sbr-thread .thr-changes-head { display:flex; align-items:center; flex-wrap:wrap; gap:2px 8px; min-height:32px; padding:4px 104px 4px 8px; list-style:none; border-radius:10px !important; font-size:12.5px; cursor:pointer; }
 #sbr-thread .thr-changes-head::-webkit-details-marker { display:none; }
-/* Hover/focus of the diff button used to be detected with :has(), which re-ran on every pointer move and
+/* Hover/focus of the diff button used to be detected with a :has selector, which re-ran on every pointer move and
    invalidated .thr-flow (and the whole transcript) along with it. :is() keeps the invalidation local. */
 #sbr-thread .thr-changes-head:hover,
 #sbr-thread .thr-changes:is(:hover,:focus-within) .thr-changes-head { background:var(--ui-hover); }
@@ -979,7 +979,7 @@ body #sidebar .ws-btn .ws-proc.ws-proc-agent .ws-proc-icon { color:var(--agent-c
 /* Under an open side chats tray, the two read as one tray. */
 #sbr-thread .thr-sides:not([hidden]):not(.collapsed) + .thr-ask { border-top:1px solid var(--ui-line); border-radius:0 !important; }
 /* Collapsed side chats bubble over the question: sit on its flat top edge, clear of the 16px corner. */
-#sbr-thread .thr-sides.collapsed:has(~ .thr-ask:not([hidden])) .thr-sides-bubble { margin-right:16px; }
+#sbr-thread .thr-sides.collapsed.thr-sides-beside-tray .thr-sides-bubble { margin-right:16px; }
 #sbr-thread .thr-ask-q { display:flex; align-items:center; gap:8px; min-height:24px; padding:0 6px; font-weight:500; }
 #sbr-thread .thr-ask-q i { flex:none; font-size:15px; color:var(--muted-text); }
 #sbr-thread .thr-ask-detail { padding:0 6px 4px 29px; font:11.5px/1.5 var(--mono-font); color:var(--muted-text); overflow-wrap:anywhere; }
@@ -1017,7 +1017,7 @@ body #sidebar .ws-btn .ws-proc.ws-proc-agent .ws-proc-icon { color:var(--agent-c
   background:color-mix(in srgb, var(--accent) 9%, transparent);
 }
 @media (prefers-reduced-motion: no-preference) {
-  body.ui-animations .tg-tab.agent-working::before {
+  body.ui-animations .tg-tab.agent-working.active::before {
     background:linear-gradient(90deg, transparent, color-mix(in srgb, var(--accent) 25%, transparent), transparent);
     background-size:50% 100%; background-repeat:no-repeat;
     animation:tg-tab-skeleton 1.4s ease-in-out infinite;
@@ -1218,9 +1218,9 @@ body #settings-modal .custom-dropdown-menu {
 #sbr-thread .thr-side-row .thr-side-del { position:absolute; right:3px; top:50%; transform:translateY(-50%); width:24px; height:24px; }
 #sbr-thread .thr-side-row .thr-side-del:hover { background:color-mix(in srgb,var(--ui-error) 16%,var(--ui-hover)); }
 /* The open tray's header row ("Side chats" + caret) is one click target that collapses it. */
-#sbr-thread .thr-sides:not(.collapsed):has(> .thr-sides-toggle) > .thr-sides-label { cursor:pointer; margin-right:0; border-radius:10px 0 0 10px !important; transition:background-color 140ms, color 140ms; }
+#sbr-thread .thr-sides:not(.collapsed).thr-sides-has-toggle > .thr-sides-label { cursor:pointer; margin-right:0; border-radius:10px 0 0 10px !important; transition:background-color 140ms, color 140ms; }
 #sbr-thread .thr-sides:not(.collapsed) > .thr-sides-toggle { width:auto; min-width:24px; border-radius:0 10px 10px 0 !important; }
-#sbr-thread .thr-sides:not(.collapsed):has(> .thr-sides-toggle):has(> .thr-sides-label:hover, > .thr-sides-toggle:hover) > :is(.thr-sides-label, .thr-sides-toggle) { background:transparent; color:var(--fg); } /* text brightens, no fill */
+#sbr-thread .thr-sides:not(.collapsed).thr-sides-hot > :is(.thr-sides-label, .thr-sides-toggle) { background:transparent; color:var(--fg); } /* text brightens, no fill */
 
 /* ── Threads sidebar: Settled shelf rows are T3 Code-style (slim): [agent] title [pin] · time; on hover the time gives way to Settle /
    Un-settle. The agent logo is gray and faint until the row is hovered, focused or open. ── */
@@ -1241,7 +1241,7 @@ body #settings-modal .custom-dropdown-menu {
   color:var(--muted-text); cursor:pointer; opacity:0; pointer-events:none; transition:background-color 120ms, color 120ms; }
 #threads-sidebar .ts-act i { font-size:13px; }
 #threads-sidebar .ts-card:is(:hover, :focus-within) .ts-act { position:static; opacity:1; pointer-events:auto; }
-#threads-sidebar .ts-card:is(:hover, :focus-within) .ts-end:has(.ts-act) :is(.ts-time, .ts-status.done) { display:none; }
+#threads-sidebar .ts-card:is(:hover, :focus-within) .ts-end.ts-end-act :is(.ts-time, .ts-status.done) { display:none; }
 #threads-sidebar .ts-act:hover { background:color-mix(in srgb,var(--fg) 8%,transparent); color:var(--fg); }
 #threads-sidebar :is(.ts-act, .ts-pin):focus-visible { outline:none; opacity:1; box-shadow:0 0 0 2px var(--ui-sidebar), 0 0 0 4px color-mix(in srgb,var(--accent) 60%,transparent); }
 #threads-sidebar .ts-rename { flex:1; min-width:0; height:24px; margin-left:-6px; padding:0 6px; background:var(--bg); border:1px solid var(--accent); border-radius:10px !important;
@@ -1566,7 +1566,7 @@ body.thr-hide-ctx .thr-composer .thr-ctx-ring { display:none !important; }
 @media (prefers-reduced-motion: reduce) { #sbr-thread .thr-prompts { transition:none; } }
 
 /* ── Checkpoint rail: when shown, narrow chats keep a clear gutter between its ticks and the content. */
-/* thr-has-prompts is kept in sync by renderPromptNav(); a :has() here invalidated the whole flow. */
+/* thr-has-prompts is kept in sync by renderPromptNav(); a :has selector here invalidated the whole flow. */
 #sbr-thread.thr-has-prompts .thr-flow { padding-left:max(32px, calc((100% - 788px) / 2)); }
 
 /* ── Usage modal: account email beside the plan, blurred until clicked. */
@@ -1588,7 +1588,7 @@ body.thr-hide-ctx .thr-composer .thr-ctx-ring { display:none !important; }
 #settings-modal .prov-refresh:focus-visible { outline:none; box-shadow:0 0 0 2px var(--bg), 0 0 0 4px color-mix(in srgb,var(--accent) 60%,transparent); }
 
 #providers-panel { border:1px solid var(--ui-line); border-radius:16px !important; overflow:hidden; background:color-mix(in srgb,var(--fg) 2%,var(--bg)); user-select:text; }
-@container (min-width: 640px) { #providers-panel:has(.prov-list) { display:grid; grid-template-columns:240px minmax(0,1fr); min-height:460px; } }
+@container (min-width: 640px) { #providers-panel.prov-has-list { display:grid; grid-template-columns:240px minmax(0,1fr); min-height:460px; } }
 #providers-panel .prov-empty { display:flex; align-items:center; gap:8px; padding:24px; color:var(--muted-text); font-size:13px; }
 
 #providers-panel .prov-list { border-bottom:1px solid var(--ui-line); background:color-mix(in srgb,var(--fg) 1.5%,transparent); }
@@ -1871,7 +1871,7 @@ img.ws-proc-icon { object-fit:contain; }
 #sbr-thread .thr-parent-icon:hover { background:var(--ui-hover); color:var(--fg); }
 #sbr-thread .thr-parent-icon:focus-visible { outline:none; box-shadow:0 0 0 2px var(--bg), 0 0 0 4px color-mix(in srgb,var(--accent) 60%,transparent); }
 @media (prefers-reduced-motion: reduce) { #sbr-thread .thr-parent-icon { transition:none; } }
-#sbr-thread .thr-parent:has(.thr-parent-icon) .thr-parent-action { margin-right:0; }
+#sbr-thread .thr-parent.thr-parent-has-icon .thr-parent-action { margin-right:0; }
 
 
 /* ── Chat: side chat context lines (a status line). The other thread's name is a link (truncated); the main thread's
@@ -2073,7 +2073,7 @@ body #sidebar :is(.ws-add, .ws-folder-add-btn) .ph { font-size:16px; }
   background:color-mix(in srgb,var(--fg) 5%,var(--bg)); border:0; border-radius:10px !important; color:var(--muted-text); cursor:pointer;
   user-select:none; -webkit-user-select:none; opacity:0; transition:opacity 140ms, background-color 140ms, color 140ms; }
 #sbr-thread .thr-code-run { right:34px; } /* a shell block's Run, left of Copy */
-#sbr-thread .thr-code-wrap:has(> .thr-code-run) > .thr-code { padding-right:68px; }
+#sbr-thread .thr-code-wrap.thr-code-has-run > .thr-code { padding-right:68px; }
 #sbr-thread :is(.thr-code-copy, .thr-code-run):hover { background:var(--ui-hover); color:var(--fg); }
 #sbr-thread .thr-code-wrap:hover :is(.thr-code-copy, .thr-code-run), #sbr-thread :is(.thr-code-copy, .thr-code-run):focus-visible { opacity:1; }
 #sbr-thread :is(.thr-code-copy, .thr-code-run):focus-visible { outline:none; box-shadow:0 0 0 2px var(--bg), 0 0 0 4px color-mix(in srgb,var(--accent) 60%,transparent); }
@@ -2839,7 +2839,7 @@ body .chat-file-panel .cfp-tab { flex:none; }
 #agent-updates .agent-update-row { display:grid; grid-template-columns:16px minmax(0,1fr) auto; align-items:center; gap:12px; padding:12px 0; }
 #agent-updates .agent-update-row + .agent-update-row { border-top:1px solid var(--ui-line); }
 #agent-updates .agent-update-row:last-child { padding-bottom:0; }
-#agent-updates:has(footer > button:not([hidden])) .agent-update-row:last-child { padding-bottom:12px; }
+#agent-updates.au-has-action .agent-update-row:last-child { padding-bottom:12px; }
 #agent-updates .agent-update-logo { display:grid; place-items:center; align-self:start; height:20px; color:var(--muted-text); }
 #agent-updates .agent-update-logo .ws-proc-icon { width:16px; height:16px; }
 #agent-updates .agent-update-details { display:grid; gap:4px; }
@@ -2850,8 +2850,8 @@ body .chat-file-panel .cfp-tab { flex:none; }
 #agent-updates .agent-update-state { color:var(--fg); font:11px/16px var(--mono-font); font-variant-numeric:tabular-nums; }
 #agent-updates .agent-update-row > button { display:flex; align-items:center; justify-content:center; gap:6px; min-width:104px; }
 #agent-updates .agent-update-row > button > i { font-size:14px; color:var(--muted-text); }
-#agent-updates footer:not(:has(> [hidden])) { display:flex; align-items:center; justify-content:space-between; margin:0 -20px -20px; padding:10px 16px; background:var(--ui-surface); border-top:1px solid var(--ui-line); border-radius:0 0 19px 19px !important; }
-#agent-updates footer:has(> [hidden]) { display:none; }
+#agent-updates footer { display:none; align-items:center; justify-content:space-between; margin:0 -20px -20px; padding:10px 16px; background:var(--ui-surface); border-top:1px solid var(--ui-line); border-radius:0 0 19px 19px !important; }
+#agent-updates footer.au-foot-show { display:flex; }
 #agent-updates .agent-update-count { color:var(--dim-text); font-size:12px; font-variant-numeric:tabular-nums; }
 #agent-updates #btn-update-all-agents { height:24px; min-height:0; padding:0 10px; border-color:var(--accent); background:var(--accent); color:#0d1017; }
 #agent-updates #btn-update-all-agents:enabled:hover { background:color-mix(in srgb,var(--accent) 85%,#fff); color:#0d1017; }
@@ -2885,7 +2885,7 @@ html[data-color-scheme="light"] #sbr-thread .thr-send:not(.stop):hover:not(:disa
 .term-slot.chat-bottom-open:not(.chat-cli) > .thr-snapshot { height:auto; bottom:var(--chat-terminal-height, 35%); overflow:hidden; }
 
 /* Claude sign-in recovery in the chat history. */
-#sbr-thread .thr-chat-error:has(> .thr-claude-sign-in) { display:grid; grid-template-columns:auto minmax(0,1fr); }
+#sbr-thread .thr-chat-error.thr-chat-error-signin { display:grid; grid-template-columns:auto minmax(0,1fr); }
 #sbr-thread .thr-chat-error > .thr-claude-sign-in { grid-column:2; }
 #sbr-thread .thr-msg > .thr-claude-sign-in { margin-left:22px; }
 #sbr-thread .thr-claude-sign-in {
@@ -3148,7 +3148,7 @@ body #prompt-ok.danger:focus-visible { outline:none; box-shadow:0 0 0 2px var(--
 /* Tab bar "More actions" (narrow panes): the header paints before the pane body, whose chat/terminal layers
    (z-index 2–20) covered the open menu. Lift the header above its body while the menu is open. The 0.85 dim on an
    unfocused header would make the menu see-through, so drop it too. */
-.term-group-header:has(.tg-dropdown.open) { position:relative; z-index:60; opacity:1 !important; }
+.term-group-header.tg-menu-open { position:relative; z-index:60; opacity:1 !important; }
 
 /* ── Chat: composer-edge tray (side chats / Still running): header pinned, rows scroll under it. Opaque so rows
    don't show through (same fill as the tray). ── */
@@ -3192,7 +3192,7 @@ body #pick-modal textarea { width:100%; min-height:60px; max-height:240px; paddi
 @media (prefers-reduced-motion: reduce) { #pick-modal :is(.pk-composer, .pk-icon) { transition:none; } }
 /* Picker dialog: the picked element's screenshot as a square thumbnail beside its details, like an image in the chat
    composer (64px, contain, zoom-in cursor); click opens the chat's image viewer, lifted above this dialog. */
-body:has(#pick-overlay) .claude-image-viewer { z-index:10004; }
+body.pick-open .claude-image-viewer { z-index:10004; }
 /* Element chip's card (picked browser element): the typed prompt keeps its line breaks; under it the element as
    <tag> + selector (mono, start cut so the end stays visible) and its text, quieter. Reuses the skill card. */
 .skill-pop .el-pop-ask { white-space:pre-wrap; }
@@ -3277,7 +3277,7 @@ body .chat-file-panel .cfp-start-btn { display:flex; align-items:center; justify
 .chat-file-panel .cfp-web-error { position:absolute; inset:0; justify-content:center; background:var(--bg); }
 .chat-file-panel .cfp-tab.cfp-start-tab { display:none; } /* the New tab page has no tab */
 /* With no tabs open (only the New tab page), the strip goes too: the page fills the panel. */
-.chat-file-panel:not(.cmb-strip):not(:has(> .cfp-tabs > .cfp-tab:not(.cfp-start-tab))) > .cfp-tabs { display:none; }
+.chat-file-panel:not(.cmb-strip).cfp-no-tabs > .cfp-tabs { display:none; }
 /* Picker dialog from a chat panel's page: Add to chat is the round main button (arrow-up, like the chat's send);
    Copy prompt steps back to a quiet icon button beside it. */
 #pick-modal .pk-bar .pk-copy-quiet { margin-right:0; }
@@ -3306,7 +3306,6 @@ body .chat-file-panel .cfp-start-btn { display:flex; align-items:center; justify
 /* A tucked composer bubble sinks into whichever panel sits under it: that panel must paint over it like the composer
    does (positioned, later in the DOM), and the bubble keeps clear of its rounded corner. */
 #sbr-thread .thr-composer-wrap > :is(.thr-ask, .thr-quota-resume) { position:relative; }
-#sbr-thread .thr-sides.collapsed:has(~ .thr-quota-resume:not([hidden])) .thr-sides-bubble { margin-right:16px; }
 @media (prefers-reduced-motion: reduce) { #sbr-thread .thr-quota-resume .thr-quota-action { transition:none; } }
 
 /* Prompt modal, palette look (picked style "A"): open input with a label chip,
@@ -3426,7 +3425,7 @@ html body :is(
   #sbr-thread .thr-find,
   #prompt-icon-btn,
   #settings-modal .bg-upload-area.compact,
-  #settings-modal .inline-flex:has(> .theme-mode-btn),
+  #settings-modal .inline-flex.is-theme-mode-seg,
   .ts-modes,
   .browser-history-drawer .bh-clear,
   #providers-panel .prov-add,
@@ -3744,8 +3743,8 @@ body.cfp-float-dragging :is(webview, iframe) { pointer-events:none; }
 #threads-sidebar .ts-kids-btn:focus-visible { outline:none; box-shadow:0 0 0 2px var(--ui-sidebar), 0 0 0 4px color-mix(in srgb,var(--accent) 60%,transparent); }
 #threads-sidebar .ts-thread { display:flex; flex-direction:column; background:transparent; border-radius:16px !important; transition:background-color 160ms; }
 #threads-sidebar .ts-thread.open { background:color-mix(in srgb,var(--fg) 4%,var(--ui-sidebar)); }
-#threads-sidebar .ts-thread.open:has(> .ts-card:hover) { background:var(--ui-hover); }
-#threads-sidebar .ts-thread.open:has(> .ts-card.active) { background:color-mix(in srgb,var(--fg) 7%,var(--ui-sidebar)); }
+#threads-sidebar .ts-thread.open.ts-open-hover { background:var(--ui-hover); }
+#threads-sidebar .ts-thread.open.ts-open-active { background:color-mix(in srgb,var(--fg) 7%,var(--ui-sidebar)); }
 #threads-sidebar .ts-thread.open > .ts-card:is(*, .draft, .unsent) { background:transparent; }
 #threads-sidebar .ts-kids { display:grid; grid-template-rows:0fr; opacity:0; transition:grid-template-rows 180ms ease, opacity 160ms ease; }
 #threads-sidebar .ts-thread.open > .ts-kids { grid-template-rows:1fr; opacity:1; }
@@ -3874,8 +3873,8 @@ body .skill-pop.uc-pop { width:auto; max-width:calc(100vw - 16px); padding:0; ov
 .uc-pop .uc-row > span:first-child { display:flex; align-items:center; gap:8px; min-width:0; }
 .uc-pop .uc-num { margin-left:auto; color:var(--fg); font-variant-numeric:tabular-nums; white-space:nowrap; }
 /* A long model id truncates from the left, so it never runs over its label and the model's name stays visible. */
-.uc-pop .uc-num:has(> .uc-mono) { min-width:0; }
-.uc-pop .uc-row:has(.uc-mono) > span:first-child { flex:none; }
+.uc-pop .uc-num.uc-num-mono { min-width:0; }
+.uc-pop .uc-row.uc-row-mono > span:first-child { flex:none; }
 .uc-pop .uc-mono { display:block; overflow:hidden; text-overflow:ellipsis; direction:rtl; font:400 11.5px/16px var(--mono-font); }
 .uc-pop .uc-key { width:8px; height:8px; border-radius:2px !important; background:color-mix(in srgb,var(--fg) 12%,transparent); }
 .uc-pop .uc-win + .uc-win { margin-top:12px; }
@@ -3909,8 +3908,7 @@ body.sidebars-swapped #app > #threads-sidebar .ts-sash { left:auto; right:0; }
 body.sidebars-swapped #sidebar-inner { border-right:0; border-left:1px solid var(--ui-line); }
 body.sidebars-swapped #sidebar.hover-overlay #sidebar-inner { left:auto; right:0; border-left:1px solid var(--border); box-shadow:-8px 0 24px rgba(0,0,0,.45); }
 /* The gutter now comes before the sidebar, so style.css's "#sidebar ~ .gutter" rules don't reach it. */
-body.sidebars-swapped .gutter:has(+ #sidebar:not(.expanded)), body.sidebars-swapped .gutter:has(+ #sidebar.hover-overlay) { display:none; pointer-events:none; }
-body.sidebars-swapped.sb-hidden .gutter:has(+ #sidebar) { display:none !important; }
+body.sidebars-swapped.sb-gutter-off .gutter { display:none !important; pointer-events:none; }
 /* Titlebar: the threads toggle after the logo, the workspaces toggle at the right end; icons mirrored to their side. */
 body.sidebars-swapped #titlebar .titlebar-logo { order:-2; }
 body.sidebars-swapped #btn-threads { order:-1; }
@@ -3932,9 +3930,9 @@ body :is(#sidebar, #threads-sidebar) .sb-foot-btns > button#btn-agent-updates { 
    skeleton in its box until the file is read (src set by the .thr-img loader): a --ui-hover tile with the tab
    skeleton's sweep (tg-tab-skeleton), neutral instead of accent. Static tile with reduced motion. ── */
 .thr-img:not([src]) { visibility:hidden; }
-.thr-img-wrap:has(> .thr-img:not([src])) { background:var(--ui-hover); border-radius:13px !important; }
+.thr-img-wrap.thr-img-loading { background:var(--ui-hover); border-radius:13px !important; }
 @media (prefers-reduced-motion: no-preference) {
-  body.ui-animations .thr-img-wrap:has(> .thr-img:not([src])) {
+  body.ui-animations .thr-img-wrap.thr-img-loading {
     background:linear-gradient(90deg, transparent, color-mix(in srgb, var(--fg) 8%, transparent), transparent) var(--ui-hover);
     background-size:50% 100%; background-repeat:no-repeat;
     animation:tg-tab-skeleton 1.4s ease-in-out infinite;
@@ -3967,10 +3965,10 @@ body .thr-composer :is(.thr-reply-x, .thr-reply-text):focus-visible { outline:no
 .term-group .tg-float .tg-dock-side[hidden] { display:none; }
 /* A chat tab's history starts below the floating corner buttons (top:8px + 32px), so the first message never sits
    under them. A side chat's top bar already pushes the history down; it keeps clear of the group itself. */
-.term-group.tg-chat-view .term-slot:not(.chat-panel-guest) #sbr-thread:not(:has(.thr-parent:not([hidden]))) .thr-flow { padding-top:48px; }
+.term-group.tg-chat-view .term-slot:not(.chat-panel-guest) #sbr-thread:not(.thr-parent-shown) .thr-flow { padding-top:48px; }
 .term-group.tg-chat-view .term-slot:not(.chat-panel-guest) #sbr-thread .thr-parent { padding-right:max(84px, calc((100% - 788px) / 2)); }
-.term-group.tg-chat-view:has(.tg-dock-side:not([hidden])) #sbr-thread .thr-find { margin-right:112px; }
-.term-group.tg-chat-view:has(.tg-dock-side:not([hidden])) .term-slot:not(.chat-panel-guest) #sbr-thread .thr-parent { padding-right:max(112px, calc((100% - 788px) / 2)); }
+.term-group.tg-chat-view.tg-has-dock-side #sbr-thread .thr-find { margin-right:112px; }
+.term-group.tg-chat-view.tg-has-dock-side .term-slot:not(.chat-panel-guest) #sbr-thread .thr-parent { padding-right:max(112px, calc((100% - 788px) / 2)); }
 
 /* Settings → Phone app: QR pairing block + firewall row state (check / warning icon) and its Allow button. */
 #settings-modal .mobile-qr-row { display:flex; align-items:center; gap:16px; padding:14px 16px; border-bottom:1px solid var(--ui-line); }
@@ -4930,7 +4928,7 @@ body #secret-request-modal .prompt-actions button:focus-visible {
 .thr-msg-text .thr-math { white-space:normal; overflow-wrap:normal; }
 .thr-msg-text .thr-math-display { display:block; margin:8px 0; overflow-x:auto; overflow-y:hidden; }
 .thr-msg-text .thr-math-display .katex-display { margin:0; }
-.thr-msg-text .thr-math:not(:has(.katex)) { font-family:var(--mono-font); font-size:12px; color:var(--muted-text); }
+.thr-msg-text .thr-math:not(.thr-math-done) { font-family:var(--mono-font); font-size:12px; color:var(--muted-text); }
 
 /* Thread resumed: a filled green play triangle (the Lucide font glyph is outline-only). */
 .thr-resumed .ph.ph-play { color:var(--ui-success) !important; }
@@ -4991,7 +4989,7 @@ body .tab-float > .term-slot { position:relative; inset:auto; flex:1; }
 /* ── Side chat / subagent open as its own tab: its floating corner buttons (.tg-float, 32px) sit centered in the 36px
    "Side chat of …" bar (top:2px) instead of hanging 4px below it over its hairline (user pick A). Only while the
    tab on show has that bar. ── */
-.term-group.tg-chat-view:has(> .term-group-body > .term-slot[style*="display: block"]:not(.chat-panel-guest) > #sbr-thread > .thr-parent:not([hidden])) .tg-float { top:2px; }
+.term-group.tg-chat-view.tg-parent-shown .tg-float { top:2px; }
 
 /* ── Composer file tiles (non-image attachments): a quiet --ui-hover chip on the composer, no edge (user pick A),
    instead of a --bg tile that read as a black hole. Hover lifts one step, since the resting fill is --ui-hover. ── */
@@ -5126,7 +5124,7 @@ body.thr-hide-mic .thr-composer .thr-mic { display:none !important; }
 /* Changes card: Undo beside Open diff (top right). Undo is destructive: gray at rest, red on hover. */
 #sbr-thread .thr-changes-actions { position:absolute; top:7px; right:8px; display:flex; gap:2px; }
 #sbr-thread .thr-changes-actions .thr-diff-btn { position:static; }
-#sbr-thread .thr-changes:has(.thr-undo-btn) .thr-changes-head { padding-right:176px; }
+#sbr-thread .thr-changes.thr-changes-undo .thr-changes-head { padding-right:176px; }
 #sbr-thread .thr-undo-btn:hover { color:var(--ui-error); background:color-mix(in srgb,var(--ui-error) 10%,transparent); }
 
 /* ── Older components brought in line with later rules (consistency pass) ──────────────
@@ -5251,8 +5249,8 @@ body.low-cpu :is(#close-confirm-overlay, #chat-schedule, #agent-updates, #prov-a
 
 /* File panel: PDF (Chromium's viewer fills the page) and Excel sheets. Word/slides aren't previewed: the empty
    state offers Open in default app + Show in folder side by side. */
-.chat-file-panel .cfp-page:has(.cfp-pdf) .cfp-body { padding:0; overflow:hidden; }
-.chat-file-panel .cfp-page:has(.cfp-pdf) .cfp-code { height:100%; }
+.chat-file-panel .cfp-page.cfp-page-pdf .cfp-body { padding:0; overflow:hidden; }
+.chat-file-panel .cfp-page.cfp-page-pdf .cfp-code { height:100%; }
 .chat-file-panel .cfp-pdf { display:block; width:100%; height:100%; border:0; background:var(--bg); }
 .chat-file-panel .cfp-office { font:400 13px/1.6 var(--ui-font); color:var(--fg); padding:8px 20px; cursor:auto; }
 .chat-file-panel .cfp-empty-actions { display:flex; flex-wrap:wrap; justify-content:center; gap:8px; }
@@ -5271,9 +5269,9 @@ body.low-cpu :is(#close-confirm-overlay, #chat-schedule, #agent-updates, #prov-a
 .chat-file-panel .cfp-sheet-empty { color:var(--muted-text); font-size:12px; margin-bottom:12px; }
 /* A workbook fills the panel edge to edge, like a spreadsheet: no padding or frame, each sheet's grid scrolls
    inside it (headers stay pinned). Several sheets share the height, each at least 240px (the body scrolls past that). */
-.chat-file-panel .cfp-page:has(.cfp-sheet) .cfp-body { padding:0; }
-.chat-file-panel .cfp-page:has(.cfp-sheet) .cfp-code { height:100%; }
-.chat-file-panel .cfp-office:has(> .cfp-sheet) { height:100%; padding:0; display:flex; flex-direction:column; }
+.chat-file-panel .cfp-page.cfp-page-sheet .cfp-body { padding:0; }
+.chat-file-panel .cfp-page.cfp-page-sheet .cfp-code { height:100%; }
+.chat-file-panel .cfp-office.cfp-office-sheet { height:100%; padding:0; display:flex; flex-direction:column; }
 .chat-file-panel .cfp-sheet { flex:1 1 0; min-height:240px; display:flex; flex-direction:column; }
 .chat-file-panel .cfp-sheet + .cfp-sheet { border-top:1px solid var(--ui-line); }
 .chat-file-panel .cfp-sheet-name { margin:0; padding:6px 12px; border-bottom:1px solid var(--ui-line); }
