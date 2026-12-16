@@ -3712,6 +3712,8 @@
         if (entry.pending && isTermOnScreen(wsp, entry.id)) restorePendingTerminal(entry);
       }
     }
+    // Re-show (cached container or not): re-attach WebGL for visible terminals.
+    _syncVisibleRenderers(wsp);
     syncThreadPanel(); // restore chat surfaces after their slots have been reattached
 
     // A freshly built container (or a cached one from a previous session) has no
@@ -3743,6 +3745,7 @@
         focusSlot(active);
         if (active.type !== 'browser') active.term?.focus();
       }
+      _syncVisibleRenderers(wsp); // layout settled + focus set: attach WebGL, blink only on focused
       updateFocusedGroup();
       syncBrowserSlots();
     }));
@@ -3962,7 +3965,8 @@
     visible = visible && (!entry.threadHistory || entry._cliView);
     if (visible) { clearTimeout(entry._parkTimer); entry._parkTimer = null; entry._parked = false; }
     if (!visible || entry._webglUnavailable) {
-      if (!term._webglAddon && !entry._parked) _useCanvas(entry);
+      // No Canvas placeholder before WebGL: hidden terminals stay on the
+      // DOM renderer until shown, when _syncWebgl attaches WebGL directly.
       _schedulePark(entry);
       return;
     }
@@ -4013,6 +4017,22 @@
       entry._webglUnavailable = true;
       _releaseWebgl(entry);
       console.warn('[terminal] WebGL unavailable; using Canvas', e);
+    }
+  }
+  // Re-attach WebGL for every terminal of a workspace being shown, and let
+  // only the focused terminal blink its cursor. Cached containers and parked
+  // terminals bypass _openTermIfSlot/buildNodeDom on re-show, so without this
+  // they would stay on the DOM renderer (or keep blinking in every split).
+  function _syncVisibleRenderers(wsp) {
+    if (!wsp) return;
+    const focusedId = typeof focusedSlotId === 'string' ? focusedSlotId : null;
+    const blinkOn = typeof currentCursorBlink === 'boolean' ? currentCursorBlink : true;
+    for (const t of getWorkspaceTerminals(wsp)) {
+      if (!t || t.type === 'browser' || !t.term) continue;
+      const visible = !!t.el && t.el.offsetParent !== null && t.el.style.display !== 'none';
+      _syncWebgl(t, visible, true);
+      const blink = visible && focusedId && t.el.id === focusedId ? blinkOn : false;
+      if (t.term.options.cursorBlink !== blink) t.term.options.cursorBlink = blink;
     }
   }
   // Minimizing/backgrounding the window hides every slot at once: schedule a
@@ -4922,7 +4942,13 @@
   }
 
   function _openTermIfSlot(entry) {
-    if (entry._termOpened || !entry.term) return;
+    if (!entry.term) return;
+    // Already opened: ensureTerminal reaches here on every show, so re-sync
+    // the renderer (a parked terminal must re-attach WebGL when re-shown).
+    if (entry._termOpened) {
+      _syncWebgl(entry, !!entry.el && entry.el.offsetParent !== null && entry.el.style.display !== 'none', true);
+      return;
+    }
     const wrap = entry.el?.querySelector(':scope > .term-wrap');
     if (!wrap) return; // no slot yet (or a chat bottom panel, opened by its caller)
     entry.term.open(wrap);
@@ -5799,6 +5825,7 @@
       requestAnimationFrame(() => requestAnimationFrame(syncOverlay));
       setTimeout(syncOverlay, 100);
     }
+    _syncVisibleRenderers(wsp); // re-show: attach WebGL (other groups/floats too), blink only on focused
     scheduleIdleWarmup(); // MRU changed: warm the next likely tabs during idle
     scheduleNavigationSave();
   }
@@ -6430,19 +6457,21 @@
       if (rect.width < 20 || rect.height < 20) return;
       sizeW = rect.width; sizeH = rect.height;
     }
-    // Observer-path dedupe: same pixel size and the grid already matches it.
-    // Manual fits (font/zoom/settings, keystrokes) pass no hint and always
-    // refit, refreshing the cache on every path. A pending resize timer is
-    // left alone — it will sync the (already correct) grid when it fires.
+    // Same pixel size, grid and font metrics as the last fit: FitAddon would
+    // only recompute the identical cols/rows, so skip the measure entirely
+    // (switch/resize paths refit constantly). The font-metric fields guard
+    // zoom/settings changes, which must refit at the same pixel size. A
+    // pending resize timer is left alone — it syncs the (correct) grid.
     const fc = entry._fitCache;
-    if (rectHint && fc && fc.w === sizeW && fc.h === sizeH && fc.cols === entry.term.cols && fc.rows === entry.term.rows) {
+    if (fc && fc.w === sizeW && fc.h === sizeH && fc.cols === entry.term.cols && fc.rows === entry.term.rows
+      && fc.fontSize === entry.term.options.fontSize && fc.fontFamily === entry.term.options.fontFamily && fc.lineHeight === entry.term.options.lineHeight) {
       if (immediate) syncTerminalSize(entry);
       return;
     }
     try {
       // Frontend fits instantly for snappy visual feedback
       entry.fit.fit();
-      entry._fitCache = { w: sizeW, h: sizeH, cols: entry.term.cols, rows: entry.term.rows };
+      entry._fitCache = { w: sizeW, h: sizeH, cols: entry.term.cols, rows: entry.term.rows, fontSize: entry.term.options.fontSize, fontFamily: entry.term.options.fontFamily, lineHeight: entry.term.options.lineHeight };
       // Keep drag updates coalesced, but never capture a stale grid in a timer.
       if (entry._resizeTimeout) clearTimeout(entry._resizeTimeout);
       if (immediate) syncTerminalSize(entry);
@@ -6678,6 +6707,9 @@
       if (active.type !== 'browser') active.term?.focus();
     }
     updateFocusedGroup();
+    // Maximize hid the other groups and restore rebuilt this one: re-sync
+    // renderers so the shown pane re-attaches WebGL and hidden panes park.
+    _syncVisibleRenderers(wsp);
 
     // Fit terminals after layout settles — 0ms can fire before the
     // display/position changes above have actually been painted.
