@@ -915,7 +915,7 @@ const written = new Map(); // dir -> metadata and parsed item references from th
 const savedHistories = new Map();
 const latestHistoryCache = new Map(); // dir -> { rev, metaKey, items, segments }
 let historyRevSeq = 0;
-const HISTORY_CACHE_LIMIT = 64;
+const HISTORY_CACHE_LIMIT = 24; // per-dir caches below retain raw JSON + parsed segments/items (×3 maps); 64 threads was hundreds of MB worst-case in main
 async function readSavedRecord(dir) {
   const file = path.join(dir, 'history.json');
   try {

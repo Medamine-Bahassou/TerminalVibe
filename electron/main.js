@@ -16,6 +16,9 @@ if (process.platform === 'linux') {
   app.commandLine.appendSwitch('in-process-gpu');
   app.commandLine.appendSwitch('enable-features', 'NetworkServiceInProcess,NetworkServiceInProcess2');
 }
+// Weak machines (renderer-side twin: _detectLowPerf in app.js): the spellcheck
+// service costs CPU/memory on every keystroke in chat inputs — off there.
+const _lowCpuMain = (require('os').cpus().length || 8) <= 4;
 const fs = require('fs');
 const path = require('path');
 // node-pty forks a helper (conpty_console_list_agent) on every terminal kill without windowsHide: on Windows a
@@ -531,7 +534,7 @@ function createWindow() {
       nodeIntegration: false,
       sandbox: true,
       webSecurity: true,
-      spellcheck: true,
+      spellcheck: !_lowCpuMain,
       webviewTag: true, // browser tabs render in native <webview>
     },
   });
@@ -629,6 +632,7 @@ function createSettingsWindow() {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
+      spellcheck: !_lowCpuMain,
     },
   });
 
@@ -1930,7 +1934,11 @@ function createTerminal(_e, { id, cols, rows, cwd, argv, executable, replaceIdle
       sendToRenderer('terminal:data', { id, data });
       outTimer = setTimeout(flushOut, 5);
     });
-    t.onExit(({ exitCode }) => {
+    let exited = false, exitWatch = null;
+    const finishExit = (exitCode) => {
+      if (exited) return;
+      exited = true;
+      clearInterval(exitWatch);
       if (startup.tmpDir) {
         try { fs.rmSync(startup.tmpDir, { recursive: true, force: true }); } catch {}
       }
@@ -1953,7 +1961,21 @@ function createTerminal(_e, { id, cols, rows, cwd, argv, executable, replaceIdle
         })) return;
       }
       sendToRenderer('terminal:exit', { id, code: exitCode });
-    });
+    };
+    t.onExit(({ exitCode }) => finishExit(exitCode));
+    // ConPTY can lag a second or more behind the shell process actually dying
+    // (`exit` in a plain tab hung before closing): the tab only closes on this
+    // event, so watch the pid itself and finish as soon as it is gone. The
+    // real onExit stays as the backstop (and supplies the exit code); a dead
+    // pid found here exits with code -1, which only an agent-kept pane shows.
+    exitWatch = setInterval(() => {
+      if (ptys.get(id) !== t) { clearInterval(exitWatch); return; }
+      if (!t.pid || t.pid <= 1) return;
+      let alive = true;
+      try { process.kill(t.pid, 0); } catch (e) { alive = e.code !== 'ESRCH'; }
+      if (!alive) finishExit(-1);
+    }, 100);
+    exitWatch.unref?.();
 
     return true;
   } catch (err) {

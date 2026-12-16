@@ -1152,9 +1152,9 @@ body:not(.link-mod-held) .xterm .xterm-cursor-pointer { cursor:inherit; }
 /* Rounded transcript components (inside .thr-flow) opt back into the squircle explicitly. */
 :where(.thr-flow .thr-changes, .thr-flow .thr-code-wrap, .thr-flow .thr-code, .thr-flow .thr-diff, .thr-flow .thr-img-wrap, .thr-flow .thr-rimg-wrap, .thr-flow .thr-thought, .thr-flow .thr-qa, .thr-flow .thr-tools, .thr-flow .thr-tool-detail, .thr-flow .thr-tool-output, .thr-flow .thr-cite, .thr-flow .thr-image-ref, .thr-flow .thr-inline-ref, .thr-flow .thr-thread-mention, .thr-flow .thr-svg-preview, .thr-flow .thr-html-svg, .thr-flow .thr-table-scroll, .thr-flow .thr-bubble, .thr-flow .thr-queued-bubble, .thr-flow .oui-cardx, .thr-flow .oui-md-card, .thr-flow .oui-slide-card, .thr-flow .oui-gallery-tile, .thr-flow .oui-imagetext-img, .thr-flow .oui-imagetext-large-img, .thr-flow .oui-image, .thr-flow .oui-list-row, .thr-flow .oui-callout, .thr-flow .oui-textcallout) { corner-shape:squircle; }
 
-/* Low-CPU machines (body.low-cpu, ≤4 threads): modal backdrops dim without the blur, which is redrawn over the whole
-   window every frame. Only modal backdrops: the terminal's email/username redaction keeps its blur. */
-body.low-cpu :is(#prompt-overlay, #settings-overlay, #tab-search, #usage-overlay, #pulls-overlay, #pick-overlay, #task-manager),
+/* Weak machines (body.low-cpu, app.js _detectLowPerf): modal backdrops dim without the blur, which is redrawn over the whole
+   window every frame. Only modal/popover backdrops: the terminal's email/username redaction keeps its blur. */
+body.low-cpu :is(#prompt-overlay, #settings-overlay, #tab-search, #usage-overlay, #pulls-overlay, #pick-overlay, #task-manager, .session-context-drop-effect, #sbr-thread .thr-prompt-preview),
 body.low-cpu :is(#close-confirm-overlay, #chat-schedule, #agent-updates, #prov-add-dialog, #secret-request-overlay, #stt-models, dialog.gh-login, dialog.thr-sources-dlg, dialog.thr-html-dlg)::backdrop {
   backdrop-filter:none !important; -webkit-backdrop-filter:none !important;
 }

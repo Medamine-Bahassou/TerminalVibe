@@ -65,7 +65,6 @@
 #sbr-thread .thr-seg .ws-proc-icon { width:14px; height:14px; font-size:14px; fill:currentColor; color:var(--agent-color, var(--fg)); flex-shrink:0; }
 #sbr-thread .thr-seg-name { font-weight:500; color:var(--muted-text); }
 #sbr-thread .thr-seg-meta { font-family:var(--mono-font); font-size:11px; }
-#sbr-thread .thr-seg-time { margin-left:auto; font-size:11px; font-variant-numeric:tabular-nums; }
 #sbr-thread .thr-note { display:flex; align-items:center; gap:6px; font-size:12px; color:var(--dim-text); }
 #sbr-thread .thr-note i { font-size:13px; }
 /* Your prompt: soft rounded bubble on the right. */
@@ -480,13 +479,11 @@ body.show-emails .xterm .xterm-decoration.term-email-blur { display:none !import
 #threads-sidebar .ts-empty { padding:16px 10px; font-size:12px; line-height:1.6; color:var(--dim-text); }
 @media (prefers-reduced-motion: reduce) { #threads-sidebar .ts-spin { animation:none; } #threads-sidebar :is(.ts-card,.ts-caret,.ts-icon-btn,.ts-search) { transition:none; } }
 
-/* ── Chat: the agent header is a centered divider (hairlines either side, time inline) ── */
+/* ── Chat: the agent header is a centered divider (hairlines either side; its date + time is on the tooltip) ── */
 #sbr-thread .thr-seg { justify-content:center; margin:8px 0 4px; }
 #sbr-thread .thr-seg::before, #sbr-thread .thr-seg::after { content:''; flex:1; height:1px; background:var(--ui-line); }
 #sbr-thread .thr-seg::before { margin-right:6px; }
 #sbr-thread .thr-seg::after { margin-left:6px; }
-#sbr-thread .thr-seg-time { margin-left:0; }
-#sbr-thread .thr-seg-time::before { content:'·'; margin-right:6px; }
 
 /* ── Chat prompts: images above the bubble; image paths in the text as link chips (both open the viewer) ── */
 #sbr-thread .thr-msg.user > .thr-images { justify-content:flex-end; max-width:85%; }
@@ -570,7 +567,7 @@ body.ui-animations.resizing #threads-sidebar { transition:none; }
 #pane-area .term-slot > #sbr-thread { container-type:inline-size; }
 #sbr-thread .thr-seg { min-width:0; white-space:nowrap; }
 #sbr-thread .thr-seg::before, #sbr-thread .thr-seg::after { min-width:8px; }
-#sbr-thread .thr-seg > :is(.thr-seg-name,.thr-seg-time) { flex-shrink:0; }
+#sbr-thread .thr-seg > .thr-seg-name { flex-shrink:0; }
 #sbr-thread .thr-seg-meta { min-width:0; overflow:hidden; text-overflow:ellipsis; }
 #sbr-thread .thr-composer-bar { min-width:0; }
 #sbr-thread .thr-model-chip { flex-shrink:1; min-width:33px; max-width:100%; overflow:hidden; }
@@ -942,7 +939,7 @@ body :is(#sidebar, #threads-sidebar) .sb-foot-btns > button { display:grid; plac
 #sidebar:not(.expanded) .sidebar-actions { flex-direction:column; gap:2px; }
 
 /* Chat zoom (Ctrl+wheel over a chat): messages and composer scale together. */
-#sbr-thread :is(.thr-flow > *, .thr-composer-wrap > *) { zoom:var(--thr-zoom, 1); }
+html.chat-zoomed #sbr-thread :is(.thr-flow > *, .thr-composer-wrap > *) { zoom:var(--thr-zoom, 1); }
 
 /* Workspace card: an agent CLI's logo keeps its brand color (set per row as --agent-color). */
 body #sidebar .ws-btn .ws-proc.ws-proc-agent .ws-proc-icon { color:var(--agent-color); }
@@ -3355,8 +3352,11 @@ button { -webkit-user-select:none; user-select:none; }
 }
 
 /* ── Terminal privacy: a tab shown for the first time stays blank for the one frame before its
-   username/email blur decorations exist (blurTermEmails sets and clears .privacy-pending) ── */
-.xterm.privacy-pending .xterm-screen { visibility:hidden; }
+   username/email blur decorations exist (blurTermEmails sets and clears .privacy-pending).
+   Opacity, not visibility: visibility:hidden on the screen drops the helper textarea's
+   keyboard focus to <body> within a frame and nothing returns it, so every masked
+   keystroke echo left the terminal unfocused. ── */
+.xterm.privacy-pending .xterm-screen { opacity:0; }
 
 /* ── Floating browser (a chat panel browser's ⋮ → Float): a picture-in-picture window over the chat holding that one
    page. Its 24px top strip is its title bar: a centered grip to drag it by, Dock and Close at the right. The address
@@ -4418,12 +4418,17 @@ dialog.thr-html-dlg::backdrop { background:rgba(0,0,0,0.5); backdrop-filter:blur
 #sbr-thread .thr-tool-list > .thr-tool::before { content:""; position:absolute; left:7px; top:-2px; width:12px; height:15px; box-sizing:border-box; border:solid var(--tree-line); border-width:0 0 1px 1px; border-bottom-left-radius:10px !important; pointer-events:none; }
 #sbr-thread .thr-tool-list > .thr-tool:not(:last-child)::after { content:""; position:absolute; left:7px; top:-2px; bottom:0; width:1px; background:var(--tree-line); pointer-events:none; }
 
-/* Low-CPU machines (body.low-cpu, ≤4 threads): modal backdrops dim without the blur, which is redrawn over the whole
-   window every frame. Only modal backdrops: the terminal's email/username redaction keeps its blur. */
-body.low-cpu :is(#prompt-overlay, #settings-overlay, #tab-search, #usage-overlay, #pulls-overlay, #pick-overlay, #task-manager),
+/* Weak machines (body.low-cpu, app.js _detectLowPerf): modal backdrops dim without the blur, which is redrawn over the whole
+   window every frame. Only modal/popover backdrops: the terminal's email/username redaction keeps its blur. */
+body.low-cpu :is(#prompt-overlay, #settings-overlay, #tab-search, #usage-overlay, #pulls-overlay, #pick-overlay, #task-manager, .session-context-drop-effect, #sbr-thread .thr-prompt-preview),
 body.low-cpu :is(#close-confirm-overlay, #chat-schedule, #agent-updates, #prov-add-dialog, #secret-request-overlay, #stt-models, dialog.gh-login, dialog.thr-sources-dlg, dialog.thr-html-dlg)::backdrop {
   backdrop-filter:none !important; -webkit-backdrop-filter:none !important;
 }
+
+/* Weak machines: the shimmer sweeps repaint their text every frame while an agent works — show the resting state. */
+body.low-cpu #sbr-thread .thr-shimmer { animation:none; color:var(--muted-text); background:none; }
+body.low-cpu #threads-sidebar .ts-title.titling { animation:none; color:var(--dim-text); }
+body.low-cpu #sbr-thread .oui-item-thumb.loading::before { animation:none; }
 
 /* Turn steps ("Worked for …" / "Working"): the scrollbar shows only while scrolling (.scrolling, set for 2s
    after each scroll event in app.js). The thin track stays reserved, so nothing shifts when it appears. */

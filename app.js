@@ -1921,6 +1921,7 @@
   }
   function learnTerminalOutputUsernames(data) {
     if (threadSettings.usernames !== 'blur') return;
+    if (!data.includes('/') && !data.includes('\\')) return; // the username pattern needs a path separator; most chunks (TUI redraws) have none
     const visible = data.replace(/\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[PX^_][^\x1b]*\x1b\\|[ -/]*[0-~])/g, '');
     const learned = _termUsers.size;
     const cwd = data.includes('\x1b]7;') && _extractOSC7CwdStr(data);
@@ -1945,7 +1946,7 @@
     learnTerminalOutputUsernames(text);
     entry._lazyBuf = (entry._lazyBuf || '') + text;
     if (entry._lazyBuf.length > LAZY_BUF_MAX) {
-      let cut = entry._lazyBuf.length - LAZY_BUF_MAX;
+      let cut = entry._lazyBuf.length - (LAZY_BUF_MAX >> 1); // trim to half: trimming to exactly MAX re-slices the whole buffer on every flood chunk
       const nl = entry._lazyBuf.indexOf('\n', cut); // resume at a line boundary, not mid-escape
       if (nl !== -1) cut = nl + 1;
       entry._lazyBuf = '\x1b[0m' + entry._lazyBuf.slice(cut);
@@ -2343,8 +2344,8 @@
   function applyCornerStyle() {
     document.body.classList.add('roundless'); // sharp base; the design rounds selected components
     // A full-window backdrop blur is redrawn every frame anything moves (on a 4-thread laptop: ~15 fps while a modal
-    // is open). Low-CPU machines get the plain dim. ponytail: core count only; measure frame time if it misjudges.
-    document.body.classList.toggle('low-cpu', (navigator.hardwareConcurrency || 8) <= 4);
+    // is open). Weak machines (see _detectLowPerf) get the plain dim.
+    document.body.classList.toggle('low-cpu', _lowPerf);
   }
 
   function applySidebarMode() {
@@ -2359,7 +2360,10 @@
 
   let _booting = !SETTINGS_ONLY;
   function applyAnimationsSetting() {
-    document.body.classList.toggle('ui-animations', animationsEnabled && !_booting);
+    // Weak machines never animate (the animations-off paths — instant sidebar
+    // fits, no modal scale/sidebar slide — are the same ones the setting
+    // already drives); the stored preference still applies on faster hosts.
+    document.body.classList.toggle('ui-animations', animationsEnabled && !_booting && !_lowPerf);
     const toggle = document.getElementById('set-animations');
     if (toggle) toggle.checked = animationsEnabled;
   }
@@ -2416,7 +2420,7 @@
       for (const t of terms) {
         if (t.type !== 'browser') {
           t._bgTransparent = termHasBgImage(t);
-          if (t.term) t.term.options.theme = makeXtermTheme(theme, t._bgTransparent);
+          if (t.term) { t.term.options.theme = makeXtermTheme(theme, t._bgTransparent); t.term.options.allowTransparency = t._bgTransparent; }
         }
       }
     }
@@ -2553,7 +2557,7 @@
       const wantTransparent = termHasBgImage(entry);
       if (entry._bgTransparent !== wantTransparent) {
         entry._bgTransparent = wantTransparent;
-        if (entry.term) entry.term.options.theme = makeXtermTheme(currentTheme, wantTransparent);
+        if (entry.term) { entry.term.options.theme = makeXtermTheme(currentTheme, wantTransparent); entry.term.options.allowTransparency = wantTransparent; }
       }
     }
 
@@ -4161,6 +4165,24 @@
   // Below Chromium's ~16 context cap; keeps WebGL available to the active and
   // recently-active terminals without ever exhausting the pool (blank canvas).
   const _WEBGL_MAX = 8;
+  // Weak machines (integrated pre-UHD Intel iGPUs like the HD 520 in an
+  // i5-6300U, ≤4 threads, or ≤4GB RAM). Drives body.low-cpu
+  // (applyCornerStyle) and the animations gate — NOT the renderer: every
+  // machine keeps WebGL (see _syncWebgl); Canvas is only the fallback when
+  // WebGL is unavailable or its context is evicted/lost.
+  function _detectLowPerf() {
+    if ((navigator.hardwareConcurrency || 8) <= 4) return true;
+    if ((navigator.deviceMemory || 8) <= 4) return true;
+    try {
+      const gl = document.createElement('canvas').getContext('webgl');
+      if (!gl) return false;
+      const ext = gl.getExtension('WEBGL_debug_renderer_info');
+      const r = String(ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER) || '');
+      gl.getExtension('WEBGL_lose_context')?.loseContext();
+      return /hd graphics [2-6]\d{2,3}/i.test(r) || /swiftshader/i.test(r);
+    } catch { return false; }
+  }
+  let _lowPerf = _detectLowPerf();
   // (Measured: WebGL contexts are cheap once GPU tile rasterization is off
   // in main — the tile textures, not GL contexts, were the GPU memory.)
   // Keep an explicitly selected Courier font, but don't fall back to its thin,
@@ -5394,8 +5416,8 @@
       lineHeight: currentLineHeight,
       cursorBlink: currentCursorBlink,
       cursorStyle: currentCursorStyle,
-      scrollback: currentScrollback,
-      allowTransparency: true,
+      scrollback: _lowPerf ? Math.min(currentScrollback, 3000) : currentScrollback, // weak machines: cap the buffer (memory + search cost per terminal); setting still applies on stronger hosts
+      allowTransparency: entry._bgTransparent, // opaque unless a bg image shows through: alpha blending every cell costs frames on weak iGPUs
       allowProposedApi: true,
       macOptionIsMeta: true,
       drawBoldTextInBrightColors: true,
@@ -5588,7 +5610,7 @@
       if (!copyBound && term.element) { term.element.addEventListener('copy', privateCopy, true); copyBound = true; }
     };
     bindPrivateCopy(); term.onRender(bindPrivateCopy); // This terminal may not be opened yet.
-    let decos = [], raf = 0, waiting = false;
+    let decos = [], raf = 0, waiting = false, microQueued = false, scansThisFrame = 0, frameReset = false;
     let cachedUsers, userTest = null, privateCells = EMAIL_RE;
     term._privateSelectionText = text => {
       const position = term.getSelectionPosition?.();
@@ -5632,7 +5654,7 @@
     const typed = (y, x) => inputs.some(i => i.marker.line === y && x >= i.x && cellsText(y, 0, i.x) === i.prefix);
     const clear = () => { decos.forEach(d => d.marker.dispose()); decos = []; };
     const scan = () => {
-      raf = 0;
+      raf = 0; microQueued = false; scansThisFrame++;
       // Gate: no chunk ever carried private-looking data (writePtyData sets
       // _maybePrivate), or both blurs are off (the body classes already show
       // the decos' cells). Email blur alone (hideEmails, usernames shown)
@@ -5656,7 +5678,10 @@
       const buf = term.buffer.active, top = buf.viewportY, bottom = top + term.rows;
       if (threadSettings.usernames === 'blur') {
         const learned = _termUsers.size;
-        for (let y = top; y < bottom; y++) learnTerminalUsernames(buf.getLine(y)?.translateToString(true));
+        for (let y = top; y < bottom; y++) {
+          const lt = buf.getLine(y)?.translateToString(true);
+          if (lt && (lt.includes('/') || lt.includes('\\'))) learnTerminalUsernames(lt);
+        }
         if (_termUsers.size !== learned) refreshTerminalTabLabels();
       }
       const usernames = threadSettings.usernames === 'blur' && terminalUsernamePattern();
@@ -5683,7 +5708,7 @@
       for (let y = top; y < bottom; y++) {
         const line = buf.getLine(y);
         const text = line?.translateToString(true) || '';
-        if (!text.includes('@') && !usernames) continue;
+        if (!text.includes('@') && (!usernames || !userTest.test(text))) continue; // termRow below is the expensive part; no match is possible without '@' or a known username
         const row = termRow(line, y);
         for (const m of row.text.matchAll(privateCells)) {
           const x = row.pos[m.index].x - 1, w = row.pos[m.index + m[0].length - 1].x - x;
@@ -5723,12 +5748,24 @@
         }
       }
     };
-    // One rAF coalesces every trigger (write parsed, scroll, resize). When the
-    // terminal may hold private cells, hide its screen synchronously here so
-    // no frame paints them unblurred; scan lifts the mask the frame after it
-    // has drawn the blurs. Clean terminals (and privacy off) skip the mask.
+    // The scan normally runs as a microtask right after the write is parsed,
+    // before xterm's animation-frame render paints it, so decorations are in
+    // place for the first paint and the screen never flashes. Only a handful
+    // of scans run per frame: past that (a flood landing within one frame)
+    // the scan coalesces to the next rAF instead, and the screen is masked
+    // until it lands so no frame paints private cells unblurred; scan lifts
+    // the mask the frame after it has drawn the blurs. A time-based budget
+    // is not enough: a TUI or shell redraw landing just before a keystroke
+    // echo exhausted it every letter, masking the screen (and, under
+    // visibility:hidden, dropping keyboard focus to <body> for good).
+    // Clean terminals (and privacy off) skip the mask.
     const soon = () => {
-      if (raf) return;
+      if (raf || microQueued) return;
+      if (scansThisFrame < 4) {
+        microQueued = true; queueMicrotask(scan);
+        if (!frameReset) { frameReset = true; requestAnimationFrame(() => { scansThisFrame = 0; frameReset = false; }); }
+        return;
+      }
       if (term._maybePrivate !== false && (hideEmails || threadSettings.usernames === 'blur')) {
         term.element?.classList.add('privacy-pending');
       }
@@ -6867,7 +6904,11 @@
     if (!entry.term || entry.dead || findTermById(entry.id)?.term !== entry) return;
     const { cols, rows } = entry.term;
     if (cols > 0 && rows > 0) {
-      entry._resizedAt = Date.now(); // writePtyData holds the redraw that follows
+      // writePtyData holds the redraw that follows a REAL size change. The
+      // same grid is resent on every Enter resync, though: stamping it again
+      // held the command's echo behind a 24ms quiet window for no redraw.
+      if (entry._sentCols !== cols || entry._sentRows !== rows) entry._resizedAt = Date.now();
+      entry._sentCols = cols; entry._sentRows = rows;
       sendControl({ type: 'resize', id: entry.id, cols, rows });
     }
   }
@@ -10688,6 +10729,13 @@
     const images = threadImagesHtml([...(p.imagePaths || []), ...user.paths]);
     return `<div class="thr-msg user${stopped ? '' : ' thr-pending'}" data-ts="${p.at}">${stopped ? '<span class="thr-pending-kind">Stopped</span>' : p.steer ? '<span class="thr-pending-kind">Steered</span>' : ''}${images}${user.html ? `<div class="thr-bubble"><div class="thr-msg-text">${user.html}</div></div>` : ''}</div>`;
   };
+  // The header's date + time, shown on its tooltip instead of inline.
+  const segDateTime = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+  const clockDateTime = ts => {
+    if (!ts) return '';
+    const date = new Date(ts);
+    return Number.isNaN(date.getTime()) ? '' : segDateTime.format(date);
+  };
   // A turn's agent header: harness, model, effort. usedModel stands in for "default" (the model the
   // transcript says it ran on), so a header reads the same whether it came from the picks or the transcript.
   const agentHead = (opts, fallbackHarness, time, usedModel) => {
@@ -10702,10 +10750,10 @@
     const chip = () => `<span class="thr-handoff-agent"${agent?.color ? ` style="--agent-color:${agent.color}"` : ''}>${procIconHtml(agent?.bin || '', 'ph-robot')}<span class="thr-seg-name">${escHtml(name)}</span>${meta ? `<span class="thr-seg-meta">${escHtml(meta)}</span>` : ''}</span>`;
     // Logo only, named in its tooltip: an earlier agent when several handed off.
     const logo = () => `<span class="thr-handoff-logo" data-tip="${escHtml(meta ? `${name} · ${meta}` : name)}"${agent?.color ? ` style="--agent-color:${agent.color}"` : ''}>${procIconHtml(agent?.bin || '', 'ph-robot')}</span>`;
-    return { head, chip, logo, html: (cls = '') => `<div class="thr-seg${cls}" data-head="${escHtml(head)}"${agent?.color ? ` style="--agent-color:${agent.color}"` : ''}>${procIconHtml(agent?.bin || '', 'ph-robot')}<span class="thr-seg-name">${escHtml(name)}</span>${meta ? `<span class="thr-seg-meta">${escHtml(meta)}</span>` : ''}<span class="thr-seg-time">${clockTime(time)}</span></div>` };
+    return { head, chip, logo, html: (cls = '') => { const tip = clockDateTime(time); return `<div class="thr-seg${cls}" data-head="${escHtml(head)}"${tip ? ` data-tip="${escHtml(tip)}"` : ''}${agent?.color ? ` style="--agent-color:${agent.color}"` : ''}>${procIconHtml(agent?.bin || '', 'ph-robot')}<span class="thr-seg-name">${escHtml(name)}</span>${meta ? `<span class="thr-seg-meta">${escHtml(meta)}</span>` : ''}</div>`; } };
   };
-  // "from, from → to · time" in the agent header's place: earlier agents handed their history to a new session.
-  const handoffHtml = (from, to, time, cls = '') => `<div class="thr-seg thr-handoff${cls}" data-head="${escHtml(to.head)}" aria-label="Context handed off"><span class="thr-handoff-from">${from.length > 1 ? from.map(x => x.logo()).join('') : from[0].chip()}</span><i class="ph ph-arrow-right" aria-hidden="true"></i>${to.chip()}<span class="thr-seg-time">${clockTime(time)}</span></div>`;
+  // "from, from → to" in the agent header's place: earlier agents handed their history to a new session.
+  const handoffHtml = (from, to, time, cls = '') => { const tip = clockDateTime(time); return `<div class="thr-seg thr-handoff${cls}" data-head="${escHtml(to.head)}" aria-label="Context handed off"${tip ? ` data-tip="${escHtml(tip)}"` : ''}><span class="thr-handoff-from">${from.length > 1 ? from.map(x => x.logo()).join('') : from[0].chip()}</span><i class="ph ph-arrow-right" aria-hidden="true"></i>${to.chip()}</div>`; };
   // Sent messages not in the transcript yet, each with its agent header when that differs from the last one shown
   // (lastHead), so the header is there at once instead of when the transcript catches up.
   // ctx (contextLines): its lines from before each pending message go ahead of it, in time order.
@@ -16075,7 +16123,14 @@
   // Caught before the pane's own Ctrl+wheel, which would resize the terminal under the chat. ──
   let _chatZoom = 1;
   try { _chatZoom = Math.max(0.7, Math.min(1.6, +localStorage.getItem('tv-chat-zoom') || 1)); } catch {}
-  document.documentElement.style.setProperty('--thr-zoom', String(_chatZoom));
+  // At 100% the CSS zoom rule stays off entirely (html.chat-zoomed gates it):
+  // a zoom factor on every chat message forces layout/paint work for nothing.
+  const applyChatZoom = () => {
+    const r = document.documentElement;
+    if (_chatZoom === 1) { r.classList.remove('chat-zoomed'); r.style.removeProperty('--thr-zoom'); }
+    else { r.classList.add('chat-zoomed'); r.style.setProperty('--thr-zoom', String(_chatZoom)); }
+  };
+  applyChatZoom();
   document.addEventListener('wheel', e => {
     if (!e.ctrlKey || !e.deltaY) return;
     const page = e.target.closest?.('#sbr-thread, .thr-snapshot');
@@ -16085,7 +16140,7 @@
     if (next === _chatZoom) return;
     const flow = page.querySelector('.thr-flow'), atBottom = flow && flow.scrollHeight - flow.scrollTop - flow.clientHeight <= 1;
     _chatZoom = next;
-    document.documentElement.style.setProperty('--thr-zoom', String(_chatZoom));
+    applyChatZoom();
     try { localStorage.setItem('tv-chat-zoom', String(_chatZoom)); } catch {}
     if (atBottom) flow.scrollTop = flow.scrollHeight; // keep the latest message in view
     zoomBadge(`Chat ${Math.round(_chatZoom * 100)}%`, { id: 'zoom', duration: 800 });
@@ -16856,7 +16911,7 @@
     if (!c._editingQueued) c.chat.draft = thrInput.value;
     c._draft = thrInput.value;
     // The sidebar rebuilds every thread card (reading agents' terminal screens): only once typing pauses.
-    clearTimeout(_draftSave); _draftSave = setTimeout(() => { saveState(); renderThreadsSidebar(); }, 400);
+    clearTimeout(_draftSave); _draftSave = setTimeout(() => { saveState(); renderThreadsSidebar(); }, 1000); // full-state serialize + sidebar sig rebuild: 400ms fired on every typing pause
   });
   // Up/Down at the edge of the input walk back through this chat's earlier prompts (like a shell's history).
   let _histI = -1, _histDraft = '', _histDraftFiles = [], _histText = '', _histChat = null;
@@ -17602,10 +17657,11 @@
     }).join('\x1e');
     const sigHit = tsList._sig === threadSig && tsList._html != null;
     if (sigHit && tsList.querySelector('.ts-rename')) return; // an inline rename is open: don't touch the DOM under it
+    const tipDateTime = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
     const row = (x, shelf) => {
       const quota = !x.draft && !x.work && threadQuotaError(x.w.chat);
       const quotaStatus = quota ? '<span class="ts-status quota"><i class="ph ph-warning-circle" aria-hidden="true"></i>Quota</span>' : '';
-      const tipRows = [...(quota ? [{ icon: 'ph-warning-circle', text: quota }] : []), { icon: 'ph-folder', text: x.cwd || 'No project' }, ...(x.openIn ? [{ icon: 'ph-squares-four', text: x.openIn.label }] : []),
+      const tipRows = [...(quota ? [{ icon: 'ph-warning-circle', text: quota }] : []), ...(x.updated ? [{ icon: 'ph-clock', text: tipDateTime.format(x.updated) }] : []), { icon: 'ph-folder', text: x.cwd || 'No project' }, ...(x.openIn ? [{ icon: 'ph-squares-four', text: x.openIn.label }] : []),
         ...(x.branch ? [{ icon: 'ph-git-branch', text: x.branch }] : []), ...x.models.map(m => ({ proc: m.h.bin, text: m.text })),
         ...(x.w.chat.forkOf ? [{ icon: 'ph-git-fork', text: `Forked from ${findThreadByKey(x.w.chat.forkOf)?.chat?.title || 'a deleted thread'}` }] : [])];
       const parent = x.w.chat.forkOf && findThreadByKey(x.w.chat.forkOf);
@@ -19772,12 +19828,13 @@
       return !(got || (Date.now() - pend.at > 60000 && !(pend.steer && working)));
     });
     if (remaining.length) _pendingMsgs.set(ws.id, remaining); else _pendingMsgs.delete(ws.id);
-    ws._lastUserTs = Math.max(ws._lastUserTs || 0, ...hist.flatMap(h => h.items).filter(m => m.role === 'user').map(m => Date.parse(m.ts) || 0));
     const awaitingTurnPrompt = !!_turns.get(ws.id)?.awaitingPrompt || remaining.some(p => !p.steer);
     const ctx = contextLines(ws);
     const sigP = sig + '|r' + [...resumed].join(',') + '|p' + remaining.length + (working ? '|w' : '') + (awaitingTurnPrompt ? '|awaiting-prompt' : '') + '|c' + ctx.key + (flow._fullHistory ? '|all' : '');
     flow._lastPollLocalKey = `${segs.length}|${remaining.length}|${working ? 1 : 0}|${awaitingTurnPrompt ? 1 : 0}|${liveThreadAgent(ws) ? 1 : 0}|${ctx.key}|${t?.resumes?.length || 0}|${t?.stopped?.length || 0}`;
     if (sigP === (surface === thrPage ? _flowSig : flow.dataset.signature)) return;
+    // Below the unchanged-return: same hist ⇒ same max, already computed. Loop, not flatMap+spread (arg-limit risk on long chats).
+    { let mx = ws._lastUserTs || 0; for (const h of hist) for (const m of h.items) if (m.role === 'user') { const t = Date.parse(m.ts) || 0; if (t > mx) mx = t; } ws._lastUserTs = mx; }
     if (surface === thrPage) _flowSig = sigP; else flow.dataset.signature = sigP;
     const atBottom = !!ws._scrollState?.bottom || flow.scrollHeight - flow.scrollTop - flow.clientHeight <= 2;
     const scrollTop = flow.scrollTop;
