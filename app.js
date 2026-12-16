@@ -3928,6 +3928,7 @@
 
   let workspacePaneRevision = 0;
   function switchWorkspacePane() {
+    _lastSwitchAt = performance.now(); // warm-up yields while the user is switching/typing
     const revision = ++workspacePaneRevision;
     const area = document.getElementById('pane-area');
     const wsp = activeWs();
@@ -4253,6 +4254,7 @@
   const _PARK_GRACE_MS = 8000;
   function _parkTermRenderers(entry) {
     const term = entry?.term;
+    _cancelWebglAttach(entry);
     entry._parkTimer = null;
     if (!term || entry.dead) return;
     // Shown again meanwhile (a show path that missed _syncWebgl): leave it.
@@ -4263,6 +4265,11 @@
     try { term._canvasAddon?.dispose(); } catch {}
     term._canvasAddon = null;
     entry._parked = true;
+  }
+  function _cancelWebglAttach(entry) {
+    if (entry._webglIdleId == null) return;
+    try { if (entry._webglIdleRaf) cancelAnimationFrame(entry._webglIdleId); else window.cancelIdleCallback?.(entry._webglIdleId); } catch { }
+    entry._webglIdleId = null; entry._webglIdleRaf = false; entry._webglQueued = false;
   }
   function _schedulePark(entry) {
     if (!entry?.term || entry._parked || entry._parkTimer) return;
@@ -4279,6 +4286,7 @@
     if (!visible || entry._webglUnavailable) {
       // No Canvas placeholder before WebGL: hidden terminals stay on the
       // DOM renderer until shown, when _syncWebgl attaches WebGL directly.
+      _cancelWebglAttach(entry); // a deferred attach queued while shown is stale the moment it hides
       _schedulePark(entry);
       return;
     }
@@ -4287,16 +4295,24 @@
     // context + shaders blocks the click handler for ~60ms (measured), while
     // the DOM renderer paints the first frame fine. Attach in the next idle
     // slice instead; a switch away meanwhile just leaves it parked/DOM.
-    if (defer && !entry._webglQueued) {
+    if (defer) {
+      // Already queued: return. Falling through to the synchronous attach
+      // below made activateTerminal pay full shader compile (~370ms)
+      // whenever ensureTerminal/_openTermIfSlot re-synced after the slot
+      // flip had queued the attach moments earlier in the same handler.
+      if (entry._webglQueued) return;
       entry._webglQueued = true;
       const attach = () => {
-        entry._webglQueued = false;
+        entry._webglQueued = false; entry._webglIdleId = null;
         if (!entry.term || entry.dead || entry.threadHistory && !entry._cliView) return;
         if (!entry.el || entry.el.offsetParent === null || entry.el.style.display === 'none') return;
         _syncWebgl(entry, true);
       };
-      if (window.requestIdleCallback) requestIdleCallback(attach, { timeout: 600 });
-      else requestAnimationFrame(() => setTimeout(attach, 0));
+      // Keep the idle/rAF handle so hiding the terminal can cancel the
+      // callback outright instead of letting a queue of stale attaches
+      // (each a createProgram + handleResize burst) fire after splash.
+      if (window.requestIdleCallback) entry._webglIdleId = requestIdleCallback(attach, { timeout: 600 });
+      else { entry._webglIdleRaf = true; entry._webglIdleId = requestAnimationFrame(() => setTimeout(attach, 0)); }
       return;
     }
     if (typeof WebglAddon === 'undefined') {
@@ -4370,12 +4386,31 @@
     };
     const prev = _syncedRenderersByWs.get(wsp.id) || { visible: new Map(), focused: null };
     const canLogical = typeof isTermOnScreen === 'function';
+    // One layout walk for the visible set instead of isTermOnScreen()'s
+    // findGroupContainingTerm() per terminal (O(terms × layout) → O(layout)).
+    // Same rule as isTermOnScreen: active term of each group (unless
+    // maximized away), plus every floating terminal; only for the active ws.
+    let visibleIds = null;
+    if (canLogical && wsp.id === activeWsId) {
+      visibleIds = new Set();
+      const walk = n => {
+        if (!n) return;
+        if (n.type === 'split') { n.children.forEach(walk); return; }
+        if (n.type !== 'group') return;
+        if (!wsp._maximizedGroupId || wsp._maximizedGroupId === n.id) {
+          if (n.activeTermId) visibleIds.add(n.activeTermId);
+        }
+        for (const t of n.terminals || []) if (t.float) visibleIds.add(t.id);
+      };
+      walk(wsp.layout);
+    }
     const next = new Map();
     let focusedEntry = null;
     for (const t of getWorkspaceTerminals(wsp)) {
       if (!t || t.type === 'browser' || !t.term) continue;
       if (focusedId && t.el && t.el.id === focusedId) focusedEntry = t;
-      const visible = canLogical ? isTermOnScreen(wsp, t.id) : (!!t.el && t.el.style.display !== 'none');
+      const visible = visibleIds ? visibleIds.has(t.id)
+        : canLogical ? isTermOnScreen(wsp, t.id) : (!!t.el && t.el.style.display !== 'none');
       if (visible) next.set(t.id, { entry: t, term: t.term });
     }
     // Newly hidden (or replaced): hide-sync so they park + stop blinking.
@@ -6094,6 +6129,7 @@
   function activateTerminal(wsId, termId) {
     const wsp = findWs(wsId);
     if (!wsp) return;
+    _lastSwitchAt = performance.now(); // warm-up yields while the user is switching/typing
     const target = getWorkspaceTerminals(wsp).find(t => t.id === termId);
     if (target?._closePending) return;
     const hasBrowserOverlay = getWorkspaceTerminals(wsp).some(x => x.type === 'browser' && x.browserContainer);
@@ -6872,6 +6908,21 @@
     // The slot observer passes its contentRect so this fit need not
     // re-measure in the rAF; any settle delta self-corrects on the next
     // ResizeObserver fire.
+    // Fast path with NO layout read: the ResizeObserver already reported
+    // this slot's exact size after layout (_slotSize, null while hidden or
+    // zero). If the last fit used that size and the grid/font still match,
+    // the answer cannot have changed — skip the getBoundingClientRect()
+    // below, which forces a sync layout on every switch-back after a
+    // display flip. A resize while hidden nulls _slotSize (zero rect), so
+    // the first show after it always takes the measuring path.
+    if (!rectHint) {
+      const fc0 = entry._fitCache, ss = entry._slotSize;
+      if (fc0 && ss && fc0.w === ss.w && fc0.h === ss.h && fc0.cols === entry.term.cols && fc0.rows === entry.term.rows
+        && fc0.fontSize === entry.term.options.fontSize && fc0.fontFamily === entry.term.options.fontFamily && fc0.lineHeight === entry.term.options.lineHeight) {
+        if (immediate) syncTerminalSize(entry);
+        return;
+      }
+    }
     let sizeW = 0, sizeH = 0;
     if (rectHint) {
       if (rectHint.width < 20 || rectHint.height < 20) return;
@@ -6917,6 +6968,10 @@
       const id = slot.id.slice(5);
       const found = findTermById(id);
       if (!found || !found.term || found.term.type === 'browser' || found.term._draggingBottomTerminal) continue;
+      // Record the RO-reported size for fitTerm's no-layout-read fast path;
+      // a zero rect (hidden / collapsing) invalidates it.
+      found.term._slotSize = (en.contentRect.width >= 20 && en.contentRect.height >= 20)
+        ? { w: en.contentRect.width, h: en.contentRect.height } : null;
       if (found.term.el && (found.term.el.style.display === 'none' || found.term.el.offsetParent === null)) continue;
       // Skip zero-size transients (flex not yet settled)
       if (en.contentRect.width < 20 || en.contentRect.height < 20) continue;
@@ -7200,7 +7255,18 @@
     else if (contentRight > cur + tabs.clientWidth) tabs.scrollTo({ left: contentRight - tabs.clientWidth, behavior });
   }
 
+  // Coalesced: this reads scrollWidth/clientWidth (sync layout) and fires
+  // from the tabs scroll listener per frame plus 8 call sites. One rAF pass
+  // per group per frame is enough — it runs before the next paint, so the
+  // overflow fade classes still land in the same frame as the switch.
   function updateTabBarOverflow(groupEl) {
+    if (!groupEl || groupEl._tabOverflowRaf) return;
+    groupEl._tabOverflowRaf = requestAnimationFrame(() => {
+      groupEl._tabOverflowRaf = null;
+      _updateTabBarOverflowNow(groupEl);
+    });
+  }
+  function _updateTabBarOverflowNow(groupEl) {
     const tabs = groupEl.querySelector('.term-group-tabs');
     const wrap = groupEl.querySelector('.term-group-tabs-wrap');
     if (!tabs || !wrap) return;
@@ -14807,6 +14873,15 @@
     const composerForm = thrPage.querySelector('#sbr-thread-composer');
     function setComposerTranscribing(on) {
       on = on && !!run && curChat() === run.tab;
+      // No-op guard: this runs on every chat switch (syncThreadPanel →
+      // syncDictationLock) even when nothing is dictating, and the body below
+      // costs a querySelectorAll over the composer bar plus a full
+      // syncSendBtn() pass (414ms self-time in the switch profile). When the
+      // applied state (on/off for the same dictating chat) is unchanged, the
+      // DOM already reflects it — skip entirely.
+      const stateKey = on ? '1' : '0', stateTab = run?.tab?.id || '';
+      if (composerForm && composerForm._transcribingKey === stateKey && composerForm._transcribingTab === stateTab) return;
+      if (composerForm) { composerForm._transcribingKey = stateKey; composerForm._transcribingTab = stateTab; }
       composerForm?.classList.toggle('transcribing', on);
       composerForm?.setAttribute('aria-busy', String(on));
       if (editor) editor.contentEditable = on ? 'false' : 'true';
@@ -16766,12 +16841,22 @@
     _flowSig = '';
     refreshThreadFlow(c); syncThreadComposer(c);
   }
+  let _autosizeQueued = false;
   function autosizeThreadInput() {
     // The rich composer sizes itself in CSS, including when temporarily read-only.
     if (threadPart(thrPage, 'input-links')) { syncChatInputLinks(); return; }
-    thrInput.style.height = 'auto';
-    thrInput.style.height = Math.min(thrInput.scrollHeight, 240) + 'px';
-    syncChatInputLinks();
+    // Coalesce to one layout pass per frame: the body writes height:auto
+    // then reads scrollHeight (forced sync layout), and it fires per
+    // keystroke and on every chat switch. rAF runs before the next paint,
+    // so the composer still sizes correctly in the frame it changes.
+    if (_autosizeQueued) return;
+    _autosizeQueued = true;
+    requestAnimationFrame(() => {
+      _autosizeQueued = false;
+      thrInput.style.height = 'auto';
+      thrInput.style.height = Math.min(thrInput.scrollHeight, 240) + 'px';
+      syncChatInputLinks();
+    });
   }
   // The unsent text is saved with the chat, so a thread with only a draft shows (and survives a restart).
   let _draftSave = 0;
@@ -19288,6 +19373,13 @@
   // finds them ready. Showing a tab meanwhile always wins: every step re-checks.
   const _WARM_MAX_TERMS = 12, _WARM_MAX_PREFETCH = 8, _WARM_MAX_RENDERS = 4;
   let _warmQueued = false, _warmQueue = [], _warmChatPending = 0, _bootChatWarmFor = null;
+  let _lastSwitchAt = 0; // performance.now() of the last switch or user activity (warm-up yields to it)
+  // Warm-up must also yield to typing/clicking, not just tab switches: a
+  // slice resuming 2.5s after a switch still landed on top of the next
+  // switch/keystrokes. Any key/pointer activity resets the quiet window.
+  for (const ev of ['keydown', 'pointerdown']) {
+    window.addEventListener(ev, () => { _lastSwitchAt = performance.now(); }, { capture: true, passive: true });
+  }
   // Hidden-tab warm-up waits for the first interaction — except the boot
   // splash, which counts as one (_warmChatReady from bootTabsReady): chat
   // prefetch/render then happens under the splash instead of landing on the
@@ -19309,7 +19401,7 @@
     if (_warmQueued || SETTINGS_ONLY || !_warmInteracted) return;
     _warmQueued = true;
     const run = deadline => { _warmQueued = false; warmIdleSlice(deadline); };
-    if (window.requestIdleCallback) window.requestIdleCallback(run, { timeout: 3000 });
+    if (window.requestIdleCallback) window.requestIdleCallback(run); // no timeout: warm-up is best-effort and must never force its way onto a busy main thread
     else setTimeout(() => run(null), 600);
   }
   function warmOrder() {
@@ -19348,6 +19440,19 @@
     return q;
   }
   function warmIdleSlice(deadline) {
+    // A tab/workspace switch owns the main thread for the next few seconds
+    // (first paint, WebGL attach, typed echo). Warm-up slices landing in
+    // that window were the post-splash lag: single chat renders and
+    // ensureTerminal calls blocking the switch and the first keystrokes.
+    // Yield and re-queue; the next slice runs once the user settles.
+    if (performance.now() - _lastSwitchAt < 4000
+      || (_splashReleasedAt && Date.now() - _splashReleasedAt < 4000)) {
+      // Also yield right after the splash lifts: the first seconds are when
+      // the user switches tabs and types, and warm slices landing there
+      // (1000ms+ chat renders) were the remaining post-splash lag.
+      setTimeout(() => scheduleIdleWarmup(), 600);
+      return;
+    }
     if (!_warmQueue.length) _warmQueue = _buildWarmQueue();
     let ran = 0, didRender = false;
     while (_warmQueue.length) {
