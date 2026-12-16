@@ -2133,11 +2133,13 @@
     } catch { return true; }
   }
   let _splashReleaseTimer = null;
+  let _splashReleasedAt = 0; // set when the splash lifts; gates the boot nav-save grace below
   function releaseSplashWhenTabsReady(onRelease) {
     const deadline = Date.now() + 8000;
     const poll = () => {
       if (bootTabsReady() || Date.now() >= deadline) {
         _splashReleaseTimer = null;
+        _splashReleasedAt = Date.now();
         onRelease();
         return;
       }
@@ -2862,8 +2864,26 @@
   }
 
   let navigationSaveTimer;
+  const _BOOT_NAV_SAVE_GRACE_MS = 3000;
+  let _navSaveDirtyDuringBootGrace = false;
   function scheduleNavigationSave() {
     clearTimeout(navigationSaveTimer);
+    // First clicks right after boot: a navigation saveState (~150ms, measured)
+    // landing in the click handler's wake makes the first tab switch jank.
+    // Within the grace period after the splash lifts, just mark dirty and
+    // flush once the grace expires (direct saveState() calls still save now).
+    const graceEndsAt = _splashReleasedAt ? _splashReleasedAt + _BOOT_NAV_SAVE_GRACE_MS : 0;
+    const now = Date.now();
+    if (graceEndsAt && now < graceEndsAt) {
+      _navSaveDirtyDuringBootGrace = true;
+      navigationSaveTimer = setTimeout(() => {
+        if (!_navSaveDirtyDuringBootGrace) return;
+        _navSaveDirtyDuringBootGrace = false;
+        saveState();
+      }, graceEndsAt - now);
+      return;
+    }
+    _navSaveDirtyDuringBootGrace = false;
     navigationSaveTimer = setTimeout(saveState, 500);
   }
 
@@ -2873,6 +2893,7 @@
     // already persisted before teardown; suppress any mid-teardown save so the
     // half-torn-down (emptying) state never overwrites it.
     if (_profileSwitching) return;
+    _navSaveDirtyDuringBootGrace = false; // a full save flushes any deferred boot-grace navigation save
     // In the settings window we must NOT clobber the main window's live
     // workspaces/folders/sideOrder. Only merge the settings fields into the
     // shared state and ping the main window to re-apply them.
@@ -3446,6 +3467,7 @@
       }
     }).catch(() => {
       _profileSwitching = false;
+      _splashReleasedAt = Date.now();
       if (splash) splash.classList.add('hide');
     });
   }
@@ -4148,17 +4170,55 @@
   // only the focused terminal blink its cursor. Cached containers and parked
   // terminals bypass _openTermIfSlot/buildNodeDom on re-show, so without this
   // they would stay on the DOM renderer (or keep blinking in every split).
+  // Incremental: cache the last-synced visible set per workspace and only
+  // _syncWebgl entries whose visibility changed (newly shown attach, newly
+  // hidden park) instead of reading offsetParent for every terminal on every
+  // show path — that layout sweep cost ~110ms on the first tab click after
+  // boot. Visibility comes from layout state (isTermOnScreen), which the
+  // show paths have already updated before calling this: every transition
+  // to shown still ends here with a sync, and direct _syncWebgl calls on
+  // other show paths (buildNodeDom, addTerminal, setChatView) are unchanged.
+  // Still-visible entries only get their WebGL LRU timestamp touched (the
+  // _syncWebgl visible fast-path did the same), and the focused entry's
+  // cursorBlink is re-applied on every call so focus/setting changes land.
+  const _syncedRenderersByWs = new Map(); // wspId -> { visible: Map<termId,{entry,term}>, focused }
   function _syncVisibleRenderers(wsp) {
     if (!wsp) return;
     const focusedId = typeof focusedSlotId === 'string' ? focusedSlotId : null;
     const blinkOn = typeof currentCursorBlink === 'boolean' ? currentCursorBlink : true;
+    const setBlink = (entry, blink) => {
+      if (entry?.term && entry.term.options.cursorBlink !== blink) entry.term.options.cursorBlink = blink;
+    };
+    const prev = _syncedRenderersByWs.get(wsp.id) || { visible: new Map(), focused: null };
+    const canLogical = typeof isTermOnScreen === 'function';
+    const next = new Map();
+    let focusedEntry = null;
     for (const t of getWorkspaceTerminals(wsp)) {
       if (!t || t.type === 'browser' || !t.term) continue;
-      const visible = !!t.el && t.el.offsetParent !== null && t.el.style.display !== 'none';
-      _syncWebgl(t, visible, true);
-      const blink = visible && focusedId && t.el.id === focusedId ? blinkOn : false;
-      if (t.term.options.cursorBlink !== blink) t.term.options.cursorBlink = blink;
+      if (focusedId && t.el && t.el.id === focusedId) focusedEntry = t;
+      const visible = canLogical ? isTermOnScreen(wsp, t.id) : (!!t.el && t.el.style.display !== 'none');
+      if (visible) next.set(t.id, { entry: t, term: t.term });
     }
+    // Newly hidden (or replaced): hide-sync so they park + stop blinking.
+    for (const [id, cached] of prev.visible) {
+      const now = next.get(id);
+      if (now && now.entry === cached.entry && now.term === cached.term) continue;
+      _syncWebgl(cached.entry, false, true);
+      setBlink(cached.entry, false);
+    }
+    if (prev.focused && prev.focused !== focusedEntry) setBlink(prev.focused, false);
+    // Newly shown (or replaced): attach WebGL (deferred) + blink only if focused.
+    for (const [id, now] of next) {
+      const cached = prev.visible.get(id);
+      if (cached && cached.entry === now.entry && cached.term === now.term) {
+        if (now.term._webglAddon) now.entry._webglLastUse = performance.now();
+        continue;
+      }
+      _syncWebgl(now.entry, true, true);
+      setBlink(now.entry, focusedEntry === now.entry ? blinkOn : false);
+    }
+    if (focusedEntry && next.has(focusedEntry.id)) setBlink(focusedEntry, blinkOn);
+    _syncedRenderersByWs.set(wsp.id, { visible: next, focused: focusedEntry });
   }
   // Minimizing/backgrounding the window hides every slot at once: schedule a
   // park for each terminal instead of holding their GPU textures indefinitely.
