@@ -471,7 +471,7 @@ body #prompt-ok:hover { background:color-mix(in srgb,var(--accent) 85%,#fff); }
 #settings-modal .theme-color-item:focus-within .theme-color-swatch { border-color:var(--accent); box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 22%,transparent); }
 
 /* Segmented control (theme Mode) */
-#settings-modal .inline-flex:has(> .theme-mode-btn) { padding:2px; gap:2px; background:var(--bg); border:1px solid var(--border); border-radius:var(--ui-radius) !important; }
+#settings-modal .inline-flex.is-theme-mode-seg { padding:2px; gap:2px; background:var(--bg); border:1px solid var(--border); border-radius:var(--ui-radius) !important; }
 #settings-modal .theme-mode-btn { height:28px; padding:0 12px; border:0 !important; border-radius:10px !important; background:transparent; color:var(--muted-text); font:500 12.5px/1 var(--ui-font); transition:background-color 150ms, color 150ms; }
 #settings-modal .theme-mode-btn:hover { background:var(--ui-hover); color:var(--fg); }
 #settings-modal .theme-mode-btn.active { background:var(--ui-active); color:var(--fg); }
@@ -536,10 +536,10 @@ body #sidebar .ws-btn.active .ws-proc, body #sidebar .ws-btn.active .ws-proc-ico
 #sidebar.expanded .ws-btn .ws-pin-icon { position:static; justify-content:center; width:12px; height:20px; }
 /* Icon and count sit on the title's 20px line. A one-line card is centered as is; with a process line under the
    title they pin to the top instead of centering on the whole card. */
-body:not(.no-ws-procs) #sidebar.expanded .ws-btn:has(.ws-procs:not(:empty)) :is(.ws-icon, .ws-meta) { align-self:flex-start; }
-body:not(.no-ws-procs) #sidebar.expanded .ws-btn:has(.ws-procs:not(:empty)) .ws-icon { margin-top:2px; }
+body:not(.no-ws-procs) #sidebar.expanded .ws-btn.ws-has-procs :is(.ws-icon, .ws-meta) { align-self:flex-start; }
+body:not(.no-ws-procs) #sidebar.expanded .ws-btn.ws-has-procs .ws-icon { margin-top:2px; }
 /* Process lines start under the icon (16px + 8px gap), not indented under the title. */
-body #sidebar.expanded .ws-btn:has(.ws-icon) .ws-procs { margin-left:-24px; }
+body #sidebar.expanded .ws-btn.ws-has-icon .ws-procs { margin-left:-24px; }
 #sidebar.expanded .ws-pin-label { padding-right:17px; }
 .ws-pin-count { min-width:20px; text-align:center; font-variant-numeric:tabular-nums; }
 
@@ -1057,11 +1057,11 @@ body .claude-image-pop img { display:block; max-width:100%; max-height:260px; bo
 .claude-image-pop .claude-image-meta { display:flex; flex-wrap:wrap; align-items:center; gap:2px 8px; padding:6px 6px 2px; font-variant-numeric:tabular-nums; }
 /* Title on its own row; size and the open hint below it. Loading/error rows keep icon + text inline. */
 .claude-image-pop .claude-image-title { flex:1 0 100%; min-width:0; font-weight:500; color:var(--muted-text); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-.claude-image-pop .claude-image-meta:has(> i) .claude-image-title { flex:1 1 0; white-space:normal; }
+.claude-image-pop .claude-image-meta.has-meta-icon .claude-image-title { flex:1 1 0; white-space:normal; }
 /* The image sets the popover's width: the caption never widens it. The name truncates and
    the hint wraps under the size when the image is narrow. */
-.claude-image-pop:has(img) { min-width:120px; }
-.claude-image-pop .claude-image-meta:not(:has(> i)) { contain:inline-size; }
+.claude-image-pop.cite-has-img { min-width:120px; }
+.claude-image-pop .claude-image-meta:not(.has-meta-icon) { contain:inline-size; }
 .claude-image-pop .claude-image-meta > span:not(.claude-image-title) { white-space:nowrap; }
 .claude-image-pop .claude-image-hint { margin-left:auto; color:var(--dim-text); }
 .claude-image-pop .claude-image-meta i { font-size:14px; }
@@ -1090,7 +1090,7 @@ body .claude-image-viewer .civ-sep { width:1px; height:16px; margin:0 4px; backg
 @media (prefers-reduced-motion: reduce) { body .claude-image-viewer .civ-bar button { transition:none; } }
 @media (prefers-reduced-motion: reduce) { .claude-image-pop .ph-circle-notch { animation:none; } }
 /* Pasted text: same popover/viewer, text body instead of an image */
-body .claude-image-pop:has(pre) { max-width:min(520px, calc(100vw - 16px)); }
+body .claude-image-pop.cite-has-pre { max-width:min(520px, calc(100vw - 16px)); }
 body .claude-image-pop pre.claude-paste-text {
   margin:0; padding:8px 10px; max-height:280px; overflow:hidden; border-radius:10px !important;
   background:var(--ui-surface); color:var(--fg); font:400 11.5px/1.5 var(--mono-font); white-space:pre-wrap; word-break:break-word;
@@ -1144,13 +1144,24 @@ body:not(.link-mod-held) .xterm .xterm-cursor-pointer { cursor:inherit; }
 /* ── Squircle everywhere: every rounded corner in the app is a squircle (zero specificity, so any rule can opt out).
    Circles/pills (50%, 9999px) declare corner-shape:round next to their radius to stay round. Squircles read flatter,
    so every literal radius above was scaled ×1.6 (4→6, 6→10, 8→13, 10→16, 12→19, 16→26); keep new radii on that scale.
-   Scoped off .xterm / .thr-flow descendants (radius already 0 there) so matching stays off terminal/transcript DOM;
-   the :not() stays inside :where() to keep zero specificity — a bare :not would outrank class-level corner-shape:round. ── */
-:where(*:not(.xterm *), *:not(.xterm *)::before, *:not(.xterm *)::after) { corner-shape:squircle; }
+   Scoped off .xterm / .thr-flow descendants so matching stays off terminal/transcript DOM (the heavy,
+   constantly-appended subtrees); the rounded transcript components that still need a squircle opt back in
+   below. The :not() stays inside :where() to keep zero specificity — a bare :not would outrank class-level
+   corner-shape:round. ── */
+:where(*:not(.xterm *):not(.thr-flow *), *:not(.xterm *):not(.thr-flow *)::before, *:not(.xterm *):not(.thr-flow *)::after) { corner-shape:squircle; }
+/* Rounded transcript components (inside .thr-flow) opt back into the squircle explicitly. */
+:where(.thr-flow .thr-changes, .thr-flow .thr-code-wrap, .thr-flow .thr-code, .thr-flow .thr-diff, .thr-flow .thr-img-wrap, .thr-flow .thr-rimg-wrap, .thr-flow .thr-thought, .thr-flow .thr-qa, .thr-flow .thr-tools, .thr-flow .thr-tool-detail, .thr-flow .thr-tool-output, .thr-flow .thr-cite, .thr-flow .thr-image-ref, .thr-flow .thr-inline-ref, .thr-flow .thr-thread-mention, .thr-flow .thr-svg-preview, .thr-flow .thr-html-svg, .thr-flow .thr-table-scroll, .thr-flow .thr-bubble, .thr-flow .thr-queued-bubble, .thr-flow .oui-cardx, .thr-flow .oui-md-card, .thr-flow .oui-slide-card, .thr-flow .oui-gallery-tile, .thr-flow .oui-imagetext-img, .thr-flow .oui-imagetext-large-img, .thr-flow .oui-image, .thr-flow .oui-list-row, .thr-flow .oui-callout, .thr-flow .oui-textcallout) { corner-shape:squircle; }
 
 /* Low-CPU machines (body.low-cpu, ≤4 threads): modal backdrops dim without the blur, which is redrawn over the whole
    window every frame. Only modal backdrops: the terminal's email/username redaction keeps its blur. */
 body.low-cpu :is(#prompt-overlay, #settings-overlay, #tab-search, #usage-overlay, #pulls-overlay, #pick-overlay, #task-manager),
 body.low-cpu :is(#close-confirm-overlay, #chat-schedule, #agent-updates, #prov-add-dialog, #secret-request-overlay, #stt-models, dialog.gh-login, dialog.thr-sources-dlg, dialog.thr-html-dlg)::backdrop {
   backdrop-filter:none !important; -webkit-backdrop-filter:none !important;
+}
+
+/* ── Splash: once hidden, stop the infinite bar animation; with UI animations on, drop the element
+   right after the 160ms fade (discrete display transition) instead of leaving it visibility-hidden. ── */
+#splash.hide .splash-bar-fill { animation:none; }
+@media (prefers-reduced-motion: no-preference) {
+  body.ui-animations #splash.hide { display:none; transition:opacity 160ms ease-out, visibility 0s linear 160ms, display 0s linear 160ms; transition-behavior:allow-discrete; }
 }

@@ -691,7 +691,7 @@
             + '<button type="button" class="pk-copy" data-act="chat" title="Add to chat (Ctrl+Enter)" aria-label="Add to chat"><i class="ph ph-chat-circle-plus" aria-hidden="true"></i></button>'
           : '<button type="button" class="pk-copy" data-act="copy" title="Copy prompt (Ctrl+Enter)" aria-label="Copy prompt"><i class="ph ph-copy" aria-hidden="true"></i></button>'}</div></div></div>`;
     const ta = overlay.querySelector('textarea');
-    const close = () => { overlay.remove(); returnFocus?.focus?.(); };
+    const close = () => { overlay.remove(); document.body.classList.remove('pick-open'); returnFocus?.focus?.(); };
     const grow = () => { ta.style.height = 'auto'; ta.style.height = Math.min(ta.scrollHeight, 240) + 'px'; };
     const copy = () => {
       const text = promptText(ta.value), ask = ta.value.trim();
@@ -726,6 +726,7 @@
       else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); chat ? addToChat() : copy(); }
     });
     ta.addEventListener('input', grow);
+    document.body.classList.add('pick-open');
     document.body.appendChild(overlay);
     ta.focus();
   }
@@ -2172,6 +2173,7 @@
 
   function applyTheme(name) {
     applyAnimationsSetting();
+    document.querySelectorAll('.theme-mode-btn').forEach(b => b.parentElement?.classList.add('is-theme-mode-seg'));
     const sourceTheme = THEMES[name];
     if (!sourceTheme) return;
     const dark = resolvedDarkScheme();
@@ -4271,25 +4273,25 @@
     };
     const meta = document.createElement('div'); meta.className = 'claude-image-meta';
     const label = document.createElement('span'); label.className = 'claude-image-title'; label.textContent = ref.label;
-    meta.innerHTML = '<i class="ph ph-circle-notch"></i>'; meta.append(label);
+    meta.innerHTML = '<i class="ph ph-circle-notch"></i>'; meta.append(label); meta.classList.add('has-meta-icon');
     claudeRefPop.replaceChildren(meta);
     claudeRefPop.hidden = false; place();
     let found = null;
     try { found = await loadClaudeRef(entry, ref, prompt); } catch (err) { console.error('[claude-ref]', err); }
     if (token !== claudeRefHoverToken) return;
     const info = document.createElement('span');
-    meta.replaceChildren(label, info);
+    meta.replaceChildren(label, info); meta.classList.remove('has-meta-icon'); claudeRefPop.classList.remove('cite-has-img', 'cite-has-pre');
     if (found?.src || found?.text != null) meta.append(Object.assign(document.createElement('span'), { className: 'claude-image-hint', textContent: claudeRefHint }));
     if (found?.src) {
       const img = document.createElement('img'); img.alt = ref.label; img.src = found.src;
       img.onload = () => { if (token === claudeRefHoverToken) { info.textContent = `${img.naturalWidth}×${img.naturalHeight}`; place(); } };
-      claudeRefPop.replaceChildren(img, meta);
+      claudeRefPop.replaceChildren(img, meta); claudeRefPop.classList.add('cite-has-img');
     } else if (found?.text != null) {
       info.textContent = `${lineBreaks(found.text) + 1} lines · ${found.text.length.toLocaleString()} chars`;
-      claudeRefPop.replaceChildren(claudeRefPre(found.text, 18), meta);
+      claudeRefPop.replaceChildren(claudeRefPre(found.text, 18), meta); claudeRefPop.classList.add('cite-has-pre');
     } else {
       label.textContent = found?.error || `${ref.label} wasn't found in this pane or Claude's history`;
-      meta.replaceChildren(Object.assign(document.createElement('i'), { className: 'ph ph-warning-circle' }), label);
+      meta.replaceChildren(Object.assign(document.createElement('i'), { className: 'ph ph-warning-circle' }), label); meta.classList.add('has-meta-icon');
     }
     place();
   }
@@ -5565,6 +5567,10 @@
     groupEl.classList.toggle('tg-cli-view', cli);
     groupEl.classList.toggle('tg-cli-no-agent', cli && !h);
     groupEl.classList.toggle('tg-agent-tab', !!activeTerm && !activeTerm.threadHistory && !!h);
+    const dockSide = groupEl.querySelector('.tg-dock-side');
+    groupEl.classList.toggle('tg-has-dock-side', !!dockSide && !dockSide.hidden);
+    const parEl = activeTerm?.el?.querySelector('.thr-parent');
+    groupEl.classList.toggle('tg-parent-shown', !!parEl && !parEl.hidden);
   }
 
   function activateTerminal(wsId, termId) {
@@ -7220,7 +7226,7 @@
         const item = document.createElement('div');
         item.className = 'tg-dropdown-item';
         item.innerHTML = `<span class="tg-dropdown-icon">${icon}</span><span>${label}</span>`;
-        item.addEventListener('click', (e) => { e.stopPropagation(); dropdown.classList.remove('open'); onClick(); });
+        item.addEventListener('click', (e) => { e.stopPropagation(); dropdown.classList.remove('open'); header.classList.remove('tg-menu-open'); onClick(); });
         return item;
       }
       dropdown.appendChild(makeDropdownItem('Browser tab', addBrowserBtn.innerHTML, () => addBrowserTab(wsp.id, node.id)));
@@ -7232,10 +7238,11 @@
       dropdownBtn.addEventListener('click', (e) => {
         e.stopPropagation();
         const wasOpen = dropdown.classList.contains('open');
-        document.querySelectorAll('.tg-dropdown.open').forEach(d => d.classList.remove('open'));
-        if (!wasOpen) dropdown.classList.add('open');
+        document.querySelectorAll('.tg-dropdown.open').forEach(d => { d.classList.remove('open'); d.closest('.term-group-header')?.classList.remove('tg-menu-open'); });
+        header.classList.remove('tg-menu-open');
+        if (!wasOpen) { dropdown.classList.add('open'); header.classList.add('tg-menu-open'); }
       });
-      document.addEventListener('click', () => dropdown.classList.remove('open'));
+      document.addEventListener('click', () => { dropdown.classList.remove('open'); header.classList.remove('tg-menu-open'); });
 
       dropdownWrap.appendChild(dropdownBtn);
       dropdownWrap.appendChild(dropdown);
@@ -8601,6 +8608,7 @@
       const labelHtml = wsIconHtml();
       btn.innerHTML = `<span class="ws-strip"></span>${labelHtml}<div class="ws-info"><span class="ws-name">${escHtml(wsp.label)}</span><div class="ws-procs"></div></div><span class="ws-meta">${wsp.pinned && !isInFolder ? '<span class="ws-pin-icon"><i class="ph ph-push-pin-simple"></i></span>' : ''}<span class="ws-count">${tabCount}</span></span>`;
       if (wsp.pinned) btn.classList.add('pinned');
+      btn.classList.toggle('ws-has-icon', labelHtml.includes('ws-icon'));
       // Tooltip: the name, then what's open in it (terminals, chats, browser tabs); running processes follow (renderWsProcs).
       btn.dataset.tip = wsp.label;
       {
@@ -10018,6 +10026,7 @@
       // A redraw while typing an answer would wipe it: the tray keeps its field until the question changes.
       const typing = askEl.contains(document.activeElement) && document.activeElement.tagName === 'INPUT' && askEl._q === a?.question;
       askEl.hidden = !askHtml;
+      syncSidesBesideTray(surface);
       if (askEl._html !== askHtml && !typing) { askEl._html = askHtml; askEl._q = a?.question; askEl.innerHTML = askHtml; }
     }
     let el = flow.querySelector('.thr-working');
@@ -10060,7 +10069,7 @@
   function threadImagesHtml(paths) {
     return paths.length ? `<div class="thr-images">${[...new Set(paths)].map(path =>
       // A cached image renders at once; without a src the alt text flashes until hydrateThreadImage loads it.
-      `<div class="thr-img-wrap"><img class="thr-img" data-path="${escHtml(path)}"${_thrImgCache.has(path) ? ` src="${escHtml(_thrImgCache.get(path))}"` : ''} alt="Pasted image"></div>`).join('')}</div>` : '';
+      `<div class="thr-img-wrap${_thrImgCache.has(path) ? '' : ' thr-img-loading'}"><img class="thr-img" data-path="${escHtml(path)}"${_thrImgCache.has(path) ? ` src="${escHtml(_thrImgCache.get(path))}"` : ''} alt="Pasted image"></div>`).join('')}</div>` : '';
   }
   const resumePrompt = 'continue from where you left';
   const mergePrNumber = text => /^Please merge GitHub PR #(\d+) \(https:\/\/[^\s)]+\)\. If GitHub blocks the merge, tell me why\.(?: <terminalvibe_context [\s\S]*<\/terminalvibe_context>)?$/.exec(text)?.[1];
@@ -10371,6 +10380,7 @@
         `<button type="button" class="cfp-start-btn" data-start="${act}"><i class="ph ${icon}" aria-hidden="true"></i><span>${label}</span></button>`).join('') + '</div></div>' });
     if (!page) return;
     page._tab.classList.add('cfp-start-tab'); // no tab in the strip: the page is what an empty panel shows
+    syncCfpTabsHidden(page.parentElement);
     page.querySelector('.cfp-start-btn')?.focus({ preventScroll: true });
     page.addEventListener('click', e => {
       const act = e.target.closest('[data-start]')?.dataset.start;
@@ -10947,6 +10957,7 @@
     document.querySelectorAll('#ts-list .ts-card').forEach(button => {
       const selected = button.dataset.tab === activeId && liveChat;
       button.classList.toggle('active', selected);
+      button.closest('.ts-thread')?.classList.toggle('ts-open-active', selected);
       if (button.getAttribute('aria-current') !== String(selected)) button.setAttribute('aria-current', String(selected));
     });
     const tabsById = new Map(tabs.map(tab => [tab.id, tab]));
@@ -12003,6 +12014,12 @@
           + hide);
       sidesEl.hidden = !html;
       sidesEl.classList.toggle('collapsed', !procsTray && !bgTray && (collapsed || !sides.length));
+      sidesEl.classList.toggle('thr-sides-has-toggle', html.includes('thr-sides-toggle'));
+      if (!sidesEl._hotBound) {
+        sidesEl._hotBound = true;
+        sidesEl.addEventListener('pointerover', e => { if (e.target.closest?.('.thr-sides-label, .thr-sides-toggle')) sidesEl.classList.add('thr-sides-hot'); });
+        sidesEl.addEventListener('pointerout', e => { if (!e.relatedTarget?.closest?.('.thr-sides-label, .thr-sides-toggle')) sidesEl.classList.remove('thr-sides-hot'); });
+      }
       if (sidesEl._html !== html) { sidesEl._html = html; sidesEl.innerHTML = html; tickBgTimes(sidesEl); armSidesTuck(sidesEl); } // new content shows in full first
       // At the top: whose side chat (or subagent) this is, its name truncated, a click away.
       const parentEl = thrChip('parent');
@@ -12016,9 +12033,13 @@
           + `<span class="thr-parent-name">${escHtml(name)}</span></span>${useAsContext}`
           + (inSidePanel ? `<button type="button" class="thr-parent-icon" data-act="to-tab" aria-label="Open in tab" data-tip="Open in tab"><i class="ph ph-arrow-square-out" aria-hidden="true"></i></button>` : '') : ''; // closing is on its tab in the panel's strip
         // "Show beside the thread" lives in the chat's floating corner group (.tg-float), shown only for a side chat in a tab.
-        const dock = wsp && document.getElementById('group-' + findGroupContainingTerm(wsp.layout, ws.id)?.id)?.querySelector('.tg-dock-side');
-        if (dock) dock.hidden = !(parent && asTab);
+        const grpEl = wsp && document.getElementById('group-' + findGroupContainingTerm(wsp.layout, ws.id)?.id);
+        const dock = grpEl?.querySelector('.tg-dock-side');
+        if (dock) { dock.hidden = !(parent && asTab); grpEl.classList.toggle('tg-has-dock-side', !dock.hidden); }
         parentEl.hidden = !top;
+        parentEl.classList.toggle('thr-parent-has-icon', top.includes('thr-parent-icon'));
+        surface.classList.toggle('thr-parent-shown', !!top);
+        if (grpEl && (!surface.closest('.term-slot') || surface.closest('.term-slot').style.display === 'block')) grpEl.classList.toggle('tg-parent-shown', !!top);
         if (parentEl._html !== top) { parentEl._html = top; parentEl.innerHTML = top; }
       }
     }
@@ -14805,6 +14826,11 @@
   // The panel on the right of a chat's tab (like a side chat panel: same width, same sash). Files and diffs open as
   // tabs in it; opening one already there refreshes it in place. → the tab's page (head + body).
   const CFP_MAX_TABS = 12; // shortcut: the oldest inactive tab closes past this; make it a setting if anyone asks
+  // Mirrors "the tab strip has no real tab" (only the New tab page) for the CSS, which used to hide the
+  // strip via a :has descendant rule.
+  function syncCfpTabsHidden(panel) {
+    if (panel) panel.classList.toggle('cfp-no-tabs', !panel.querySelector('.cfp-tabs > .cfp-tab:not(.cfp-start-tab)'));
+  }
   function openChatPanel(owner, { key, title, path = '', sub = '', icon = 'ph-file-text', rows, line = 0, diff = false, maxLn = 0, html = '' }) {
     // Files and diffs always open in the right panel of the thread that hosts it, also when its side chat asked:
     // a panel inside the side chat would be a second strip the merged one can't close or hide.
@@ -14826,6 +14852,10 @@
       + '</div>' // closing is on the tab (and Esc closes the panel)
       + `<div class="cfp-body" tabindex="0" aria-label="${escHtml(title)} (read-only)"><div class="cfp-code">${rows}</div></div>`;
     if (html) page.innerHTML = html; // a page of its own kind (a browser page brings its toolbar and body)
+    page.classList.toggle('cfp-page-pdf', !!page.querySelector('.cfp-pdf'));
+    page.classList.toggle('cfp-page-sheet', !!page.querySelector('.cfp-sheet'));
+    const officeEl = page.querySelector('.cfp-office');
+    officeEl?.classList.toggle('cfp-office-sheet', !!officeEl.querySelector(':scope > .cfp-sheet'));
     const tab = document.createElement('div');
     tab.className = 'cfp-tab';
     tab.setAttribute('role', 'tab');
@@ -14836,6 +14866,7 @@
     const old = [...panel.querySelectorAll(':scope > .cfp-page')].find(p => p.dataset.key === key);
     if (old) { old._tab.replaceWith(tab); old.replaceWith(page); } // same file or diff: fresh content, same place
     else { panel.querySelector('.cfp-tabs').append(tab); panel.append(page); }
+    syncCfpTabsHidden(panel);
     const pages = [...panel.querySelectorAll(':scope > .cfp-page')];
     if (pages.length > CFP_MAX_TABS) closeChatPanelTab(owner, pages.find(p => p !== page));
     activateChatPanelTab(page);
@@ -15016,9 +15047,12 @@
   function moveChatBrowserPage(page, into, strip) {
     const wv = page.querySelector('.cfp-webview');
     let url = ''; try { url = wv.getURL(); } catch {}
+    const fromPanel = page.parentElement;
     page.remove();
     if (url && url !== 'about:blank') wv.src = url;
     if (strip) strip.append(page._tab); else page._tab.remove(); // floating, the tab is kept aside for docking
+    syncCfpTabsHidden(fromPanel);
+    if (strip) syncCfpTabsHidden(strip.closest('.chat-file-panel'));
     into.append(page);
   }
   function floatChatBrowser(page) {
@@ -15072,6 +15106,7 @@
     win.remove();
     const start = panel.querySelector(':scope > .cfp-page[data-key="start"]');
     if (start) { start._tab.remove(); start.remove(); } // the New tab page has done its job
+    syncCfpTabsHidden(panel);
     activateChatPanelTab(page);
     owner._rightHidden = false; // as openChatPanel: the right panel shows this page now
     const ws = wsOf(owner);
@@ -15179,6 +15214,7 @@
     panel._owner = owner;
     panel.setAttribute('aria-label', 'Files and diffs');
     panel.innerHTML = '<div class="cfp-tabs" role="tablist" aria-label="Open files and diffs"></div>';
+    syncCfpTabsHidden(panel);
     const sash = chatPanelSash();
     sash.setAttribute('aria-label', 'Resize panel');
     panel.prepend(sash);
@@ -15317,6 +15353,7 @@
     }
     const i = all.indexOf(page);
     page._tab.remove(); page.remove();
+    syncCfpTabsHidden(panel);
     if (!page.hidden) activateChatPanelTab(all[i + 1] || all[i - 1]);
     refreshChatPanelStrips(owner);
   }
@@ -16978,7 +17015,7 @@
           + '<i class="ph ph-chat-circle-dots" aria-hidden="true"></i></button>' : '';
         return (sides.length ? '<div class="ts-thread">' : '') + `<div role="button" tabindex="0" class="ts-card${x.draft ? ' draft' : ''}${unsent}${x.work ? ' working' : ''}" draggable="${!x.draft}" data-tab="${x.w.id}"`
           + ` aria-label="${escHtml(x.title)}${statusLabel}" data-tip="${escHtml(x.draft ? 'Draft' : x.title)}" data-tip-rows="${escHtml(JSON.stringify(tipRows))}">`
-          + `<span class="ts-row">${heading}${pin}${quotaStatus}<span class="ts-end">${done}${x.draft || x.work ? '' : '<span class="ts-time"></span>'}${action}</span>${status}</span>`
+          + `<span class="ts-row">${heading}${pin}${quotaStatus}<span class="ts-end${action ? ' ts-end-act' : ''}"${done}${x.draft || x.work ? '' : '<span class="ts-time"></span>'}${action}</span>${status}</span>`
           + (shelf === 'project' ? '' : title)
           + (x.draft ? '' : `<span class="ts-row ts-meta">${x.branch ? `<span class="ts-branch"><i class="ph ph-git-branch" aria-hidden="true"></i><span>${escHtml(x.branch)}</span></span>` : '<span></span>'}`
             + (x.hs.length || forkBtn || kidsBtn ? `<span class="ts-agents">${forkBtn}${x.hs.map(h => `<span class="ts-agent" title="${escHtml(h.name)}"${h.color ? ` style="color:${h.color}"` : ''}>${procIconHtml(h.bin, 'ph-robot')}</span>`).join('')}${kidsBtn}</span>` : '') + '</span>')
@@ -16990,7 +17027,7 @@
       return `<div role="button" tabindex="0" class="ts-card slim${unsent}" draggable="true" data-tab="${x.w.id}"`
         + ` aria-label="${escHtml(x.title)}${statusLabel}" data-tip="${escHtml(x.draft ? 'Draft' : x.title)}" data-tip-rows="${escHtml(JSON.stringify(tipRows))}">`
         + `<span class="ts-lead">${lead}</span>${draftIcon}${title}${pin}${quotaStatus}`
-        + `<span class="ts-end">${done}<span class="ts-time"></span>${action}</span></div>`;
+        + `<span class="ts-end${action ? ' ts-end-act' : ''}"${done}<span class="ts-time"></span>${action}</span></div>`;
     };
     const section = (id, label, count, body, folded = false) => {
       if (!count) return '';
@@ -17190,6 +17227,8 @@
     e.preventDefault();
     showCtxMenu(e, 'thread-shelves');
   });
+  tsList.addEventListener('pointerover', e => { const c = e.target.closest?.('.ts-card'); if (c) c.closest('.ts-thread')?.classList.add('ts-open-hover'); });
+  tsList.addEventListener('pointerout', e => { const c = e.target.closest?.('.ts-card'); if (c && !c.contains(e.relatedTarget)) c.closest('.ts-thread')?.classList.remove('ts-open-hover'); });
   tsSearch.addEventListener('input', renderThreadsSidebar);
   tsLayout.addEventListener('change', () => {
     try { localStorage.setItem('tv-threads-layout', tsLayout.value); } catch {}
@@ -17226,6 +17265,7 @@
       const nav = document.getElementById('sidebar');
       if (swap) tsHome.append(nav); else tsHome.prepend(nav);
       window.__resplitSidebar?.(); // set once the workspaces split exists; at startup it's built in this order anyway
+      syncSwappedGutter();
     }
     // PRs / issues / usage / agent updates: the threads sidebar's footer, or beside Settings when threads sit on the left.
     const footBtns = document.querySelector('.sb-foot-btns');
@@ -17755,7 +17795,7 @@
       for (const el of els) {
         const display = el.classList.contains('thr-math-display'), key = (display ? 'D' : 'I') + el.dataset.tex;
         if (!_mathHtml.has(key)) _mathHtml.set(key, k.renderToString(el.dataset.tex, { displayMode: display, throwOnError: false }));
-        el.innerHTML = _mathHtml.get(key);
+        el.innerHTML = _mathHtml.get(key); el.classList.add('thr-math-done');
       }
     }).catch(() => {}); // stays as raw TeX
   }
@@ -17769,7 +17809,7 @@
   // and for a picture (preview: its html) the picture / code toggle.
   function codeBlockHtml(code, tag = '', preview = '') {
     const label = tag.split(/[\s{]/)[0];
-    return `<div class="thr-code-wrap${preview ? ' thr-svg-wrap' : ''}"${preview ? ' data-view="preview"' : ''}>${preview}<pre class="thr-code" data-lang="${escHtml(tag)}" data-label="${escHtml(label.toLowerCase())}"><code class="hljs">${hlFence(code.replace(/\n$/, ''), tag)}</code></pre>`
+    return `<div class="thr-code-wrap${preview ? ' thr-svg-wrap' : ''}${SHELL_FENCE.test(label) && code.trim() ? ' thr-code-has-run' : ''}"${preview ? ' data-view="preview"' : ''}>${preview}<pre class="thr-code" data-lang="${escHtml(tag)}" data-label="${escHtml(label.toLowerCase())}"><code class="hljs">${hlFence(code.replace(/\n$/, ''), tag)}</code></pre>`
       + '<button type="button" class="thr-code-copy" title="Copy code" aria-label="Copy code"><i class="ph ph-copy" aria-hidden="true"></i></button>'
       + (SHELL_FENCE.test(label) && code.trim() ? '<button type="button" class="thr-code-run" title="Run in terminal" aria-label="Run in terminal"><i class="ph ph-play" aria-hidden="true"></i></button>' : '')
       + (preview ? '<button type="button" class="thr-svg-toggle" title="Show code" aria-label="Show code"><i class="ph ph-code" aria-hidden="true"></i></button>' : '') + '</div>';
@@ -17939,7 +17979,7 @@
       if (/^https?:\/\//i.test(raw) || /^data:image\/(png|jpe?g|gif|webp);base64,/i.test(raw))
         return `<span class="thr-rimg-wrap"><img class="thr-rimg" src="${href}" alt="${alt}"${attrs} loading="lazy" decoding="async" referrerpolicy="no-referrer" onerror="this.classList.add('failed')"><span class="thr-rimg-alt">${alt || 'image'}</span></span>`;
       if (/^[a-z]+:/i.test(raw) || !/\.(png|jpe?g|gif|webp|bmp)$/i.test(raw.replace(/[?#].*$/, ''))) return '';
-      return `<span class="thr-img-wrap thr-md-img"><img class="thr-img" data-path="${escHtml(chatLinkPath(raw).path)}" alt="${alt}"${attrs}></span>`;
+      return `<span class="thr-img-wrap thr-md-img thr-img-loading"><img class="thr-img" data-path="${escHtml(chatLinkPath(raw).path)}" alt="${alt}"${attrs}></span>`;
     };
     const mathHtml = i => {
       const { display } = maths[i], tex = rawTags(maths[i].tex), tag = display ? 'div' : 'span';
@@ -18130,7 +18170,7 @@
     if (!/image|^read$|read_?file|view|screenshot/i.test(x.name || '')) return '';
     const m = `${x.summary || ''}\n${x.detail || ''}`.match(/(?:^|["'\s])((?:[A-Za-z]:)?[^\s"'<>]*\.(?:png|jpe?g|gif|webp|bmp))(?=$|["'\s,}])/im);
     if (!m) return '';
-    return `<div class="thr-tool-image" data-path="${escHtml(m[1])}"><span class="thr-img-wrap thr-md-img"><img class="thr-img" data-path="${escHtml(chatLinkPath(m[1]).path)}" alt="">`
+    return `<div class="thr-tool-image" data-path="${escHtml(m[1])}"><span class="thr-img-wrap thr-md-img thr-img-loading"><img class="thr-img" data-path="${escHtml(chatLinkPath(m[1]).path)}" alt="">`
       + '<span class="thr-img-actions"><button type="button" data-act="copy" title="Copy image" aria-label="Copy image"><i class="ph ph-copy" aria-hidden="true"></i></button></span></span></div>';
   };
   const threadClock = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' });
@@ -18350,6 +18390,14 @@
     return Math.max(0, ...windows.filter(w => w.used >= 100 && Number.isFinite(w.resetsAt) && w.resetsAt > at).map(w => w.resetsAt));
   }
 
+  // Mirrors "an ask/quota tray sits under the collapsed sides bubble" for the CSS (the old sibling selector
+  // here forced a whole-flow recalc on every tray show/hide).
+  function syncSidesBesideTray(surface) {
+    const sides = surface && threadPart(surface, 'sides');
+    if (!sides) return;
+    const ask = threadPart(surface, 'ask'), quota = surface.querySelector('.thr-quota-resume');
+    sides.classList.toggle('thr-sides-beside-tray', !!(ask && !ask.hidden || quota && !quota.hidden));
+  }
   function renderQuotaResume(tab, surface = thrPage) {
     const box = surface?.querySelector('.thr-quota-resume');
     if (!box) return;
@@ -18359,6 +18407,7 @@
     const resetsAt = quota && (scheduled?.sendAt || quotaResetTime(quota, _usageLimits?.[quota.harness || harness]?.windows));
     // Once the quota has reset there is nothing to wait for: the composer sends normally.
     box.hidden = !quota || chatWorking(tab) || (!scheduled && resetsAt > 0 && resetsAt <= Date.now());
+    syncSidesBesideTray(surface);
     if (box.hidden) return;
     const title = box.querySelector('.thr-quota-title'), heading = scheduled ? 'Resume scheduled' : 'Quota reached';
     if (title.textContent !== heading) title.textContent = heading;
@@ -18413,6 +18462,7 @@
     button.title = 'Opens Claude sign-in in a terminal tab';
     button.addEventListener('click', () => startProviderLogin(harnessOf('claude')));
     container.append(button);
+    container.classList.add('thr-chat-error-signin');
   }
   function renderChatErrors(tab, flow) {
     flow.querySelectorAll('.thr-chat-error').forEach(el => el.remove());
@@ -18551,7 +18601,7 @@
   // its even-pace mark and reset time. One column when only one side is known.
   function usageCardHtml(ctx, cp, plan) {
     const N = 24, cells = (kinds, extra = '') => `<div class="uc-cells">${kinds.map(k => `<i${k ? ` class="${k}"` : ''}></i>`).join('')}${extra}</div>`;
-    const row = (k, v, cls = '') => `<div class="uc-row${cls}"><span>${k}</span><span class="uc-num">${v}</span></div>`;
+    const row = (k, v, cls = '') => { const mono = v.includes('uc-mono'); return `<div class="uc-row${cls}${mono ? ' uc-row-mono' : ''}"><span>${k}</span><span class="uc-num${mono ? ' uc-num-mono' : ''}">${v}</span></div>`; };
     let left = '';
     if (ctx && !ctx.max) left = `<section class="uc-col"><div class="uc-head"><span class="uc-title">Context window</span></div>${cells(Array(N).fill(''))}<div class="uc-rows">Counted at the agent's next reply</div></section>`;
     else if (ctx) {
@@ -19302,7 +19352,7 @@
         // Undo only for a turn with git snapshots (exact reverse patch) that hasn't been undone yet.
         const undo = range && window.electronAPI?.gitUndoTurn && !ws.chat?.undone?.includes(range.from + '..' + range.to)
           ? '<button type="button" class="thr-diff-btn thr-undo-btn"><i class="ph ph-arrow-u-up-left" aria-hidden="true"></i>Undo</button>' : '';
-        return `<div class="thr-changes" data-diff-key="${escHtml(ws.id + '|' + key)}"><details class="thr-changes-list" data-key="${key}"><summary class="thr-changes-head">`
+        return `<div class="thr-changes${undo ? ' thr-changes-undo' : ''}" data-diff-key="${escHtml(ws.id + '|' + key)}"><details class="thr-changes-list" data-key="${key}"><summary class="thr-changes-head">`
           + `<i class="ph ph-caret-right thr-changes-caret" aria-hidden="true"></i><span class="thr-changes-count">${all.length} changed file${all.length > 1 ? 's' : ''}</span>`
           + `<span class="thr-add">+${sum('add')}</span><span class="thr-del">-${sum('del')}</span></summary>`
           + all.map((f, n) => `<details class="thr-change" data-key="${key}:${n}"><summary><i class="ph ${linkFileIcon(f.path)}" aria-hidden="true"></i>`
@@ -19498,7 +19548,7 @@
     }
     const flow = element.closest('.thr-flow'); // the chat may have moved into or out of a snapshot
     if (!flow) return;
-    if (element.matches('img')) element.src = src;
+    if (element.matches('img')) { element.src = src; element.closest('.thr-img-wrap')?.classList.remove('thr-img-loading'); }
     const size = _thrImgSize.get(p);
     if (size) flow.querySelectorAll('.thr-img-size').forEach(el => { if (pathKey(el.dataset.sizePath) === key) el.textContent = fmtBytes(size).replace(' ', ''); });
     flow.querySelectorAll('.thr-img-link[data-path]').forEach(link => {
@@ -20525,10 +20575,12 @@
     workspaceButton.dataset.tip = workspaceButton.querySelector('.ws-name')?.textContent || 'Workspace';
     if (!processes?.length) {
       procsEl.replaceChildren();
+      workspaceButton.classList.remove('ws-has-procs');
       delete workspaceButton.dataset.tipProcesses;
       return;
     }
     workspaceButton.dataset.tipProcesses = sig;
+    workspaceButton.classList.add('ws-has-procs');
     // Same process in several panes → one chip with a count, not duplicates.
     const groups = [];
     for (const process of processes) {
@@ -24650,6 +24702,7 @@
   function drawProviders() {
     const panel = document.getElementById('providers-panel');
     panel.innerHTML = `<div class="prov-list" role="list"></div><div class="prov-editor"><div class="prov-ed-status"></div><div class="prov-form"></div></div>`;
+    panel.classList.add('prov-has-list');
     drawProvidersHead(); drawProviderList(); drawProviderStatus(); drawProviderForm();
   }
   function drawProviderList() {
@@ -25693,6 +25746,8 @@
       agentUpdatesButton.setAttribute('aria-busy', String(checking || !!updating));
       icon.className = checking || updating ? 'ph ph-arrows-clockwise' : 'ph ph-arrow-circle-up';
       updateAll.hidden = updates.filter(row => !row.managed).length < 2;
+      agentUpdatesDialog.classList.toggle('au-has-action', !updateAll.hidden);
+      updateAll.parentElement.classList.toggle('au-foot-show', !updateAll.hidden);
       updateAll.disabled = checking || !!updating;
       updateAll.previousElementSibling.textContent = `${updates.length} updates`;
       statusText.textContent = updating ? '' : checking ? 'Checking for updates…' : notice
@@ -26607,7 +26662,14 @@
     sb.classList.remove('expanded', 'hover-expanded');
     sidebarSplit.setSizes(sbSizes(0));
   }
+  // Mirrors "the swapped gutter sits before a collapsed/overlay sidebar (or the sidebar is hidden)".
+  function syncSwappedGutter() {
+    const sb = document.getElementById('sidebar');
+    document.body.classList.toggle('sb-gutter-off', document.body.classList.contains('sidebars-swapped')
+      && (document.body.classList.contains('sb-hidden') || !sb?.classList.contains('expanded') || !!sb?.classList.contains('hover-overlay')));
+  }
   function sbFit() {
+    syncSwappedGutter();
     document.getElementById('sidebar').inert = document.body.classList.contains('sb-hidden');
     // Mid-animation (the gutter toggles instantly) a fit here costs every TUI an extra redraw; releaseTermFits fits once at the end.
     if (_sbAnimTimer) return;
@@ -26639,11 +26701,13 @@
     // Overlay expand: floats above the content (no layout shift, Brave-like)
     sbEl.style.setProperty('--sb-overlay-w', (savedSidebarWidth || 220) + 'px');
     sbEl.classList.add('expanded', 'hover-expanded', 'hover-overlay');
+    syncSwappedGutter();
   });
   sbEl.addEventListener('mouseleave', () => {
     if (sidebarMode !== 'hover' || hoverPinned) return;
     if (!sbEl.classList.contains('hover-expanded')) return;
     sbEl.classList.remove('expanded', 'hover-expanded', 'hover-overlay');
+    syncSwappedGutter();
   });
 
   applySidebarMode();
