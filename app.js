@@ -1934,7 +1934,10 @@
   // acked as soon as they are buffered (below), so main never stalls a hidden
   // shell. A hidden tab that outgrows the ring keeps only its tail instead of
   // forcing an xterm into existence at startup: shells end at a live prompt
-  // and TUIs repaint in full on the fit/resize first show issues.
+  // and TUIs repaint in full on the fit/resize first show issues. The same
+  // ring now also takes output for terminals that HAVE an xterm but are
+  // hidden: parsing into an unseen xterm is pure cost, so chunks accumulate
+  // raw here and replay (in order, before live data) on the next show.
   const LAZY_BUF_MAX = 256 * 1024;
   function bufferLazyOutput(entry, data) {
     const text = typeof data === 'string' ? data : (entry._lazyDec ||= new TextDecoder()).decode(data, { stream: true });
@@ -1948,11 +1951,30 @@
       entry._lazyBuf = '\x1b[0m' + entry._lazyBuf.slice(cut);
     }
   }
-  // Write into an entry's terminal, buffering instead while it does not exist yet.
+  // Hidden fast path: a terminal that exists but is off screen (slot display:none,
+  // inactive workspace, or an ancestor hiding it) skips the xterm parse entirely;
+  // its chunks go to the same capped _lazyBuf ring as lazy terminals and replay
+  // through term.write on show (ensureTerminal flushes via _flushLazyOutput, so the
+  // privacy scan still lands before the first painted frame). Cheap checks first:
+  // the slot's own display/hidden flags and the workspace id need no layout;
+  // offsetParent (the ancestor-hidden catch-all) is only read for live-looking slots.
+  function _termIsHidden(entry, result) {
+    if (!entry?.term || entry.type === 'browser') return false;
+    const el = entry.el;
+    if (!el) return false; // no slot to judge (e.g. a caller-opened panel): keep live writes
+    if (el.hidden || el.style.display === 'none') return true;
+    if (result?.ws && result.ws.id !== activeWsId) return true; // inactive workspace container is display:none
+    if (entry.float) return false; // floated slots report offsetParent null even when shown
+    return el.offsetParent === null;
+  }
+  // Write into an entry's terminal, buffering instead while it does not exist yet
+  // or is hidden off screen.
   function writeEntryOutput(entry, data) {
     if (!entry || entry.type === 'browser') return;
-    if (entry.term) entry.term.write(data);
-    else bufferLazyOutput(entry, data);
+    if (entry.term && !_termIsHidden(entry)) {
+      if (entry._lazyBuf) _flushLazyOutput(entry); // buffered hidden output lands first
+      entry.term.write(data);
+    } else bufferLazyOutput(entry, data);
   }
   function writePtyData(result, id, data, flush) {
     const entry = result?.term;
@@ -1966,6 +1988,22 @@
       window.electronAPI.terminalAck?.(id, data.length); // ack when buffered, not when written
       return;
     }
+    if (entry && entry.type !== 'browser' && entry.term && _termIsHidden(entry, result)) {
+      // Hidden with an xterm: same ring + immediate ack as the lazy path above, no
+      // parse cost. A chunk held for a sync/redraw window is older stream data, so
+      // it enters the ring first; the held timer is cancelled since we ack now.
+      const held = entry._held || '';
+      entry._held = '';
+      clearTimeout(entry._heldTimer); entry._heldTimer = null;
+      let ackLen = held.length;
+      if (held) bufferLazyOutput(entry, held);
+      if (data) { bufferLazyOutput(entry, data); ackLen += data.length; }
+      window.electronAPI.terminalAck?.(id, ackLen); // ack when buffered, as the lazy path
+      return;
+    }
+    // Visible again with buffered hidden output (a show path that missed the
+    // ensureTerminal flush): land it before any live data so order is preserved.
+    if (entry?.term && entry._lazyBuf && !_termIsHidden(entry, result)) _flushLazyOutput(entry);
     const xterm = entry?.type !== 'browser' && entry?.term;
     if (xterm) {
       data = (entry._held || '') + data;
@@ -5259,7 +5297,9 @@
     // Already opened: ensureTerminal reaches here on every show, so re-sync
     // the renderer (a parked terminal must re-attach WebGL when re-shown).
     if (entry._termOpened) {
-      _syncWebgl(entry, !!entry.el && entry.el.offsetParent !== null && entry.el.style.display !== 'none', true);
+      const shown = !!entry.el && entry.el.offsetParent !== null && entry.el.style.display !== 'none';
+      _syncWebgl(entry, shown, true);
+      if (shown) _flushLazyOutput(entry); // replay output buffered while hidden (ensureTerminal flushes too; no-op then)
       return;
     }
     const wrap = entry.el?.querySelector(':scope > .term-wrap');
