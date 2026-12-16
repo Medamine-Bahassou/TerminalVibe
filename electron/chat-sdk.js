@@ -495,12 +495,24 @@ class CodexSession extends Session {
 // Models, thinking level and permission mode are the session's config options, set before each turn.
 const ACP_CLIENT = { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false } };
 // The picker's models from a session's config options: each model with the thinking levels it offers.
+// Agents without a model config option list models the other ACP way (models.availableModels,
+// switched with session/set_model) — antigravity advertises both, most registry agents only the latter.
 function acpModels(r) {
-  const opts = r?.configOptions || [], model = opts.find(c => c.id === 'model'), level = opts.find(c => c.id === 'thought_level');
-  if (!model?.options?.length) return null;
+  const opts = r?.configOptions || [], model = opts.find(c => c.id === 'model'), level = opts.find(c => c.id === 'thought_level') || opts.find(c => c.id === 'effort');
   const efforts = level?.options?.map(o => String(o.value)) || [];
-  return model.options.map(o => ({ id: String(o.value), name: String(o.name || o.value),
+  const withEfforts = list => list.map(m => ({ ...m,
     efforts: efforts.length ? efforts : ['default'], defaultEffort: String(level?.currentValue || 'default') }));
+  if (model?.options?.length) return withEfforts(model.options.map(o => ({ id: String(o.value), name: String(o.name || o.value) })));
+  const available = (r?.models?.availableModels || [])
+    .map(m => ({ id: String(m.modelId || m.id || ''), name: String(m.name || m.modelId || m.id || '') })).filter(m => m.id);
+  return available.length ? withEfforts(available) : null;
+}
+// How an ACP session is spawned: Antigravity's own `agy acp` (Full access is its start flag), or a
+// resolved registry/local launch (electron/acp-registry.js) whose args already mean "run the ACP
+// server"; a generic agent's Full access is auto-approval instead, so it takes no start flag.
+function acpLaunchOf({ bin, launch, full = false, fullAccessArgs, extraArgs = [] }) {
+  if (launch?.file) return { file: launch.file, args: [...(launch.args || []), ...(full ? fullAccessArgs || [] : []), ...extraArgs] };
+  return { file: bin, args: ['acp', ...(full ? ['--dangerously-skip-permissions'] : []), ...extraArgs] };
 }
 // A permission request in the answer tray's shape: its own choices (Allow / Deny…) in order.
 function acpPermissionAsk(params = {}) {
@@ -528,7 +540,7 @@ const ACP_TOOL_DETAIL = 4000;
 // ACP advertises custom slash actions and skills together with these built-in controls.
 const AGY_CONTROLS = new Set(['goal', 'compact', 'schedule', 'browser', 'plan', 'swarm']);
 class AcpSession extends Session {
-  start({ bin, cwd, env, options = {}, resume, clientVersion, transcriptDir, extraArgs = [], mcpServers = [] }) {
+  start({ bin, launch, fullAccessArgs, cwd, env, options = {}, resume, clientVersion, transcriptDir, extraArgs = [], mcpServers = [] }) {
     this.options = options; this.dir = transcriptDir; this.tools = new Map(); this.buf = null; this.waiting = 0;
     this.seenQuestionCalls = new Set(); this.turnQuestion = null;
     // TerminalVibe's subagent tool (delegateMcp); an agent that refuses it still opens the session without it.
@@ -537,7 +549,8 @@ class AcpSession extends Session {
     this.commandsReady = new Promise(resolve => { this.resolveCommands = resolve; });
     // Full access is a start flag (it auto-approves every request); the other permissions are the session's modes.
     this.full = options.access === 'full';
-    this.launch(bin, ['acp', ...(this.full ? ['--dangerously-skip-permissions'] : []), ...extraArgs], cwd, env);
+    const spawn = acpLaunchOf({ bin, launch, full: this.full, fullAccessArgs, extraArgs });
+    this.launch(spawn.file, spawn.args, cwd, launch?.env ? { ...env, ...launch.env } : env);
     this.rpcId = 0; this.pending = new Map(); this.queue = Promise.resolve();
     this.rejectPending = err => { for (const p of this.pending.values()) p.reject(err); this.pending.clear(); };
     return (async () => {
@@ -552,6 +565,9 @@ class AcpSession extends Session {
       this.config = r?.configOptions || [];
       this.applied = Object.fromEntries(this.config.map(c => [c.id, c.currentValue]));
       if (r?.modes?.currentModeId) this.applied.mode = r.modes.currentModeId;
+      this.modes = r?.modes?.availableModes || [];
+      this.modelIds = (r?.models?.availableModels || []).map(m => String(m.modelId || m.id || '')).filter(Boolean);
+      if (r?.models?.currentModelId) this.applied.model = String(r.models.currentModelId);
       this.emit('session', { sessionId: this.sessionId });
       const models = acpModels(r);
       if (models) this.emit('models', { models });
@@ -572,12 +588,20 @@ class AcpSession extends Session {
   async apply(o = {}) {
     const set = async (configId, value) => {
       if (!value || value === 'default' || this.applied[configId] === value) return;
-      if (!this.config.some(c => c.id === configId && c.options?.some(x => x.value === value))) return;
+      if (!this.config.some(c => c.id === configId && c.options?.some(x => x.value === value))) {
+        // No model config option: the agent switches models with session/set_model instead.
+        if (configId === 'model' && this.modelIds?.includes(value)) {
+          const r = await this.rpc('session/set_model', { sessionId: this.sessionId, modelId: value }).catch(() => null);
+          if (r && !r.error) this.applied.model = value;
+        }
+        return;
+      }
       const r = await this.rpc('session/set_config_option', { sessionId: this.sessionId, configId, value }).catch(() => null);
       if (r) { this.applied[configId] = value; if (r.configOptions) this.config = r.configOptions; }
     };
     await set('model', o.model);
     await set('thought_level', o.effort);
+    await set('effort', o.effort); // other ACP agents name the same config 'effort' (set() no-ops without it)
     const mode = o.access && o.access !== 'full' ? o.access : null;
     if (mode && !this.full && this.applied.mode !== mode && await this.rpc('session/set_mode', { sessionId: this.sessionId, modeId: mode }).then(() => true, () => false)) this.applied.mode = mode;
   }
@@ -626,7 +650,8 @@ class AcpSession extends Session {
   }
   onUpdate(u) {
     if (u.sessionUpdate === 'available_commands_update') {
-      this.skills = (u.availableCommands || []).filter(c => /^[\w:.-]+$/.test(c.name) && !AGY_CONTROLS.has(c.name))
+      const controls = this.harness === 'antigravity' ? AGY_CONTROLS : new Set();
+      this.skills = (u.availableCommands || []).filter(c => /^[\w:.-]+$/.test(c.name) && !controls.has(c.name))
         .map(({ name, description }) => ({ name, description }));
       this.resolveCommands?.();
       return;
@@ -752,7 +777,8 @@ class AcpSession extends Session {
         await this.apply(this.options);
         const references = /^\s*\//.test(text) ? [] : [...skillReferences(text)];
         const { listAntigravitySkills, dedupeSkills } = require('./chat-complete');
-        const prompt = references.length ? expandSlashSkill(text, references, dedupeSkills([...(await this.listSkills()), ...listAntigravitySkills(this.cwd, undefined, this.env)])) : text;
+        const ownSkills = this.harness === 'antigravity' ? listAntigravitySkills(this.cwd, undefined, this.env) : [];
+        const prompt = references.length ? expandSlashSkill(text, references, dedupeSkills([...(await this.listSkills()), ...ownSkills])) : text;
         if (!this.alive || rev !== (this.interruptRevision || 0) || token.steered) { this.endTurn(null); return; }
         const r = await this.rpc('session/prompt', { sessionId: this.sessionId, prompt: [{ type: 'text', text: prompt }] });
         if (r?.usage && typeof r.usage === 'object') {
@@ -808,11 +834,13 @@ class AcpSession extends Session {
   }
 }
 // The Antigravity models, read from a session opened and closed at once (an unused session isn't kept).
-async function acpProbe(bin, env, cwd, read) {
-  const s = new AcpSession('acp-probe', 'antigravity', () => {});
+// `bin` may be a resolved launch ({ file, args, env }) for a registry/local ACP agent.
+async function acpProbe(bin, env, cwd, read, harness = 'antigravity') {
+  const s = new AcpSession('acp-probe', harness, () => {});
   const timer = setTimeout(() => s.stop(), 8000);
   try {
-    const r = await s.start({ bin, cwd, env, options: {} });
+    const launch = bin && typeof bin === 'object' ? bin : null;
+    const r = await s.start(launch ? { launch, cwd, env, options: {} } : { bin, cwd, env, options: {} });
     return await read(s, r);
   } finally {
     clearTimeout(timer);
@@ -820,7 +848,7 @@ async function acpProbe(bin, env, cwd, read) {
     setTimeout(() => s.stop(), 300);
   }
 }
-const acpProbeModels = (bin, env, cwd) => acpProbe(bin, env, cwd, (_session, result) => result.models || []);
+const acpProbeModels = (bin, env, cwd, harness) => acpProbe(bin, env, cwd, (_session, result) => result.models || [], harness);
 // A boot alone takes ~5s on an idle machine; with a live chat and other probes queued it can take much longer.
 // Keep the startup budget separate from each request's budget: a slow boot must not eat the reader's deadline.
 const OPENCODE_START_MS = 30000, OPENCODE_READ_MS = 30000;
@@ -1546,7 +1574,7 @@ const writeDelegateAccess = (file, harness, access) => {
   try { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, delegateAccess(harness, access)); } catch {}
 };
 function delegateMcp(opts, env, dataDir, platform = process.platform) {
-  if (!['claude', 'codex', 'opencode', 'antigravity'].includes(opts.harness)) return { args: [], env: {} };
+  if (!opts.genericAcp && !['claude', 'codex', 'opencode', 'antigravity'].includes(opts.harness)) return { args: [], env: {} };
   const found = require('./providers').detect(['codex', 'claude', 'opencode'], env);
   // A Windows .cmd that isn't an npm shim can't be started without a shell (which would reparse the prompt): left out.
   const launch = Object.fromEntries(Object.entries(found).filter(([, bin]) => bin).map(([name, bin]) => [name, resolveLaunch(bin, [], platform)])
@@ -1576,7 +1604,7 @@ function delegateMcp(opts, env, dataDir, platform = process.platform) {
       '-c', 'mcp_servers.terminalvibe.env={ELECTRON_RUN_AS_NODE="1"}', '-c', `mcp_servers.terminalvibe.env_vars=[${DELEGATE_ENV.map(toml).join(',')}]`,
       '-c', 'mcp_servers.terminalvibe.tool_timeout_sec=3600', '-c', 'mcp_servers.terminalvibe.default_tools_approval_mode="approve"'] };
   }
-  if (opts.harness === 'antigravity') {
+  if (opts.harness === 'antigravity' || opts.genericAcp) {
     // ACP takes MCP servers on session/new|load|resume, env as name/value pairs (over stdio, never a command line).
     return { accessFile, env: {}, args: [], mcpServers: [{ name: 'terminalvibe', command, args: [script],
       env: Object.entries({ ELECTRON_RUN_AS_NODE: '1', ...serverEnv }).map(([name, value]) => ({ name, value })) }] };
@@ -1601,6 +1629,20 @@ function register(ipcMain, { send, env: makeEnv, args: launchArgs = () => [], ve
       return modelCache.get(key);
     }
     if (harness === 'zcode') return zcodeModels();
+    const acpCfg = typeof harness === 'string' ? require('./providers').load()[harness] : null;
+    if (acpCfg?.source) {
+      // A registry/local ACP agent: probe its models from a throwaway session, like Antigravity's.
+      // Never downloads an unprepared binary just to list models (the chat start prepares it).
+      const key = `acp:${harness}`;
+      if (!modelCache.has(key)) modelCache.set(key, (async () => {
+        try {
+          const env = makeEnv('models-probe', harness);
+          const launch = await require('./acp-registry').resolveLaunch({ ...acpCfg, agentId: acpCfg.agentId || harness }, env, { prepare: false });
+          return await acpProbeModels(launch, env, require('os').tmpdir(), harness);
+        } catch { return []; }
+      })().finally(() => modelCache.delete(key)));
+      return modelCache.get(key);
+    }
     if (harness !== 'antigravity' || typeof bin !== 'string') return [];
     if (!modelCache.has(bin)) modelCache.set(bin, acpProbeModels(bin, makeEnv('models-probe', harness), require('os').tmpdir()).catch(() => { modelCache.delete(bin); return []; }));
     return modelCache.get(bin);
@@ -1647,16 +1689,25 @@ function register(ipcMain, { send, env: makeEnv, args: launchArgs = () => [], ve
   });
   ipcMain.handle('chat-sdk:start', async (_e, key, opts = {}) => {
     const S = SESSIONS[opts.harness];
-    if (!S || typeof key !== 'string' || typeof opts.bin !== 'string') return { ok: false, error: 'Unsupported agent' };
+    // A dynamic ACP provider (Settings > Providers: ACP Registry or Local ACP command) runs as a
+    // generic ACP session; its launch is resolved (and its binary prepared) by acp-registry.js.
+    const acpCfg = !S && typeof opts.harness === 'string' ? require('./providers').load()[opts.harness] : null;
+    const genericAcp = !!acpCfg?.source;
+    if ((!S && !genericAcp) || typeof key !== 'string' || (!genericAcp && typeof opts.bin !== 'string')) return { ok: false, error: 'Unsupported agent' };
     sessions.get(key)?.stop();
     if (opts.cwd && !fs.existsSync(opts.cwd)) return { ok: false, error: `The project folder no longer exists: ${opts.cwd}` };
-    const s = new S(key, opts.harness, emit);
+    const s = new (genericAcp ? AcpSession : S)(key, opts.harness, emit);
     sessions.set(key, s);
     try {
       const env = makeEnv(key, opts.harness);
       let mcp = { args: [], env: {} };
-      try { mcp = delegateMcp({ ...opts, key }, env, dataDir); } catch (err) { console.error('[chat-sdk] subagent tool', err.message); } // the agent starts without it
+      try { mcp = delegateMcp({ ...opts, key, genericAcp }, env, dataDir); } catch (err) { console.error('[chat-sdk] subagent tool', err.message); } // the agent starts without it
       s.delegateAccessFile = mcp.accessFile;
+      if (genericAcp) {
+        const launch = await require('./acp-registry').resolveLaunch({ ...acpCfg, agentId: acpCfg.agentId || opts.harness }, env);
+        return await s.start({ ...opts, env: { ...env, ...mcp.env }, launch, fullAccessArgs: [], extraArgs: [],
+          mcpServers: mcp.mcpServers || [], clientVersion: version, transcriptDir: dataDir && path.join(dataDir, 'acp') });
+      }
       return await s.start({ ...opts, env: { ...env, ...mcp.env }, extraArgs: [...launchArgs(opts.harness), ...mcp.args], mcpServers: mcp.mcpServers || [],
         clientVersion: version, transcriptDir: dataDir && path.join(dataDir, 'acp') });
     } catch (err) {
@@ -1685,7 +1736,7 @@ function sessionPid(key) { const s = sessions.get(key); return s?.alive ? s.proc
 // Task manager roots: each live chat agent, keyed like a terminal (its chat tab / thread id).
 const sessionRoots = () => [...sessions.keys()].map(id => ({ id, pid: sessionPid(id) })).filter(r => r.pid);
 
-module.exports = { register, stopAll, stop, sessionPid, sessionRoots, resolveLaunch, zcodeModels, zcodeProviderFile, ZCodeSession, claudePermissionAsk, claudeQuestionAsk, extractToolQuestions, toolQuestionAsk, formatQuestionAnswers, codexAsk, codexAccess, codexTurnParams, acpModels, acpPermissionAsk, acpAutoApproveReply, AcpSession, OpenCodeSession, openCodeModels, openCodeModel, openCodePermissionAsk, openCodeAccessReply };
+module.exports = { register, stopAll, stop, sessionPid, sessionRoots, resolveLaunch, zcodeModels, zcodeProviderFile, ZCodeSession, claudePermissionAsk, claudeQuestionAsk, extractToolQuestions, toolQuestionAsk, formatQuestionAnswers, codexAsk, codexAccess, codexTurnParams, acpModels, acpLaunchOf, acpPermissionAsk, acpAutoApproveReply, AcpSession, OpenCodeSession, openCodeModels, openCodeModel, openCodePermissionAsk, openCodeAccessReply };
 
 if (require.main === module) {
   const assert = require('assert');
@@ -1727,6 +1778,12 @@ if (require.main === module) {
   assert.deepStrictEqual(m[0], { id: 'gemini-3.8-flash', name: 'Gemini 3.8 Flash', efforts: ['low', 'medium', 'high'], defaultEffort: 'high' });
   assert.strictEqual(m[1].name, 'claude-opus');
   assert.strictEqual(acpModels({ configOptions: [] }), null);
+  // ACP without a model config option: models.availableModels, switched with session/set_model.
+  assert.deepStrictEqual(acpModels({ models: { currentModelId: 'm1', availableModels: [{ modelId: 'm1', name: 'Model 1' }, { modelId: 'm2' }] } })
+    .map(x => [x.id, x.name, x.efforts]), [['m1', 'Model 1', ['default']], ['m2', 'm2', ['default']]]);
+  // Launches: Antigravity keeps `agy acp` (+ its Full access flag); a resolved registry launch is used as-is.
+  assert.deepStrictEqual(acpLaunchOf({ bin: 'agy', full: true, extraArgs: ['--x'] }), { file: 'agy', args: ['acp', '--dangerously-skip-permissions', '--x'] });
+  assert.deepStrictEqual(acpLaunchOf({ launch: { file: '/tools/kilo/kilo', args: ['acp'] }, extraArgs: [] }), { file: '/tools/kilo/kilo', args: ['acp'] });
   const p = acpPermissionAsk({ toolCall: { kind: 'execute', title: 'echo hi > hi.txt' }, options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }, { optionId: 'deny', name: 'Deny' }] });
   assert.strictEqual(p.ask.question, 'Allow this command?');
   assert.deepStrictEqual(p.ask.detail, ['echo hi > hi.txt']);

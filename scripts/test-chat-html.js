@@ -42,7 +42,9 @@ app.whenReady().then(async () => {
     show('<p>\\n  wrapped\\n  text\\n</p>\\n\\none<br>\\ntwo\\nthree');
     check($('p').textContent === 'wrapped text' && box.textContent === 'wrapped textonetwo\\nthree', 'Whitespace: ' + JSON.stringify(box.innerHTML));
     show('<a href="https://example.com/a">https://example.com</a> <a href="#x">top</a>');
-    check(box.querySelectorAll('a').length === 2 && $('.thr-link').dataset.href === 'https://example.com/a' && box.textContent === 'https://example.com top', 'Links: ' + box.innerHTML);
+    check(box.querySelectorAll('a').length === 2 && $('.thr-link').dataset.href === 'https://example.com/a' && $('.thr-link').draggable === true && box.textContent === 'https://example.com top', 'Links: ' + box.innerHTML);
+    show('[docs](https://example.com/b) and https://example.com/c');
+    check(box.querySelectorAll('.thr-link').length === 2 && [...box.querySelectorAll('.thr-link')].every(a => a.draggable && a.dataset.href), 'Markdown links are draggable: ' + box.innerHTML);
     show('<pre>\\na <b>x</b>\\n\\n  c</pre>');
     check($('pre').textContent === 'a x\\n\\n  c', 'pre keeps its lines');
     const fence = show('\`\`\`js\\nlet a;\\n\`\`\`').innerHTML;

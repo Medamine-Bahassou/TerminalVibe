@@ -783,9 +783,12 @@ async function acpSegment(seg, home) {
 }
 
 async function readSegment(seg = {}, home = os.homedir()) {
+  // A dynamic ACP provider (providers.json source) records its chat like Antigravity's ACP sessions.
+  let acpProvider = false;
+  try { acpProvider = !!require('./providers').load()[seg.harness]?.source; } catch {}
   const r = seg.harness === 'claude' ? await claudeSegment(seg, home)
     : seg.harness === 'codex' ? await codexSegment(seg, home)
-    : ['antigravity', 'opencode', 'zcode'].includes(seg.harness) ? await acpSegment(seg, home)
+    : ['antigravity', 'opencode', 'zcode'].includes(seg.harness) || acpProvider ? await acpSegment(seg, home)
     : { items: [], unsupported: true };
   await delegatedSubagents(r.items, home);
   if (r._src && r.items.some(x => (x.bg?.status === 'running' && !x.bg.file) || x.agent?.status === 'running')) delete r._src;

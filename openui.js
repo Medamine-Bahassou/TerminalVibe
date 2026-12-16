@@ -64,7 +64,7 @@
         const row = h('div', 'oui-sources');
         row.append(h('span', 'oui-sources-label', 'Sources'), ...src.map(s => {
           const a = h('a', 'oui-link', s.title || s.sourceName || s.url);
-          a.href = s.url; a.addEventListener('click', e => { e.preventDefault(); ctx.opts.openUrl?.(s.url); });
+          a.href = s.url; a.draggable = true; a.addEventListener('click', e => { e.preventDefault(); ctx.opts.openUrl?.(s.url); });
           return a;
         }));
         el.append(row);
@@ -498,7 +498,7 @@
           row.append(thumb);
         }
         title.textContent = (numbered ? `${i + 1}. ` : '') + x.title;
-        if (title.tagName === 'A') { title.href = x.url; title.addEventListener('click', e => { e.preventDefault(); ctx.opts.openUrl?.(x.url); }); }
+        if (title.tagName === 'A') { title.href = x.url; title.draggable = true; title.addEventListener('click', e => { e.preventDefault(); ctx.opts.openUrl?.(x.url); }); }
         body.append(title);
         if (x.description) body.append(md(ctx, 'oui-text oui-item-desc', x.description));
         if (x.note) body.append(md(ctx, 'oui-text oui-item-note', x.note));

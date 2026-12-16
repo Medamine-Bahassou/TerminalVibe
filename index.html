@@ -212,11 +212,51 @@
   <!-- Context menu -->
   <div id="ctx"></div>
   <dialog id="prov-add-dialog" aria-labelledby="prov-add-title" closedby="any">
-    <header>
-      <h2 id="prov-add-title" tabindex="-1" autofocus>New provider</h2>
-      <form method="dialog"><button type="submit" aria-label="Close"><i class="ph ph-x" aria-hidden="true"></i></button></form>
+    <header class="prov-add-head">
+      <h2 id="prov-add-title" tabindex="-1">New provider</h2>
+      <form method="dialog" class="prov-add-xform">
+        <button type="submit" class="prov-add-x" id="prov-add-close" title="Close" aria-label="Close">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M6 6l12 12M6 18L18 6" />
+          </svg>
+        </button>
+      </form>
     </header>
-    <ul class="prov-add-list"></ul>
+    <div class="prov-add-bar">
+      <i class="ph ph-magnifying-glass" aria-hidden="true"></i>
+      <input type="search" id="prov-acp-search" placeholder="Search providers and the ACP Registry" aria-label="Search providers and the ACP Registry" spellcheck="false" autocomplete="off">
+    </div>
+    <p class="prov-add-status" role="status"></p>
+    <div class="prov-add-body">
+      <div class="prov-add-listcol">
+        <div class="prov-add-sec" data-sec="builtins">TerminalVibe providers</div>
+        <ul class="prov-add-list prov-add-builtins"></ul>
+        <div class="prov-add-sec">ACP Registry</div>
+        <ul class="prov-add-list prov-add-acp"></ul>
+        <ul class="prov-add-list prov-add-localrow"></ul>
+      </div>
+      <div class="prov-add-detailcol">
+        <div class="prov-add-detail"></div>
+        <div class="prov-add-local" hidden>
+          <span class="prov-add-d-icon" style="--prov-color:var(--fg)"><i class="ph ph-terminal-window" aria-hidden="true"></i></span>
+          <span class="prov-add-d-name">Local ACP command</span>
+          <p class="prov-add-d-desc">Any ACP-compatible command that isn't in the registry. Arguments are passed literally, with no shell expansion.</p>
+          <div class="prov-add-field"><label class="prov-add-lbl" for="prov-local-cmd">Command</label>
+            <input type="text" id="prov-local-cmd" class="prov-add-input prov-mono" placeholder="Path or name on PATH" spellcheck="false" autocomplete="off"></div>
+          <div class="prov-add-field"><label class="prov-add-lbl" for="prov-local-args">Arguments</label>
+            <input type="text" id="prov-local-args" class="prov-add-input prov-mono" placeholder="Space-separated" spellcheck="false" autocomplete="off"></div>
+          <div class="prov-add-field"><label class="prov-add-lbl" for="prov-local-name">Display name</label>
+            <input type="text" id="prov-local-name" class="prov-add-input" placeholder="Optional" autocomplete="off"></div>
+          <p class="prov-add-local-error prov-error" hidden></p>
+        </div>
+        <button type="button" id="prov-add-action" class="prov-add-d-btn" disabled>Add</button>
+      </div>
+    </div>
+    <footer class="prov-add-foot">
+      <span class="prov-add-foot-note">Registry agents are third-party code — review before adding.</span>
+      <button type="button" data-prov-foot="add" disabled><kbd>↵</kbd>Add</button>
+      <button type="button" data-prov-foot="close"><kbd>Esc</kbd>Close</button>
+    </footer>
   </dialog>
   <dialog id="agent-updates" aria-labelledby="agent-updates-title" closedby="any">
     <header>
@@ -1170,6 +1210,7 @@ Examples:
        parse cost isn't paid at boot. -->
   <script defer src="browser-snapshot.js"></script>
   <script defer src="proc-icons.js"></script>
+  <script defer src="acp-icons.js"></script>
   <script defer src="app.js"></script>
   <script>
     // Boot watchdog: if app.js never executed (parse error, missing vendor

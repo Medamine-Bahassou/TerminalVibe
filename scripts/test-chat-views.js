@@ -292,7 +292,7 @@ app.whenReady().then(async () => {
     const resumedAt = '2026-11-15T00:01:00Z', typedAt = '2026-11-15T00:02:00Z';
     cold.chat.resumes = JSON.parse(JSON.stringify([{ at: Date.parse(resumedAt) - 500, afterTs: Date.parse(saved.ts) }]));
     _pendingMsgs.set(cold.id, { at: Date.parse(resumedAt), text: resumePrompt, resume: true });
-    check(pendingHtml(cold).includes('Resuming thread') && !pendingHtml(cold).includes(resumePrompt), 'Pending resume shows a status instead of the generated message');
+    check(pendingHtml(cold).includes('Continuing') && !pendingHtml(cold).includes(resumePrompt), 'Pending resume shows a status instead of the generated message');
     window.electronAPI.threadHistory = async () => [{ items: [
       saved, { role: 'user', text: resumePrompt, ts: resumedAt },
       { role: 'assistant', text: 'Continued reply', ts: '2026-11-15T00:01:02Z' },
@@ -300,7 +300,7 @@ app.whenReady().then(async () => {
     ] }];
     await refreshThreadFlow(cold);
     const resumed = thrPage.querySelector('.thr-resumed');
-    check(resumed?.textContent === 'Thread resumed' && Number(resumed.dataset.ts) === Date.parse(resumedAt), 'Restored resume prompt shows its status');
+    check(resumed?.textContent === 'Continued' && Number(resumed.dataset.ts) === Date.parse(resumedAt), 'Restored resume prompt shows its status');
     check(thrPage.querySelectorAll('.thr-resumed').length === 1 && thrPage.querySelectorAll('.thr-msg.user')[1].textContent.includes(resumePrompt), 'An identical manually typed prompt remains visible');
     const errorFlow = document.createElement('div');
     errorFlow.innerHTML = '<div class="thr-msg assistant"><div class="thr-msg-text">Previous reply</div></div><div class="thr-seg">Codex</div><div class="thr-note">Started with full history</div>';

@@ -1320,7 +1320,7 @@ ipcMain.handle('chat:models', () => {
 ipcMain.handle('threads:agents', (_e, names) => {
   const threadsDir = path.join(CONFIG_DIR, 'threads');
   try { fs.mkdirSync(threadsDir, { recursive: true }); } catch {}
-  return { found: providers.detect(names, terminalEnv()), threadsDir };
+  return { found: providers.detect(names, terminalEnv()), threadsDir, acpProviders: providers.acpProviders() };
 });
 // The agents' plan usage (status bar): asked through each installed CLI with its own login.
 ipcMain.handle('usage:limits', (_e, fresh) => {
@@ -2086,6 +2086,27 @@ ipcMain.handle('providers:update-agent', (e, id) => providers.updateAgent(id, te
   if (!e.sender.isDestroyed()) e.sender.send('providers:update-progress', { id, ...progress });
 }));
 ipcMain.handle('providers:save', (_e, config) => providers.save(config));
+// The ACP Registry (acp-registry.js): search the dynamic index, prepare (install) a distribution.
+ipcMain.handle('acp-registry:search', async (_e, query) => require('./acp-registry').search(String(query || '')));
+ipcMain.handle('acp-registry:icon', async (_e, url) => {
+  // The dialog inlines registry logos (they are monochrome currentColor glyphs; as <img> they would
+  // render black). Only the registry CDN's own SVGs, size-capped.
+  try {
+    const u = new URL(String(url || ''));
+    if (u.protocol !== 'https:' || u.hostname !== 'cdn.agentclientprotocol.com' || !u.pathname.endsWith('.svg')) return null;
+    const response = await fetch(u, { signal: AbortSignal.timeout(10000) });
+    if (!response.ok) return null;
+    const text = await response.text();
+    return text.length <= 256 * 1024 && text.includes('<svg') ? text : null;
+  } catch { return null; }
+});
+ipcMain.handle('acp-registry:prepare', async (e, settings) => {
+  const agentId = String(settings?.agentId || settings?.id || '');
+  return require('./acp-registry').prepare(settings || {}, terminalEnv(), progress => {
+    if (!e.sender.isDestroyed()) e.sender.send('acp-registry:progress', { agentId, ...progress });
+  });
+});
+ipcMain.handle('acp-registry:login', (_e, settings) => require('./acp-registry').login(settings || {}, terminalEnv()));
 ipcMain.on('terminal:kill-all', () => {
   clearPendingSecrets();
   secretStore.clear();

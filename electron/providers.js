@@ -1,6 +1,9 @@
 'use strict';
 // Settings > Providers: per-agent overrides kept in ~/.terminalvibe/providers.json and applied wherever the main
 // process starts an agent CLI. { [id]: { enabled, bin, configDir, args: [], env: {} } }, ids as in THREAD_HARNESSES.
+// Dynamic ACP providers (electron/acp-registry.js) add: { source: 'acp-registry' | 'local', agentId,
+// distribution ('auto' | 'binary' | 'npx' | 'uvx' — registry only), name }; for those, `bin` is the
+// executable override (registry) or the literal command (local), and `args` the extra/literal launch args.
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -20,11 +23,15 @@ function sanitize(raw) {
   const out = {};
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
   for (const [id, c] of Object.entries(raw)) {
-    if (!/^[\w-]{1,40}$/.test(id) || id === '__proto__' || !c || typeof c !== 'object') continue;
+    if (!/^[\w.-]{1,64}$/.test(id) || id === '.' || id === '..' || id === '__proto__' || !c || typeof c !== 'object') continue;
     const str = v => typeof v === 'string' && v.trim() && v.length <= 4096 ? v.trim() : undefined;
     const p = {};
     if (typeof c.enabled === 'boolean') p.enabled = c.enabled; // unset: on when installed
     if (str(c.bin)) p.bin = str(c.bin);
+    if (c.source === 'acp-registry' || c.source === 'local') p.source = c.source;
+    if (typeof c.agentId === 'string' && /^[a-z0-9][a-z0-9._-]*$/.test(c.agentId) && c.agentId.length <= 128) p.agentId = c.agentId;
+    if (['auto', 'binary', 'npx', 'uvx'].includes(c.distribution)) p.distribution = c.distribution;
+    if (typeof c.name === 'string' && c.name.trim() && c.name.trim().length <= 80) p.name = c.name.trim();
     if (CONFIG_ENV[id] && str(c.configDir)) p.configDir = str(c.configDir);
     const args = Array.isArray(c.args) ? c.args.filter(a => typeof a === 'string' && a.length && a.length <= 4096).slice(0, 64) : [];
     if (args.length) p.args = args;
@@ -69,6 +76,12 @@ function resolveBin(bin, env) {
   if (/[\\/]/.test(bin)) { const p = expand(bin); try { return fs.statSync(p).isFile() ? p : null; } catch { return null; } }
   return require('./threads').detectAgents([bin], env)[bin] || null;
 }
+// Dynamic ACP providers configured in providers.json (registered in the renderer as harnesses).
+function acpProviders() {
+  return Object.entries(load())
+    .filter(([, c]) => c.source === 'acp-registry' || c.source === 'local')
+    .map(([id, c]) => ({ id, name: c.name || c.agentId || id, source: c.source, agentId: c.agentId || id, distribution: c.distribution || 'auto', bin: c.bin || null }));
+}
 // detectAgents with the overrides: a disabled provider is not found, a set binary replaces the PATH lookup.
 function detect(names, env, { includeDisabled = false } = {}) {
   const found = require('./threads').detectAgents(names, env);
@@ -77,7 +90,23 @@ function detect(names, env, { includeDisabled = false } = {}) {
     if (c?.enabled === false && !includeDisabled) found[name] = null;
     else if (c?.bin) found[name] = resolveBin(c.bin, env);
   }
+  // A registry/local ACP provider's binary is its resolved launch (installed binary, package runner or
+  // local command), not a PATH lookup of its id; unprepared/missing ones are not found until prepared.
+  for (const p of acpProviders()) {
+    const c = load()[p.id];
+    if (c?.enabled === false && !includeDisabled) { found[p.id] = null; continue; }
+    try {
+      const insp = require('./acp-registry').inspectSync({ ...c, agentId: p.agentId }, env);
+      found[p.id] = insp.status === 'ready' ? insp.path : null;
+    } catch {}
+  }
   return found;
+}
+// The registry inspection of one dynamic provider (cached index only), for the settings page.
+function acpStatus(id, env) {
+  const c = load()[id];
+  if (!c?.source) return null;
+  try { return require('./acp-registry').inspectSync({ ...c, agentId: c.agentId || id }, env); } catch { return null; }
 }
 
 // `--version` of every agent binary took ~0.5s of spawns on the first providers:status call (first chat open);
@@ -108,7 +137,14 @@ const probeAgentVersion = (bin, env) => new Promise(resolve => {
 async function status(names, env) {
   const found = detect(names, env, { includeDisabled: true });
   const entries = await Promise.all(Object.entries(found).map(async ([name, bin]) => [name, { path: bin, version: bin ? await agentVersion(bin, env) : null }]));
-  return { config: load(), agents: Object.fromEntries(entries) };
+  const agents = Object.fromEntries(entries);
+  // Dynamic ACP providers report their registry state instead of a `--version` probe (an npx runner's
+  // --version would be npm's, and an unprepared binary has nothing to probe).
+  for (const p of acpProviders()) {
+    const insp = acpStatus(p.id, env);
+    if (insp) agents[p.id] = { path: insp.path || null, version: insp.version || null, state: insp.status, distribution: insp.distribution || null, runner: insp.runner || null };
+  }
+  return { config: load(), agents };
 }
 
 const UPDATE_NAMES = { claude: 'Claude Code', codex: 'Codex', agy: 'Antigravity', opencode: 'OpenCode' };
@@ -330,7 +366,7 @@ async function updateAgent(id, env,onProgress = () => {}) {
   }
 }
 
-module.exports = { load, save, envFor, argsFor, detect, status, agentVersion, checkUpdates, updateAgent, sanitize, CONFIG_ENV };
+module.exports = { load, save, envFor, argsFor, detect, status, agentVersion, checkUpdates, updateAgent, sanitize, CONFIG_ENV, acpProviders, acpStatus };
 
 if (require.main === module) {
   const assert = require('assert');
@@ -339,6 +375,14 @@ if (require.main === module) {
     opencode: { configDir: '/x' }, '../evil': { bin: 'x' }, amp: {},
   }), { codex: { enabled: true }, claude: { enabled: false, configDir: '~/.claude_work', args: ['--chrome'], env: { ANTHROPIC_API_KEY: 'k' }, secret: ['ANTHROPIC_API_KEY'] } });
   assert.deepStrictEqual(sanitize(null), {});
+  assert.deepStrictEqual(sanitize({
+    kilo: { enabled: true, source: 'acp-registry', agentId: 'kilo', distribution: 'auto', name: 'Kilo' },
+    myagent: { source: 'local', bin: '/opt/my acp/bin', args: ['acp'], name: 'My Agent' },
+    badsrc: { source: 'elsewhere', distribution: 'weekly' },
+  }), {
+    kilo: { enabled: true, source: 'acp-registry', agentId: 'kilo', distribution: 'auto', name: 'Kilo' },
+    myagent: { source: 'local', bin: '/opt/my acp/bin', args: ['acp'], name: 'My Agent' },
+  });
   const win = (bin, shim = '', real = bin) => windowsManagerOf('opencode', bin, real, () => shim).command;
   const home = 'C:\\Users\\me';
   assert.equal(win(`${home}\\AppData\\Local\\Microsoft\\WinGet\\Links\\opencode.exe`, '',

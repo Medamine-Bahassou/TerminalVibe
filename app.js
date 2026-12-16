@@ -10332,7 +10332,7 @@
     const ask = agentQuestion(liveThreadAgent(ws));
     if (ask) return { ask, label: 'Waiting for your answer', wait: true, since: turn?.since || Date.now() };
     const starting = _chatStarting.get(ws.id);
-    if (turn && starting) return { label: starting.text, wait: starting.wait, since: turn.since };
+    if (turn && starting) return { label: turn.resume ? 'Continuing' : starting.text, wait: starting.wait, since: turn.since };
     const t = liveThreadAgent(ws), sdk = t?._sdk?.alive ? t._sdk : null;
     const codex = t && _tabAgent.get(t.id) === 'codex', status = ws._chatTurnState;
     const busy = sdk ? sdk.busy : !!t && (t._agentWorking || (codex && status?.status === 'working') || (!!turn && _tabAgent.get(t.id) !== 'claude' && Date.now() - (t._lastOut || 0) < 2000));
@@ -10349,7 +10349,7 @@
       if (snap && !snap.endAt) { snap.endAt = Date.now(); saveState(); }
     }
     if (!busy && !turn) return null;
-    return { label: 'Thinking', since: turn ? turn.since : (t._workSince || Date.now()) };
+    return { label: turn?.resume ? 'Continuing' : 'Thinking', since: turn ? turn.since : (t._workSince || Date.now()) };
   }
   // The user can't switch chat ⇄ terminal mid-turn (a question or lock waiting on them still can).
   function viewSwitchBlocked(tab) {
@@ -10733,10 +10733,10 @@
   const mergePrNumber = text => /^Please merge GitHub PR #(\d+) \(https:\/\/[^\s)]+\)\. If GitHub blocks the merge, tell me why\.(?: <terminalvibe_context [\s\S]*<\/terminalvibe_context>)?$/.exec(text)?.[1];
   const mergeStatusHtml = (number, at, pending = false, stopped = false) =>
     `<div class="thr-status-line thr-merge-status${pending ? ' thr-pending' : ''}" data-ts="${at}" role="status"><i class="ph ph-git-merge" aria-hidden="true"></i><span class="thr-status-title">${stopped ? 'Merge stopped for' : pending ? 'Requesting merge for' : 'Merge requested for'} PR #${number}</span></div>`;
-  const resumeStatusHtml = (at, pending = false) =>
+  const resumeStatusHtml = (at, pending = false, done = false) =>
     '<div class="thr-status-line thr-resumed' + (pending ? ' thr-pending' : '') + '" data-ts="' + at + '" role="status">'
     + '<i class="ph ph-play" aria-hidden="true"></i><span class="thr-status-title">'
-    + (pending ? 'Resuming thread…' : 'Thread resumed') + '</span></div>';
+    + (pending ? 'Continuing…' : done ? 'Continued' : 'Continuing') + '</span></div>';
   const pendingMessageHtml = (p, stopped = false) => {
     if (p.resume) return resumeStatusHtml(p.at, !stopped);
     const mergePr = mergePrNumber(p.text);
@@ -11825,7 +11825,7 @@
     snap._snapshotOwner = owner;
     // Keep the pressed element in place until click. Moving the shared page on mousedown
     // removes the target before mouseup, so the browser drops the intended action.
-    snap.addEventListener('mousedown', e => { if (snap !== thrPage && e.button === 0) { e.preventDefault(); e.stopPropagation(); } }, true);
+    snap.addEventListener('mousedown', e => { if (snap !== thrPage && e.button === 0) { e.preventDefault(); e.stopPropagation(); const fl = snap.querySelector('.thr-flow'); if (fl) { fl._interacting = true; fl._interactingAt = Date.now(); } } }, true);
     snap.addEventListener('click', e => {
       if (snap === thrPage || e.button !== 0) return;
       e.preventDefault(); e.stopImmediatePropagation();
@@ -12007,6 +12007,33 @@
   // The other agent CLIs TerminalVibe knows start plain (their own default model and permissions);
   // their transcripts aren't read yet, so their chats show the messages sent, not a history.
   for (const h of THREAD_HARNESSES) CHAT_AGENTS[h.id] ||= { models: [], efforts: ['default'], access: [['default', 'Default', 'ph-shield']], argv: () => [] };
+  // Dynamic ACP providers (Settings > Providers: added from the ACP Registry or as a local ACP
+  // command) join the harnesses at runtime; their chats run as generic ACP sessions
+  // (electron/chat-sdk.js, resolved by electron/acp-registry.js). Full access auto-approves their
+  // permission requests (no start flag), so switching it restarts the session like Antigravity's.
+  const _acpModelRequests = new Map();
+  function registerAcpHarness(p) {
+    const id = String(p?.id || '');
+    if (!/^[\w.-]+$/.test(id) || harnessOf(id)) return null;
+    const h = { id, name: p.name || p.agentId || id, bin: id, acp: true, source: p.source, agentId: p.agentId || id };
+    THREAD_HARNESSES.push(h);
+    let models = [];
+    try { models = JSON.parse(localStorage.getItem(`tv-acp-models-${id}`)) || []; } catch {}
+    CHAT_AGENTS[id] = { models, efforts: ['default'], access: [['default', 'Ask first', 'ph-shield'], ['full', 'Full access', 'ph-shield-slash']], argv: () => [] };
+    return h;
+  }
+  function setGenericAcpModels(id, models) {
+    if (!CHAT_AGENTS[id] || !models?.length) return;
+    CHAT_AGENTS[id].models = models;
+    try { localStorage.setItem(`tv-acp-models-${id}`, JSON.stringify(models)); } catch {}
+  }
+  function loadGenericAcpModels(id, bin, force = false) {
+    if (!window.electronAPI?.chatSdkModels || _acpModelRequests.has(id) || (!force && CHAT_AGENTS[id]?.models?.length)) return;
+    const req = window.electronAPI.chatSdkModels(id, bin).then(models => {
+      setGenericAcpModels(id, models); syncThreadComposer(curChat()); refreshSettingsModelPickers?.();
+    }).catch(() => {}).finally(() => _acpModelRequests.delete(id));
+    _acpModelRequests.set(id, req);
+  }
   // An agent with no known models still gets one row: its own default.
   // OpenCode's catalog comes from a local server + provider probe: keep it like Codex's and Antigravity's,
   // so the picker shows the saved list at once and refreshes it when stale. One map per project folder, persisted across restarts.
@@ -12086,11 +12113,12 @@
     // Browser mode can't look at PATH: offer every agent and let the PTY report a missing one.
     _chatAgents ||= (api?.threadAgents ? api.threadAgents(THREAD_HARNESSES.map(h => h.bin)) : Promise.resolve({ found: Object.fromEntries(THREAD_HARNESSES.map(h => [h.bin, h.bin])) }))
       .catch(() => ({ found: {} }));
-    _chatAgents.then(r => { _chatAgentsFound = r?.found || {}; });
+    _chatAgents.then(r => { _chatAgentsFound = r?.found || {}; (r?.acpProviders || []).forEach(registerAcpHarness); });
     return _chatAgents;
   }
   if (!SETTINGS_ONLY) loadChatAgents().then(({ found }) => {
     if (found?.zcode) loadZcodeModels()?.then(() => syncThreadComposer(curChat()));
+    for (const h of THREAD_HARNESSES.filter(x => x.acp)) if (found?.[h.id]) loadGenericAcpModels(h.id, found[h.id]);
     // Soft background prime: only when an active chat actually uses OpenCode, after startup settles.
     setTimeout(() => {
       if (!found?.opencode || !window.electronAPI?.chatSdkModels) return;
@@ -12165,10 +12193,11 @@
   // headless stream-json mode, Codex through `codex app-server`. Messages, permission prompts, questions, stop and
   // permission changes go through them; the history is still read from their transcripts. Other agents (and
   // browser mode) still run in the tab's terminal, and the terminal view resumes the same session in the real CLI.
-  const sdkHarness = h => ['claude', 'codex', 'antigravity', 'opencode', 'zcode'].includes(h) && !!window.electronAPI?.chatSdkStart;
+  const sdkHarness = h => (['claude', 'codex', 'antigravity', 'opencode', 'zcode'].includes(h) || !!harnessOf(h)?.acp) && !!window.electronAPI?.chatSdkStart;
   // Agents that take model, effort and permissions on every turn (no restart): Codex and OpenCode, and
-  // Antigravity except for Full access, which is a start flag.
-  const sdkPerTurn = (h, from, to) => h === 'codex' || h === 'opencode' || (h === 'antigravity' && (from === 'full') === (to === 'full'));
+  // Antigravity except for Full access, which is a start flag (generic ACP agents: the same, Full
+  // access is their auto-approve mode, set when the session starts).
+  const sdkPerTurn = (h, from, to) => h === 'codex' || h === 'opencode' || ((h === 'antigravity' || harnessOf(h)?.acp) && (from === 'full') === (to === 'full'));
   // What a turn needs to know (Codex takes these on every turn; Claude Code takes the permission mode live).
   const sdkTurnOptions = o => ({ model: o.model, effort: o.effort, access: o.access,
     ...(o.harness === 'codex' && o.fast ? { serviceTier: CHAT_AGENTS.codex.models.find(m => m.id === o.model)?.fastTier } : {}) });
@@ -12220,6 +12249,7 @@
     else if (ev.type === 'tasks') { s.bgTasks = ev.tasks || []; syncThreadComposer(t); }
     else if (ev.type === 'mode') { if (t._chatCfg) t._chatCfg.access = ev.mode; setChatOpts(t, { access: ev.mode }); }
     else if (ev.type === 'models' && s.harness === 'antigravity') setAgyModels(ev.models);
+    else if (ev.type === 'models' && harnessOf(s.harness)?.acp) setGenericAcpModels(s.harness, ev.models);
     else if (ev.type === 'exit') {
       s.alive = s.busy = false; s.ask = null; t._agentWorking = false;
       _tabAgent.set(t.id, null);
@@ -12363,6 +12393,33 @@
     const { path, line } = chatLinkPath(href);
     if (/\.(png|jpe?g|gif|webp|bmp)$/i.test(path)) openClaudeRefViewer(null, { kind: 'file', path, label: path.split(/[\\/]/).pop() }, '');
     else void openChatFileLink(curChat(), path, line, true);
+  });
+  // Dragging a chat link out, like a browser link: the real destination (the anchor's href="#" is only a
+  // placeholder, so a native drag would carry "#") as uri-list + plain text, plus an <a> for rich editors.
+  // A web link drops into the composer as a link chip and into a terminal as its URL; a file link's plain
+  // text is its resolved path (its uri a file:// URL).
+  const chatLinkDragData = href => {
+    if ((/^[a-z][a-z0-9+.-]*:/i.test(href) && !/^[a-z]:/i.test(href) && !/^file:/i.test(href)) || href.startsWith('//')) return { uri: href, plain: href };
+    const { path, line } = chatLinkPath(href);
+    let s = path.replace(/\\/g, '/');
+    const unc = s.startsWith('//');
+    if (!unc && !s.startsWith('/')) s = '/' + s; // a drive path (C:/…) lands here too
+    const enc = s.split('/').map(seg => /^[a-zA-Z]:$/.test(seg) ? seg : encodeURIComponent(seg)).join('/');
+    return { uri: unc ? 'file:' + enc : 'file://' + enc, plain: path + (line ? ':' + line : '') };
+  };
+  onThreadPage('dragstart', e => {
+    const el = e.target.closest?.('.thr-link[data-href]') || e.target.closest?.('#sbr-thread-flow a[href^="http"]');
+    if (!el || !e.dataTransfer) return;
+    const sel = window.getSelection();
+    if (sel && !sel.isCollapsed && sel.rangeCount && sel.getRangeAt(0).intersectsNode(el)) return; // dragging the selected text, not the link
+    const href = el.dataset.href || el.getAttribute('href');
+    if (!href || href === '#') return;
+    const { uri, plain } = chatLinkDragData(href);
+    e.dataTransfer.setData('text/uri-list', uri);
+    e.dataTransfer.setData('text/plain', plain);
+    e.dataTransfer.setData('text/html', `<a href="${escHtml(uri)}">${escHtml(el.textContent.trim() || uri)}</a>`);
+    e.dataTransfer.effectAllowed = 'all';
+    try { const r = el.getBoundingClientRect(); if (r.width && e.dataTransfer.setDragImage) e.dataTransfer.setDragImage(el, e.clientX - r.left, e.clientY - r.top); } catch { }
   });
   // A sent @path chip is drawn as typed; once on screen, check it exists. A missing path goes back to plain text,
   // and an existing one gets the right icon (a folder vs. an extensionless file like Makefile).
@@ -13280,8 +13337,9 @@
   async function applyClaudeMode(tab, target) {
     const t = liveThreadAgent(tab);
     if (t?._sdk?.alive) { // structured: Claude Code switches at once, Codex / Antigravity from their next turn
-      // Antigravity's Full access is a start flag: the next message restarts it (its config keeps the old pick until then).
-      if (t._sdk.harness === 'antigravity' && (target === 'full') !== (t._chatCfg?.access === 'full')) return;
+      // Antigravity's Full access is a start flag (a generic ACP agent's is its start mode): the next
+      // message restarts it (its config keeps the old pick until then).
+      if ((t._sdk.harness === 'antigravity' || harnessOf(t._sdk.harness)?.acp) && (target === 'full') !== (t._chatCfg?.access === 'full')) return;
       window.electronAPI.chatSdkSetAccess(t.id, target);
       if (t._chatCfg) t._chatCfg.access = target;
       return;
@@ -13600,7 +13658,7 @@
         const options = latest ? { harness: latest.harness, model: latest.model || 'default', effort: latest.effort || 'default',
           access: current.harness === latest.harness ? current.access : 'default' } : current;
         if (!harnessOf(options.harness) || !CHAT_AGENTS[options.harness]) throw Error('This chat’s agent harness is unavailable.');
-        if (latest?.sessionId && !['claude', 'codex', 'antigravity', 'opencode', 'zcode'].includes(options.harness)) throw Error(`Session resume is not supported for ${harnessOf(options.harness).name} yet.`);
+        if (latest?.sessionId && !['claude', 'codex', 'antigravity', 'opencode', 'zcode'].includes(options.harness) && !harnessOf(options.harness)?.acp) throw Error(`Session resume is not supported for ${harnessOf(options.harness).name} yet.`);
         const started = await startChatAgent(tab, tab, null, null, { terminalOnly: true, resumeSegment: latest?.sessionId ? latest : null, options });
         if (!started) noteInTerminal(tab, `Could not start ${harnessOf(options.harness)?.name || 'the agent'} here. Check Settings › Providers, then switch views to try again.`);
         return started;
@@ -13652,7 +13710,8 @@
     const cancelled = () => launch.pending?.cancelled;
     const { found = {}, threadsDir } = await loadChatAgents();
     if (cancelled()) return false;
-    if (!found[h.bin]) { zoomBadge(`${h.name} is disabled or was not found (Settings > Providers)`); return false; }
+    // A dynamic ACP provider resolves (and prepares) its launch in the main process at start.
+    if (!found[h.bin] && !h.acp) { zoomBadge(`${h.name} is disabled or was not found (Settings > Providers)`); return false; }
     const segs = threadSegments(ws);
     const oldSeg = replace?._chatSeg;
     const lastUsed = [...segs].reverse().find(x => x.used);
@@ -13716,7 +13775,7 @@
         const sdkStart = bin => window.electronAPI.chatSdkStart(entry.id, { harness: o.harness, bin, cwd, access: o.access,
           argv: o.harness === 'claude' ? CHAT_AGENTS.claude.argv(o, sid, !!resumeSid, forkSid, threadsDir) : [],
           options: sdkTurnOptions(o), resume: o.harness !== 'claude' ? resumeSid : null, fork: o.harness === 'codex' ? forkSid : null });
-        let r = await sdkStart(found[h.bin]);
+        let r = await sdkStart(found[h.bin] || h.bin);
         // The agent was reinstalled somewhere else since the PATH lookup was cached: look again, once.
         if (!r?.ok && /\bENOENT\b/.test(r?.error)) {
           reloadChatAgents();
@@ -14523,6 +14582,8 @@
     if (mic && window.electronAPI?.sttModel) mic.hidden = false;
     if (!window.electronAPI?.sttModel) document.getElementById('set-thread-dictation-manage')?.closest('.settings-row')?.remove(); // dictation is desktop-only
     const setMic = state => {
+      const wasLive = mic.dataset.state === 'live';
+      if (state === 'live' && !wasLive && notificationSound) playNotifySound('dictation-ready.wav'); // recorder is listening
       mic.dataset.state = state;
       mic.setAttribute('aria-pressed', String(state === 'live'));
       mic.title = state === 'live' ? 'Stop dictation' : state === 'loading' ? 'Starting dictation…' : 'Dictate';
@@ -17281,7 +17342,7 @@
       for (const stopped of ws.chat.stopped || []) stopped.nextAt ??= pending.at;
       _pendingMsgs.set(ws.id, [...pendingMessages(ws), pending]);
       const newTurn = !steer || !_turns.has(ws.id);
-      if (newTurn) { _turns.set(ws.id, { since: Date.now(), awaitingPrompt: true }); if (ws.chat.lastFailed) { delete ws.chat.lastFailed; syncTabAgentIcon(ws); } }
+      if (newTurn) { _turns.set(ws.id, { since: Date.now(), awaitingPrompt: true, ...(pending.resume ? { resume: true, resumeAt: pending.at } : null) }); if (ws.chat.lastFailed) { delete ws.chat.lastFailed; syncTabAgentIcon(ws); } }
       if (curChat() === ws) {
         const atBottom = !!ws._scrollState?.bottom || flow.scrollHeight - flow.scrollTop - flow.clientHeight <= 2;
         flow.querySelector('.thr-empty')?.remove();
@@ -18658,7 +18719,7 @@
       return [kind, imageHtml(escHtml((el.getAttribute('src') || '').trim()), alt, attrs) || alt];
     }
     const href = name === 'a' && (el.getAttribute('href') || '').trim();
-    if (href && href[0] !== '#') return [kind, `<a href="#" class="thr-link${attrs.includes(' data-md-btn') ? ' oui-btn' : ''}" draggable="false" data-href="${escHtml(href)}"${el.title ? '' : ` title="${escHtml(href)}"`}${attrs}>${linkIconHtml(escHtml(href))}`];
+    if (href && href[0] !== '#') return [kind, `<a href="#" class="thr-link${attrs.includes(' data-md-btn') ? ' oui-btn' : ''}" draggable="true" data-href="${escHtml(href)}"${el.title ? '' : ` title="${escHtml(href)}"`}${attrs}>${linkIconHtml(escHtml(href))}`];
     const level = name.match(/^h([1-6])$/)?.[1];
     const cls = level ? `thr-h thr-h${Math.min(level, 3)}` : { ul: 'thr-list', ol: 'thr-list', table: 'thr-table', blockquote: 'thr-quote', hr: 'thr-hr' }[name];
     return [kind, `<${tag}${cls ? ` class="${cls}"` : ''}${level ? ` aria-level="${level}"` : ''}${attrs} data-md>`];
@@ -18732,7 +18793,7 @@
           if (destination !== undefined) href = destinations[Number(destination)];
           if (bare) { href = label = bare; }
           const tip = /^https?:/i.test(href) ? href : href.split(/[\\/]/).filter(Boolean).at(-1) || href;
-          const link = label ? `<a href="#" class="thr-link" draggable="false" data-href="${href}" title="${tip}">${linkLeadHtml(linkIconHtml(href), label)}</a>` : '';
+          const link = label ? `<a href="#" class="thr-link" draggable="true" data-href="${href}" title="${tip}">${linkLeadHtml(linkIconHtml(href), label)}</a>` : '';
           // ![alt](https://…) and ![alt](data:image/…) are shown inline, never fetched until the markdown says so; a failed load falls back to the alt text.
           const img = !bare && (bang || !/^[a-z]+:/i.test(href)) && imageHtml(href, label.replace(/\u0000[A-Z]\d+[\u0000\u0001]/g, ''));
           if (!img) return link || href;
@@ -19735,6 +19796,11 @@
   }
 
   function renderThreadFlow(ws, surface, flow, segs, hist, note, preview = false) {
+    // A pointer interaction with the transcript (pressing a tool-group summary) must not have
+    // its target replaced mid-click by a streaming rebuild: that loses the click (the dropdown
+    // never opens) and resets fade scrollers. Defer to interaction end (bindThreadFlowClicks).
+    if (flow._interacting && (!flow._interactingAt || Date.now() - flow._interactingAt < 2000)) { flow._renderDeferred = true; return; }
+    flow._interacting = false;
     const t = ws.chat, replacingPreview = flow._showingHistoryPreview && !preview;
     flow._showingHistoryPreview = preview;
     if (!preview && segs[segs.length - 1]?.harness === 'codex' && hist[hist.length - 1]?.turnState) ws._chatTurnState = hist[hist.length - 1].turnState;
@@ -19884,6 +19950,11 @@
     const folded = new Set([...flow.querySelectorAll('.thr-turn-live:not([open])')].map(el => el.dataset.key));
     const mountedTools = new Set(Array.from(flow.querySelectorAll('.thr-tools:has(> .thr-tool-list)'), el => el.dataset.key));
     const outputScroll = new Map([...flow.querySelectorAll('details[open] > .thr-tool-output')].map(el => [el.parentElement.dataset.key, { top: el.scrollTop, left: el.scrollLeft }]));
+    // Fade scrollers (tool list / turn steps) reset to scrollTop 0 on rebuild, which brings the
+    // bottom fade back and jumps the list to the top mid-read. Save/restore like tool outputs.
+    const listKey = el => { const k = el.closest('[data-key]')?.dataset.key; return k ? k + '|' + (el.classList.contains('thr-tool-list') ? 'tools' : el.classList.contains('thr-turn-steps') ? 'steps' : 'turnscroll') : null; };
+    const listScroll = new Map();
+    for (const el of flow.querySelectorAll('.thr-tool-list, .thr-turn-steps, .thr-turn-scroll')) { const k = listKey(el); if (k) listScroll.set(k, el.scrollTop); }
     if (!segs.length || note) {
       flow._historyChunks = undefined;
       flow._imageObserver?.disconnect();
@@ -19916,6 +19987,7 @@
       forkNote = `<div class="thr-note thr-fork-note"><i class="ph ph-git-fork" aria-hidden="true"></i>Forked from ${escHtml(from?.chat?.title || from?.label || 'a deleted thread')}</div>`;
     }
     const texts = new Map(); // data-key -> raw message text, for the copy buttons
+    const activeResumeAt = _turns.get(ws.id)?.resume ? (_turns.get(ws.id).resumeAt || 0) : 0; // this turn's resumed status reads "Continuing" until it finishes, then "Continued"
     const lazy = new Map(); // data-key -> body of a collapsed turn, thought, tool call or diff, built when it opens
     const lazyMeta = new Map(); // data-key -> citation lookup hints for collapsed turns
     const lazyBody = (key, html) => { lazy.set(key, html); return ''; };
@@ -20023,7 +20095,7 @@
       };
       const msgHtml = (m, key, showActions = true, extra = '') => {
         if (m.role === 'event') return bgEventHtml(m);
-        if (m.role === 'user' && (m.resume || resumed.has(m.ts))) return resumeStatusHtml(Date.parse(m.ts) || 0);
+        if (m.role === 'user' && (m.resume || resumed.has(m.ts))) { const ts = Date.parse(m.ts) || 0; return resumeStatusHtml(ts, false, !(activeResumeAt && ts >= activeResumeAt - 5000)); }
         const mergePr = m.role === 'user' && mergePrNumber(m.text);
         if (mergePr) return mergeStatusHtml(mergePr, Date.parse(m.ts) || 0, false, m.stopped);
         const quotaError = m.role === 'assistant' && isChatQuotaError(m.text);
@@ -20186,7 +20258,7 @@
         if (live) { // a turn still running: its steps stay together, as tight as a folded turn's
           // Where "Worked for" lands when it ends. Open until the user folds it; its own key,
           // so the finished turn still starts folded. syncWorking puts "Thinking" inside and the timer beside "Working".
-          html += `<details class="thr-turn thr-turn-live" data-key="live:${i}:${prompt.j}"><summary><span class="thr-shimmer">Working</span><span class="thr-working-time"></span>`
+          html += `<details class="thr-turn thr-turn-live" data-key="live:${i}:${prompt.j}"><summary><span class="thr-shimmer">${prompt.m.resume || resumed.has(prompt.m.ts) ? 'Continuing' : 'Working'}</span><span class="thr-working-time"></span>`
             + `<i class="ph ph-caret-right thr-turn-caret" aria-hidden="true"></i></summary><div class="thr-turn-scroll"><div class="thr-turn-steps">${stepsHtml(steps, i + ':' + prompt.j)}</div></div></details>`;
         }
         else if (steps.length) {
@@ -20269,6 +20341,11 @@
     syncWorking(ws, surface);
     if (surface !== thrPage) disableSnapshotHistoryFocus(flow);
     if (surface === thrPage && thrFind.q) thrFindRun(true);
+    for (const el of flow.querySelectorAll('.thr-tool-list, .thr-turn-steps, .thr-turn-scroll')) {
+      const k = listKey(el);
+      const saved = k && listScroll.get(k);
+      if (saved != null) el.scrollTop = saved;
+    }
     for (const el of newOutputs) {
       const saved = outputScroll.get(el.parentElement.dataset.key);
       if (saved) { el.scrollTop = saved.top; el.scrollLeft = saved.left; }
@@ -20545,6 +20622,32 @@
   function bindThreadFlowClicks(flow) {
     if (flow._delegatedClicks) return;
     flow._delegatedClicks = true;
+    // Track pointer interaction so streaming rebuilds defer instead of replacing the
+    // pressed element mid-click (see renderThreadFlow). Snapshot surfaces set the flag
+    // from their own mousedown router; the window-level pointerup clears it either way.
+    const endInteract = () => {
+      if (!flow._interacting) return;
+      flow._interacting = false;
+      if (flow._renderDeferred) {
+        flow._renderDeferred = false;
+        const ws = flow._ownerTab;
+        if (ws) refreshThreadFlow(ws, flow.closest('.sbr-page') || thrPage);
+      }
+    };
+    flow.addEventListener('pointerdown', () => { flow._interacting = true; flow._interactingAt = Date.now(); }, { capture: true });
+    flow.addEventListener('pointerup', endInteract, { capture: true });
+    flow.addEventListener('pointercancel', endInteract, { capture: true });
+    window.addEventListener('pointerup', endInteract, { capture: true });
+    window.addEventListener('pointercancel', endInteract, { capture: true });
+    window.addEventListener('blur', endInteract);
+    // Capture the turn scroller's reading position before a summary toggle changes heights:
+    // Chromium's scroll anchoring fails on shrink in the column-reverse scroller (it clamps
+    // scrollTop instead of compensating), jumping the reading position on close. The toggle
+    // handler below re-applies the pre-click distance-from-bottom after fill.
+    flow.addEventListener('click', e => {
+      const sc = e.target.closest?.('.thr-turn-scroll');
+      if (sc) flow._fadeAnchor = { sc, top: sc.scrollTop, h: sc.scrollHeight, at: Date.now() };
+    }, { capture: true });
     flow.addEventListener('click', async e => {
       const target = e.target;
       const copyBtn = target.closest?.('.thr-copy');
@@ -20649,6 +20752,14 @@
     if (e.target.open && e.target.matches?.('details[data-key]')) fillLazyDetails(e.target);
     // Folding a work dropdown (turn steps, tool group, changed files, sub-agents) folds the ones nested in it too.
     else if (!e.target.open && e.target.matches?.('.thr-turn, .thr-tools, .thr-changes-list, .thr-subs')) e.target.querySelectorAll('details[open]').forEach(d => { d.open = false; });
+    // Restore the pre-click distance-from-bottom in the column-reverse turn scroller (see the
+    // click capture in bindThreadFlowClicks): anchoring already compensates on grow, so equality
+    // is a no-op there; on shrink it clamps instead, and this puts the reading position back.
+    const flowEl = e.target.closest?.('.thr-flow'), anchor = flowEl?._fadeAnchor;
+    if (anchor && Date.now() - anchor.at < 1000) {
+      flowEl._fadeAnchor = null;
+      if (anchor.top < 0) { const desired = anchor.top - (anchor.sc.scrollHeight - anchor.h); if (anchor.sc.scrollTop !== desired) anchor.sc.scrollTop = desired; }
+    }
   }, true);
   // ── OpenUI blocks in agent replies (openui.js). A rendered block is cached per chat by its source and moved into the
   // re-rendered host, so a streaming update or a chat switch keeps what the user entered. A button that talks to the
@@ -21541,7 +21652,7 @@
     if (!ws._procsOpen) return { bubble, tray: '' };
     const rows = procs.map((p, i) => {
       const cmd = escHtml(p.command || 'Process');
-      const urls = (p.urls || []).map(u => `<button type="button" class="thr-link${NON_LOCAL_IP_RE.test(u) ? ' streamer-secret' : ''}" data-href="${escHtml(u)}" title="${escHtml(u)}">${escHtml(u)}</button>`).join('');
+      const urls = (p.urls || []).map(u => `<button type="button" class="thr-link${NON_LOCAL_IP_RE.test(u) ? ' streamer-secret' : ''}" draggable="true" data-href="${escHtml(u)}" title="${escHtml(u)}">${escHtml(u)}</button>`).join('');
       return `<div class="thr-side-row thr-proc-row" style="--i:${i}"><div class="thr-side-chip thr-proc-chip" style="--i:${i}"><i class="ph ph-terminal" aria-hidden="true"></i><span title="${cmd}">${cmd}</span>${urls}</div>`
         + `<button type="button" class="thr-side-del thr-procs-stop" data-pid="${p.pid}" aria-label="Stop process" data-tip="Stop"><i class="ph ph-stop-circle" aria-hidden="true"></i></button></div>`;
     }).join('');
@@ -22869,7 +22980,7 @@
   // Codex) response that ended; skip it if you're looking at that tab, else
   // play the TerminalVibe chime and show a desktop notification. ──
   const _notifyAudio = new Map();
-  function playNotifySound(file = 'notify.wav') {
+  function playNotifySound(file = 'end-response.wav') {
     try {
       let audio = _notifyAudio.get(file);
       if (!audio) {
@@ -22881,7 +22992,7 @@
     } catch { }
   }
   function notifyAgentQuestion() {
-    if (notificationSound) playNotifySound('question.wav');
+    if (notificationSound) playNotifySound('question.wav'); // ask / approval prompt
   }
   // "Seen" = the user is in that tab (it's the workspace's active one), not merely visible in another split.
   const isTermEntered = (ws, termId) => ws.activeTermId === termId && isTermOnScreen(ws, termId);
@@ -25400,6 +25511,12 @@
   const PROVIDERS_CACHE_KEY = 'tv-providers-cache';
   let _prov = null, _provSelected = null, _provLoading = false, _provConfigLoaded = false, _provPendingEnable = {};
   let _provUsageLoading = false, _provUsageSeq = 0, _provNeedsFreshUsage = false, _provAccounts = {}, _provPlans = {};
+  // The Add provider dialog's ACP Registry search (T3 Code-style): query, results, busy/error text.
+  let _provAcpQuery = '', _provAcpResults = null, _provAcpSearching = false, _provAcpError = '', _provAcpBusyId = null, _provAcpSearchTimer = null, _provLocalError = '';
+  // Built-in harnesses that already exist in the ACP Registry: they list once, under the registry,
+  // and the hardcoded entry is not offered again here (the built-in driver underneath is unchanged).
+  const BUILTIN_ACP_EQUIV = { claude: 'claude-acp', codex: 'codex-acp', antigravity: 'antigravity-acp', opencode: 'opencode', 'cursor-agent': 'cursor', copilot: 'github-copilot-cli', amp: 'amp-acp', qwen: 'qwen-code' };
+  let _provAddSel = null; // { kind: 'builtin' | 'registry' | 'local', id } — the split-detail selection
   const _provEmailShown = new Set();
   function readProvidersCache() {
     try {
@@ -25442,6 +25559,11 @@
   const provOn = h => _prov.config[h.id]?.enabled ?? !!_prov.agents[h.bin]?.path;
   function provState(h) {
     const a = _prov.agents[h.bin] || {}, c = _prov.config[h.id] || {};
+    if (h.acp && a.state && a.state !== 'ready') {
+      if (!provOn(h)) return { icon: 'ph-minus-circle', tone: 'dim', text: 'Disabled' };
+      const text = { unprepared: 'Not prepared', missing_runner: `No ${a.runner || 'runner'} found`, unsupported: 'Unsupported on this platform', not_found: 'Not in the ACP Registry', unavailable: 'Registry unavailable', unknown: 'Not installed' }[a.state] || a.state;
+      return { icon: 'ph-warning-circle', tone: 'error', text };
+    }
     if (!a.path) return { icon: 'ph-warning-circle', tone: 'error', text: c.bin ? 'Binary not found' : 'Not installed' };
     if (!provOn(h)) return { icon: 'ph-minus-circle', tone: 'dim', text: 'Disabled' };
     return { icon: 'ph-check-circle', tone: 'success', text: 'Ready' };
@@ -25484,6 +25606,7 @@
       _provPendingEnable = {};
       _provConfigLoaded = true;
       _prov = { ...status, config: nextConfig, at: Date.now() };
+      for (const [id, c] of Object.entries(status.config || {})) if (c?.source) registerAcpHarness({ id, name: c.name, source: c.source, agentId: c.agentId || id });
       writeProvidersCache(_prov);
       if (pendingEntries.length) void saveProviders(false);
       if (forceUsage && usageSeq === _provUsageSeq) {
@@ -25539,29 +25662,298 @@
         + `<span class="prov-row-text"><span class="prov-row-name">${escHtml(h.name)}${a.version ? `<code>${escHtml(a.version)}</code>` : ''}</span>`
         + `<span class="prov-row-sub"><i class="ph ${st.icon} prov-${st.tone}" aria-hidden="true"></i>${st.text}</span></span>`
         + provSwitch(h, on) + '</div>';
-    }).join('') + (off.length ? '<button type="button" class="prov-new" data-act="new-provider"><i class="ph ph-plus" aria-hidden="true"></i>New provider</button>' : '');
+    }).join('') + '<button type="button" class="prov-new" data-act="new-provider"><i class="ph ph-plus" aria-hidden="true"></i>New provider</button>';
     if (document.getElementById('prov-add-dialog').open) drawProviderAddDialog();
   }
-  function drawProviderAddDialog() {
-    const dlg = document.getElementById('prov-add-dialog'), off = provHarnesses().filter(h => !provOn(h));
-    if (!off.length) { dlg.close(); return; }
-    dlg.querySelector('.prov-add-list').innerHTML = off.map(h => {
-      const st = provState(h);
-      return `<li class="prov-add-row"><span class="prov-logo" style="--prov-color:${h.color || 'var(--fg)'}">${procIconHtml(h.bin, 'ph-robot')}</span>`
-        + `<span class="prov-add-text"><strong>${escHtml(h.name)}</strong><span><i class="ph ${st.icon} prov-${st.tone}" aria-hidden="true"></i>${st.text}</span></span>`
-        + `<button type="button" data-id="${h.id}" aria-label="Activate ${escHtml(h.name)}">Activate</button></li>`;
-    }).join('');
+  // The dialog's visible rows in order: built-ins without a registry equivalent (filtered by the
+  // search text too), the registry results, and the local-command row. The detail pane follows the
+  // selection (_provAddSel); arrows move it, Enter acts on it.
+  function provAddRows() {
+    const q = _provAcpQuery.trim().toLowerCase();
+    const match = s => !q || String(s || '').toLowerCase().includes(q);
+    const builtins = provHarnesses().filter(h => !provOn(h) && !h.acp && !BUILTIN_ACP_EQUIV[h.id] && (match(h.name) || match(h.id)))
+      .map(h => ({ kind: 'builtin', id: h.id, h }));
+    const registry = (_provAcpResults || []).map(a => ({ kind: 'registry', id: a.id, a }));
+    return [...builtins, ...registry, { kind: 'local', id: 'local' }];
   }
-  document.getElementById('prov-add-dialog')?.addEventListener('click', e => {
-    const btn = e.target.closest('.prov-add-row button[data-id]');
-    if (!btn || !_prov) return;
-    provCfg(btn.dataset.id).enabled = true;
-    _provSelected = btn.dataset.id;
+  function ensureProvAddSelection(rows) {
+    if (_provAddSel && rows.some(r => r.kind === _provAddSel.kind && r.id === _provAddSel.id)) return;
+    const firstAddable = rows.find(r => r.kind === 'registry' && !harnessOf(r.id));
+    // While the first registry search is in flight, wait for it instead of flashing the local form.
+    const first = firstAddable || rows.find(r => r.kind !== 'local') || (_provAcpSearching ? null : rows[0]);
+    _provAddSel = first ? { kind: first.kind, id: first.id } : null;
+  }
+  // A registry agent's logo: their SVGs are monochrome currentColor glyphs, so they are inlined
+  // to inherit --fg — as <img> they would render black on dark. The official logos ship bundled
+  // (acp-icons.js, scripts/build-acp-icons.js); only a newer registry agent fetches via the main
+  // process, patching its rows in place over the robot glyph.
+  const _provAddIconCache = new Map(), _provAddIconsLoading = new Set();
+  function loadProvAddIcon(a) {
+    if (!a?.icon || _provAddIconCache.has(a.id) || _provAddIconsLoading.has(a.id)) return;
+    _provAddIconsLoading.add(a.id);
+    const done = text => {
+      _provAddIconsLoading.delete(a.id);
+      if (!text) return;
+      try {
+        const svg = new DOMParser().parseFromString(text, 'image/svg+xml').querySelector('svg');
+        if (!svg) return;
+        svg.querySelectorAll('script, foreignObject, style').forEach(el => el.remove());
+        svg.querySelectorAll('a').forEach(el => el.replaceWith(...el.childNodes));
+        svg.querySelectorAll('*').forEach(el => { for (const attr of [...el.attributes]) if (attr.name.startsWith('on')) el.removeAttribute(attr.name); });
+        svg.removeAttribute('width'); svg.removeAttribute('height');
+        const html = new XMLSerializer().serializeToString(svg);
+        _provAddIconCache.set(a.id, html);
+        document.querySelectorAll(`#prov-add-dialog [data-icon-for="${CSS.escape(a.id)}"]`).forEach(el => { el.innerHTML = html; });
+      } catch {}
+    };
+    if (window.electronAPI?.acpRegistryIcon) window.electronAPI.acpRegistryIcon(a.icon).then(done).catch(() => done(null));
+    else fetch(a.icon).then(r => r.ok ? r.text() : null).then(done).catch(() => done(null));
+  }
+  function provAddIconHtml(a) {
+    if (window.PROC_ICON_IMAGES?.[a.id] || window.PROC_ICON_PATHS?.[window.PROC_ICON_ALIAS?.[a.id]]) return procIconHtml(a.id, 'ph-robot');
+    const bundled = window.ACP_ICON_SVG?.[a.id]; // official registry logos, bundled in acp-icons.js: instant
+    if (bundled) return `<span class="prov-add-reg">${bundled}</span>`;
+    const cached = _provAddIconCache.get(a.id);
+    if (!cached) loadProvAddIcon(a);
+    return `<span class="prov-add-reg" data-icon-for="${escHtml(a.id)}">${cached || '<i class="ph ph-robot" aria-hidden="true"></i>'}</span>`;
+  }
+  // The one action sits at the detail pane's bottom, for whatever the pane shows; the footer's
+  // keycap Add mirrors it for the palette keys.
+  function drawProvAddAction() {
+    const btn = document.getElementById('prov-add-action');
+    const footAdd = document.querySelector('#prov-add-dialog [data-prov-foot="add"]');
+    btn.removeAttribute('data-acp-add'); btn.removeAttribute('data-builtin-add'); btn.removeAttribute('data-local-add');
+    btn.disabled = true; btn.textContent = 'Add';
+    if (_provAddSel?.kind === 'local') {
+      btn.disabled = false; btn.textContent = 'Add local provider'; btn.dataset.localAdd = '';
+    } else if (_provAddSel?.kind === 'builtin') {
+      const h = harnessOf(_provAddSel.id);
+      if (h) { btn.disabled = false; btn.textContent = `Activate ${h.name}`; btn.dataset.builtinAdd = h.id; }
+    } else if (_provAddSel?.kind === 'registry') {
+      const a = (_provAcpResults || []).find(x => x.id === _provAddSel.id);
+      if (a) {
+        const known = harnessOf(a.id), busy = _provAcpBusyId === a.id;
+        btn.textContent = known ? (known.acp ? 'Added' : 'Built-in') : (busy ? 'Adding…' : `Add ${a.name}`);
+        btn.disabled = !!known || busy;
+        if (!known) btn.dataset.acpAdd = a.id;
+      }
+    }
+    if (footAdd) footAdd.disabled = btn.disabled;
+  }
+  function drawProvAddDetail() {
+    const dlg = document.getElementById('prov-add-dialog');
+    const pane = dlg.querySelector('.prov-add-detail'), local = dlg.querySelector('.prov-add-local');
+    const isLocal = _provAddSel?.kind === 'local';
+    local.hidden = !isLocal;
+    pane.hidden = isLocal;
+    drawProvAddAction();
+    if (isLocal || !_provAddSel) return;
+    const meta = rows => rows.filter(([, v]) => v).map(([k, v]) =>
+      `<div class="prov-add-d-meta"><span>${k}</span><span class="prov-add-d-value">${escHtml(v)}</span></div>`).join('');
+    if (_provAddSel.kind === 'builtin') {
+      const h = harnessOf(_provAddSel.id), st = provState(h);
+      pane.innerHTML = `<span class="prov-add-d-icon" style="--prov-color:${h.color || 'var(--fg)'}">${procIconHtml(h.bin, 'ph-robot')}</span>`
+        + `<span class="prov-add-d-name">${escHtml(h.name)}</span>`
+        + `<p class="prov-add-d-desc"><i class="ph ${st.icon} prov-${st.tone}" aria-hidden="true"></i>${escHtml(st.text)} — a TerminalVibe built-in provider.</p>`
+        + meta([['ID', h.id], ['Binary', h.bin], ['Source', 'TerminalVibe built-in']]);
+      return;
+    }
+    const a = (_provAcpResults || []).find(x => x.id === _provAddSel.id) || harnessOf(_provAddSel.id);
+    if (!a) return;
+    const known = harnessOf(a.id);
+    const dists = (a.distributions || []).join(' · ');
+    const note = known ? (known.acp ? 'Already added — manage it in Settings › Providers below.'
+        : 'Already a TerminalVibe provider — manage it in Settings › Providers.')
+      : (a.distributions || []).includes('binary')
+        ? 'Downloads the binary for this platform and prepares it before the first chat.'
+        : 'Runs through its package runner, which downloads it on the first chat.';
+    pane.innerHTML = `<span class="prov-add-d-icon" style="--prov-color:var(--fg)">${provAddIconHtml(a)}</span>`
+      + `<span class="prov-add-d-name">${escHtml(a.name)}</span>`
+      + `<p class="prov-add-d-desc">${escHtml(a.description || a.id)}</p>`
+      + meta([['ID', a.id], ['Version', a.version ? `v${a.version}` : ''], ['Distributions', dists], ['Source', 'ACP Registry']])
+      + `<p class="prov-add-d-note">${escHtml(note)}</p>`;
+  }
+  function activateBuiltinProvider(id) {
+    provCfg(id).enabled = true;
+    _provSelected = id;
     writeProvidersCache(_prov);
     drawProviderList(); drawProviderStatus(); drawProviderForm();
-    document.querySelector('#prov-add-dialog .prov-add-row button')?.focus();
     if (_provConfigLoaded) void saveProviders(false);
-    else _provPendingEnable[btn.dataset.id] = true;
+    else _provPendingEnable[id] = true;
+  }
+  function activateProvAddSelection() {
+    if (!_provAddSel) return;
+    if (_provAddSel.kind === 'builtin') activateBuiltinProvider(_provAddSel.id);
+    else if (_provAddSel.kind === 'local') void addLocalAcpProvider();
+    else if (_provAddSel.kind === 'registry') {
+      const a = (_provAcpResults || []).find(x => x.id === _provAddSel.id);
+      if (a && !harnessOf(a.id)) void addAcpRegistryAgent(a);
+    }
+  }
+  function drawProviderAddDialog() {
+    const dlg = document.getElementById('prov-add-dialog');
+    if (!dlg || !_prov) return;
+    const rows = provAddRows();
+    ensureProvAddSelection(rows);
+    const sel = r => _provAddSel && r.kind === _provAddSel.kind && r.id === _provAddSel.id;
+    const builtins = rows.filter(r => r.kind === 'builtin');
+    dlg.querySelector('[data-sec="builtins"]')?.toggleAttribute('hidden', !builtins.length);
+    const builtinsEl = dlg.querySelector('.prov-add-builtins');
+    builtinsEl.hidden = !builtins.length;
+    builtinsEl.innerHTML = builtins.map(({ h }) =>
+      `<li class="prov-add-row${sel({ kind: 'builtin', id: h.id }) ? ' sel' : ''}" data-kind="builtin" data-row-id="${h.id}" tabindex="-1">`
+      + `<span class="prov-logo" style="--prov-color:${h.color || 'var(--fg)'}">${procIconHtml(h.bin, 'ph-robot')}</span>`
+      + `<span class="prov-add-text"><strong>${escHtml(h.name)}</strong></span>`
+      + `<span class="prov-add-id">${escHtml(h.id)}</span></li>`).join('');
+    const statusEl = dlg.querySelector('.prov-add-status');
+    statusEl.textContent = _provAcpError || (_provAcpSearching ? 'Searching the ACP Registry…' : '');
+    statusEl.classList.toggle('prov-error', !!_provAcpError);
+    const registry = rows.filter(r => r.kind === 'registry');
+    dlg.querySelector('.prov-add-acp').innerHTML = registry.map(({ a }) => {
+      const busy = _provAcpBusyId === a.id;
+      return `<li class="prov-add-row${sel({ kind: 'registry', id: a.id }) ? ' sel' : ''}" data-kind="registry" data-row-id="${escHtml(a.id)}" tabindex="-1">`
+        + `<span class="prov-logo" style="--prov-color:var(--fg)">${busy ? '<span class="prov-add-busy-icon" aria-hidden="true"></span>' : provAddIconHtml(a)}</span>`
+        + `<span class="prov-add-text"><strong>${escHtml(a.name)}</strong></span>`
+        + `<span class="prov-add-id">${busy ? 'Preparing…' : escHtml(a.id)}</span></li>`;
+    }).join('')
+      || (_provAcpResults ? '<li class="prov-add-empty">No agents match your search.</li>' : '');
+    dlg.querySelector('.prov-add-localrow').innerHTML =
+      `<li class="prov-add-row${sel({ kind: 'local', id: 'local' }) ? ' sel' : ''}" data-kind="local" data-row-id="local" tabindex="-1">`
+      + `<span class="prov-logo" style="--prov-color:var(--fg)"><i class="ph ph-terminal-window" aria-hidden="true"></i></span>`
+      + `<span class="prov-add-text"><strong>Local ACP command</strong></span>`
+      + `<span class="prov-add-id">local</span></li>`;
+    const localErr = dlg.querySelector('.prov-add-local-error');
+    localErr.textContent = _provLocalError; localErr.hidden = !_provLocalError;
+    drawProvAddDetail();
+    dlg.querySelector('.prov-add-row.sel')?.scrollIntoView({ block: 'nearest' });
+  }
+  async function runAcpSearch(query) {
+    _provAcpQuery = query;
+    const api = window.electronAPI;
+    if (!api?.acpRegistrySearch) { _provAcpSearching = false; _provAcpResults = null; _provAcpError = 'The ACP Registry needs the desktop app.'; drawProviderAddDialog(); return; }
+    _provAcpSearching = true; _provAcpError = ''; drawProviderAddDialog();
+    try {
+      const res = await api.acpRegistrySearch(query);
+      if (_provAcpQuery !== query) return; // a newer query owns the list now
+      _provAcpResults = res;
+    } catch (e) {
+      if (_provAcpQuery !== query) return;
+      _provAcpResults = null; _provAcpError = `Could not read the ACP Registry: ${e.message}`;
+    }
+    _provAcpSearching = false;
+    _provAddSel = null; // the detail pane follows the best match of the new search
+    drawProviderAddDialog();
+  }
+  // Add a registry agent: save its provider, then prepare (install) its distribution. An unsupported
+  // platform drops the config again; a failed download keeps the provider (its page can re-prepare).
+  async function addAcpRegistryAgent(a) {
+    const api = window.electronAPI, dlg = document.getElementById('prov-add-dialog');
+    _provAcpBusyId = a.id; _provAcpError = ''; drawProviderAddDialog();
+    const cfg = { enabled: true, source: 'acp-registry', agentId: a.id, name: a.name, distribution: 'auto' };
+    Object.assign(provCfg(a.id), cfg);
+    let prepared = null, prepareError = '';
+    try {
+      await api.providersSave(_prov.config);
+      prepared = await api.acpRegistryPrepare({ ...cfg });
+    } catch (e) { prepareError = e.message; }
+    _provAcpBusyId = null;
+    if (prepared?.status === 'unsupported' || prepared?.status === 'not_found') {
+      delete _prov.config[a.id];
+      await api.providersSave(_prov.config).catch(() => {});
+      _provAcpError = prepared.status === 'not_found' ? `${a.name} is no longer in the ACP Registry.` : `${a.name} has no distribution for this platform.`;
+      drawProviderAddDialog(); return;
+    }
+    registerAcpHarness({ id: a.id, name: a.name, source: 'acp-registry', agentId: a.id });
+    _provSelected = a.id;
+    writeProvidersCache(_prov);
+    if (prepared?.error || prepareError) {
+      _provAcpError = `${a.name}: ${prepared?.error || prepareError}`;
+      drawProviderList(); drawProviderStatus(); drawProviderForm(); drawProviderAddDialog(); return;
+    }
+    dlg.close();
+    await saveProviders(true);
+    drawProviderForm();
+    const path = _prov.agents[a.id]?.path;
+    if (path) loadGenericAcpModels(a.id, path, true);
+  }
+  async function addLocalAcpProvider() {
+    const dlg = document.getElementById('prov-add-dialog');
+    const cmd = dlg.querySelector('#prov-local-cmd')?.value.trim() || '';
+    const base = cmd.split(/[\\/]/).pop().replace(/\.(exe|cmd|bat)$/i, '');
+    const name = dlg.querySelector('#prov-local-name')?.value.trim() || base;
+    if (!cmd) { _provLocalError = 'Enter the command path or name.'; drawProviderAddDialog(); dlg.querySelector('#prov-local-cmd')?.focus(); return; }
+    const slug = s => s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+    let id = slug(name) || slug(base) || 'local-acp';
+    const free = id;
+    for (let n = 2; harnessOf(id) || _prov.config[id]; n++) id = `${free}-${n}`;
+    Object.assign(provCfg(id), { enabled: true, source: 'local', name, bin: cmd, args: (dlg.querySelector('#prov-local-args')?.value || '').split(/\s+/).filter(Boolean) });
+    _provLocalError = '';
+    registerAcpHarness({ id, name, source: 'local', agentId: id });
+    _provSelected = id;
+    writeProvidersCache(_prov);
+    dlg.close();
+    drawProviderList(); drawProviderStatus(); drawProviderForm();
+    if (_provConfigLoaded) void saveProviders(true);
+    else _provPendingEnable[id] = true;
+  }
+  document.getElementById('prov-add-close')?.addEventListener('click', () => {
+    const dlg = document.getElementById('prov-add-dialog');
+    if (dlg?.open) dlg.close();
+  });
+  document.getElementById('prov-add-dialog')?.addEventListener('click', e => {
+    if (!_prov) return;
+    if (e.target.closest('#prov-add-close')) { e.currentTarget.close(); return; }
+    const foot = e.target.closest('button[data-prov-foot]')?.dataset.provFoot;
+    if (foot === 'close') { e.currentTarget.close(); return; }
+    if (foot === 'add') { activateProvAddSelection(); return; }
+    const acpBtn = e.target.closest('button[data-acp-add]');
+    if (acpBtn) {
+      const a = (_provAcpResults || []).find(x => x.id === acpBtn.dataset.acpAdd);
+      if (a) void addAcpRegistryAgent(a);
+      return;
+    }
+    const builtinBtn = e.target.closest('button[data-builtin-add]');
+    if (builtinBtn) { activateBuiltinProvider(builtinBtn.dataset.builtinAdd); return; }
+    if (e.target.closest('button[data-local-add]')) { void addLocalAcpProvider(); return; }
+    const row = e.target.closest('.prov-add-row[data-kind]');
+    if (row) {
+      _provAddSel = { kind: row.dataset.kind, id: row.dataset.rowId };
+      drawProviderAddDialog();
+      if (_provAddSel.kind === 'local') document.getElementById('prov-local-cmd')?.focus();
+      else document.getElementById('prov-acp-search')?.focus(); // the palette keys keep working after a click
+    }
+  });
+  document.getElementById('prov-add-dialog')?.addEventListener('dblclick', e => {
+    if (e.target.closest('.prov-add-row[data-kind]')) activateProvAddSelection();
+  });
+  // Palette keys: ↑/↓ move the selection, ↵ adds/activates it (the search field keeps focus).
+  document.getElementById('prov-add-dialog')?.addEventListener('keydown', e => {
+    // Escape closes this dialog only; keep Settings open underneath (native cancel still closes it).
+    if (e.key === 'Escape') { e.stopPropagation(); return; }
+    if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp' && e.key !== 'Enter') return;
+    if (e.target.id?.startsWith('prov-local-')) {
+      if (e.key === 'Enter') { e.preventDefault(); void addLocalAcpProvider(); }
+      return;
+    }
+    if (e.key === 'Enter' && e.target.closest('button')) return; // the focused button's own click runs
+    e.preventDefault();
+    if (e.key === 'Enter') { activateProvAddSelection(); return; }
+    const rows = provAddRows().filter(r => !(r.kind === 'registry' && !_provAcpResults));
+    const i = rows.findIndex(r => r.kind === _provAddSel?.kind && r.id === _provAddSel?.id);
+    const next = rows[(i + (e.key === 'ArrowDown' ? 1 : -1) + rows.length) % rows.length];
+    if (next) { _provAddSel = { kind: next.kind, id: next.id }; drawProviderAddDialog(); }
+  });
+  document.getElementById('prov-add-dialog')?.addEventListener('input', e => {
+    if (e.target.id === 'prov-local-cmd' && _provLocalError) {
+      _provLocalError = '';
+      const err = document.querySelector('#prov-add-dialog .prov-add-local-error');
+      if (err) { err.textContent = ''; err.hidden = true; }
+      return;
+    }
+    if (e.target.id !== 'prov-acp-search') return;
+    clearTimeout(_provAcpSearchTimer);
+    const q = e.target.value;
+    _provAcpSearchTimer = setTimeout(() => void runAcpSearch(q), 250);
   });
   function drawProviderStatus() {
     const h = harnessOf(_provSelected), a = _prov.agents[h.bin] || {}, st = provState(h), acct = _provAccounts[h.id], plan = acct ? _provPlans[h.id] : '', email = typeof acct === 'string' ? acct : '', shown = _provEmailShown.has(h.id);
@@ -25576,18 +25968,35 @@
       + row('Account', email ? `<button type="button" class="prov-email" data-act="email" data-id="${h.id}" aria-pressed="${shown}"${hideEmails ? ` title="Click to ${shown ? 'hide' : 'reveal'} email"` : ''}>${escHtml(email)}</button>${planBadge}`
         : acct === true ? `<i class="ph ph-check-circle prov-success" aria-hidden="true"></i>Signed in${planBadge}`
         : checking ? '<i class="ph ph-circle-notch prov-spin prov-dim" aria-hidden="true"></i><span class="prov-dim">Checking…</span>'
-        : a.path && provOn(h) && PROV_LOGIN[h.id] ? `<button type="button" class="prov-add" data-act="login" title="Opens the CLI's own sign-in in a new terminal tab"><i class="ph ph-sign-in" aria-hidden="true"></i>Sign in</button>` : '');
+        : a.path && provOn(h) && (PROV_LOGIN[h.id] || h.acp) ? `<button type="button" class="prov-add" data-act="login" title="Opens the CLI's own sign-in in a new terminal tab"><i class="ph ph-sign-in" aria-hidden="true"></i>Sign in</button>` : '');
   }
   // Each CLI's own sign-in, run in a terminal tab (they're interactive: a browser link, a pasted code).
   const PROV_LOGIN = { claude: ['auth', 'login'], codex: ['login'], antigravity: [], opencode: ['auth', 'login'], 'cursor-agent': ['login'] };
-  function startProviderLogin(h) {
+  async function startProviderLogin(h) {
     _provNeedsFreshUsage = true;
-    const bin = _prov?.agents[h.bin]?.path || _chatAgentsFound?.[h.bin] || h.bin;
+    let args = PROV_LOGIN[h.id];
+    let bin = _prov?.agents[h.bin]?.path || _chatAgentsFound?.[h.bin] || h.bin;
+    // ACP providers are dynamic (registry or local): detect their sign-in command from the CLI's own help.
+    if (!args && h.acp) {
+      const btn = document.querySelector('#providers-panel [data-act="login"]');
+      if (btn) { btn.disabled = true; btn.innerHTML = '<i class="ph ph-circle-notch prov-spin" aria-hidden="true"></i>Checking…'; }
+      const c = provCfg(h.id);
+      let res = null;
+      try { res = await window.electronAPI?.acpRegistryLogin?.({ ...c, source: h.source || c.source, agentId: h.agentId || c.agentId || h.id }); }
+      catch { }
+      if (btn?.isConnected) { btn.disabled = false; btn.innerHTML = '<i class="ph ph-sign-in" aria-hidden="true"></i>Sign in'; }
+      if (!res?.file || !Array.isArray(res.args)) {
+        zoomBadge.error(`No sign-in command found for ${h.name}`, { description: 'Add the provider API key under Environment instead.' });
+        return;
+      }
+      bin = res.file; args = res.args;
+    }
+    if (!Array.isArray(args)) return;
     const quoted = shellQuote(bin);
     // PowerShell uses the call operator to run a quoted executable path.
     const exe = quoted !== bin && (window.electronAPI?.platform || terminalBackendPlatform) === 'win32' ? `& ${quoted}` : quoted;
     if (settingsOverlay.classList.contains('open')) closeSettings();
-    addTerminal(activeWsId, null, { label: `${h.name} sign-in`, cmd: [exe, ...PROV_LOGIN[h.id]].join(' ') });
+    addTerminal(activeWsId, null, { label: `${h.name} sign-in`, cmd: [exe, ...args.map(a => shellQuote(a))].join(' ') });
   }
   const PROV_ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
   // One launch argument: an input and its remove button.
@@ -25602,7 +26011,7 @@
     + `<input type="${secret ? 'password' : 'text'}" class="prov-input" data-f="envv-${i}" value="${escHtml(v)}" placeholder="value" spellcheck="false" autocomplete="off" aria-label="Variable value ${i + 1}">`
     + `<button type="button" class="prov-icon-btn prov-secret" data-act="env-secret" aria-pressed="${secret}" aria-label="Sensitive value" title="${secret ? 'Sensitive: hidden. Click to show' : 'Mark as sensitive'}"><i class="ph ${secret ? 'ph-lock-simple' : 'ph-lock-simple-open'}" aria-hidden="true"></i></button></div>`;
   function drawProviderForm(focus) {
-    const h = harnessOf(_provSelected), c = _prov.config[h.id] || {}, cfgEnv = PROVIDER_CONFIG_ENV[h.id];
+    const h = harnessOf(_provSelected), c = _prov.config[h.id] || {}, cfgEnv = PROVIDER_CONFIG_ENV[h.id], a = _prov.agents[h.bin] || {};
     // A row: label and description on the left, the control on the right (stacks when narrow).
     const field = (key, label, desc, control) => `<div class="prov-field"><div class="prov-field-text">`
       + `<label class="prov-label" for="prov-${key}">${label}</label><p class="prov-desc">${desc}</p></div><div class="prov-control">${control}</div></div>`;
@@ -25614,9 +26023,20 @@
     const input = (key, value, placeholder) => `<input type="text" id="prov-${key}" class="prov-input" data-f="${key}" value="${escHtml(value || '')}" placeholder="${escHtml(placeholder)}" spellcheck="false" autocomplete="off">`;
     const secret = new Set(c.secret || []);
     const formEl = document.querySelector('#providers-panel .prov-form');
+    // A registry agent installs on demand: Prepare downloads its binary (or checks its runner here).
+    const prepareHtml = h.acp && h.source === 'acp-registry' ? `<div class="prov-field"><div class="prov-field-text">`
+      + `<span class="prov-label">ACP Registry</span><p class="prov-desc">${escHtml([a.version && `v${a.version}`, a.distribution, a.state].filter(Boolean).join(' · ') || 'Registry agent')}</p></div>`
+      + `<div class="prov-control"><button type="button" class="prov-add" data-act="acp-prepare"${_provAcpBusyId === h.id ? ' disabled' : ''}><i class="ph ${_provAcpBusyId === h.id ? 'ph-circle-notch prov-spin' : 'ph-download-simple'}" aria-hidden="true"></i>${_provAcpBusyId === h.id ? 'Preparing…' : 'Prepare'}</button></div></div>`
+      + `<div class="prov-field"><div class="prov-field-text"><span class="prov-label">Distribution</span><p class="prov-desc">How the agent is installed and run.</p></div>`
+      + `<div class="prov-control prov-dist">${['auto', 'binary', 'npx', 'uvx'].map(v => `<button type="button" class="prov-add prov-dist-btn" data-act="dist" data-v="${v}" aria-pressed="${(c.distribution || 'auto') === v}">${v[0].toUpperCase() + v.slice(1)}</button>`).join('')}</div></div>` : '';
+    const binField = h.source === 'local'
+      ? field('bin', 'Command', 'The ACP command to run: a path or a name on PATH. The launch arguments below are passed literally, with no shell expansion.', input('bin', c.bin, ''))
+      : h.acp
+        ? field('bin', 'Executable override', 'Leave empty to use the ACP Registry distribution.', input('bin', c.bin, h.agentId))
+        : field('bin', 'Binary path', 'A command name or full path. Empty: found on PATH.', input('bin', c.bin, h.bin));
     formEl.innerHTML =
       '<div class="prov-sec-title">Runtime</div>'
-      + field('bin', 'Binary path', 'A command name or full path. Empty: found on PATH.', input('bin', c.bin, h.bin))
+      + prepareHtml + binField
       + (cfgEnv ? field('config', `${cfgEnv[0]} path`, 'Leave empty for the default. Agents you start in a terminal use it too.', input('config', c.configDir, cfgEnv[1])) : '')
       + listField('Launch arguments', 'One literal argument per row, in launch order.', 'arg-add', 'Add argument',
         (c.args || []).map((v, i) => provArgHtml(i, v)).join(''))
@@ -25653,13 +26073,21 @@
     try {
       const status = await window.electronAPI.providersStatus(THREAD_HARNESSES.map(h => h.bin));
       _prov.agents = status.agents; _prov.at = Date.now();
+      for (const [id, cc] of Object.entries(status.config || {})) if (cc?.source) registerAcpHarness({ id, name: cc.name, source: cc.source, agentId: cc.agentId || id });
       writeProvidersCache(_prov);
       drawProvidersHead(); drawProviderList(); drawProviderStatus();
+      const sel = harnessOf(_provSelected);
+      if (sel?.acp && _prov.agents[sel.id]?.path) loadGenericAcpModels(sel.id, _prov.agents[sel.id].path);
     } catch {}
   }
   {
     const panel = document.getElementById('providers-panel');
     document.getElementById('providers-refresh')?.addEventListener('click', () => renderProvidersSettings(true));
+    window.electronAPI?.onAcpPrepareProgress?.(p => {
+      if (p.agentId !== _provAcpBusyId) return;
+      const btn = panel.querySelector('[data-act="acp-prepare"]');
+      if (btn?.lastChild) btn.lastChild.textContent = p.stage === 'downloading' ? 'Downloading…' : p.stage === 'extracting' ? 'Extracting…' : 'Installing…';
+    });
     panel?.addEventListener('change', e => {
       if (e.target.dataset.act === 'enable') {
         const where = e.target.closest('.prov-list') ? '.prov-list' : '.prov-ed-status';
@@ -25697,8 +26125,36 @@
         const shown = !_provEmailShown.delete(btn.dataset.id);
         if (shown) _provEmailShown.add(btn.dataset.id);
         btn.setAttribute('aria-pressed', shown); btn.title = `Click to ${shown ? 'hide' : 'reveal'} email`;
-      } else if (act === 'new-provider') { drawProviderAddDialog(); document.getElementById('prov-add-dialog').showModal(); }
-      else if (act === 'login') startProviderLogin(harnessOf(_provSelected));
+      } else if (act === 'new-provider') {
+        // Each open starts fresh, like the app's other list palettes (search focused, first match picked).
+        clearTimeout(_provAcpSearchTimer);
+        _provAcpQuery = ''; _provAcpResults = null; _provAcpSearching = true; _provAcpError = ''; _provLocalError = ''; _provAddSel = null;
+        const dlg = document.getElementById('prov-add-dialog');
+        ['prov-acp-search', 'prov-local-cmd', 'prov-local-args', 'prov-local-name'].forEach(id => { const el = document.getElementById(id); if (el) el.value = ''; });
+        drawProviderAddDialog(); dlg.showModal();
+        document.getElementById('prov-acp-search')?.focus();
+        void runAcpSearch('');
+      } else if (act === 'acp-prepare') {
+        const hh = harnessOf(_provSelected);
+        if (!hh?.acp) return;
+        void (async () => {
+          _provAcpBusyId = hh.id; drawProviderForm();
+          let res = null, errText = '';
+          try { res = await window.electronAPI.acpRegistryPrepare({ ...provCfg(hh.id), agentId: hh.agentId }); }
+          catch (e) { errText = e.message; }
+          _provAcpBusyId = null;
+          document.getElementById('providers-status').textContent = errText || res?.error || (res?.status && res.status !== 'ready' ? `Prepare: ${res.status}` : '');
+          await saveProviders(true);
+          drawProviderForm();
+          const p = _prov.agents[hh.id]?.path;
+          if (p) loadGenericAcpModels(hh.id, p, true);
+        })();
+      } else if (act === 'dist') {
+        c.distribution = btn.dataset.v;
+        drawProviderForm();
+        void saveProviders(false);
+      }
+      else if (act === 'login') void startProviderLogin(harnessOf(_provSelected));
       else if (act === 'arg-add') { readProviderForm(); c.args.push(''); drawProviderForm('arg-' + (c.args.length - 1)); }
       else if (act === 'env-add') {
         // A new variable has no name yet, so it lives only in the form until one is typed.
