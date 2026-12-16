@@ -1815,10 +1815,24 @@
       if (!match[1].includes('*')) _termUsers.add(match[1]);
     }
   }
+  let _termUserPattern = null, _termUserPatternKey = '';
   function terminalUsernamePattern() {
     if (!_termUsers.size) return;
+    const key = [..._termUsers].join('\n'); // learned names never contain whitespace
+    if (_termUserPattern && _termUserPatternKey === key) return _termUserPattern;
     const names = [..._termUsers].map(user => user.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
-    return new RegExp('(?<![\\w.-])(?:' + names.join('|') + ')(?![\\w.-])', 'gi');
+    _termUserPatternKey = key;
+    return _termUserPattern = new RegExp('(?<![\\w.-])(?:' + names.join('|') + ')(?![\\w.-])', 'gi');
+  }
+  // Cheap gate for the privacy scan (blurTermEmails): a chunk can only put a
+  // private cell on screen if it carries an '@', a home path, or a username
+  // we already know. Sticky per terminal once set.
+  const _HOME_PATH_RE = /[/\\](?:home|Users)[/\\]/i;
+  function dataMaybePrivate(data) {
+    if (typeof data !== 'string' || !data) return false;
+    if (data.includes('@') || _HOME_PATH_RE.test(data)) return true;
+    for (const user of _termUsers) if (user && data.includes(user)) return true;
+    return false;
   }
   function maskLearnedTerminalUsernames(text) {
     const pattern = terminalUsernamePattern();
@@ -1880,6 +1894,10 @@
   function writePtyData(result, id, data, flush) {
     const entry = result?.term;
     if (entry) entry._lastOut = Date.now(); // lets a thread wait for an agent to settle
+    if (entry && typeof data === 'string') {
+      entry._maybePrivate = !!entry._maybePrivate || dataMaybePrivate(data);
+      if (entry.term) entry.term._maybePrivate = entry._maybePrivate; // blurTermEmails closes over the xterm
+    }
     if (entry && entry.type !== 'browser' && !entry.term) {
       if (data) bufferLazyOutput(entry, data);
       window.electronAPI.terminalAck?.(id, data.length); // ack when buffered, not when written
@@ -5083,7 +5101,8 @@
       if (!copyBound && term.element) { term.element.addEventListener('copy', privateCopy, true); copyBound = true; }
     };
     bindPrivateCopy(); term.onRender(bindPrivateCopy); // This terminal may not be opened yet.
-    let decos = [], timer = false, waiting = false;
+    let decos = [], raf = 0, waiting = false;
+    let cachedUsers, userTest = null, privateCells = EMAIL_RE;
     term._privateSelectionText = text => {
       const position = term.getSelectionPosition?.();
       if (position) {
@@ -5126,7 +5145,16 @@
     const typed = (y, x) => inputs.some(i => i.marker.line === y && x >= i.x && cellsText(y, 0, i.x) === i.prefix);
     const clear = () => { decos.forEach(d => d.marker.dispose()); decos = []; };
     const scan = () => {
-      timer = false;
+      raf = 0;
+      // Gate: no chunk ever carried private-looking data (writePtyData sets
+      // _maybePrivate), or both blurs are off (the body classes already show
+      // the decos' cells). Email blur alone (hideEmails, usernames shown)
+      // still scans. Clear privacy-pending: soon() may have added it.
+      if (term._maybePrivate === false || (threadSettings.usernames !== 'blur' && !hideEmails)) {
+        waiting = false;
+        term.element?.classList.remove('privacy-pending');
+        return;
+      }
       // A hidden tab (background tabs at startup) measures cells as 0px, and xterm never resizes a
       // decoration it created then: wait until the terminal renders with a real size.
       // Its first frame once shown paints rows before these decorations exist, so the screen stays
@@ -5145,7 +5173,11 @@
         if (_termUsers.size !== learned) refreshTerminalTabLabels();
       }
       const usernames = threadSettings.usernames === 'blur' && terminalUsernamePattern();
-      const privateCells = usernames ? new RegExp(`${EMAIL_RE.source}|${usernames.source}`, 'gi') : EMAIL_RE;
+      if (usernames !== cachedUsers) { // rebuilt only when the learned set changes
+        cachedUsers = usernames;
+        privateCells = usernames ? new RegExp(`${EMAIL_RE.source}|${usernames.source}`, 'gi') : EMAIL_RE;
+        userTest = usernames ? new RegExp(usernames.source, 'i') : null;
+      }
       // Drop blurs that were trimmed, or whose cells now hold other text (redraws, reflow).
       // A revealed one is kept while stale: TUIs erase and rewrite lines, so the same address
       // usually comes back at the same cells, or a row or two away.
@@ -5168,7 +5200,7 @@
         const row = termRow(line, y);
         for (const m of row.text.matchAll(privateCells)) {
           const x = row.pos[m.index].x - 1, w = row.pos[m.index + m[0].length - 1].x - x;
-          const username = !!(usernames && m[0].match(usernames));
+          const username = !!(userTest && userTest.test(m[0]));
           if (username && typed(y, x)) continue;
           const at = decos.find(d => d.marker.line === y && d.x === x);
           if (at?.text === m[0] && at.username === username) { at.stale = false; continue; }
@@ -5204,9 +5236,17 @@
         }
       }
     };
-    // A microtask, not a timeout: it runs after the write is parsed and before xterm's next
-    // animation-frame render, so an address is never painted unblurred.
-    const soon = () => { if (!timer) { timer = true; queueMicrotask(scan); } };
+    // One rAF coalesces every trigger (write parsed, scroll, resize). When the
+    // terminal may hold private cells, hide its screen synchronously here so
+    // no frame paints them unblurred; scan lifts the mask the frame after it
+    // has drawn the blurs. Clean terminals (and privacy off) skip the mask.
+    const soon = () => {
+      if (raf) return;
+      if (term._maybePrivate !== false && (hideEmails || threadSettings.usernames === 'blur')) {
+        term.element?.classList.add('privacy-pending');
+      }
+      raf = requestAnimationFrame(scan);
+    };
     term._refreshPrivacy = soon;
     term.onRender(() => { if (waiting) soon(); });
     term.onWriteParsed(soon);
