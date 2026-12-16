@@ -29,7 +29,7 @@ if (process.platform === 'win32') {
 // node-pty (native addon + its JS) costs a few MB of RSS in main and is only needed once a terminal
 // exists: load it on the first spawn instead of at boot.
 let pty = null;
-const { hasRunningProcess, runningProcessInfo, runningProcessInfoFresh, processWorkingDirectory } = require('./proc');
+const { hasRunningProcess, runningProcessInfo, runningProcessInfoFresh, processWorkingDirectory, beginProcTick, endProcTick } = require('./proc');
 const { createPtyFlow } = require('./pty-flow');
 const { startAgentControl, validateLaunch, dispatchWithCapabilities, canReplaceSession } = require('./agent-control');
 const { createSecretStore, validateSecretRequestParams, validateSecretName } = require('./secrets');
@@ -1914,7 +1914,7 @@ function createTerminal(_e, { id, cols, rows, cwd, argv, executable, replaceIdle
     let outBuf = '', outTimer = null;
     const flow = createPtyFlow(t);
     ptyFlow.set(id, flow);
-    const stampOut = () => { const io = ptyIO.get(id); if (io) io.out = Date.now(); }; // at flush time, not per chunk in a flood
+    const stampOut = () => { const io = ptyIO.get(id); if (io) { io.out = Date.now(); io.seq = (io.seq || 0) + 1; } }; // at flush time, not per chunk in a flood; seq lets the notify tick see output that lands in the same ms
     const flushOut = () => {
       if (!outBuf) { outTimer = null; return; }
       stampOut();
@@ -2088,16 +2088,36 @@ function notifyEnabled() {
   }
   return _notifyCache.enabled;
 }
+// Perf: this tick used to re-read /proc for every PTY every second — the bulk
+// of main-process idle CPU. Gate per PTY: tick only when output/input changed
+// since the last tick (a finish or prompt redraw always emits output), when
+// an agent-quiet detection is pending (cur.agentSince), or while a busy
+// command might still finish silently within 30s of its last output. A PTY
+// silent >30s with no agent marked running is skipped entirely until its
+// next output/input wakes it. Per-pane visibility is the renderer's call on
+// the 'terminal:finished' event (see above); main has no visibility signal,
+// so activity — not visibility — is the gate here. Snapshots live on cur.
+const NOTIFY_SILENT_SKIP_MS = 30000;
 setInterval(() => {
   if (ptys.size === 0) return;
   if (!notifyEnabled()) return;
   const now = Date.now();
-  for (const [id, t] of ptys) {
-    const cur = notifyBusy.get(id) || { wasBusy: false, name: null, agentSince: 0 };
-    notifyBusy.set(id, cur);
-    const event = finishStep(cur, runningProcessInfo(t.pid, { memo: true }), ptyIO.get(id) || {}, now);
-    if (event) sendToRenderer('terminal:finished', { id, ...event });
-  }
+  beginProcTick(); // one stat/cmdline read per pid for the whole tick
+  try {
+    for (const [id, t] of ptys) {
+      const cur = notifyBusy.get(id) || { wasBusy: false, name: null, agentSince: 0 };
+      notifyBusy.set(id, cur);
+      const io = ptyIO.get(id) || {};
+      const outAt = io.out || 0, inAt = io.in || 0, seq = io.seq || 0;
+      const changed = !cur._ticked || cur._out !== outAt || cur._in !== inAt || cur._seq !== seq;
+      const agentRunning = !!cur.agentSince; // finishStep marked a Codex turn awaiting quiet
+      const silentMs = outAt ? now - outAt : Infinity;
+      if (!changed && !agentRunning && !(cur.wasBusy && silentMs <= NOTIFY_SILENT_SKIP_MS)) continue;
+      cur._ticked = true; cur._out = outAt; cur._in = inAt; cur._seq = seq;
+      const event = finishStep(cur, runningProcessInfo(t.pid, { memo: true }), io, now);
+      if (event) sendToRenderer('terminal:finished', { id, ...event });
+    }
+  } finally { endProcTick(); }
 }, 1000);
 
 // Bring the sender's window to front (notification click).
