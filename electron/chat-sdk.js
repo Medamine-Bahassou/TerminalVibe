@@ -196,13 +196,17 @@ class Session {
     let buf = '';
     this.proc.stdout.on('data', d => {
       buf += d;
-      if (buf.length > 16 * 1024 * 1024) buf = buf.slice(-16 * 1024 * 1024); // a CLI streaming without newlines must not grow this without bound
-      for (let i; (i = buf.indexOf('\n')) >= 0;) {
-        const line = buf.slice(0, i).trim(); buf = buf.slice(i + 1);
+      // Scan with a cursor and slice the remainder once per chunk: slicing per line
+      // re-slices (and can flatten) the whole buffer for every line in a burst chunk.
+      let start = 0;
+      for (let i; (i = buf.indexOf('\n', start)) >= 0;) {
+        const line = buf.slice(start, i).trim(); start = i + 1;
         if (!line) continue;
         let msg; try { msg = JSON.parse(line); } catch { continue; }
         try { this.onMessage(msg); } catch (err) { console.error('[chat-sdk]', err); }
       }
+      if (start) buf = buf.slice(start);
+      if (buf.length > 16 * 1024 * 1024) buf = buf.slice(-16 * 1024 * 1024); // a CLI streaming without newlines must not grow this without bound
     });
     this.proc.stderr.on('data', d => { this.stderr = (this.stderr + d).slice(-4000); });
     this.proc.stdin.on('error', () => {});
@@ -285,8 +289,9 @@ class ClaudeSession extends Session {
     if (m.type === 'system' && m.subtype === 'task_started' && m.is_backgrounded !== false && m.task_id) {
       this.tasks.set(m.task_id, { id: m.task_id, description: String(m.description || 'Background task'), startedAt: Date.now(), toolUseId: m.tool_use_id || null, output: null });
       changed = true;
-    } else if (m.type === 'user' && Array.isArray(m.message?.content)) {
+    } else if (m.type === 'user' && Array.isArray(m.message?.content) && this.tasks.size) {
       // The task's output file is only named in its tool result ("Output is being written to: <path>").
+      // With no background task tracked there is nothing to match: skip building every block's text.
       for (const c of m.message.content) {
         const task = c?.type === 'tool_result' && [...this.tasks.values()].find(t => t.toolUseId === c.tool_use_id);
         const text = typeof c?.content === 'string' ? c.content : Array.isArray(c?.content) ? c.content.map(x => x?.text || '').join('') : '';
@@ -1539,12 +1544,14 @@ class ZCodeSession extends AcpSession {
       let buf = '';
       proc.stdout.on('data', d => {
         buf += d;
-        if (buf.length > 16 * 1024 * 1024) buf = buf.slice(-16 * 1024 * 1024); // a CLI streaming without newlines must not grow this without bound
-        for (let i; (i = buf.indexOf('\n')) >= 0;) {
-          const line = buf.slice(0, i).trim(); buf = buf.slice(i + 1);
+        let start = 0;
+        for (let i; (i = buf.indexOf('\n', start)) >= 0;) {
+          const line = buf.slice(start, i).trim(); start = i + 1;
           let msg; try { msg = JSON.parse(line); } catch { continue; }
           try { this.onMessage(msg); } catch (err) { console.error('[chat-sdk]', err); }
         }
+        if (start) buf = buf.slice(start);
+        if (buf.length > 16 * 1024 * 1024) buf = buf.slice(-16 * 1024 * 1024); // a CLI streaming without newlines must not grow this without bound
       });
       proc.stderr.on('data', d => { this.stderr = (this.stderr + d).slice(-4000); });
       let done = false;

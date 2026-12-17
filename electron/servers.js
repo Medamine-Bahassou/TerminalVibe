@@ -83,13 +83,27 @@ function parseParents(output) {
   return parents;
 }
 
+// Several panes polling at once used to spawn this (a cold PowerShell CIM query on
+// Windows) once per caller. Share the in-flight run and keep the table for 1s: parentage
+// is stable at that scale, and the next poll after it re-reads. Errors are never cached.
+let _parentsPending = null, _parentsCache = null; // { at, map }
+const PARENTS_TTL_MS = 1000;
 async function processParents() {
-  const options = { timeout: TIMEOUT, maxBuffer: 8 * 1024 * 1024, windowsHide: true };
-  const { stdout } = process.platform === 'win32'
-    ? await execute('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
-      'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId) $($_.ParentProcessId) $($_.CreationDate.Ticks)" }'], options)
-    : await execute('ps', ['-A', '-o', 'pid=,ppid='], options);
-  return parseParents(stdout);
+  if (_parentsCache && Date.now() - _parentsCache.at < PARENTS_TTL_MS) return _parentsCache.map;
+  if (_parentsPending) return _parentsPending;
+  _parentsPending = (async () => {
+    const options = { timeout: TIMEOUT, maxBuffer: 8 * 1024 * 1024, windowsHide: true };
+    const { stdout } = process.platform === 'win32'
+      ? await execute('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+        'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId) $($_.ParentProcessId) $($_.CreationDate.Ticks)" }'], options)
+      : await execute('ps', ['-A', '-o', 'pid=,ppid='], options);
+    return parseParents(stdout);
+  })();
+  try {
+    const map = await _parentsPending;
+    _parentsCache = { at: Date.now(), map };
+    return map;
+  } finally { _parentsPending = null; }
 }
 
 // Listening servers. With `root`, only servers started from inside it (its

@@ -102,13 +102,14 @@ async function findClaudeImage({ sessionId, cwd, n, prompt } = {}, home = os.hom
   const trusted = new Set(candidates);
   const recent = [];
   try {
-    for (const folder of await fs.promises.readdir(projects, { withFileTypes: true })) {
-      if (!folder.isDirectory()) continue;
+    const folders = await fs.promises.readdir(projects, { withFileTypes: true });
+    // Project folders are independent: scan them together instead of one readdir at a time.
+    await Promise.all(folders.filter(f => f.isDirectory()).map(async folder => {
       const dir = path.join(projects, folder.name);
-      let files; try { files = await fs.promises.readdir(dir); } catch { continue; }
+      let files; try { files = await fs.promises.readdir(dir); } catch { return; }
       await Promise.all(files.filter(f => f.endsWith('.jsonl') && UUID.test(f.slice(0, -6))).map(f =>
         fs.promises.stat(path.join(dir, f)).then(st => recent.push([st.mtimeMs, path.join(dir, f)]), () => {})));
-    }
+    }));
   } catch (e) { if (e.code !== 'ENOENT') throw e; }
   recent.sort((a, b) => b[0] - a[0]).slice(0, 10).forEach(([, f]) => { if (!candidates.includes(f)) candidates.push(f); });
   const want = typeof prompt === 'string' ? normText(prompt).slice(0, 80) : '';
@@ -146,17 +147,28 @@ async function findClaudeImage({ sessionId, cwd, n, prompt } = {}, home = os.hom
 }
 // Sent "[Pasted text #N +M lines]" prompts are kept in history.jsonl: inline `content`, or a
 // `contentHash` pointing into paste-cache/. Only a prompt that matches the visible one is trusted.
+// The split lines are cached by (mtime, size): history.jsonl is append-only, and a hover
+// handler may ask several times in a row without the file changing between calls.
+let pasteLinesCache = null; // { file, mtimeMs, size, lines }
 async function findClaudePaste({ n, lines: breaks, prompt } = {}, home = os.homedir()) {
   n = Number(n); breaks = Number(breaks) || 0;
   if (!Number.isInteger(n) || n < 1 || typeof prompt !== 'string' || !prompt.trim()) return null;
   const config = process.env.CLAUDE_CONFIG_DIR || path.join(home, '.claude');
-  let raw;
-  try { raw = await fs.promises.readFile(path.join(config, 'history.jsonl'), 'utf8'); }
+  const historyFile = path.join(config, 'history.jsonl');
+  let lines;
+  try {
+    const st = await fs.promises.stat(historyFile);
+    if (pasteLinesCache && pasteLinesCache.file === historyFile && pasteLinesCache.mtimeMs === st.mtimeMs && pasteLinesCache.size === st.size) {
+      lines = pasteLinesCache.lines;
+    } else {
+      lines = (await fs.promises.readFile(historyFile, 'utf8')).split('\n');
+      pasteLinesCache = { file: historyFile, mtimeMs: st.mtimeMs, size: st.size, lines };
+    }
+  }
   catch (e) { if (['ENOENT', 'EACCES'].includes(e.code)) return null; throw e; }
   // Recalling a prompt (↑) renumbers its pastes, so compare without the numbers.
   const norm = s => s.replace(/\s+/g, ' ').trim().replace(/\[Pasted text #\d+/g, '[Pasted text #');
   const want = norm(prompt).slice(0, 80);
-  const lines = raw.split('\n');
   for (let i = lines.length - 1; i >= 0; i--) {
     if (!lines[i].includes('pastedContents')) continue;
     let row; try { row = JSON.parse(lines[i]); } catch { continue; }
@@ -189,12 +201,13 @@ async function findCodexImage({ n, prompt, files: paneFiles, later = 0 } = {}, h
   const walk = async (dir, depth) => {
     let entries; try { entries = await fs.promises.readdir(dir, { withFileTypes: true }); } catch { return; }
     if (depth === 3) {
-      for (const e of entries) if (e.isFile() && e.name.endsWith('.jsonl')) {
+      await Promise.all(entries.filter(e => e.isFile() && e.name.endsWith('.jsonl')).map(async e => {
         try { files.push([(await fs.promises.stat(path.join(dir, e.name))).mtimeMs, path.join(dir, e.name)]); } catch {}
-      }
+      }));
       return;
     }
-    for (const e of entries.filter(e => e.isDirectory()).sort((a, b) => b.name.localeCompare(a.name)).slice(0, 3)) await walk(path.join(dir, e.name), depth + 1);
+    await Promise.all(entries.filter(e => e.isDirectory()).sort((a, b) => b.name.localeCompare(a.name)).slice(0, 3)
+      .map(e => walk(path.join(dir, e.name), depth + 1)));
   };
   await walk(path.join(process.env.CODEX_HOME || path.join(home, '.codex'), 'sessions'), 0);
   const want = normText(prompt).slice(0, 80);

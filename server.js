@@ -136,12 +136,17 @@ try { skillManager.syncBundled(); } catch {}
 
 // Static-file cache: path -> { mtimeMs, size, body }. Revalidated by stat on
 // every request, re-read only when the file changed (dev rebuilds stay fresh).
+// Bounded: serving many distinct files must not grow it without limit.
 const staticCache = new Map();
+const STATIC_CACHE_LIMIT = 128;
 
 const appServer = http.createServer((req, res) => {
   // Refuse DNS-rebinding: a hostile page resolving its own name to 127.0.0.1 could otherwise read /local/* and kill servers.
   if (!/^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/.test(req.headers.host || '')) { res.writeHead(403); res.end(); return; }
-  const parsed = url.parse(req.url, true);
+  // Only the pathname is used below: slice it out instead of a full legacy url.parse
+  // (query object included) on every request. Absolute-form URLs keep the old parse.
+  const rawUrl = req.url || '/';
+  const parsed = { pathname: /^https?:\/\//i.test(rawUrl) ? (url.parse(rawUrl).pathname || '/') : (rawUrl.split(/[?#]/, 1)[0] || '/') };
   if (parsed.pathname === '/api/skills') {
     require('./electron/skill-http').handleSkillRequest(req, res, skillManager);
     return;
@@ -250,7 +255,10 @@ const appServer = http.createServer((req, res) => {
     try { fresh = fs.readFileSync(fullPath); }
     catch { res.writeHead(404); res.end("Not found"); return; }
     cached = { mtimeMs: stat.mtimeMs, size: stat.size, body: fresh };
+    if (staticCache.size >= STATIC_CACHE_LIMIT) staticCache.delete(staticCache.keys().next().value);
     staticCache.set(fullPath, cached);
+  } else {
+    staticCache.delete(fullPath); staticCache.set(fullPath, cached); // LRU refresh
   }
   const body = cached.body;
 

@@ -241,11 +241,12 @@ async function openCodeFiles(home, since) {
 async function environments(distros = []) {
   const local = { id: 'local', label: { win32: 'Windows', darwin: 'macOS' }[process.platform] || 'Linux', homes: [os.homedir()] };
   const envs = [local];
-  for (const d of process.platform === 'win32' ? distros : []) {
+  // Distro home listings are independent: read them together (order preserved).
+  envs.push(...await Promise.all((process.platform === 'win32' ? distros : []).map(async d => {
     const root = `\\\\wsl.localhost\\${d}`;
     const users = await fs.promises.readdir(path.win32.join(root, 'home')).catch(() => []);
-    envs.push({ id: 'wsl:' + d, label: `${d} (WSL)`, homes: [...users.map(u => path.win32.join(root, 'home', u)), path.win32.join(root, 'root')] });
-  }
+    return { id: 'wsl:' + d, label: `${d} (WSL)`, homes: [...users.map(u => path.win32.join(root, 'home', u)), path.win32.join(root, 'root')] };
+  })));
   return envs;
 }
 
@@ -270,11 +271,19 @@ async function collect(envs, now = Date.now(), days = 90) {
   for (const env of envs) for (const home of env.homes) {
     const claudeDir = env.id === 'local' && process.env.CLAUDE_CONFIG_DIR ? process.env.CLAUDE_CONFIG_DIR : path.join(home, '.claude');
     const codexDir = env.id === 'local' && process.env.CODEX_HOME ? process.env.CODEX_HOME : path.join(home, '.codex');
+    // The four listings walk unrelated trees: run them together instead of one after another
+    // (results keep source order; file reading below stays batched a few at a time).
+    const [claudeFilesFound, codexFilesFound, agyFilesFound, openCodeFilesFound] = await Promise.all([
+      listJsonl(path.join(claudeDir, 'projects'), since),
+      Promise.all([listJsonl(path.join(codexDir, 'sessions'), since), listJsonl(path.join(codexDir, 'archived_sessions'), since)]).then(([a, b]) => [...a, ...b]),
+      agyFiles(home, since),
+      openCodeFiles(home, since),
+    ]);
     const sources = [
-      ['claude', await listJsonl(path.join(claudeDir, 'projects'), since), parseClaude],
-      ['codex', [...await listJsonl(path.join(codexDir, 'sessions'), since), ...await listJsonl(path.join(codexDir, 'archived_sessions'), since)], parseCodex],
-      ['antigravity', await agyFiles(home, since), parseAgy],
-      ['opencode', await openCodeFiles(home, since), readOpenCode],
+      ['claude', claudeFilesFound, parseClaude],
+      ['codex', codexFilesFound, parseCodex],
+      ['antigravity', agyFilesFound, parseAgy],
+      ['opencode', openCodeFilesFound, readOpenCode],
     ];
     for (const [provider, files, parse] of sources) {
       // A few files at a time: big transcripts, and a WSL share is slow to read.
@@ -350,20 +359,40 @@ module.exports = { usageStats, summarize, parseClaude, parseCodex, parseAgy, pri
 
 // The first scan parses every transcript of the last 90 days (seconds, hundreds of MB): run off the main process,
 // or its event loop stalls PTYs and IPC while the Usage modal opens. One long-lived worker keeps the parsed cache.
-let worker = null, workerSeq = 0;
+let worker = null, workerSeq = 0, workerIdleTimer = null;
+const WORKER_IDLE_MS = 60000;
 const workerCalls = new Map();
+function scheduleWorkerIdle() {
+  clearTimeout(workerIdleTimer);
+  if (!worker || workerCalls.size > 0) return;
+  workerIdleTimer = setTimeout(() => {
+    workerIdleTimer = null;
+    if (!worker || workerCalls.size > 0) return;
+    const w = worker; worker = null;
+    try { w.terminate(); } catch {}
+  }, WORKER_IDLE_MS);
+  workerIdleTimer.unref?.();
+}
 function usageStatsInWorker(view, opts) {
   const { Worker } = require('worker_threads');
+  clearTimeout(workerIdleTimer); workerIdleTimer = null;
   if (!worker) {
-    worker = new Worker(__filename, { workerData: 'usage-stats' });
-    worker.on('message', ({ id, res, error }) => {
+    const w = new Worker(__filename, { workerData: 'usage-stats' });
+    worker = w;
+    w.on('message', ({ id, res, error }) => {
       const call = workerCalls.get(id); workerCalls.delete(id);
       if (error) call?.reject(new Error(error)); else call?.resolve(res);
+      scheduleWorkerIdle();
     });
-    const fail = e => { worker = null; for (const c of workerCalls.values()) c.reject(e); workerCalls.clear(); };
-    worker.on('error', fail);
-    worker.on('exit', code => fail(new Error(`usage worker exited (${code})`)));
-    worker.unref(); // after the listeners: adding a 'message' listener refs it again
+    const fail = e => {
+      if (worker !== w) return;
+      clearTimeout(workerIdleTimer); workerIdleTimer = null; worker = null;
+      for (const c of workerCalls.values()) c.reject(e);
+      workerCalls.clear();
+    };
+    w.on('error', fail);
+    w.on('exit', code => fail(new Error(`usage worker exited (${code})`)));
+    w.unref(); // after the listeners: adding a 'message' listener refs it again
   }
   const id = ++workerSeq;
   return new Promise((resolve, reject) => { workerCalls.set(id, { resolve, reject }); worker.postMessage({ id, view, opts }); });

@@ -1505,9 +1505,11 @@
               }
             }
             // The overlay hides the group's maximized frame; let it draw its own.
-            t.browserContainer.classList.toggle('maximized', !!t.el.closest('.term-group.maximized'));
+            // Applied in phase 2: toggling the class here wrote style between the
+            // reads above, forcing a sync layout before the next tab measured.
             updates.push({
               container: t.browserContainer,
+              maximized: !!t.el.closest('.term-group.maximized'),
               x: slotRect.left - paneRect.left,
               y: slotRect.top - paneRect.top,
               w: slotRect.width,
@@ -1534,14 +1536,21 @@
       }
     }
 
-    // PHASE 2: Batch WRITE (Hardware Accelerated)
+    // PHASE 2: Batch WRITE (Hardware Accelerated). Unchanged values are not
+    // rewritten: resize syncs fire far more often than the geometry moves, and
+    // every redundant style write invalidates layout for the pane.
     for (const u of updates) {
       const bc = u.container;
       if (bc.style.display !== 'flex') bc.style.display = 'flex'; // Always keep flex to avoid unload
-      bc.style.visibility = u.w === 0 ? 'hidden' : 'visible';
-      bc.style.transform = `translate3d(${u.x}px, ${u.y}px, 0)`;
-      bc.style.width = `${u.w}px`;
-      bc.style.height = `${u.h}px`;
+      const vis = u.w === 0 ? 'hidden' : 'visible';
+      if (bc.style.visibility !== vis) bc.style.visibility = vis;
+      const tf = `translate3d(${u.x}px, ${u.y}px, 0)`;
+      if (bc.style.transform !== tf) bc.style.transform = tf;
+      const w = `${u.w}px`;
+      if (bc.style.width !== w) bc.style.width = w;
+      const h = `${u.h}px`;
+      if (bc.style.height !== h) bc.style.height = h;
+      if (u.maximized !== undefined && bc.classList.contains('maximized') !== u.maximized) bc.classList.toggle('maximized', u.maximized);
     }
 
     if (window.electronAPI) {
@@ -1919,7 +1928,8 @@
   const _HOME_PATH_RE = /[/\\](?:home|Users)[/\\]/i;
   function dataMaybePrivate(data) {
     if (typeof data !== 'string' || !data) return false;
-    if (data.includes('@') || _HOME_PATH_RE.test(data)) return true;
+    // The home-path pattern needs a separator, so most chunks skip the regex entirely (same result).
+    if (data.includes('@') || ((data.includes('/') || data.includes('\\')) && _HOME_PATH_RE.test(data))) return true;
     for (const user of _termUsers) if (user && data.includes(user)) return true;
     return false;
   }
@@ -4214,8 +4224,9 @@
     terms.forEach(t => { try { removeTerminal(ws.id, t.id, true); } catch (e) { console.error('removeTerminal failed during workspace teardown', e); } });
     // Closing a workspace preserves its chats in the threads sidebar too.
 
-    // Clean up cached DOM
+    // Clean up cached DOM and renderer-sync tracking so closed workspaces can be GC'd
     if (_wsDomCache[id]) { _wsDomCache[id].remove(); delete _wsDomCache[id]; }
+    _syncedRenderersByWs.delete(id);
 
     const idx = workspaces.findIndex(w => w.id === id);
     workspaces.splice(idx, 1);
@@ -5755,11 +5766,23 @@
         // The text before the cursor identifies the row: a TUI or `clear` that later rewrites it frees the cells.
         if (marker) inputs.push(typing = { marker, x: buf.cursorX, prefix: cellsText(marker.line, 0, buf.cursorX) });
         inputs = inputs.filter(i => !i.marker.isDisposed);
+        if (inputs.length > 64) { for (const old of inputs.splice(0, inputs.length - 64)) old.marker.dispose(); }
       }
       if (/[\r\n]/.test(data)) typing = null;
     });
     const typed = (y, x) => inputs.some(i => i.marker.line === y && x >= i.x && cellsText(y, 0, i.x) === i.prefix);
     const clear = () => { decos.forEach(d => d.marker.dispose()); decos = []; };
+    // xterm caches a decoration's width/height at creation and can leave left stale across
+    // font loads, WebGL/Canvas renderer swaps, or zoom changes — re-sync from live cell metrics.
+    const syncDecoRect = (el, d) => {
+      const cell = term._core?._renderService?.dimensions?.css?.cell;
+      if (!el || !cell?.width || !cell?.height) return;
+      el.style.left = (d.x * cell.width) + 'px';
+      el.style.width = Math.round(d.w * cell.width) + 'px';
+      el.style.height = cell.height + 'px';
+      el.style.lineHeight = cell.height + 'px';
+    };
+    const syncAllDecos = () => { for (const d of decos) if (d.el) syncDecoRect(d.el, d); };
     const scan = () => {
       raf = 0; microQueued = false; scansThisFrame++;
       // Gate: no chunk ever carried private-looking data (writePtyData sets
@@ -5803,6 +5826,7 @@
       decos = decos.filter(d => {
         const y = d.marker.line;
         if (d.marker.isDisposed || y < 0) { d.marker.dispose(); return false; }
+        if (y < top - 500 || y > bottom + 500) { d.marker.dispose(); return false; }
         if (y < top || y >= bottom) return true;
         // A username typed on into a longer word ("med" → "mediterranean") is no longer a username.
         d.stale = cellsText(y, d.x, d.w) !== d.text
@@ -5831,8 +5855,10 @@
           if (!marker) continue;
           const deco = term.registerDecoration({ marker, x, width: w, layer: 'top' });
           if (!deco) { marker.dispose(); continue; }
-          const d = { marker, x, w, text: m[0], username, shown: !username && !!moved, stale: false };
+          const d = { marker, x, w, text: m[0], username, shown: !username && !!moved, stale: false, el: null };
           deco.onRender(el => {
+            d.el = el;
+            syncDecoRect(el, d);
             el.classList.toggle('shown', d.shown);
             // xterm hides every decoration on the alternate screen (Claude Code, vim); its rows are always in view.
             // Rows a shrink pushed off screen stay hidden.
@@ -5882,10 +5908,12 @@
       raf = requestAnimationFrame(runScan);
     };
     term._refreshPrivacy = soon;
+    term._syncPrivacyDecos = syncAllDecos;
     term.onRender(() => { if (waiting) soon(); });
     term.onWriteParsed(soon);
     term.onScroll(soon);
-    term.onResize(soon);
+    term.onResize(() => { syncAllDecos(); soon(); });
+    term._core?._renderService?.onDimensionsChange?.(syncAllDecos);
     term.buffer.onBufferChange(() => { clear(); soon(); }); // markers belong to one buffer
   }
 
@@ -6217,14 +6245,27 @@
     if (entry && entry.fit && typeof entry.fit.proposeDimensions === 'function') {
       try {
         const d = entry.fit.proposeDimensions();
-        if (d && d.cols && d.rows) return { cols: d.cols, rows: d.rows };
+        if (d && d.cols > 1 && d.rows > 1) return { cols: d.cols, rows: d.rows };
       } catch { }
     }
-    if (entry.el) {
-      const w = entry.el.offsetWidth - 16;
-      const h = entry.el.offsetHeight - 12;
-      const cw = 8; const ch = 17;
-      return { cols: Math.max(1, Math.floor(w / cw)), rows: Math.max(1, Math.floor(h / ch)) };
+    // Hidden tabs have offsetWidth === 0; reuse a visible sibling terminal in the same
+    // group (exact same slot size) or measure the group body / pane area so background
+    // shells don't spawn at 80x24 and hard-wrap their initial prompt.
+    const ws = entry && findTermById(entry.id)?.ws;
+    const group = ws && findGroupContainingTerm(ws.layout, entry.id);
+    const peer = group?.terminals?.find(t => t !== entry && t.term && t.el?.offsetWidth > 20 && t.term.cols > 1 && t.term.rows > 1)
+      || (ws && getWorkspaceTerminals(ws).find(t => t !== entry && t.term && t.el?.offsetWidth > 20 && t.term.cols > 1 && t.term.rows > 1));
+    if (peer) return { cols: peer.term.cols, rows: peer.term.rows };
+    const box = (entry?.el?.offsetWidth > 20 && entry.el.offsetHeight > 20)
+      ? entry.el
+      : (entry?.el?.parentElement?.offsetWidth > 20 ? entry.el.parentElement : document.getElementById('pane-area'));
+    if (box && box.offsetWidth > 20 && box.offsetHeight > 20) {
+      const w = box.offsetWidth - 16;
+      const h = box.offsetHeight - 12;
+      const cell = entry?.term?._core?._renderService?.dimensions?.css?.cell;
+      const cw = cell?.width || Math.max(6, (entry?._customFontSize || currentFontSize || 14) * 0.6);
+      const ch = cell?.height || Math.max(12, (entry?._customFontSize || currentFontSize || 14) * (currentLineHeight || 1.2));
+      return { cols: Math.max(20, Math.floor(w / cw)), rows: Math.max(5, Math.floor(h / ch)) };
     }
     return { cols: 80, rows: 24 };
   }
@@ -6675,6 +6716,7 @@
           // buffered/ack paths instead of writing into a disposed terminal.
           entry.term = null; entry.fit = null;
           _phoneTerms.delete(termId); // release the phone-mirror ring (up to 512KB of decoded output) with the terminal
+          _tabAgent.delete(termId);
         });
       }
     } else {
@@ -6682,6 +6724,8 @@
       if (entry._resizeObs) { entry._resizeObs.disconnect(); entry._resizeObs = null; }
       if (entry._suspendTimer) { clearTimeout(entry._suspendTimer); entry._suspendTimer = null; }
       if (entry._loadTimer) { clearTimeout(entry._loadTimer); entry._loadTimer = null; }
+      if (entry._retryTimer) { clearTimeout(entry._retryTimer); entry._retryTimer = null; }
+      if (entry._pinMo) { entry._pinMo.disconnect(); entry._pinMo = null; }
       const cw = entry.browserContainer?.querySelector('.browser-content');
       if (cw?._waitRo) { cw._waitRo.disconnect(); cw._waitRo = null; } // pre-size waiter: never fires on a removed tab
       if (entry.browserContainer) { entry.browserContainer.remove(); entry.browserContainer = null; }
@@ -7063,9 +7107,12 @@
     // below, which forces a sync layout on every switch-back after a
     // display flip. A resize while hidden nulls _slotSize (zero rect), so
     // the first show after it always takes the measuring path.
+    const cell = entry.term._core?._renderService?.dimensions?.css?.cell;
+    const cellW = cell?.width || 0, cellH = cell?.height || 0;
     if (!rectHint) {
       const fc0 = entry._fitCache, ss = entry._slotSize;
       if (fc0 && ss && fc0.w === ss.w && fc0.h === ss.h && fc0.cols === entry.term.cols && fc0.rows === entry.term.rows
+        && fc0.cellW === cellW && fc0.cellH === cellH
         && fc0.fontSize === entry.term.options.fontSize && fc0.fontFamily === entry.term.options.fontFamily && fc0.lineHeight === entry.term.options.lineHeight) {
         if (immediate) syncTerminalSize(entry);
         return;
@@ -7082,19 +7129,23 @@
     }
     // Same pixel size, grid and font metrics as the last fit: FitAddon would
     // only recompute the identical cols/rows, so skip the measure entirely
-    // (switch/resize paths refit constantly). The font-metric fields guard
-    // zoom/settings changes, which must refit at the same pixel size. A
-    // pending resize timer is left alone — it syncs the (correct) grid.
+    // (switch/resize paths refit constantly). The font-metric and cell-size
+    // fields guard zoom/settings/webfont changes, which must refit at the same
+    // pixel size. A pending resize timer is left alone — it syncs the (correct) grid.
     const fc = entry._fitCache;
     if (fc && fc.w === sizeW && fc.h === sizeH && fc.cols === entry.term.cols && fc.rows === entry.term.rows
+      && fc.cellW === cellW && fc.cellH === cellH
       && fc.fontSize === entry.term.options.fontSize && fc.fontFamily === entry.term.options.fontFamily && fc.lineHeight === entry.term.options.lineHeight) {
       if (immediate) syncTerminalSize(entry);
       return;
     }
     try {
+      // Guard against xterm handleResize crash when renderer is disposed/unattached
+      if (entry.term._core && !entry.term._core._renderService) return;
       // Frontend fits instantly for snappy visual feedback
       entry.fit.fit();
-      entry._fitCache = { w: sizeW, h: sizeH, cols: entry.term.cols, rows: entry.term.rows, fontSize: entry.term.options.fontSize, fontFamily: entry.term.options.fontFamily, lineHeight: entry.term.options.lineHeight };
+      const postCell = entry.term._core?._renderService?.dimensions?.css?.cell;
+      entry._fitCache = { w: sizeW, h: sizeH, cols: entry.term.cols, rows: entry.term.rows, cellW: postCell?.width || 0, cellH: postCell?.height || 0, fontSize: entry.term.options.fontSize, fontFamily: entry.term.options.fontFamily, lineHeight: entry.term.options.lineHeight };
       // Keep drag updates coalesced, but never capture a stale grid in a timer.
       if (entry._resizeTimeout) clearTimeout(entry._resizeTimeout);
       if (immediate) syncTerminalSize(entry);
@@ -7102,6 +7153,20 @@
 
     } catch { }
   }
+  // When webfonts (Geist Mono) finish loading after initial open, re-measure xterm
+  // cell metrics and refit every visible terminal so narrower glyphs don't leave a
+  // dead strip on the right edge (and re-sync privacy blur coordinates).
+  if (typeof document !== 'undefined') document.fonts?.ready?.then(() => {
+    for (const ws of workspaces) {
+      for (const t of getWorkspaceTerminals(ws)) {
+        if (!t.term) continue;
+        try { t.term._core?._charSizeService?.measure?.(); } catch { }
+        t._fitCache = null;
+        fitTerm(t, true);
+        t.term._syncPrivacyDecos?.();
+      }
+    }
+  });
 
   // Auto-fit each terminal when its slot actually changes size (split
   // creation, flex settling, sidebar toggle, etc.). The previous
@@ -8082,6 +8147,7 @@
       // while detached (cached workspace DOM re-attaches on switch-back, so
       // the observer must stay alive; it just must not toggle a dead header).
       const headerRo = new ResizeObserver(() => {
+        if (!groupEl.isConnected) { headerRo.disconnect(); return; }
         if (!groupEl.isConnected) return;
         header.classList.toggle('compact', groupEl.clientWidth < 300);
       });
@@ -8398,8 +8464,9 @@
               return true;
             };
             if (isElectron && !pinIframe()) {
-              const mo = new MutationObserver(() => { if (pinIframe()) mo.disconnect(); });
+              const mo = new MutationObserver(() => { if (pinIframe() || !surface.isConnected) { mo.disconnect(); entry._pinMo = null; } });
               mo.observe(surface, { childList: true, subtree: true });
+              entry._pinMo = mo;
             }
             if (isElectron) {
               surface.setAttribute('webpreferences', 'contextIsolation=yes, sandbox=yes');
@@ -8412,6 +8479,7 @@
                 if (entry.type === 'browser') focusSlot(entry);
               });
               surface.addEventListener('dom-ready', () => { surface._guestReady = true; pinIframe(); });
+              surface.addEventListener('render-process-gone', () => { surface._guestReady = false; showLoading(false); });
               // The DevTools' own close button ends them without the toolbar button.
               surface.addEventListener('devtools-closed', () => entry._closeDevTools?.());
               surface.addEventListener('did-start-loading', () => showLoading(true));
@@ -8434,7 +8502,8 @@
                 // Retry a few times before giving up
                 entry._retryCount = (entry._retryCount || 0) + 1;
                 if (entry._retryCount <= 3) {
-                  setTimeout(() => setSurfaceUrl(surface, targetUrl(entry.url)), 500);
+                  clearTimeout(entry._retryTimer);
+                  entry._retryTimer = setTimeout(() => { entry._retryTimer = null; if (surface.isConnected) setSurfaceUrl(surface, targetUrl(entry.url)); }, 500);
                   return;
                 }
                 clearTimeout(entry._loadTimer);
@@ -9200,11 +9269,39 @@
     });
   }
 
+  // Cheap signature of everything the sidebar DOM below depends on (labels,
+  // colors, icons, pins, folder state/order, active workspace, per-workspace
+  // tab counts for the tooltips and showWsProcs). When it matches the last
+  // build (and the header it built is still there), the existing DOM — buttons,
+  // listeners and proc chips included — is already correct, so the full
+  // teardown/rebuild is skipped. Running-process chips are maintained in
+  // place by refreshAllWorkspaceProcs either way.
+  function _sidebarSig(sb) {
+    const tsEl = document.getElementById('threads-sidebar');
+    const iconSig = icon => {
+      if (typeof icon === 'string') return icon.length > 64 ? icon.length + ':' + icon.slice(0, 32) + '..' + icon.slice(-32) + ':' + (icon.charCodeAt(icon.length >> 1) || 0) : icon;
+      return _sigValue(icon || null);
+    };
+    return [sideOrder.map(e => e.type + ':' + e.id).join(','),
+      folders.map(f => [f.id, f.label, f.color || '', f.pinned ? 1 : 0, f.collapsed ? 1 : 0].join('|')).join(','),
+      workspaces.map(wsp => {
+        const tabs = getWorkspaceTerminals(wsp);
+        let chats = 0, pages = 0;
+        for (const t of tabs) { if (t.threadHistory) chats++; else if (t.type === 'browser') pages++; }
+        return [wsp.id, wsp.label, wsp.color || '', wsp.pinned ? 1 : 0, wsp.folderId || '', iconSig(wsp.icon),
+          tabs.length, chats, pages].join('|');
+      }).join(','),
+      activeWsId || '', pinnedCollapsed ? 1 : 0, showWsProcs ? 1 : 0,
+      tsEl ? (tsEl.parentElement === sb ? 'ts-in' : 'ts-out') : 'ts-none'].join('\x1f');
+  }
+
   function renderSidebar() {
     const sb = document.getElementById('sidebar-inner') || document.getElementById('sidebar');
     if (!sideOrder.length && (workspaces.length || folders.length)) rebuildSideOrder();
     // Threads docked in the left sidebar sit between the workspaces and the footer.
     const actionsEl = sb.querySelector('#threads-sidebar') || sb.querySelector('.sidebar-actions');
+    const sig = _sidebarSig(sb);
+    if (sb._wsSig === sig && sb.querySelector(':scope > .ws-header')) return;
     sb.querySelectorAll('.ws-header, .ws-folder-row, .ws-btn, .ws-pin-label, .ws-pin-sep').forEach(e => e.remove());
 
     const clearDropMarks = () => {
@@ -9696,6 +9793,9 @@
         if (folder) (folder.pinned ? pinnedItems : unpinnedItems).push({ ...e, _folder: folder });
       }
     }
+    // Build into one fragment and insert once: inserting each button into the
+    // live sidebar invalidated layout per row at boot and on every rebuild.
+    const batch = document.createDocumentFragment();
     if (pinnedItems.length) {
       const pinLabel = document.createElement('div');
       pinLabel.className = 'ws-pin-label' + (pinnedCollapsed ? ' collapsed' : '');
@@ -9708,31 +9808,33 @@
         renderSidebar();
         saveState();
       });
-      sb.insertBefore(pinLabel, actionsEl);
+      batch.appendChild(pinLabel);
       let pinnedSlot = 0;
       if (!pinnedCollapsed) {
         for (const e of pinnedItems) {
           if (e.type === 'ws') {
-            if (e._wsp) sb.insertBefore(buildWsBtn(e._wsp, null, pinnedSlot), actionsEl);
+            if (e._wsp) batch.appendChild(buildWsBtn(e._wsp, null, pinnedSlot));
           } else {
-            if (e._folder) sb.insertBefore(buildFolderEl(e._folder, pinnedSlot), actionsEl);
+            if (e._folder) batch.appendChild(buildFolderEl(e._folder, pinnedSlot));
           }
           pinnedSlot++;
         }
       }
       const pinSep = document.createElement('div');
       pinSep.className = 'ws-pin-sep';
-      sb.insertBefore(pinSep, actionsEl);
+      batch.appendChild(pinSep);
     }
     let unpinnedSlot = pinnedItems.length;
     for (const e of unpinnedItems) {
       if (e.type === 'ws') {
-        if (e._wsp) sb.insertBefore(buildWsBtn(e._wsp, null, unpinnedSlot), actionsEl);
+        if (e._wsp) batch.appendChild(buildWsBtn(e._wsp, null, unpinnedSlot));
       } else {
-        if (e._folder) sb.insertBefore(buildFolderEl(e._folder, unpinnedSlot), actionsEl);
+        if (e._folder) batch.appendChild(buildFolderEl(e._folder, unpinnedSlot));
       }
       unpinnedSlot++;
     }
+    sb.insertBefore(batch, actionsEl);
+    sb._wsSig = sig;
   }
 
   /* ── Chat tabs ──
@@ -10796,7 +10898,7 @@
   }
   // The "Thinking · 4s" row at the end of the chat (kept out of the history render so it can tick).
   function syncWorking(ws, surface = thrPage) {
-    const flow = surface.querySelector('.thr-flow');
+    const flow = threadPart(surface, 'flow');
     const w = chatWorking(ws);
     // A finished turn may have opened or merged a PR: refetch now instead of waiting out the 2-minute cache.
     if (ws._prWasWorking && !w) {
@@ -11812,8 +11914,23 @@
     flow.scrollTop = !state || state.bottom ? flow.scrollHeight : state.top;
   }
 
+  // Composer/flow parts are looked up by id on every composer sync (a 1s poll
+  // plus SDK events), so cache per surface. Hits are validated with contains():
+  // switching chats moves the controls between surfaces and clones them into
+  // snapshots, and a hit that is no longer inside this surface falls through
+  // to a fresh query for its replacement.
+  const _threadPartCache = new WeakMap(); // surface -> Map(id -> element)
   function threadPart(surface, id) {
-    return surface.querySelector('#sbr-thread-' + id) || surface.querySelector('[data-thr-id="sbr-thread-' + id + '"]');
+    if (!surface) return null;
+    const byId = _threadPartCache.get(surface);
+    const hit = byId?.get(id);
+    if (hit && surface.contains(hit)) return hit;
+    const el = surface.querySelector('#sbr-thread-' + id) || surface.querySelector('[data-thr-id="sbr-thread-' + id + '"]');
+    if (el) {
+      if (byId) byId.set(id, el);
+      else _threadPartCache.set(surface, new Map([[id, el]]));
+    }
+    return el;
   }
   function switchThreadSurface(from, to, owner, hidden) {
     const previous = threadPart(from, 'flow'), flow = threadPart(to, 'flow');
@@ -12346,6 +12463,29 @@
   const sdkTrayAsk = a => ({ sdk: true, id: a.id, question: a.question, ...(a.header ? { header: a.header } : {}), detail: a.detail || [], multi: !!a.multi,
     options: a.options.map((o, i) => ({ key: o.submit ? '' : String(i + 1), label: o.label, desc: o.desc || '', selected: false, submit: !!o.submit, input: !!o.input,
       ...(a.multi && !o.submit && !o.input ? { checked: false } : {}) })) });
+  // SDK events arrive in bursts while a turn streams (busy/tasks/...): the
+  // per-event composer + threads-sidebar syncs below coalesce into at most
+  // one pass per animation frame (a 50ms timer covers hidden windows, where
+  // rAF never fires). Event-specific work in the handler (transcript refresh,
+  // errors, sounds) still runs immediately.
+  let _sdkSyncTabs = null, _sdkSyncRaf = 0, _sdkSyncTimer = 0;
+  function queueSdkSync(t) {
+    (_sdkSyncTabs ||= new Set()).add(t);
+    if (_sdkSyncRaf || _sdkSyncTimer) return;
+    const run = () => {
+      cancelAnimationFrame(_sdkSyncRaf); clearTimeout(_sdkSyncTimer);
+      _sdkSyncRaf = _sdkSyncTimer = 0;
+      const tabs = _sdkSyncTabs; _sdkSyncTabs = null;
+      if (!tabs) return;
+      for (const tab of tabs) {
+        if (curChat() === tab) { syncWorking(tab); syncThreadComposer(tab); syncSendBtn(); }
+        else syncTabAgentIcon(tab);
+      }
+      renderThreadsSidebar();
+    };
+    if (typeof requestAnimationFrame === 'function') _sdkSyncRaf = requestAnimationFrame(run);
+    _sdkSyncTimer = setTimeout(run, 50);
+  }
   if (!SETTINGS_ONLY) window.electronAPI?.onChatSdkEvent?.(ev => {
     const t = findTermById(ev.key)?.term, s = t?._sdk;
     if (!s?.alive) return;
@@ -12387,7 +12527,7 @@
       }
     }
     else if (ev.type === 'ask-done') { if (s.ask?.id === ev.id) s.ask = null; }
-    else if (ev.type === 'tasks') { s.bgTasks = ev.tasks || []; syncThreadComposer(t); }
+    else if (ev.type === 'tasks') { s.bgTasks = ev.tasks || []; } // composer sync is coalesced below
     else if (ev.type === 'mode') { if (t._chatCfg) t._chatCfg.access = ev.mode; setChatOpts(t, { access: ev.mode }); }
     else if (ev.type === 'models' && s.harness === 'antigravity') setAgyModels(ev.models);
     else if (ev.type === 'models' && harnessOf(s.harness)?.acp) setGenericAcpModels(s.harness, ev.models);
@@ -12400,9 +12540,7 @@
       // Died mid-turn (a crash): the turn is over; redraw so its "Interrupted" line shows, and the next message restarts it.
       if (ev.midTurn) { markChatInterrupted(t, 'crash'); _turns.delete(t.id); _pendingMsgs.delete(t.id); _flowSig = ''; if (curChat() === t) refreshThreadFlow(t); }
     }
-    if (curChat() === t) { syncWorking(t); syncThreadComposer(t); syncSendBtn(); }
-    else syncTabAgentIcon(t);
-    renderThreadsSidebar();
+    queueSdkSync(t);
   });
   // Display names: "Opus" for the chip, "Claude Opus" in the list.
   const modelName = (o, short, ws) => {
@@ -12800,7 +12938,7 @@
   }
   const thrInput = thrPage.querySelector('#sbr-thread-input');
   const thrSend = thrPage.querySelector('#sbr-thread-send');
-  const thrChip = id => thrPage.querySelector('#sbr-thread-' + id);
+  const thrChip = id => threadPart(thrPage, id);
   const _chatStarting = new Map(); // chat tab id -> { text, wait } while its agent boots (shown in the working row)
   const _gitBranch = new Map(); // cwd -> branch | null
   const _gitBranchChecked = new Map(), _gitBranchPending = new Map();
@@ -12812,8 +12950,9 @@
     if (cached && (cached.pending || Date.now() - cached.checked < 120000)) return cached.pending || Promise.resolve(cached);
     const entry = { pulls: cached?.pulls || [], auth: cached?.auth, checked: 0 };
     _chatPullRequests.set(cwd, entry);
-    entry.pending = window.electronAPI.gitPullRequests(cwd).catch(() => ({ error: 'Could not load pull requests.' })).then(result => {
-      Object.assign(entry, { pulls: result.pulls || [], error: result.error, auth: !!result.auth, checked: Date.now() });
+    entry.pending = window.electronAPI.gitPullRequests(cwd).catch(() => ({ error: 'Could not load pull requests.' })).then(res => {
+      const result = res && typeof res === 'object' ? res : {};
+      Object.assign(entry, { pulls: Array.isArray(result.pulls) ? result.pulls : [], error: result.error, auth: !!result.auth, checked: Date.now() });
       return entry;
     }).finally(() => { entry.pending = null; syncThreadComposer(curChat()); });
     return entry.pending;
@@ -15872,8 +16011,13 @@
     });
     return { texts, unnumbered, maxLn };
   }
-  // A changes card's files by its key, for its "Open diff". ponytail: never pruned; one entry per changes card seen.
+  // Bounded LRU for changes-card diffs so diff-heavy sessions don't retain tens of MB forever.
   const _chatDiffs = new Map();
+  const _setChatDiff = (k, v) => {
+    _chatDiffs.delete(k);
+    _chatDiffs.set(k, v);
+    if (_chatDiffs.size > 100) _chatDiffs.delete(_chatDiffs.keys().next().value);
+  };
   // The panel on the right of a chat's tab (like a side chat panel: same width, same sash). Files and diffs open as
   // tabs in it; opening one already there refreshes it in place. → the tab's page (head + body).
   const CFP_MAX_TABS = 12; // shortcut: the oldest inactive tab closes past this; make it a setting if anyone asks
@@ -17837,7 +17981,12 @@
     if (snaps.length > 100) snaps.splice(0, snaps.length - 100);
     saveState();
   }
-  const _turnDiffs = new Map(); // "from..to" -> files ('pending' while loading)
+  const _turnDiffs = new Map(); // "from..to" -> files ('pending' while loading), bounded LRU
+  const _setTurnDiff = (k, v) => {
+    _turnDiffs.delete(k);
+    _turnDiffs.set(k, v);
+    if (_turnDiffs.size > 200) _turnDiffs.delete(_turnDiffs.keys().next().value);
+  };
   const _turnEnding = new Set(); // snapshots whose end state is being taken
   function prefetchTurnDiffs(ws) {
     const snaps = ws?.chat?.snaps;
@@ -17849,17 +17998,17 @@
       if (!s.from || !to) continue;
       const key = s.from + '..' + to;
       if (_turnDiffs.has(key)) continue;
-      _turnDiffs.set(key, 'pending');
+      _setTurnDiff(key, 'pending');
       jobs.push(window.electronAPI.gitTurnDiff(s.cwd, s.from, to).then(
         files => {
-          _turnDiffs.set(key, files || []);
+          _setTurnDiff(key, files || []);
           // A render that found this diff still loading drew the card without it: draw it again now.
           if (files?.length && ws._diffWaiting) {
             clearTimeout(ws._diffRerender);
             ws._diffRerender = setTimeout(() => { ws._diffWaiting = false; _flowSig = ''; if (curChat() === ws) refreshThreadFlow(ws); }, 20);
           }
         },
-        () => _turnDiffs.set(key, [])
+        () => _setTurnDiff(key, [])
       ));
     }
     return jobs.length ? Promise.all(jobs) : null;
@@ -17905,13 +18054,13 @@
     const key = s.from + '..' + to, hit = _turnDiffs.get(key);
     if (hit === 'pending') { ws._diffWaiting = true; return null; } // prefetchTurnDiffs re-renders when it lands
     if (hit) { hit.range ||= { cwd: s.cwd, from: s.from, to }; return hit; } // the changes card's Undo reverses this range
-    _turnDiffs.set(key, 'pending');
+    _setTurnDiff(key, 'pending');
     ws._diffPending = (ws._diffPending || 0) + 1;
     window.electronAPI.gitTurnDiff(s.cwd, s.from, to).then(files => {
       const list = files || [];
-      _turnDiffs.set(key, list);
+      _setTurnDiff(key, list);
       if (list.length) ws._diffDirty = true;
-    }, () => _turnDiffs.set(key, [])).finally(() => {
+    }, () => _setTurnDiff(key, [])).finally(() => {
       ws._diffPending = Math.max(0, (ws._diffPending || 1) - 1);
       flushDiffs();
     });
@@ -18918,14 +19067,20 @@
   }
   const hlCode = (text, lang) => lang === 'sh' ? hlShell(text) : lang === 'json' ? hlJson(text) : escHtml(text);
   // Diff prefixes and hunk coordinates are metadata, not source code.
+  // The extension test runs per line (a large diff is thousands of lines for
+  // one file), so memoize it per extension; the shell/json branches are plain
+  // string comparisons.
+  const _diffExtOk = new Map();
+  const _DIFF_EXT_RE = /^(?:[cm]?[jt]sx?|css|scss|less|html?|xml|svg|vue|svelte|py|rs|c|h|cpp|hpp|cc|java|go|rb|php|sql|ya?ml|toml|ini|jsonc?|sh|bash|zsh)$/;
   function hlDiffLine(line, file) {
     const cls = line.startsWith('@@') ? ' hunk' : line[0] === '+' ? ' add' : line[0] === '-' ? ' del' : '';
     const ext = file.split('.').pop().toLowerCase();
-    const supported = /^(?:[cm]?[jt]sx?|css|scss|less|html?|xml|svg|vue|svelte|py|rs|c|h|cpp|hpp|cc|java|go|rb|php|sql|ya?ml|toml|ini|jsonc?|sh|bash|zsh)$/;
+    let supported = _diffExtOk.get(ext);
+    if (supported === undefined) _diffExtOk.set(ext, supported = _DIFF_EXT_RE.test(ext));
     let content = escHtml(line) || ' ';
-    if (!line.startsWith('@@') && /^[ +\-]/.test(line) && supported.test(ext)) {
+    if (!line.startsWith('@@') && /^[ +\-]/.test(line) && supported) {
       const source = line.slice(1);
-      content = escHtml(line[0]) + (/^(sh|bash|zsh)$/.test(ext) ? hlShell(source) : /^jsonc?$/.test(ext) ? hlJson(source) : hlSourceLine(source, ext));
+      content = escHtml(line[0]) + (ext === 'sh' || ext === 'bash' || ext === 'zsh' ? hlShell(source) : ext === 'json' || ext === 'jsonc' ? hlJson(source) : hlSourceLine(source, ext));
     }
     return `<span class="dl${cls}">${content}</span>`;
   }
@@ -20042,6 +20197,14 @@
   const meterCells = (p, n) => (p > 0 ? Math.max(1, Math.min(n, Math.round(p / 100 * n))) : 0); // any use shows one cell
   function setUsageMeter(el, key, value) {
     if (value) el.dataset[key] = JSON.stringify(value); else delete el.dataset[key];
+    // This runs on every composer sync (the 1s poll and every SDK event), but
+    // everything below derives from the two serialized halves, the display
+    // mode and the minute-bucketed "updated" age: when none changed, the
+    // meter, card HTML and open popover are already current — skip the parse,
+    // the card rebuild and the style writes.
+    const meterSig = (el.dataset.meterCtx || '') + '\x1f' + (el.dataset.meterPlan || '') + '\x1f' + (usageRemaining() ? 1 : 0) + '\x1f' + (_usageAt ? Math.floor(_usageAt / 60000) : '') + '\x1f' + Math.floor(Date.now() / 60000);
+    if (el._meterSig === meterSig) return;
+    el._meterSig = meterSig;
     const ctx = el.dataset.meterCtx ? JSON.parse(el.dataset.meterCtx) : null, plan = el.dataset.meterPlan ? JSON.parse(el.dataset.meterPlan) : null;
     el.hidden = !ctx && !plan;
     if (el.hidden) { if (_skillPop?.anchor === el) _skillPop.close(); return; }
@@ -20789,7 +20952,7 @@
         html += handoffHtml(from, to, segTime);
       } else addAgentHeader(segOpts, seg.harness, segTime, used(segOpts));
       // data-from: where the shown part starts (renderChatResume leaves out stops from the hidden part).
-      if (res.trimmed) html += `<div class="thr-note" data-from="${Date.parse(res.items[0]?.ts) || 0}">${res.trimmed} earlier items not shown</div>`;
+      if (res.trimmed && !res.previewOffset) html += `<div class="thr-note" data-from="${Date.parse(res.items[0]?.ts) || 0}">${res.trimmed} earlier items not shown</div>`;
       // A run of tool calls opens to every call and its full command or arguments.
       const toolsHtml = (tools, key, completed, changedFiles) => {
         const last = tools[tools.length - 1];
@@ -20923,7 +21086,7 @@
         const all = [...files.values()];
         const rel = p => seg.cwd && p.startsWith(seg.cwd.replace(/[\\/]$/, '') + '/') ? p.slice(seg.cwd.replace(/[\\/]$/, '').length + 1) : p;
         const sum = k => all.reduce((s, f) => s + f[k], 0);
-        _chatDiffs.set(ws.id + '|' + key, { files: all, cwd: seg.cwd, range }); // "Open diff" and "Undo" read them (markup may be cached)
+        _setChatDiff(ws.id + '|' + key, { files: all, cwd: seg.cwd, range }); // "Open diff" and "Undo" read them (markup may be cached)
         // Undo only for a turn with git snapshots (exact reverse patch) that hasn't been undone yet.
         const undo = range && window.electronAPI?.gitUndoTurn && !ws.chat?.undone?.includes(range.from + '..' + range.to)
           ? '<button type="button" class="thr-diff-btn thr-undo-btn"><i class="ph ph-arrow-u-up-left" aria-hidden="true"></i>Undo</button>' : '';

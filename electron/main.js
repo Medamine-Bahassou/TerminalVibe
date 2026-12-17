@@ -1,3 +1,5 @@
+// Cache V8 bytecode for main-process CommonJS modules across launches (Electron 43 / Node 22+).
+try { require('module').enableCompileCache?.(); } catch {}
 const { app, BaseWindow, BrowserWindow, WebContentsView, ipcMain, shell, clipboard, screen, dialog, Menu, webContents } = require('electron');
 // No --disable-gpu-rasterization: it saved ~10 MB in the GPU process but moved
 // tile rasterization into the renderer, which then often settled ~90 MB higher
@@ -35,10 +37,27 @@ if (process.platform === 'win32') {
 // node-pty (native addon + its JS) costs a few MB of RSS in main and is only needed once a terminal
 // exists: load it on the first spawn instead of at boot.
 let pty = null;
-const { hasRunningProcess, runningProcessInfo, runningProcessInfoFresh, processWorkingDirectory, beginProcTick, endProcTick } = require('./proc');
+// Lazy-load main-process subsystems on first use (Electron performance guide: avoid loading
+// modules before BrowserWindow opens). Thin wrappers preserve identical call sites.
+let _procMod = null;
+const procMod = () => _procMod ??= require('./proc');
+const runningProcessInfo = (...a) => procMod().runningProcessInfo(...a);
+const runningProcessInfoFresh = (...a) => procMod().runningProcessInfoFresh(...a);
+const processWorkingDirectory = (...a) => procMod().processWorkingDirectory(...a);
+const beginProcTick = () => procMod().beginProcTick();
+const endProcTick = () => procMod().endProcTick();
 const { createPtyFlow } = require('./pty-flow');
-const { startAgentControl, validateLaunch, dispatchWithCapabilities, canReplaceSession } = require('./agent-control');
-const { createSecretStore, validateSecretRequestParams, validateSecretName } = require('./secrets');
+let _agentControlMod = null;
+const agentControlMod = () => _agentControlMod ??= require('./agent-control');
+const startAgentControl = (...a) => agentControlMod().startAgentControl(...a);
+const validateLaunch = (...a) => agentControlMod().validateLaunch(...a);
+const dispatchWithCapabilities = (...a) => agentControlMod().dispatchWithCapabilities(...a);
+const canReplaceSession = (...a) => agentControlMod().canReplaceSession(...a);
+let _secretsMod = null, _secretStore = null;
+const secretsMod = () => _secretsMod ??= require('./secrets');
+const getSecretStore = () => _secretStore ??= secretsMod().createSecretStore();
+const validateSecretRequestParams = (...a) => secretsMod().validateSecretRequestParams(...a);
+const validateSecretName = (...a) => secretsMod().validateSecretName(...a);
 // Process listing (task manager) only: loaded on first use.
 let _servers = null;
 const serversMod = () => _servers ??= require('./servers');
@@ -60,7 +79,6 @@ if (process.platform !== 'win32') {
 }
 let agentControl = null;
 const agentRequests = new Map();
-const secretStore = createSecretStore();
 const pendingSecretRequests = new Map();
 ipcMain.on('agent:result', (event, payload) => {
   const { id, result, error } = payload || {};
@@ -82,7 +100,7 @@ ipcMain.on('secret:resolve', (event, payload = {}) => {
   }
   try {
     const finalName = validateSecretName(typeof payload.name === 'string' && payload.name.trim() ? payload.name.trim() : pending.name);
-    secretStore.set(pending.paneId, finalName, typeof payload.value === 'string' ? payload.value : '');
+    getSecretStore().set(pending.paneId, finalName, typeof payload.value === 'string' ? payload.value : '');
     // Return ONLY the variable name, never the secret value.
     pending.resolve({ approved: true, name: finalName, envVar: finalName });
   } catch (err) {
@@ -100,15 +118,15 @@ async function dispatchAgentRequest(request) {
   if (!request || !['list', 'launch', 'read', 'send', 'focus', 'arrange', 'resize', 'place', 'navigate', 'secret-request', 'secret-list', 'secret-exec'].includes(request.method)) throw new Error('Unknown method');
   if (request.method === 'secret-list') {
     const paneId = typeof request.params?.paneId === 'string' && request.params.paneId.trim() ? request.params.paneId.trim() : null;
-    return { secrets: secretStore.listNames(paneId) };
+    return { secrets: getSecretStore().listNames(paneId) };
   }
   if (request.method === 'secret-exec') {
-    return secretStore.exec(request.params);
+    return getSecretStore().exec(request.params);
   }
   if (request.method === 'launch') validateLaunch(request.params);
   if (request.method === 'secret-request') {
     const parsed = validateSecretRequestParams(request.params);
-    if (!parsed.replace && secretStore.has(parsed.paneId, parsed.name)) {
+    if (!parsed.replace && getSecretStore().has(parsed.paneId, parsed.name)) {
       return { approved: true, name: parsed.name, envVar: parsed.name, alreadySet: true };
     }
   }
@@ -140,12 +158,12 @@ async function dispatchAgentRequest(request) {
       });
     }
     if (req.method === 'launch') {
-      return sendRenderer({ ...req, params: secretStore.prepareLaunch(req.params) });
+      return sendRenderer({ ...req, params: getSecretStore().prepareLaunch(req.params) });
     }
     return sendRenderer(req);
   });
   if (request.method === 'read' && result && typeof result.text === 'string') {
-    return { ...result, text: secretStore.redact(result.text) };
+    return { ...result, text: getSecretStore().redact(result.text) };
   }
   return result;
 }
@@ -541,6 +559,7 @@ function createWindow() {
       sandbox: true,
       webSecurity: true,
       spellcheck: !_lowCpuMain,
+      v8CacheOptions: 'bypassHeatCheck', // cache V8 bytecode for app.js/xterm.js on first load
       webviewTag: true, // browser tabs render in native <webview>
     },
   });
@@ -640,6 +659,7 @@ function createSettingsWindow() {
       nodeIntegration: false,
       sandbox: true,
       spellcheck: !_lowCpuMain,
+      v8CacheOptions: 'bypassHeatCheck',
     },
   });
 
@@ -723,25 +743,34 @@ ipcMain.handle('fs:list-dir', async (_e, dir) => {
     .sort((a, b) => b.dir - a.dir || a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
 });
 // { absolute path: 'M' | 'A' | 'D' | 'U' } for changed files in the repo holding cwd; {} outside a repo or without git.
-ipcMain.handle('git:status', (_e, cwd) => new Promise(resolve => {
-  if (typeof cwd !== 'string' || !path.isAbsolute(cwd)) return resolve({});
+// The two git runs are independent (status paths are repo-root-relative, verified from a
+// subdir), so they run concurrently instead of back to back (~40% faster); concurrent
+// calls for one folder (several panes of it refreshing at once) share the single run.
+const _gitStatusInFlight = new Map(); // cwd -> Promise<map>
+ipcMain.handle('git:status', (_e, cwd) => {
+  if (typeof cwd !== 'string' || !path.isAbsolute(cwd)) return Promise.resolve({});
+  const hit = _gitStatusInFlight.get(cwd);
+  if (hit) return hit.then(map => ({ ...map }));
   const opts = { cwd, timeout: 5000, maxBuffer: 8 << 20, windowsHide: true };
   const cp = require('child_process');
-  cp.execFile('git', ['rev-parse', '--show-toplevel'], opts, (err, top) => {
-    if (err) return resolve({});
-    cp.execFile('git', ['status', '--porcelain', '-z', '--untracked-files=all'], opts, (err2, out) => {
-      if (err2) return resolve({});
-      const map = {}, parts = out.split('\0');
-      for (let i = 0; i < parts.length; i++) {
-        const xy = parts[i].slice(0, 2), rel = parts[i].slice(3);
-        if (!rel) continue;
-        if (xy[0] === 'R' || xy[0] === 'C') i++; // a rename's old path follows it
-        map[path.join(top.trim(), rel)] = xy === '??' ? 'U' : /A/.test(xy) ? 'A' : /D/.test(xy) ? 'D' : 'M';
-      }
-      resolve(map);
-    });
-  });
-}));
+  const run = args => new Promise(resolve => cp.execFile('git', args, opts, (err, out) => resolve(err ? null : out)));
+  const tracked = Promise.all([
+    run(['rev-parse', '--show-toplevel']),
+    run(['status', '--porcelain', '-z', '--untracked-files=all']),
+  ]).then(([top, out]) => {
+    if (top == null || out == null) return {};
+    const map = {}, parts = out.split('\0');
+    for (let i = 0; i < parts.length; i++) {
+      const xy = parts[i].slice(0, 2), rel = parts[i].slice(3);
+      if (!rel) continue;
+      if (xy[0] === 'R' || xy[0] === 'C') i++; // a rename's old path follows it
+      map[path.join(top.trim(), rel)] = xy === '??' ? 'U' : /A/.test(xy) ? 'A' : /D/.test(xy) ? 'D' : 'M';
+    }
+    return map;
+  }).finally(() => { if (_gitStatusInFlight.get(cwd) === tracked) _gitStatusInFlight.delete(cwd); });
+  _gitStatusInFlight.set(cwd, tracked);
+  return tracked;
+});
 ipcMain.handle('shell:show-in-folder', (_e, file) => {
   if (typeof file === 'string') file = expandHome(file);
   if (typeof file === 'string' && path.isAbsolute(file)) shell.showItemInFolder(path.normalize(file));
@@ -807,14 +836,17 @@ ipcMain.handle('chat:bg-procs', async (_e, id, working) => {
 ipcMain.handle('chat:busy-elsewhere', (_e, id, sessionIds) => typeof id === 'string' && Array.isArray(sessionIds) ? require('./agent-procs').sessionElsewhere(id, sessionIds.filter(x => typeof x === 'string').slice(0, 20)).catch(() => []) : []);
 ipcMain.handle('chat:bg-stop', (_e, id, pid) => require('./agent-procs').stopAgentProcess(String(id), pid, chatRoots(String(id))));
 
-const skillManager = require('./skill-manager').createSkillManager({
+let _skillManager = null;
+const getSkillManager = () => _skillManager ??= require('./skill-manager').createSkillManager({
   source: app.isPackaged
     ? path.join(process.resourcesPath, 'skills', 'terminalvibe-orchestration')
     : path.join(__dirname, '..', 'skills', 'terminalvibe-orchestration'),
 });
-try { skillManager.syncBundled(); } catch {}
-ipcMain.handle('skills:list', () => skillManager.list());
-ipcMain.handle('skills:set-enabled', (_event, id, enabled) => skillManager.setEnabled(id, enabled));
+// syncBundled() (a dozen sync stat/reads) runs with the deferred boot tasks after the
+// first paint instead of during module load; skills:list reads the bundled source
+// directly, so it is correct before the sync lands. See startDeferredBootTasks.
+ipcMain.handle('skills:list', () => getSkillManager().list());
+ipcMain.handle('skills:set-enabled', (_event, id, enabled) => getSkillManager().setEnabled(id, enabled));
 
 // ── IPC: native context menu. Renderer sends a plain template; resolves with the clicked item id (or null). ──
 ipcMain.handle('context-menu:popup', (e, template) => new Promise(resolve => {
@@ -1160,6 +1192,7 @@ ipcMain.handle('profiles:delete', (_e, id) => {
   if (meta.profiles.length <= 1) return meta; // never delete the last profile
   meta.profiles = meta.profiles.filter(p => p.id !== id);
   if (meta.active === id) meta.active = meta.profiles[0].id;
+  if (_activeProfileId === id) _activeProfileId = meta.active;
   if (meta.default === id) meta.default = meta.profiles[0].id;
   const fp = profileStatePath(id);
   if (fp) { try { fs.unlinkSync(fp); } catch {} }
@@ -1310,29 +1343,8 @@ ipcMain.handle('config:listThemeFiles', () => {
 // ── IPC: native PTY (node-pty runs here in the main process) ──
 const ptys = new Map();
 const ptyFlow = new Map();
-const exitWatchers = new Map(); // id -> { t, finishExit }
-let _exitWatchTimer = null;
-function watchPtyExit(id, t, finishExit) {
-  if (process.platform !== 'win32') return;
-  exitWatchers.set(id, { t, finishExit });
-  if (_exitWatchTimer) return;
-  _exitWatchTimer = setInterval(() => {
-    for (const [wid, entry] of exitWatchers) {
-      if (ptys.get(wid) !== entry.t) { exitWatchers.delete(wid); continue; }
-      if (!entry.t.pid || entry.t.pid <= 1) continue;
-      let alive = true;
-      try { process.kill(entry.t.pid, 0); } catch (e) { alive = e.code !== 'ESRCH'; }
-      if (!alive) { exitWatchers.delete(wid); try { entry.finishExit(-1); } catch {} }
-    }
-    if (exitWatchers.size === 0) { clearInterval(_exitWatchTimer); _exitWatchTimer = null; }
-  }, 250);
-  _exitWatchTimer.unref?.();
-}
-function unwatchPtyExit(id, t) {
-  const cur = exitWatchers.get(id);
-  if (cur && cur.t === t) exitWatchers.delete(id);
-  if (exitWatchers.size === 0 && _exitWatchTimer) { clearInterval(_exitWatchTimer); _exitWatchTimer = null; }
-}
+// watchPtyExit/unwatchPtyExit live next to createTerminal (below), their only caller:
+// test-history-terminal.js evaluates that slice standalone and needs them defined there.
 const sendToRenderer = (channel, payload) => {
   // The window can be alive while its webContents is already destroyed (teardown); sending then throws.
   if (!mainWindow || mainWindow.isDestroyed()) return;
@@ -1485,7 +1497,10 @@ ipcMain.handle('project:icon', async (_e, cwd) => {
 // none. OpenUI RecommendationList rows use it as their thumbnail when the agent gave a link but no image.
 const previewImageCache = new Map();
 ipcMain.handle('page:preview-image', (_e, href) => {
-  if (!previewImageCache.has(href)) previewImageCache.set(href, pagePreviewImage(href));
+  if (!previewImageCache.has(href)) {
+    if (previewImageCache.size >= 64) previewImageCache.delete(previewImageCache.keys().next().value);
+    previewImageCache.set(href, pagePreviewImage(href));
+  }
   return previewImageCache.get(href);
 });
 async function pagePreviewImage(href) {
@@ -1515,7 +1530,10 @@ const imageSearchCache = new Map();
 ipcMain.handle('image:search', (_e, query) => {
   const q = String(query || '').replace(/\s+/g, ' ').trim().slice(0, 200);
   if (!q) return null;
-  if (!imageSearchCache.has(q)) imageSearchCache.set(q, searchImage(q));
+  if (!imageSearchCache.has(q)) {
+    if (imageSearchCache.size >= 64) imageSearchCache.delete(imageSearchCache.keys().next().value);
+    imageSearchCache.set(q, searchImage(q));
+  }
   return imageSearchCache.get(q);
 });
 async function searchImage(q) {
@@ -1562,8 +1580,7 @@ ipcMain.handle('favicon:get', async (_e, origin) => {
   return icon('/favicon.ico');
 });
 // Current git branch of a folder (or the short commit when detached), read from .git/HEAD; null outside a repo.
-ipcMain.handle('git:branch', async (_e, cwd) => {
-  if (!cwd || typeof cwd !== 'string') return null;
+async function gitBranchWalk(cwd) {
   for (let dir = path.resolve(cwd); ; dir = path.dirname(dir)) {
     const dotGit = path.join(dir, '.git');
     const st = await fs.promises.stat(dotGit).catch(() => null);
@@ -1577,6 +1594,33 @@ ipcMain.handle('git:branch', async (_e, cwd) => {
     }
     if (path.dirname(dir) === dir) return null;
   }
+}
+// Several panes of one folder, and focus/refresh bursts, ask for the same branch at
+// once: on a WSL/network folder each uncached ask walks up the tree with a stat per
+// level. Share the in-flight walk and serve repeats for 1s; our own checkout (the one
+// mutation that changes a branch from here) clears the cache, and a switch typed in a
+// terminal shows at most 1s late.
+const _branchCache = new Map(); // resolved cwd -> { at, value }
+const _branchInFlight = new Map(); // resolved cwd -> Promise<string|null>
+const BRANCH_CACHE_MS = 1000;
+async function gitBranchCached(cwd) {
+  const key = path.resolve(cwd);
+  const hit = _branchCache.get(key);
+  if (hit && Date.now() - hit.at < BRANCH_CACHE_MS) return hit.value;
+  let pending = _branchInFlight.get(key);
+  if (!pending) {
+    pending = gitBranchWalk(key).then(value => {
+      if (_branchCache.size >= 512) _branchCache.clear();
+      _branchCache.set(key, { at: Date.now(), value });
+      return value;
+    }).finally(() => { if (_branchInFlight.get(key) === pending) _branchInFlight.delete(key); });
+    _branchInFlight.set(key, pending);
+  }
+  return pending;
+}
+ipcMain.handle('git:branch', (_e, cwd) => {
+  if (!cwd || typeof cwd !== 'string') return Promise.resolve(null);
+  return gitBranchCached(cwd);
 });
 // Git runs only for chat/project actions: loaded on first use.
 let _gitCommand = null;
@@ -1785,6 +1829,7 @@ ipcMain.handle('github:login-open', () => shell.openExternal('https://github.com
 ipcMain.handle('git:checkout', async (_e, cwd, branch) => {
   if (!cwd || typeof cwd !== 'string' || typeof branch !== 'string' || !branch || branch.startsWith('-')) return { ok: false, error: 'Invalid branch' };
   const r = await runGit(cwd, ['switch', branch]);
+  if (r.ok) _branchCache.clear(); // the branch just changed: never serve the cached one
   return { ok: r.ok, error: r.error };
 });
 // A short title for a new chat, from its first message, by the small/default model of the agent the chat uses
@@ -1900,7 +1945,7 @@ function createTerminal(_e, { id, cols, rows, cwd, argv, executable, replaceIdle
   try {
     let secretEnv = null;
     if (secretGrant !== undefined) {
-      secretEnv = secretStore.consumeGrant(secretGrant);
+      secretEnv = getSecretStore().consumeGrant(secretGrant);
       if (!secretEnv) return false;
     }
     if (replaceIdle && ptys.has(id) && !canReplaceSession(runningProcessInfo(ptys.get(id).pid), replaceClaude === true)) return false;
@@ -1925,9 +1970,7 @@ function createTerminal(_e, { id, cols, rows, cwd, argv, executable, replaceIdle
         spawnCwd = path.join(homeDir, spawnCwd.slice(2));
       }
       try {
-        if (!fs.existsSync(spawnCwd) || !fs.statSync(spawnCwd).isDirectory()) {
-          spawnCwd = homeDir;
-        }
+        if (!fs.statSync(spawnCwd).isDirectory()) spawnCwd = homeDir;
       } catch {
         spawnCwd = homeDir;
       }
@@ -1963,27 +2006,35 @@ function createTerminal(_e, { id, cols, rows, cwd, argv, executable, replaceIdle
     // receive a submitted command before its foreground processes count.
     ptyIO.set(id, { hasCommand: !!(executable || argv?.length) });
     // Coalesce PTY output: the first chunk goes out immediately (zero-latency
-    // keystroke echo), anything arriving within the next 5ms is batched into
-    // one IPC message. Floods (cat, builds) drop from thousands of IPC
-    // messages/sec to ~200, which is where the renderer was spending its time.
+    // keystroke echo); chunks arriving in the following 5ms batch into one IPC
+    // message, flushed sooner once 32KB has accumulated. Floods (cat, builds)
+    // drop from thousands of IPC messages/sec to ~200 at the timer cadence, and
+    // no single message exceeds ~32KB for the renderer to parse in one write
+    // (the previous timer-only batch could hand it one multi-MB write).
+    // flow.sent() accounts every chunk as it arrives, before any batching, so
+    // sent/ack totals are exactly as before however the sends are grouped.
     let outBuf = '', outTimer = null;
     const flow = createPtyFlow(t);
     ptyFlow.set(id, flow);
     const stampOut = () => { const io = ptyIO.get(id); if (io) { io.out = Date.now(); io.seq = (io.seq || 0) + 1; } }; // at flush time, not per chunk in a flood; seq lets the notify tick see output that lands in the same ms
-    const flushOut = () => {
-      if (!outBuf) { outTimer = null; return; }
+    const flushNow = () => {
+      if (!outBuf) return;
       stampOut();
       sendToRenderer('terminal:data', { id, data: outBuf });
       outBuf = '';
-      outTimer = setTimeout(flushOut, 5);
     };
+    const flushOut = () => { outTimer = null; flushNow(); };
     t.onData((data) => {
       if (ptys.get(id) !== t) return;
       flow.sent(data.length);
-      if (outTimer) { outBuf += data; return; }
-      stampOut();
-      sendToRenderer('terminal:data', { id, data });
-      outTimer = setTimeout(flushOut, 5);
+      if (!outBuf && !outTimer) {
+        stampOut();
+        sendToRenderer('terminal:data', { id, data });
+        outTimer = setTimeout(flushOut, 5);
+        return;
+      }
+      outBuf += data;
+      if (outBuf.length >= 32768) flushNow();
     });
     let exited = false;
     const finishExit = (exitCode) => {
@@ -2044,6 +2095,29 @@ function paneEnv(id, env) {
   return { TERMINALVIBE_PANE_ID: id, ...(agentControl ? { TERMINALVIBE_CONTROL_FILE: agentControl.file } : {}),
     ...(process.platform === 'win32' ? { WSLENV: [env.WSLENV, 'TERMINALVIBE_PANE_ID'].filter(Boolean).join(':') } : {}) };
 }
+const exitWatchers = new Map(); // id -> { t, finishExit }
+let _exitWatchTimer = null;
+function watchPtyExit(id, t, finishExit) {
+  if (process.platform !== 'win32') return;
+  exitWatchers.set(id, { t, finishExit });
+  if (_exitWatchTimer) return;
+  _exitWatchTimer = setInterval(() => {
+    for (const [wid, entry] of exitWatchers) {
+      if (ptys.get(wid) !== entry.t) { exitWatchers.delete(wid); continue; }
+      if (!entry.t.pid || entry.t.pid <= 1) continue;
+      let alive = true;
+      try { process.kill(entry.t.pid, 0); } catch (e) { alive = e.code !== 'ESRCH'; }
+      if (!alive) { exitWatchers.delete(wid); try { entry.finishExit(-1); } catch {} }
+    }
+    if (exitWatchers.size === 0) { clearInterval(_exitWatchTimer); _exitWatchTimer = null; }
+  }, 250);
+  _exitWatchTimer.unref?.();
+}
+function unwatchPtyExit(id, t) {
+  const cur = exitWatchers.get(id);
+  if (cur && cur.t === t) exitWatchers.delete(id);
+  if (exitWatchers.size === 0 && _exitWatchTimer) { clearInterval(_exitWatchTimer); _exitWatchTimer = null; }
+}
 ipcMain.handle('terminal:create', async (e, spec) => createTerminal(e,
   spec?.provider === 'opencode' && spec.executable ? { ...spec, openCodeV2: await openCodeIsV2(spec.executable) } : spec || {}));
 ipcMain.on('terminal:resize', (_e, opts) => {
@@ -2067,7 +2141,7 @@ ipcMain.on('terminal:write', (_e, opts) => {
 // xterm parsed `n` chars of this terminal's output (see pty-flow.js).
 ipcMain.on('terminal:ack', (_e, opts) => { const { id, n } = opts || {}; ptyFlow.get(id)?.ack(n); });
 ipcMain.on('terminal:close', (_e, id) => {
-  secretStore.revokePane(id);
+  _secretStore?.revokePane(id);
   chatSdk?.stop(id); // a Chat tab's agent session goes with its tab (no-op until chat is first used)
   notifyBusy.delete(id); ptyIO.delete(id);
   const t = ptys.get(id);
@@ -2148,7 +2222,7 @@ ipcMain.handle('acp-registry:prepare', async (e, settings) => {
 ipcMain.handle('acp-registry:login', (_e, settings) => require('./acp-registry').login(settings || {}, terminalEnv()));
 ipcMain.on('terminal:kill-all', () => {
   clearPendingSecrets();
-  secretStore.clear();
+  _secretStore?.clear();
   chatSdk?.stopAll();
   notifyBusy.clear(); ptyIO.clear();
   // A flow-paused PTY stops draining ConPTY output, and closing a pseudo-console whose output isn't drained can block.
@@ -2166,7 +2240,7 @@ ipcMain.on('terminal:kill-all', () => {
 // "Notify when a command or agent finishes" (state.json).
 const notifyBusy = new Map(); // termId -> { wasBusy, name, agentSince }
 const ptyIO = new Map();      // termId -> { out, in, hasCommand }
-const { finishStep } = require('./finish-notify');
+let _finishStep = null; // finish-notify loads on the first live tick, not at boot
 // Re-parse state.json only when its mtime changes, and stat at most once per
 // NOTIFY_STAT_TTL (this tick runs every second). _notifyCache/NOTIFY_STAT_TTL
 // are declared above config:writeState so settings writes update it instantly.
@@ -2198,6 +2272,7 @@ const NOTIFY_SILENT_SKIP_MS = 30000;
 setInterval(() => {
   if (ptys.size === 0) return;
   if (!notifyEnabled()) return;
+  const finishStep = _finishStep ??= require('./finish-notify').finishStep;
   const now = Date.now();
   beginProcTick(); // one stat/cmdline read per pid for the whole tick
   try {
@@ -2407,6 +2482,7 @@ ipcMain.on('browser:create', (_e, id, url) => {
   bviews.set(id, view);
   bviewOwner.set(view.webContents, id);
   const gc = view.webContents;
+  gc.once('destroyed', () => { if (bviews.get(id) === view) bviews.delete(id); });
   const sendEvent = (evt, data) => {
     if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) mainWindow.webContents.send('browser:event', { id, evt, ...data });
   };
@@ -2465,10 +2541,12 @@ app.on('web-contents-created', (_event, contents) => {
 
 app.whenReady().then(async () => {
   if (cliArgs.cmd === 'help') { console.log(CLI_USAGE); app.quit(); return; }
+  // Skip building Chromium's default application menu on Windows/Linux (titleBarStyle: 'hidden'
+  // hides it anyway; macOS keeps its default menu for standard Cmd+C/V/Q accelerators).
+  if (process.platform !== 'darwin') Menu.setApplicationMenu(null);
   ensureConfigDir();
   const { protocol, net } = require('electron');
   sttModels.setupSttModels({ protocol, ipcMain, net, dir: path.join(CONFIG_DIR, 'models') });
-  require('./claude-voice').setupClaudeVoice({ ipcMain, dir: path.join(CONFIG_DIR, 'voice'), env: () => providers.envFor('claude', terminalEnv()) });
   initActiveProfile();
   if (cliArgs.cmd === 'list') {
     try { headlessList(cliArgs); } catch (err) { console.error('[cli] list:', err.message); }
@@ -2485,6 +2563,7 @@ app.whenReady().then(async () => {
       try { agentControl = await startAgentControl({ directory: path.join(CONFIG_DIR, 'control'), dispatch: dispatchAgentRequest }); }
       catch (err) { console.error('[agent-control]', err); }
       createWindow();
+  require('./claude-voice').setupClaudeVoice({ ipcMain, dir: path.join(CONFIG_DIR, 'voice'), env: () => providers.envFor('claude', terminalEnv()) });
     }
     else app.quit();
     return;
@@ -2494,6 +2573,7 @@ app.whenReady().then(async () => {
     try { setupCliLaunch(cliArgs); } catch (err) { console.error('[cli]', err.message); app.quit(); return; } // e.g. create -f missing.yaml: report, don't die on an unhandled rejection
   }
   createWindow();
+  require('./claude-voice').setupClaudeVoice({ ipcMain, dir: path.join(CONFIG_DIR, 'voice'), env: () => providers.envFor('claude', terminalEnv()) });
   // Phone companion app (TerminalVibe-mobile): LAN API over the renderer's threads. Off with "enabled": false in mobile.json.
   // Loaded only when enabled (checked by reading the config file, no module load); the pairing handlers
   // load/start it on first use if it was off at boot.
@@ -2534,6 +2614,7 @@ app.whenReady().then(async () => {
       .catch(err => console.error('[agent-control]', err));
     try { if (JSON.parse(fs.readFileSync(path.join(CONFIG_DIR, 'mobile.json'), 'utf8')).enabled !== false) loadMobile(); }
     catch { loadMobile(); } // no/invalid config: start() defaults to enabled and creates it
+    try { getSkillManager().syncBundled(); } catch {} // deferred from module load: not needed to paint the first window
   };
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.once('ready-to-show', () => setTimeout(startDeferredBootTasks, 0).unref?.());

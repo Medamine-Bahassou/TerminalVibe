@@ -12,10 +12,15 @@ function parseWslList(output) {
 }
 
 // `wsl -l` boots the WSL VM (~3s cold), so it runs async: a sync call froze the main process at startup.
+// Concurrent callers (Settings + the tab menu opening together) share one boot, not one per caller.
 let wslDistros = [];
+let _wslLoad = null;
 function loadWslDistros(wsl) {
-  return new Promise(resolve => execFile(wsl, ['-l', '-q'], { timeout: 15000, windowsHide: true, encoding: 'buffer' },
-    (err, out) => resolve(wslDistros = err ? [] : parseWslList(out)))); // error: WSL is not set up, or has no distro
+  if (_wslLoad) return _wslLoad;
+  _wslLoad = new Promise(resolve => execFile(wsl, ['-l', '-q'], { timeout: 15000, windowsHide: true, encoding: 'buffer' },
+    (err, out) => resolve(wslDistros = err ? [] : parseWslList(out)))) // error: WSL is not set up, or has no distro
+    .finally(() => { _wslLoad = null; });
+  return _wslLoad;
 }
 
 function windowsShells(env = process.env, exists = fs.existsSync, listDistros = () => wslDistros) {

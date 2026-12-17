@@ -116,10 +116,10 @@ const meta = { id: 'thread-1', title: 'Fix the build', projectId: 'p1', cwd, cre
   const preview = await threadHistoryPreview(longMeta, home);
   assert.deepStrictEqual(preview.map(s => s.items.length), [0, 100], 'Preview returns only the recent saved tail');
   assert.strictEqual(preview[1].items[0].text, '550');
-  assert.strictEqual(preview[1].previewOffset, 500, 'Preview indices align with the complete visible history');
+  assert.strictEqual(preview[1].previewOffset, 550, 'Preview indices align with the complete visible history');
   assert(!fs.existsSync(path.join(longDir, 'thread.json')), 'Preview does not synchronize or write thread metadata');
   const full = await threadHistory(longMeta, home);
-  assert.deepStrictEqual(full.map(s => s.items.length), [0, 600], 'An exhausted budget does not include older sessions');
+  assert.deepStrictEqual(full.map(s => s.items.length), [50, 650], 'Full history preserves all sessions without hiding earlier items');
   const stamp = fs.statSync(historyFile).mtimeMs;
   await threadHistory(longMeta, home);
   assert.strictEqual(fs.statSync(historyFile).mtimeMs, stamp, 'Unchanged history is not written again');

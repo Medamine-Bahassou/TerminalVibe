@@ -6,8 +6,20 @@
   const O = window.OpenUI;
   let parser;
   const parse = src => { try { return (parser ||= O.createParser(O.library.toJSONSchema(), O.library.root)).parse(String(src)); } catch { return null; } };
-  // A fence holds UI when it parses to a root component.
-  const isProgram = src => !!parse(src)?.root;
+  // A fence holds UI when it parses to a root component. Memoized: the chat
+  // re-checks every closed fence on each transcript rebuild (streaming polls,
+  // chat switches), and parsing the same source again is pure cost.
+  const _progCache = new Map();
+  const isProgram = src => {
+    const key = String(src);
+    let hit = _progCache.get(key);
+    if (hit === undefined) {
+      hit = !!parse(key)?.root;
+      if (_progCache.size >= 50) _progCache.clear();
+      _progCache.set(key, hit);
+    }
+    return hit;
+  };
 
   const h = (tag, cls, text) => { const el = document.createElement(tag); if (cls) el.className = cls; if (text != null) el.textContent = text; return el; };
   const icon = name => { const i = h('i', `ph ${name}`); i.setAttribute('aria-hidden', 'true'); return i; };
@@ -905,7 +917,11 @@
       : type === 'stackbar' ? 28 : type === 'radar' ? 300 : type === 'radial' ? 240 : isPie && p.semi ? 170
       : Math.max(120, Math.min(480, Number(p.height) || 220));
     let width = 0;
-    const fmt = (v, compact) => v == null ? '–' : new Intl.NumberFormat(undefined, compact ? { notation: 'compact', maximumFractionDigits: 1 } : { maximumFractionDigits: 2 }).format(v);
+    // One formatter per mode for the chart's lifetime: constructing an
+    // Intl.NumberFormat per tick/bg label (draws run on every resize) costs
+    // more than the formatting itself.
+    const fmtCache = {};
+    const fmt = (v, compact) => v == null ? '–' : (fmtCache[compact] ||= new Intl.NumberFormat(undefined, compact ? { notation: 'compact', maximumFractionDigits: 1 } : { maximumFractionDigits: 2 })).format(v);
     function drawTable() {
       const t = h('table', 'thr-table'), head = h('tr');
       const cell = (tag, text, num) => { const td = h(tag, '', text); if (num) td.style.textAlign = 'right'; return td; };

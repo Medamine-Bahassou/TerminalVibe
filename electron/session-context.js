@@ -9,14 +9,15 @@ async function findSessionSource(id, home = os.homedir()) {
   if (typeof id !== 'string' || !UUID.test(id)) throw new Error('Invalid saved session ID');
   const root = path.join(process.env.CLAUDE_CONFIG_DIR || path.join(home,'.claude'),'projects');
   const folders = await fs.promises.readdir(root,{withFileTypes:true}).catch(e=>{if(e.code==='ENOENT') return []; throw e;});
-  const candidates = [];
-  for (const folder of folders) {
-    if (!folder.isDirectory() || folder.isSymbolicLink()) continue;
-    const file = path.join(root,folder.name,id+'.jsonl');
-    try { const stat=await fs.promises.lstat(file); if(stat.isFile() && !stat.isSymbolicLink()) candidates.push({file,stat}); }
-    catch(e) {if(!['ENOENT','EACCES'].includes(e.code)) throw e;}
-  }
-  const source=candidates.sort((a,b)=>b.stat.mtimeMs-a.stat.mtimeMs)[0];
+  // One lstat per project folder, all at once (a home can hold hundreds of folders).
+  const probed = await Promise.all(folders
+    .filter(folder => folder.isDirectory() && !folder.isSymbolicLink())
+    .map(async folder => {
+      const file = path.join(root,folder.name,id+'.jsonl');
+      try { const stat=await fs.promises.lstat(file); return stat.isFile() && !stat.isSymbolicLink() ? {file,stat} : null; }
+      catch(e) { if(!['ENOENT','EACCES'].includes(e.code)) throw e; return null; }
+    }));
+  const source=probed.filter(Boolean).sort((a,b)=>b.stat.mtimeMs-a.stat.mtimeMs)[0];
   if(!source) throw new Error('Saved Claude session not found');
   return source;
 }
@@ -71,12 +72,20 @@ async function attachWorkspaceContext({context,getTarget,write,home,contextRoot=
   }
   const parts=[clean(context.text)];
   let bytes=Buffer.byteLength(parts[0]);
-  for(const id of new Set(context.sessionIds || [])) {
-    let source;
-    try { source=await findSessionSource(id,home); }
-    catch(error) {parts.push(`## Claude session ${id}\nSaved log unavailable: ${error.message}`);continue;}
-    if(bytes+source.stat.size>MAX_WORKSPACE_BYTES) throw new Error('Workspace snapshot exceeds the 64 MiB export limit; no context was attached');
-    const log=clean(await fs.promises.readFile(source.file,'utf8'));
+  // Resolve every session first (in parallel), then refuse the whole export if the recorded
+  // logs would exceed the limit — before reading any of them into memory.
+  const ids=[...new Set(context.sessionIds || [])];
+  const resolved=await Promise.all(ids.map(async id=>{
+    try { return {id,source:await findSessionSource(id,home)}; }
+    catch(error) { return {id,error}; }
+  }));
+  const totalBytes=resolved.reduce((sum,r)=>sum+(r.source?r.source.stat.size:0),0);
+  if(bytes+totalBytes>MAX_WORKSPACE_BYTES) throw new Error('Workspace snapshot exceeds the 64 MiB export limit; no context was attached');
+  const logs=await Promise.all(resolved.map(r=>r.source?fs.promises.readFile(r.source.file,'utf8'):null));
+  for(let i=0;i<resolved.length;i++) {
+    const {id,source,error}=resolved[i];
+    if(!source) {parts.push(`## Claude session ${id}\nSaved log unavailable: ${error.message}`);continue;}
+    const log=clean(logs[i]);
     parts.push(`## Complete recorded Claude session: ${id}\nSource: ${source.file}\nJSONL log (including tool records):\n${log}`);
     bytes+=Buffer.byteLength(parts[parts.length-1]);
   }

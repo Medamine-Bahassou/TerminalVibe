@@ -2,6 +2,7 @@ const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 let worker, pending, buffer = '';
+let _script = null; // the worker script never changes mid-run; reading it per respawn was a sync read on the snapshot path
 // The persistent PowerShell worker costs ~60-90 MB resident. It exists to
 // avoid a cold PowerShell spawn per snapshot, but once snapshots stop coming
 // (window minimized/backgrounded, no terminals) it should give the memory
@@ -24,8 +25,8 @@ function snapshot() {
   if (pending) return pending.promise;
   if (!worker) {
     // Read the script in Node: PowerShell cannot open a file inside app.asar.
-    let script;
-    try { script = fs.readFileSync(path.join(__dirname, 'windows-process-worker.ps1'), 'utf8'); }
+    let script = _script;
+    try { if (!script) script = _script = fs.readFileSync(path.join(__dirname, 'windows-process-worker.ps1'), 'utf8'); }
     catch (err) { return Promise.reject(err); } // a sync throw here would escape proc.js's refresh as an unhandled rejection
     worker = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], { windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
     const child = worker;

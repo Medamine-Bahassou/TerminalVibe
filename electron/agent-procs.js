@@ -83,7 +83,20 @@ async function scanLinuxFresh(paneId, ids = []) {
 function run(cmd, args) {
   return new Promise((resolve, reject) => execFile(cmd, args, { maxBuffer: 16 * 1024 * 1024, timeout: 8000, windowsHide: true }, (err, out) => err ? reject(err) : resolve(out)));
 }
+// Same 750ms cache + in-flight dedup as scanLinux above: the renderer polls
+// chat:bg-procs back to back with the other chat scans every second, and two `ps`
+// spawns per poll per open chat is pure waste.
+let _macCache = null; // { key, at, all }
+let _macInFlight = null; // { key, promise }
 async function scanMac(paneId) {
+  if (_macCache?.key === paneId && Date.now() - _macCache.at < 750) return _macCache.all;
+  if (_macInFlight?.key === paneId) return _macInFlight.promise;
+  const promise = scanMacFresh(paneId).then(all => { _macCache = { key: paneId, at: Date.now(), all }; return all; })
+    .finally(() => { if (_macInFlight?.promise === promise) _macInFlight = null; });
+  _macInFlight = { key: paneId, promise };
+  return promise;
+}
+async function scanMacFresh(paneId) {
   // Two listings: one with environments (to match), one without (clean command lines).
   const [withEnv, plain] = await Promise.all([run('ps', ['-Aww', '-E', '-o', 'pid=,ppid=,command=']), run('ps', ['-Aww', '-o', 'pid=,ppid=,lstart=,comm=,command='])]);
   const matched = new Set();
