@@ -62,7 +62,8 @@ let agentControl = null;
 const agentRequests = new Map();
 const secretStore = createSecretStore();
 const pendingSecretRequests = new Map();
-ipcMain.on('agent:result', (event, { id, result, error }) => {
+ipcMain.on('agent:result', (event, payload) => {
+  const { id, result, error } = payload || {};
   const pending = agentRequests.get(id);
   if (!pending || event.sender !== pending.sender) return;
   clearTimeout(pending.timer);
@@ -70,6 +71,7 @@ ipcMain.on('agent:result', (event, { id, result, error }) => {
   if (error) pending.reject(new Error(error)); else pending.resolve(result);
 });
 ipcMain.on('secret:resolve', (event, payload = {}) => {
+  if (!payload || typeof payload !== 'object') payload = {};
   const pending = pendingSecretRequests.get(payload.id);
   if (!pending || event.sender !== pending.sender) return;
   clearTimeout(pending.timer);
@@ -110,8 +112,8 @@ async function dispatchAgentRequest(request) {
       return { approved: true, name: parsed.name, envVar: parsed.name, alreadySet: true };
     }
   }
-  if (!mainWindow || mainWindow.isDestroyed() || mainWindow.webContents.isLoading()) throw new Error('Main window is not ready');
-  const sender = mainWindow.webContents;
+  const sender = mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents : null;
+  if (!sender || sender.isDestroyed() || sender.isLoading()) throw new Error('Main window is not ready');
   const sendRenderer = req => new Promise((resolve, reject) => {
     if (sender.isDestroyed() || sender.isLoading()) return reject(new Error('Main window is not ready'));
     const id = require('crypto').randomUUID();
@@ -495,7 +497,7 @@ function registerChatInputMenu(win) {
         items.push({
           label: suggestion,
           click: () => {
-            if (misspelledWord) contents.replaceMisspelling(suggestion);
+            if (misspelledWord) { if (!contents.isDestroyed()) contents.replaceMisspelling(suggestion); }
             else void contents.executeJavaScript(`window.electronAPI?.replaceChatSpelling(${JSON.stringify(suggestion)})`).catch(() => {});
           },
         });
@@ -615,6 +617,7 @@ let _settingsBoundsSync = null;
 
 function createSettingsWindow() {
   if (settingsWindow && !settingsWindow.isDestroyed()) { settingsWindow.focus(); return; }
+  if (!mainWindow || mainWindow.isDestroyed()) return;
 
   const bounds = mainWindow.getContentBounds();
   settingsWindow = new BrowserWindow({
@@ -647,6 +650,7 @@ function createSettingsWindow() {
   }
 
   settingsWindow.once('ready-to-show', () => {
+    if (!settingsWindow || settingsWindow.isDestroyed() || !mainWindow || mainWindow.isDestroyed()) return;
     try { settingsWindow.setAlwaysOnTop(true, 'screen-saver'); } catch {}
     settingsWindow.setBounds(mainWindow.getContentBounds());
     settingsWindow.show();
@@ -659,7 +663,7 @@ function createSettingsWindow() {
 
   // Keep the settings window covering the main window as it moves / resizes
   const syncBounds = () => {
-    if (!settingsWindow || settingsWindow.isDestroyed()) return;
+    if (!settingsWindow || settingsWindow.isDestroyed() || !mainWindow || mainWindow.isDestroyed()) return;
     settingsWindow.setBounds(mainWindow.getContentBounds());
   };
   _settingsBoundsSync = syncBounds;
@@ -668,13 +672,15 @@ function createSettingsWindow() {
 
   settingsWindow.on('closed', () => {
     if (_settingsBoundsSync) {
-      mainWindow.removeListener('resize', _settingsBoundsSync);
-      mainWindow.removeListener('move', _settingsBoundsSync);
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.removeListener('resize', _settingsBoundsSync);
+        mainWindow.removeListener('move', _settingsBoundsSync);
+      }
       _settingsBoundsSync = null;
     }
     settingsWindow = null;
     // Re-show the detached native views.
-    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('settings:window', { open: false });
+    if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) mainWindow.webContents.send('settings:window', { open: false });
   });
 }
 
@@ -686,7 +692,7 @@ ipcMain.on('settings:close', () => {
 ipcMain.on('settings:changed', () => {
   // The settings window never writes workspaces/terminals state; it only
   // merges settings fields into localStorage. Tell the main window to re-apply.
-  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('settings:changed');
+  if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) mainWindow.webContents.send('settings:changed');
 });
 
 // Renderer confirmed quitting (OS close button / quit shortcut). Allow the
@@ -698,7 +704,7 @@ ipcMain.on('app:close-confirmed', () => {
 
 // ── IPC: external links ──
 ipcMain.handle('shell:open-external', (_e, url) => {
-  if (typeof url === 'string' && /^https?:\/\//i.test(url)) shell.openExternal(url);
+  if (typeof url === 'string' && /^https?:\/\//i.test(url)) shell.openExternal(url).catch(() => {});
 });
 // Reveal only (never open): a chat link's target could be an executable.
 // 'dir' | 'file' | null: whether a path typed in a chat message exists (metadata only, never the contents).
@@ -1316,7 +1322,7 @@ function watchPtyExit(id, t, finishExit) {
       if (!entry.t.pid || entry.t.pid <= 1) continue;
       let alive = true;
       try { process.kill(entry.t.pid, 0); } catch (e) { alive = e.code !== 'ESRCH'; }
-      if (!alive) { exitWatchers.delete(wid); entry.finishExit(-1); }
+      if (!alive) { exitWatchers.delete(wid); try { entry.finishExit(-1); } catch {} }
     }
     if (exitWatchers.size === 0) { clearInterval(_exitWatchTimer); _exitWatchTimer = null; }
   }, 250);
@@ -1328,7 +1334,11 @@ function unwatchPtyExit(id, t) {
   if (exitWatchers.size === 0 && _exitWatchTimer) { clearInterval(_exitWatchTimer); _exitWatchTimer = null; }
 }
 const sendToRenderer = (channel, payload) => {
-  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(channel, payload);
+  // The window can be alive while its webContents is already destroyed (teardown); sending then throws.
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  const wc = mainWindow.webContents;
+  if (!wc || wc.isDestroyed()) return;
+  try { wc.send(channel, payload); } catch {}
 };
 
 ipcMain.handle('history:claude-image', (_e, query) => require('./claude-sessions').findClaudeImage(query));
@@ -1740,8 +1750,8 @@ ipcMain.handle('github:login-start', () => new Promise(resolve => {
     const m = /\b([A-Z0-9]{4}-[A-Z0-9]{4})\b/.exec(out);
     if (m) resolve({ code: m[1] }); // later calls are no-ops
   };
-  child.stdout.on('data', onData); child.stderr.on('data', onData);
-  child.stdin.end();
+  child.stdout?.on('data', onData); child.stderr?.on('data', onData);
+  child.stdin?.end();
 }));
 // The Pull requests page: every open PR of the GitHub repos behind the given project folders (the threads' projects).
 const PR_FIELDS = 'number,title,url,author,isDraft,createdAt,updatedAt,headRefName,labels,reviewDecision,reviewRequests';
@@ -1899,6 +1909,7 @@ function createTerminal(_e, { id, cols, rows, cwd, argv, executable, replaceIdle
       // terminal:exit to a renderer about to reuse this id
       const old = ptys.get(id);
       try { old.kill(); } catch {}
+      ptyFlow.get(id)?.stop(); ptyFlow.delete(id); // don't leave the replaced PTY's stall timer counting
       ptys.delete(id);
       notifyBusy.delete(id);
       ptyIO.delete(id);
@@ -2024,7 +2035,7 @@ function createTerminal(_e, { id, cols, rows, cwd, argv, executable, replaceIdle
 const openCodeMajors = new Map();
 async function openCodeIsV2(bin) {
   let key; try { key = `${bin}:${fs.statSync(resolveExecutable(bin)).mtimeMs}`; } catch { return false; }
-  if (!openCodeMajors.has(key)) openCodeMajors.set(key, providers.agentVersion(bin, terminalEnv()).then(v => parseInt(v) >= 2));
+  if (!openCodeMajors.has(key)) openCodeMajors.set(key, providers.agentVersion(bin, terminalEnv()).then(v => parseInt(v) >= 2, () => false));
   return openCodeMajors.get(key);
 }
 // Everything a pane starts inherits its id: the task manager finds a pane's processes by it, detached ones too. WSL passes
@@ -2034,12 +2045,14 @@ function paneEnv(id, env) {
     ...(process.platform === 'win32' ? { WSLENV: [env.WSLENV, 'TERMINALVIBE_PANE_ID'].filter(Boolean).join(':') } : {}) };
 }
 ipcMain.handle('terminal:create', async (e, spec) => createTerminal(e,
-  spec?.provider === 'opencode' && spec.executable ? { ...spec, openCodeV2: await openCodeIsV2(spec.executable) } : spec));
-ipcMain.on('terminal:resize', (_e, { id, cols, rows }) => {
+  spec?.provider === 'opencode' && spec.executable ? { ...spec, openCodeV2: await openCodeIsV2(spec.executable) } : spec || {}));
+ipcMain.on('terminal:resize', (_e, opts) => {
+  const { id, cols, rows } = opts || {};
   const t = ptys.get(id);
   if (t) { try { t.resize(cols, rows); } catch {} }
 });
-ipcMain.on('terminal:write', (_e, { id, data }) => {
+ipcMain.on('terminal:write', (_e, opts) => {
+  const { id, data } = opts || {};
   const t = ptys.get(id);
   if (!t) return;
   try {
@@ -2052,13 +2065,15 @@ ipcMain.on('terminal:write', (_e, { id, data }) => {
   } catch {}
 });
 // xterm parsed `n` chars of this terminal's output (see pty-flow.js).
-ipcMain.on('terminal:ack', (_e, { id, n }) => ptyFlow.get(id)?.ack(n));
+ipcMain.on('terminal:ack', (_e, opts) => { const { id, n } = opts || {}; ptyFlow.get(id)?.ack(n); });
 ipcMain.on('terminal:close', (_e, id) => {
   secretStore.revokePane(id);
   chatSdk?.stop(id); // a Chat tab's agent session goes with its tab (no-op until chat is first used)
   notifyBusy.delete(id); ptyIO.delete(id);
   const t = ptys.get(id);
   if (t) { try { t.kill(); } catch {} ptys.delete(id); }
+  ptyFlow.get(id)?.stop(); ptyFlow.delete(id);
+  if (t) unwatchPtyExit(id, t);
   if (t?.tvSshKill) require('child_process').execFile(resolveExecutable('ssh'), t.tvSshKill, { timeout: 15000, windowsHide: true }, () => {});
 });
 // Is this process still alive? Instant, unlike the cached Windows process table.
@@ -2199,7 +2214,7 @@ setInterval(() => {
       const event = finishStep(cur, runningProcessInfo(t.pid, { memo: true }), io, now);
       if (event) sendToRenderer('terminal:finished', { id, ...event });
     }
-  } finally { endProcTick(); }
+  } catch (err) { console.error('[notify] tick failed:', err); } finally { endProcTick(); }
 }, 1000);
 
 // Bring the sender's window to front (notification click).
@@ -2280,7 +2295,7 @@ ipcMain.handle('browser:devtools', (event, pageId, open, dock = 'bottom') => {
     external.on('resize', resize);
     external.on('closed', () => {
       if (state.external !== external || devtoolsViews.get(pageId) !== state) return;
-      page.closeDevTools();
+      if (!page.isDestroyed()) page.closeDevTools();
       closeDevToolsView(pageId);
     });
     resize();
@@ -2325,13 +2340,13 @@ function browserContextMenu(wc) {
     const host = wc.hostWebContents, win = host && !host.isDestroyed() && BrowserWindow.fromWebContents(host);
     if (!win) return;
     const nav = wc.navigationHistory || wc;
-    const openTab = url => host.send('browser:open-tab', { id: wc.id, url });
+    const openTab = url => { if (!host.isDestroyed()) host.send('browser:open-tab', { id: wc.id, url }); };
     const web = u => /^https?:\/\//i.test(u || '');
     const items = [];
     const group = list => { if (list.length) items.push(...(items.length ? [{ type: 'separator' }] : []), ...list); };
     if (p.linkURL) group([
       ...(web(p.linkURL) ? [{ label: 'Open link in new tab', click: () => openTab(p.linkURL) },
-        { label: 'Open link in default browser', click: () => shell.openExternal(p.linkURL) }] : []),
+        { label: 'Open link in default browser', click: () => { shell.openExternal(p.linkURL).catch(() => {}); } }] : []),
       { label: 'Copy link address', click: () => clipboard.writeText(p.linkURL) },
     ]);
     if (p.mediaType === 'image' && p.srcURL) group([
@@ -2352,7 +2367,7 @@ function browserContextMenu(wc) {
       { label: 'Reload', click: () => wc.reload() },
     ]);
     group([
-      { label: 'Find in page', accelerator: 'CmdOrCtrl+F', registerAccelerator: false, click: () => host.send('browser:find', wc.id) },
+      { label: 'Find in page', accelerator: 'CmdOrCtrl+F', registerAccelerator: false, click: () => { if (!host.isDestroyed()) host.send('browser:find', wc.id); } },
       { label: 'Inspect', click: () => inspectBrowserAt(wc, p.x, p.y) },
     ]);
     Menu.buildFromTemplate(items).popup({ window: win });
@@ -2361,7 +2376,7 @@ function browserContextMenu(wc) {
 // Inspect: open the tab's DevTools drawer (the renderer places it), then select the element once it's there.
 function inspectBrowserAt(wc, x, y) {
   const host = wc.hostWebContents;
-  if (!host || host.isDestroyed()) return;
+  if (!host || host.isDestroyed() || wc.isDestroyed()) return;
   if (devtoolsViews.has(wc.id)) { wc.inspectElement(x, y); return; }
   host.send('browser:devtools-toggle', wc.id);
   let tries = 0;
@@ -2393,20 +2408,20 @@ ipcMain.on('browser:create', (_e, id, url) => {
   bviewOwner.set(view.webContents, id);
   const gc = view.webContents;
   const sendEvent = (evt, data) => {
-    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('browser:event', { id, evt, ...data });
+    if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) mainWindow.webContents.send('browser:event', { id, evt, ...data });
   };
-  gc.setWindowOpenHandler(({ url: u }) => { if (/^https?:\/\//i.test(u)) shell.openExternal(u); return { action: 'deny' }; });
+  gc.setWindowOpenHandler(({ url: u }) => { if (/^https?:\/\//i.test(u)) shell.openExternal(u).catch(() => {}); return { action: 'deny' }; });
   gc.on('did-start-loading', () => sendEvent('did-start-loading'));
   gc.on('did-stop-loading', () => sendEvent('did-stop-loading'));
   gc.on('did-navigate', (_, u) => sendEvent('did-navigate', { url: u }));
   gc.on('did-navigate-in-page', (_, u) => sendEvent('did-navigate-in-page', { url: u }));
   gc.on('did-fail-load', (_e2, code, desc, u) => sendEvent('did-fail-load', { code, desc, url: u }));
   gc.on('page-title-updated', (_e2, title) => sendEvent('page-title-updated', { title }));
-  if (url) gc.loadURL(url);
+  if (url) gc.loadURL(url).catch(() => {}); // a failed/aborted navigation rejects: never an unhandled rejection
 });
 ipcMain.on('browser:resize', (_e, id, rect) => {
   const view = bviews.get(id);
-  if (view && rect) view.setBounds({ x: rect.x || 0, y: rect.y || 0, width: rect.width || 0, height: rect.height || 0 });
+  if (view && rect) { try { view.setBounds({ x: Math.round(Number(rect.x) || 0), y: Math.round(Number(rect.y) || 0), width: Math.round(Number(rect.width) || 0), height: Math.round(Number(rect.height) || 0) }); } catch {} }
 });
 ipcMain.on('browser:show', (_e, id) => {
   const view = bviews.get(id);
@@ -2418,12 +2433,12 @@ ipcMain.on('browser:hide', (_e, id) => {
 });
 ipcMain.on('browser:navigate', (_e, id, url) => {
   const view = bviews.get(id);
-  if (view && url) view.webContents.loadURL(url);
+  if (view && url && !view.webContents.isDestroyed()) view.webContents.loadURL(url).catch(() => {});
 });
-ipcMain.on('browser:back', (_e, id) => { const v = bviews.get(id); if (v && v.webContents.canGoBack()) v.webContents.goBack(); });
-ipcMain.on('browser:forward', (_e, id) => { const v = bviews.get(id); if (v && v.webContents.canGoForward()) v.webContents.goForward(); });
-ipcMain.on('browser:reload', (_e, id) => { const v = bviews.get(id); if (v) v.webContents.reload(); });
-ipcMain.on('browser:zoom', (_e, id, level) => { const v = bviews.get(id); if (v) v.webContents.setZoomLevel(level); });
+ipcMain.on('browser:back', (_e, id) => { const v = bviews.get(id); if (v && !v.webContents.isDestroyed() && v.webContents.canGoBack()) v.webContents.goBack(); });
+ipcMain.on('browser:forward', (_e, id) => { const v = bviews.get(id); if (v && !v.webContents.isDestroyed() && v.webContents.canGoForward()) v.webContents.goForward(); });
+ipcMain.on('browser:reload', (_e, id) => { const v = bviews.get(id); if (v && !v.webContents.isDestroyed()) v.webContents.reload(); });
+ipcMain.on('browser:zoom', (_e, id, level) => { const v = bviews.get(id); if (v && !v.webContents.isDestroyed() && Number.isFinite(Number(level))) v.webContents.setZoomLevel(Number(level)); });
 ipcMain.on('browser:destroy', (_e, id) => {
   const view = bviews.get(id);
   if (view) {
@@ -2467,14 +2482,17 @@ app.whenReady().then(async () => {
   }
   if (cliArgs.cmd === 'attach') {
     if (headlessAttach(cliArgs)) {
-      agentControl = await startAgentControl({ directory: path.join(CONFIG_DIR, 'control'), dispatch: dispatchAgentRequest });
+      try { agentControl = await startAgentControl({ directory: path.join(CONFIG_DIR, 'control'), dispatch: dispatchAgentRequest }); }
+      catch (err) { console.error('[agent-control]', err); }
       createWindow();
     }
     else app.quit();
     return;
   }
   // new / create / no-subcommand → open the GUI (new/create pre-build state)
-  if (cliArgs.cmd === 'new' || cliArgs.cmd === 'create') setupCliLaunch(cliArgs);
+  if (cliArgs.cmd === 'new' || cliArgs.cmd === 'create') {
+    try { setupCliLaunch(cliArgs); } catch (err) { console.error('[cli]', err.message); app.quit(); return; } // e.g. create -f missing.yaml: report, don't die on an unhandled rejection
+  }
   createWindow();
   // Phone companion app (TerminalVibe-mobile): LAN API over the renderer's threads. Off with "enabled": false in mobile.json.
   // Loaded only when enabled (checked by reading the config file, no module load); the pairing handlers

@@ -3,6 +3,7 @@ const os = require('node:os');
 const { execFile } = require('node:child_process');
 
 function wslLocation(cwd, platform) {
+  if (typeof cwd !== 'string') return null;
   return platform === 'win32' && /^[\\/]{2}wsl(?:\.localhost|\$)[\\/]([^\\/]+)([\\/].*)?$/i.exec(cwd);
 }
 

@@ -196,6 +196,7 @@ class Session {
     let buf = '';
     this.proc.stdout.on('data', d => {
       buf += d;
+      if (buf.length > 16 * 1024 * 1024) buf = buf.slice(-16 * 1024 * 1024); // a CLI streaming without newlines must not grow this without bound
       for (let i; (i = buf.indexOf('\n')) >= 0;) {
         const line = buf.slice(0, i).trim(); buf = buf.slice(i + 1);
         if (!line) continue;
@@ -212,7 +213,7 @@ class Session {
       this.alive = false; this.busy = false; this.asks.clear();
       const why = error || (code ? this.stderr.trim().split('\n').slice(-3).join('\n') || `exited with code ${code}`
         : signal ? `crashed (${signal})` : midTurn ? 'exited in the middle of a turn' : null);
-      if (midTurn) this.onCrash?.(why);
+      try { if (midTurn) this.onCrash?.(why); } catch (err) { console.error('[chat-sdk]', err); }
       this.rejectPending?.(Error(why || 'The agent exited'));
       this.emit('exit', { code, error: why, midTurn });
     };
@@ -634,7 +635,7 @@ class AcpSession extends Session {
   // The process died mid-turn: keep what it said and did, then mark the turn as cut short (the chat shows the line).
   onCrash(why) {
     this.flush();
-    for (const t of this.tools.values()) this.recordTool(t, true);
+    for (const t of this.tools.values()) try { this.recordTool(t, true); } catch (err) { console.error('[chat-sdk]', err); }
     this.tools.clear();
     this.record({ role: 'interrupt', reason: 'crash', text: why || '' });
   }
@@ -824,7 +825,7 @@ class AcpSession extends Session {
         if (this.activeRun === token) this.activeRun = null;
       }
     };
-    this.queue = this.queue.then(run);
+    this.queue = this.queue.then(run, run).catch(err => console.error('[chat-sdk] turn', err));
     return Promise.resolve(true);
   }
   endTurn(error) {
@@ -833,7 +834,7 @@ class AcpSession extends Session {
     // (interrupted), and only the kept entry still knows its name/input/callId for the same merged row.
     for (const [id, t] of [...this.tools]) {
       if (ASK_QUESTION_TOOL.test(t.name || '')) { this.tools.delete(id); continue; }
-      if (!t.endRecorded) { this.recordTool(t, false); t.endRecorded = true; }
+      if (!t.endRecorded) { try { this.recordTool(t, false); } catch (err) { console.error('[chat-sdk]', err); } t.endRecorded = true; }
       if (!DELEGATE_TOOL.test(t.name || '')) this.tools.delete(id);
     }
     const pendingQ = this.turnQuestion;
@@ -1212,8 +1213,9 @@ class OpenCodeSession extends Session {
       status: started || (meta.background && !end) ? 'running' : end?.status || (state.status === 'error' ? 'failed' : 'completed'), ms }, callId: part.id } : {};
     // A command run in the background (its job may have ended before its call's record).
     const jobEnd = end || (meta.shellID && this.endedJobs.get(meta.shellID)) || null;
+    const startDate = new Date(state.time?.start || Date.now()); // a garbage/overflowing start from the server must not throw RangeError here
     const bg = input.background && meta.shellID ? { bg: { command: String(input.command || ''), description: String(input.description || ''), status: jobEnd?.status || 'running',
-      taskId: meta.shellID, file: meta.file || null, startedAt: new Date(state.time?.start || Date.now()).toISOString(),
+      taskId: meta.shellID, file: meta.file || null, startedAt: (Number.isNaN(startDate.getTime()) ? new Date() : startDate).toISOString(),
       ...(jobEnd ? { endedAt: new Date().toISOString() } : {}) }, callId: part.id } : {};
     // A task's output wraps its report in <task …><task_result>: the report itself. A job's result is its report / output.
     const output = jobEnd?.text != null ? threads.toolOutput(jobEnd.text)
@@ -1228,7 +1230,7 @@ class OpenCodeSession extends Session {
   }
   onCrash(why) {
     this.flushParts();
-    for (const part of this.tools.values()) this.recordTool(part);
+    for (const part of this.tools.values()) try { this.recordTool(part); } catch (err) { console.error('[chat-sdk]', err); }
     this.tools.clear();
     this.record({ role: 'interrupt', reason: 'crash', text: why || '' });
   }
@@ -1329,7 +1331,7 @@ class OpenCodeSession extends Session {
       }
       await ended;
     };
-    this.queue = this.queue.then(run);
+    this.queue = this.queue.then(run, run).catch(err => console.error('[chat-sdk] turn', err));
     return Promise.resolve(true);
   }
   // One message to the server: "/compact" compacts, "/name args" runs one of OpenCode's own commands (the server fills
@@ -1356,7 +1358,7 @@ class OpenCodeSession extends Session {
     this.flushParts();
     clearTimeout(this.lateFlush);
     this.lateFlush = setTimeout(() => this.flushParts(), 800); // a final delta can follow the prompt's resolution
-    for (const part of this.tools.values()) this.recordTool(part);
+    for (const part of this.tools.values()) try { this.recordTool(part); } catch (err) { console.error('[chat-sdk]', err); }
     this.tools.clear();
     if (--this.waiting <= 0) { this.waiting = 0; this.setBusy(false, error ? { error } : {}); }
     else if (error) this.emit('idle', { error });
@@ -1517,7 +1519,7 @@ class ZCodeSession extends AcpSession {
       this.stopping = true;
       try { this.proc.kill('SIGINT'); } catch {}
     }
-    this.queue = this.queue.then(() => new Promise(resolve => {
+    this.queue = this.queue.catch(() => {}).then(() => new Promise(resolve => {
       if (!this.alive || rev !== (this.interruptRevision || 0)) {
         if (--this.waiting <= 0) { this.waiting = 0; this.setBusy(false); }
         return resolve();
@@ -1537,6 +1539,7 @@ class ZCodeSession extends AcpSession {
       let buf = '';
       proc.stdout.on('data', d => {
         buf += d;
+        if (buf.length > 16 * 1024 * 1024) buf = buf.slice(-16 * 1024 * 1024); // a CLI streaming without newlines must not grow this without bound
         for (let i; (i = buf.indexOf('\n')) >= 0;) {
           const line = buf.slice(0, i).trim(); buf = buf.slice(i + 1);
           let msg; try { msg = JSON.parse(line); } catch { continue; }
@@ -1551,12 +1554,12 @@ class ZCodeSession extends AcpSession {
         // stderr ends in a stack trace: its first line names the problem.
         const why = err?.message || this.turnError || (code && !this.stopping ? this.stderr.split('\n').find(l => /error/i.test(l))?.trim() || `exited with code ${code}` : null);
         this.stopping = false;
-        this.endTurn(why);
+        try { this.endTurn(why); } catch (err) { console.error('[chat-sdk]', err); }
         resolve();
       };
       proc.on('exit', code => finish(code));
       proc.on('error', err => finish(1, err));
-    }));
+    })).catch(err => console.error('[chat-sdk] turn', err));
     return Promise.resolve(true);
   }
   interrupt() {

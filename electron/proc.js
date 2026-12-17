@@ -277,8 +277,8 @@ function refreshWindowsProcessTable() {
     } catch {
       done();
     } };
-    require('./windows-process-snapshot').snapshot().then(onOutput, fallback);
-  }).finally(() => { _winRefresh = null; });
+    Promise.resolve().then(() => require('./windows-process-snapshot').snapshot()).then(onOutput, fallback);
+  }).finally(() => { _winRefresh = null; }).catch(() => {}); // never rejects: load-time and tick refreshes float unawaited
 }
 
 // Includes foreground pid + full command line (Linux) for tooltips when closing a tab.
@@ -321,7 +321,7 @@ function parseWslForeground(stdout) {
   if (fg === pgrp && SHELL_RE.test(shell)) return { running: false, name: null };
   const argv = rest.join('\n').split('\0').filter(Boolean);
   // npm sets its title to the whole command ("npm run build:w", cut at 15 characters): its first word is the name.
-  const name = INTERP_RE.test(comm) ? scriptName(argv, comm) : comm.split(' ')[0];
+  const name = INTERP_RE.test(comm) ? scriptName(argv, comm) : (comm || '').split(' ')[0]; // truncated output may omit comm entirely
   return { running: true, name: name || null, command: argv.join(' ') || null };
 }
 

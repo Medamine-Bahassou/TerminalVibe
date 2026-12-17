@@ -8,8 +8,13 @@ function translator(asks = new Map()) {
   const models = new Map(); // sessionID -> "provider/model" of its current step
   const shells = new Map(); // background shell id -> the file its output streams to
   const part = p => [{ type: 'message.part.updated', properties: { sessionID: p.sessionID, part: p } }];
-  const text = content => (content || []).filter(c => c.type === 'text').map(c => c.text).join('\n');
-  return ({ type, data: d = {} }) => {
+  const text = content => (Array.isArray(content) ? content : []).filter(c => c?.type === 'text').map(c => c.text).join('\n');
+  return event => {
+    // A null/scalar/typeless SSE payload must not throw here: the consumer would tear the stream down.
+    if (!event || typeof event !== 'object') return [];
+    const { type, data: rawData } = event;
+    const d = rawData && typeof rawData === 'object' ? rawData : {};
+    if (typeof type !== 'string') return [];
     const sessionID = d.sessionID;
     const idle = { type: 'session.idle', properties: { sessionID } };
     if (type === 'session.text.ended' || type === 'session.reasoning.ended') {
@@ -59,7 +64,7 @@ function translator(asks = new Map()) {
     }
     if (type === 'permission.replied') return [{ type, properties: d }];
     if (type === 'form.created') {
-      const form = d.form || {}, fields = (form.fields || []).filter(f => !f.hidden);
+      const form = d.form || {}, fields = (Array.isArray(form.fields) ? form.fields : []).filter(f => f && !f.hidden);
       asks.set(form.id, { sessionID: form.sessionID, fields });
       return [{ type: 'question.asked', properties: { id: form.id, sessionID: form.sessionID, questions: fields.map(f => ({
         question: f.description || f.title || form.title, header: f.title || '', multiple: f.type === 'multiselect',
@@ -180,6 +185,7 @@ function createClient({ baseUrl, headers }) {
           for await (const chunk of res.body) {
             const lines = (buffer + decoder.decode(chunk, { stream: true })).split('\n');
             buffer = lines.pop();
+            if (buffer.length > 16 * 1024 * 1024) buffer = buffer.slice(-16 * 1024 * 1024); // a server streaming without newlines must not grow this without bound
             for (const line of lines) {
               if (!line.startsWith('data:')) continue;
               let event; try { event = JSON.parse(line.slice(5)); } catch { continue; }

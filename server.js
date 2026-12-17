@@ -206,15 +206,19 @@ const appServer = http.createServer((req, res) => {
   if (parsed.pathname.startsWith("/local/")) {
     let filePath;
     try { filePath = decodeURIComponent(parsed.pathname.slice(7)); } catch { res.writeHead(400); res.end(); return; }
-    if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) { res.writeHead(404); res.end("Not found"); return; }
+    let stat;
+    try { stat = fs.statSync(filePath); } catch { res.writeHead(404); res.end("Not found"); return; }
+    if (!stat.isFile()) { res.writeHead(404); res.end("Not found"); return; }
     const ext = path.extname(filePath).toLowerCase();
     const mime = MIME_TYPES[ext] || "application/octet-stream";
-    const stat = fs.statSync(filePath);
+    // The file can vanish between stat and open: an unhandled stream 'error' would crash the server.
+    const stream = fs.createReadStream(filePath);
+    stream.on("error", () => { if (!res.headersSent) { res.writeHead(404); res.end("Not found"); } else res.destroy(); });
     res.writeHead(200, {
       "Content-Type": mime,
       "Content-Length": stat.size,
     });
-    fs.createReadStream(filePath).pipe(res);
+    stream.pipe(res);
     return;
   }
 
@@ -401,15 +405,16 @@ class PTYSession {
 
   write(data) {
     if (this._proc && this._running) {
-      this._proc.write(data);
+      try { this._proc.write(data); } catch {}
     }
   }
 
   resize(cols, rows) {
     this.cols = cols;
     this.rows = rows;
-    if (this._proc) {
-      this._proc.resize(cols, rows);
+    // node-pty resize throws after the process exits (ioctl EBADF): a late resize must not crash the server.
+    if (this._proc && this._running) {
+      try { this._proc.resize(cols, rows); } catch {}
     }
   }
 
@@ -417,7 +422,7 @@ class PTYSession {
     this._running = false;
     if (this._bpTimer) { clearTimeout(this._bpTimer); this._bpTimer = null; }
     if (this._proc) {
-      this._proc.kill();
+      try { this._proc.kill(); } catch {}
       this._proc = null;
     }
     // Clean up temp shell integration files
@@ -444,7 +449,11 @@ const wss = new WebSocketServer({ port: PORT, host: WS_HOST, maxPayload: 128 * 1
   }
 });
 
+wss.on("error", (err) => console.error("[ws]", err.message));
 wss.on("connection", (ws) => {
+  // A malformed frame (bad RSV/opcode, oversize message) makes ws emit 'error' on this socket:
+  // without a listener the EventEmitter throws and kills the server.
+  ws.on("error", () => {});
   const localSessions = [];
 
   ws.send(JSON.stringify({ type: "ready", port: PORT, sessionContextDrop:true, workspaceContextDrop:true, fileDrop:true, platform:process.platform }));
@@ -464,6 +473,9 @@ wss.on("connection", (ws) => {
       } catch {
         return;
       }
+      // Valid JSON can still be `null`/a scalar: msg.type would throw inside this async handler
+      // and crash the process as an unhandled rejection.
+      if (!msg || typeof msg !== 'object') return;
 
       switch (msg.type) {
         case 'file:save-temp': {

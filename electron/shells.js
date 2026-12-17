@@ -137,7 +137,8 @@ function saveSshHost(fields, oldName = '', file = sshConfigFile()) {
   const values = { HostName: host.hostName, User: host.user, Port: host.port };
   if (!oldName) {
     const block = [`Host ${host.name}`, ...Object.entries(values).filter(([, v]) => v).map(([k, v]) => `  ${k} ${v}`)].join('\n');
-    writeSshConfig(file, `${text}${text && !text.endsWith('\n') ? '\n' : ''}${text ? '\n' : ''}${block}\n`, before);
+    try { writeSshConfig(file, `${text}${text && !text.endsWith('\n') ? '\n' : ''}${text ? '\n' : ''}${block}\n`, before); }
+    catch (err) { return err.message; }
     return null;
   }
   const lines = text.split('\n'), block = sshBlock(lines, String(oldName));
@@ -151,7 +152,8 @@ function saveSshHost(fields, oldName = '', file = sshConfigFile()) {
     else if (value) body.splice(key === 'HostName' ? 0 : body.length, 0, `${indent}${key} ${value}`);
   }
   lines.splice(block.start, block.end - block.start, `${lines[block.start].match(/^\s*/)[0]}Host ${host.name}`, ...body);
-  writeSshConfig(file, lines.join('\n'), before);
+  try { writeSshConfig(file, lines.join('\n'), before); }
+  catch (err) { return err.message; }
   return null;
 }
 
@@ -160,7 +162,8 @@ function removeSshHost(name, file = sshConfigFile()) {
   const lines = (before ?? '').split('\n'), block = sshBlock(lines, String(name || ''));
   if (!block) return `${name} can only be removed in ~/.ssh/config`;
   lines.splice(block.top, block.end - block.top);
-  writeSshConfig(file, lines.join('\n').replace(/\n{3,}/g, '\n\n').replace(/^\n+/, ''), before);
+  try { writeSshConfig(file, lines.join('\n').replace(/\n{3,}/g, '\n\n').replace(/^\n+/, ''), before); }
+  catch (err) { return err.message; }
   return null;
 }
 
@@ -215,6 +218,7 @@ async function listShellsFresh() {
 
 // A saved shell may have been uninstalled: null makes the caller use the system default.
 function findShell(id) {
+  if (typeof id !== 'string' || !id) return null;
   // A saved WSL distro doesn't need the slow `wsl -l` scan (it boots the WSL VM) before the first terminal opens.
   if (process.platform === 'win32' && id?.startsWith('wsl:')) {
     const wsl = path.win32.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'wsl.exe');

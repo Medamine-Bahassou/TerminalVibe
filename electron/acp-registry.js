@@ -477,7 +477,7 @@ function createCatalog(opts = {}) {
       const insp = inspectAgainst(index, agentId, settings, env);
       if (insp.status !== 'unprepared') return insp;
       const agent = index.agents.find(a => a.id === agentId);
-      const dist = resolveDistribution(agent, { preference: settings.distribution || 'auto', target, commandOverride: !!String(settings.bin || '').trim() });
+      const dist = resolveDistribution(agent, { preference: settings.distribution || 'auto', target, commandOverride: !!String(settings.commandPath || settings.bin || '').trim() });
       const segments = dist && normalizeCommandPath(dist.binaryTarget.cmd);
       if (!dist || !segments) return { ...insp, status: 'unsupported' };
       onProgress?.({ stage: 'downloading' });
@@ -544,7 +544,10 @@ function createCatalog(opts = {}) {
     }
     const index = await recentIndex();
     const agent = index.agents.find(a => a.id === agentId);
-    const dist = resolveDistribution(agent, { preference: settings.distribution || 'auto', target, commandOverride: !!String(settings.bin || '').trim() });
+    // Same commandOverride test inspectAgainst uses (commandPath counts too), or a musl host with a
+    // commandPath override loses the gnu-binary fallback here and dist comes back undefined.
+    const dist = agent && resolveDistribution(agent, { preference: settings.distribution || 'auto', target, commandOverride: !!String(settings.commandPath || settings.bin || '').trim() });
+    if (!dist) throw new Error(`ACP agent has no distribution for this platform: ${agentId}`);
     const args = [...dist.args];
     if (dist.kind === 'npx' && !insp.local) args.unshift('-y', dist.package);
     if (dist.kind === 'uvx' && !insp.local) args.unshift(dist.package);

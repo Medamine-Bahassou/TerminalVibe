@@ -114,7 +114,11 @@ async function killServer(pid, port, self = process.pid) {
   if (!(await allServers()).some(server => server.pid === pid && server.port === port)) {
     throw new Error('That server is no longer listening.');
   }
-  process.kill(pid, 'SIGTERM');
+  try { process.kill(pid, 'SIGTERM'); }
+  catch (err) { // exited between the re-check and the signal
+    if (err.code === 'ESRCH') throw new Error('That server is no longer listening.');
+    throw err;
+  }
 }
 
 module.exports = { listRunningServers, killServer, allServers, parseSs, parseLsof, parseParents, normalize };

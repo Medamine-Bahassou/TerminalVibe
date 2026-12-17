@@ -14,6 +14,8 @@ function createPtyFlow(pty, stallMs = STALL_MS) {
   };
   return {
     sent(n) {
+      n = Number(n);
+      if (!Number.isFinite(n) || n <= 0) return; // a malformed count must not poison the backlog (NaN never resumes)
       unacked += n;
       if (timer || unacked <= HIGH) return;
       try { pty.pause(); } catch { return; }
@@ -25,6 +27,8 @@ function createPtyFlow(pty, stallMs = STALL_MS) {
       timer = setTimeout(() => { unacked = 0; resume(); }, stallMs);
     },
     ack(n) {
+      n = Number(n);
+      if (!Number.isFinite(n) || n <= 0) return;
       unacked = Math.max(0, unacked - n);
       if (!timer) return;
       if (unacked < LOW) resume(); else timer.refresh();

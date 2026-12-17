@@ -186,17 +186,20 @@ async function dirStamp(dir) {
   catch { return { path: dir, dir: true, mtimeMs: -1 }; }
 }
 
-function toolOutput(value) {
+// Depth-capped: agent tool output is arbitrary JSON (the line parser accepts 50k-deep nesting),
+// and recursing it unbounded overflows the stack (RangeError) inside chat teardown paths.
+function toolOutput(value, depth = 0) {
+  if (depth > 100) return '';
   let text = '';
   if (typeof value === 'string') {
-    try { const parsed = JSON.parse(value); if (parsed && typeof parsed === 'object') return toolOutput(parsed); } catch {}
+    try { const parsed = JSON.parse(value); if (parsed && typeof parsed === 'object') return toolOutput(parsed, depth + 1); } catch {}
     text = value;
-  } else if (Array.isArray(value)) text = value.map(toolOutput).filter(Boolean).join('\n');
+  } else if (Array.isArray(value)) text = value.map(v => toolOutput(v, depth + 1)).filter(Boolean).join('\n');
   else if (value && typeof value === 'object') {
-    if (value.output !== undefined) return toolOutput(value.output);
-    if (value.stdout !== undefined || value.stderr !== undefined) text = [value.stdout, value.stderr].filter(v => v != null && v !== '').map(toolOutput).join('\n');
-    else if (value.text !== undefined) return toolOutput(value.text);
-    else if (value.content !== undefined) return toolOutput(value.content);
+    if (value.output !== undefined) return toolOutput(value.output, depth + 1);
+    if (value.stdout !== undefined || value.stderr !== undefined) text = [value.stdout, value.stderr].filter(v => v != null && v !== '').map(v => toolOutput(v, depth + 1)).join('\n');
+    else if (value.text !== undefined) return toolOutput(value.text, depth + 1);
+    else if (value.content !== undefined) return toolOutput(value.content, depth + 1);
   }
   return text.length > 64000 ? text.slice(0, 64000) + '\n… output truncated' : text;
 }
@@ -946,6 +949,14 @@ async function saveImages(dir, items) {
   }));
 }
 
+const dirQueues = new Map(); // dir -> tail promise: one sync/delete at a time per thread folder
+function enqueueThreadDir(dir, fn) {
+  const tail = (dirQueues.get(dir) || Promise.resolve()).catch(() => {}).then(fn);
+  const settled = tail.catch(() => {});
+  dirQueues.set(dir, settled);
+  settled.then(() => { if (dirQueues.get(dir) === settled) dirQueues.delete(dir); });
+  return tail;
+}
 const written = new Map(); // dir -> metadata and parsed item references from the last write
 const savedHistories = new Map();
 const latestHistoryCache = new Map(); // dir -> { rev, metaKey, items, segments }
@@ -960,7 +971,11 @@ async function readSavedRecord(dir) {
     if (cached?.stamp === stamp) return cached;
     const raw = await fs.promises.readFile(file, 'utf8');
     const data = JSON.parse(raw);
-    const segments = Array.isArray(data?.segments) ? data.segments : [];
+    // Valid JSON with the wrong shape (hand-edited, cross-version) must not poison every later
+    // read: normalize segments once here so downstream never dereferences a missing/null/string items.
+    const segments = (Array.isArray(data?.segments) ? data.segments : [])
+      .filter(s => s && typeof s === 'object' && !Array.isArray(s))
+      .map(s => ({ ...s, items: Array.isArray(s.items) ? s.items : [] }));
     const sources = data?.sources && typeof data.sources === 'object' ? data.sources : null;
     if (savedHistories.size >= HISTORY_CACHE_LIMIT) savedHistories.delete(savedHistories.keys().next().value);
     const rec = { stamp, size: stat.size, segments, sources, raw };
@@ -1003,7 +1018,7 @@ const fileExists = p => fs.promises.access(p).then(() => true, () => false);
 
 // Refresh a thread's folder from the agents' transcripts and return its full history.
 // A session whose transcript is gone (deleted, cleaned up) keeps the copy saved earlier.
-async function syncThread(meta = {}, home = os.homedir(), root = threadsRoot(home)) {
+async function syncThreadInner(meta = {}, home = os.homedir(), root = threadsRoot(home)) {
   const dir = threadDir(meta.id, root);
   const segs = (Array.isArray(meta.segments) ? meta.segments : []).slice(-20);
   const savedRec = await readSavedRecord(dir);
@@ -1113,6 +1128,13 @@ async function syncThread(meta = {}, home = os.homedir(), root = threadsRoot(hom
     written.set(dir, { metadata, items, history, threadExists: true });
   }
   return merged;
+}
+
+// Serialize syncs and deletes per thread folder: a delete landing mid-sync used to either
+// resurrect the folder (sync rewrote it after the rm) or reject with ENOENT (rm between mkdir
+// and the writes). Queued, the delete runs only once the in-flight sync has finished writing.
+async function syncThread(meta = {}, home = os.homedir(), root = threadsRoot(home)) {
+  return enqueueThreadDir(threadDir(meta.id, root), () => syncThreadInner(meta, home, root));
 }
 
 function latestItems(segments, budget) {
@@ -1265,11 +1287,15 @@ async function forkThread({ meta, seg, item, id, title } = {}, home = os.homedir
 // Deleting a thread deletes its folder; the agents' own transcripts stay.
 async function deleteThread(id, home = os.homedir(), root = threadsRoot(home)) {
   const dir = threadDir(id, root);
-  written.delete(dir);
-  savedHistories.delete(dir);
-  latestHistoryCache.delete(dir);
-  await fs.promises.rm(dir, { recursive: true, force: true });
-  return true;
+  // Queued behind any in-flight sync of this folder (see syncThread): caches are cleared and the
+  // folder removed only after that sync settled, so it cannot rewrite/re-cache a deleted thread.
+  return enqueueThreadDir(dir, async () => {
+    written.delete(dir);
+    savedHistories.delete(dir);
+    latestHistoryCache.delete(dir);
+    await fs.promises.rm(dir, { recursive: true, force: true });
+    return true;
+  });
 }
 
 module.exports = { detectAgents, saveThreadAttachment, syncThread, threadHistory, threadHistorySince, threadHistoryPreview, subagentStatus, writeHandoff, forkThread, deleteThread, toolSummary, toolOutput, parseClaude, parseCodex, parseAcp, acpFile, fileChange, openCodeFiles, openCodeDbPath };

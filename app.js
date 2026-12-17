@@ -42,15 +42,19 @@
     if (!_tickerTimer) _tickerTimer = setInterval(tickPollers, 1000);
   }
   function tickPollers() {
-    _syncBrowserFocusPoll();
+    try { _syncBrowserFocusPoll(); } catch { }
     if (document.hidden) return;
     const now = Date.now();
     for (const p of _pollers) {
-      if (p.when && !p.when()) continue;
-      if (now - p.lastAt < p.every) continue;
-      if (p.sig) { const s = p.sig(); if (s === p.lastSig) continue; p.lastSig = s; }
-      p.lastAt = now;
-      p.fn();
+      // One poller's throw (stale DOM, failed IPC render) must not starve the
+      // pollers registered after it on every tick.
+      try {
+        if (p.when && !p.when()) continue;
+        if (now - p.lastAt < p.every) continue;
+        if (p.sig) { const s = p.sig(); if (s === p.lastSig) continue; p.lastSig = s; }
+        p.lastAt = now;
+        p.fn();
+      } catch { }
     }
   }
 
@@ -100,9 +104,12 @@
     const show = () => {
       if (!target?.isConnected || dismissed || !target.dataset.tip) return;
       if (target.closest('dialog:modal') && tip.showPopover) { tip.hidePopover(); tip.showPopover(); }
-      const processes = target.dataset.tipProcesses ? JSON.parse(target.dataset.tipProcesses) : null;
+      let processes = null, rows = null;
+      try { processes = target.dataset.tipProcesses ? JSON.parse(target.dataset.tipProcesses) : null; } catch { }
       // data-tip-rows: a heading (data-tip) over rows [{ icon: 'ph-…' | proc: '<process name>', text }].
-      const rows = target.dataset.tipRows ? JSON.parse(target.dataset.tipRows) : null;
+      try { rows = target.dataset.tipRows ? JSON.parse(target.dataset.tipRows) : null; } catch { }
+      if (!Array.isArray(processes)) processes = null;
+      if (!Array.isArray(rows)) rows = null;
       tip.classList.toggle('ws-process-tooltip', !!(processes || rows));
       tip.classList.toggle('ui-tooltip-wrap', target.hasAttribute('data-tip-wrap'));
       const attachmentPath = target.matches('.thr-image-ref[data-path]') ? target.dataset.path : '';
@@ -825,7 +832,7 @@
   // then opens the Edit element dialog with the pick and its screenshot.
   async function runElementPick(surface, btn, chat = null) {
     if (!surface) return;
-    if (btn.getAttribute('aria-pressed') === 'true') { surface.executeJavaScript('window.__tvPickCancel?.()').catch(() => {}); return; }
+    if (btn.getAttribute('aria-pressed') === 'true') { try { surface.executeJavaScript('window.__tvPickCancel?.()')?.catch(() => {}); } catch { } return; }
     btn.setAttribute('aria-pressed', 'true');
     const accent = getComputedStyle(document.body).getPropertyValue('--accent').trim() || '#4c8dff';
     let picked = null;
@@ -1347,7 +1354,7 @@
       const close = () => {
         bar.hidden = true;
         try { surface()?.stopFindInPage('clearSelection'); } catch {}
-        surface()?.focus();
+        try { surface()?.focus(); } catch {} // focus() throws on an unattached/destroyed guest
       };
       bar._close = close;
       input.addEventListener('input', () => run(true, true));
@@ -1968,7 +1975,9 @@
   function bufferLazyOutput(entry, data) {
     const text = typeof data === 'string' ? data : (entry._lazyDec ||= new TextDecoder()).decode(data, { stream: true });
     if (!text) return;
-    learnTerminalOutputUsernames(text);
+    // A throw in the username learner must not lose the chunk (or, on the
+    // Electron path, its flow-control ack): buffering itself is the priority.
+    try { learnTerminalOutputUsernames(text); } catch { }
     entry._lazyBuf = (entry._lazyBuf || '') + text;
     if (entry._lazyBuf.length > LAZY_BUF_MAX) {
       let cut = entry._lazyBuf.length - (LAZY_BUF_MAX >> 1); // trim to half: trimming to exactly MAX re-slices the whole buffer on every flood chunk
@@ -2001,10 +2010,19 @@
     if (entry.term && !_termIsHidden(entry)) {
       if (entry._lazyBuf) _flushLazyOutput(entry); // buffered hidden output lands first
       if (entry._flushing) bufferLazyOutput(entry, data); // chunked replay running: queue behind
-      else entry.term.write(data);
+      else {
+        // A disposed/context-lost xterm can throw on write; keep the data in
+        // the lazy ring instead of throwing into the caller's event handler.
+        try { entry.term.write(data); } catch { bufferLazyOutput(entry, data); }
+      }
     } else bufferLazyOutput(entry, data);
   }
   function writePtyData(result, id, data, flush) {
+    // Every chunk must reach exactly one ack (see CLAUDE.md flow control): a
+    // non-string/null chunk or a throwing ack/write below must never skip it,
+    // or main pauses this PTY forever.
+    if (typeof data !== 'string') data = data == null ? '' : String(data);
+    const ackN = n => { try { window.electronAPI.terminalAck?.(id, n); } catch { } };
     const entry = result?.term;
     if (entry) entry._lastOut = Date.now(); // lets a thread wait for an agent to settle
     if (entry && typeof data === 'string') {
@@ -2013,7 +2031,7 @@
     }
     if (entry && entry.type !== 'browser' && !entry.term) {
       if (data) bufferLazyOutput(entry, data);
-      window.electronAPI.terminalAck?.(id, data.length); // ack when buffered, not when written
+      ackN(data.length); // ack when buffered, not when written
       return;
     }
     if (entry && entry.type !== 'browser' && entry.term && _termIsHidden(entry, result)) {
@@ -2026,13 +2044,13 @@
       let ackLen = held.length;
       if (held) bufferLazyOutput(entry, held);
       if (data) { bufferLazyOutput(entry, data); ackLen += data.length; }
-      window.electronAPI.terminalAck?.(id, ackLen); // ack when buffered, as the lazy path
+      ackN(ackLen); // ack when buffered, as the lazy path
       return;
     }
     // Replay in progress: live data buffers behind the remaining slices.
     if (entry?.term && entry._flushing) {
       bufferLazyOutput(entry, data);
-      window.electronAPI.terminalAck?.(id, data.length);
+      ackN(data.length);
       return;
     }
     // Visible again with buffered hidden output (a show path that missed the
@@ -2040,7 +2058,7 @@
     if (entry?.term && entry._lazyBuf && !_termIsHidden(entry, result)) _flushLazyOutput(entry);
     if (entry?.term && entry._flushing) { // chunked replay just kicked off: queue behind it
       bufferLazyOutput(entry, data);
-      window.electronAPI.terminalAck?.(id, data.length);
+      ackN(data.length);
       return;
     }
     const xterm = entry?.type !== 'browser' && entry?.term;
@@ -2061,10 +2079,16 @@
       if (!data) return;
     }
     const rawLen = data.length; // ack the bytes main sent, not the masked copy
-    if (xterm) learnTerminalOutputUsernames(data);
-    const ack = () => window.electronAPI.terminalAck?.(id, rawLen);
-    if (xterm && !document.hidden) xterm.write(data, ack);
-    else { xterm?.write(data); ack(); }
+    let acked = false;
+    const ack = () => { if (!acked) { acked = true; ackN(rawLen); } };
+    // The privacy learner must never lose the chunk: its failure still writes.
+    try { if (xterm) learnTerminalOutputUsernames(data); } catch { }
+    // A disposed/context-lost xterm throwing on write must still ack, or this
+    // PTY pauses permanently.
+    try {
+      if (xterm && !document.hidden) xterm.write(data, ack);
+      else { xterm?.write(data); ack(); }
+    } catch { ack(); }
   }
 
   // Phone terminal mirror (the mobile-server long-poll): PTY output as it arrives, decoded with a
@@ -2096,7 +2120,7 @@
       api.onTerminalData(({ id, data }) => {
         const result = findTermById(id);
         if (result) {
-          const oscCwd = data.includes('\x1b]7;') && _extractOSC7CwdStr(data);
+          const oscCwd = typeof data === 'string' && data.includes('\x1b]7;') && _extractOSC7CwdStr(data);
           if (oscCwd) result.term.cwd = oscCwd;
         }
         writePtyData(result, id, data);
@@ -3381,20 +3405,31 @@
   // without exposing an Electron bridge to the rest of the app.
   const BROWSER_PROFILES_KEY = 'terminalvibe.browserProfiles';
   function readBrowserProfiles() {
-    const raw = localStorage.getItem(BROWSER_PROFILES_KEY);
-    if (raw) return JSON.parse(raw);
+    // Corrupt storage (or storage throwing, e.g. cookies disabled) must fall
+    // back to the default profile instead of throwing into every caller: the
+    // picker, profile create/edit/delete and boot all read through here and
+    // dereference meta.profiles unguarded.
+    try {
+      const raw = localStorage.getItem(BROWSER_PROFILES_KEY);
+      if (raw) {
+        const meta = JSON.parse(raw);
+        if (meta && typeof meta === 'object' && Array.isArray(meta.profiles) && meta.profiles.length) return meta;
+      }
+    } catch { }
     const meta = {
       profiles: [{ id: 'default', name: 'Default', avatar: '' }],
       active: 'default', default: 'default',
     };
-    const legacy = localStorage.getItem('ghostterm-state-v2');
-    if (legacy && !localStorage.getItem('ghostterm-state-v2:default')) {
-      localStorage.setItem('ghostterm-state-v2:default', legacy);
-    }
+    try {
+      const legacy = localStorage.getItem('ghostterm-state-v2');
+      if (legacy && !localStorage.getItem('ghostterm-state-v2:default')) {
+        localStorage.setItem('ghostterm-state-v2:default', legacy);
+      }
+    } catch { }
     return writeBrowserProfiles(meta);
   }
   function writeBrowserProfiles(meta) {
-    localStorage.setItem(BROWSER_PROFILES_KEY, JSON.stringify(meta));
+    try { localStorage.setItem(BROWSER_PROFILES_KEY, JSON.stringify(meta)); } catch { }
     return meta;
   }
   async function switchBrowserProfile(id) {
@@ -3425,7 +3460,7 @@
       if (meta.active === id) meta.active = meta.profiles[0].id;
       if (meta.default === id) meta.default = meta.profiles[0].id;
       writeBrowserProfiles(meta);
-      localStorage.removeItem('ghostterm-state-v2:' + id);
+      try { localStorage.removeItem('ghostterm-state-v2:' + id); } catch { }
       return meta;
     },
     profilesSetDefault: async id => {
@@ -4280,8 +4315,8 @@
   }
 
   function _useCanvas(entry) {
-    const term = entry.term;
-    if (term._canvasAddon || entry._canvasFailed) return;
+    const term = entry?.term;
+    if (!term || term._canvasAddon || entry._canvasFailed) return;
     if (typeof CanvasAddon === 'undefined') {
       _ensureRendererAddon('canvas').then(ok => {
         if (!ok) { entry._canvasFailed = true; return; }
@@ -4300,7 +4335,8 @@
   }
 
   function _releaseWebgl(entry) {
-    const term = entry.term;
+    const term = entry?.term;
+    if (!term) return; // terminal closed (and nulled) while a context-loss was pending
     try { term._webglAddon?.dispose(); } catch (e) { }
     term._webglAddon = null;
     // Disposing WebGL restores xterm's DOM renderer, not the previous addon.
@@ -4309,13 +4345,14 @@
   }
 
   function _disposeTermRenderers(term) {
+    if (!term) return;
     // xterm 5 disposes its core before its addons. Release renderers first,
     // while the core can still restore the default renderer during cleanup.
-    term._imageAddon?.dispose();
+    try { term._imageAddon?.dispose(); } catch { }
     term._imageAddon = null;
-    term._webglAddon?.dispose();
+    try { term._webglAddon?.dispose(); } catch { }
     term._webglAddon = null;
-    term._canvasAddon?.dispose();
+    try { term._canvasAddon?.dispose(); } catch { }
     term._canvasAddon = null;
   }
   // Attach WebGL on first show. While hidden the renderer is kept for a short
@@ -5406,6 +5443,7 @@
       event.preventDefault();
       return false;
     };
+    if (!entry.term?.element) return;
     entry.term.element.addEventListener('wheel', event => {
       if (!handleWheel(event)) event.stopImmediatePropagation();
     }, { capture: true, passive: false });
@@ -5453,16 +5491,18 @@
   function _flushLazyOutput(entry) {
     if (!entry._lazyBuf || !entry.term || entry._flushing) return;
     if (entry._lazyBuf.length <= 32768) {
-      const buf = entry._lazyBuf; entry._lazyBuf = '';
-      entry.term.write(buf);
+      const buf = entry._lazyBuf;
+      // A disposed/context-lost xterm can throw on write: keep the buffer for
+      // a later show instead of throwing into the tab-activation path.
+      try { entry.term.write(buf); entry._lazyBuf = ''; } catch { }
       return;
     }
     entry._flushing = true;
     const step = () => {
       if (!entry.term || entry.dead) { entry._flushing = false; return; }
       const slice = entry._lazyBuf.slice(0, 32768);
+      try { entry.term.write(slice); } catch { entry._flushing = false; return; }
       entry._lazyBuf = entry._lazyBuf.slice(32768);
-      entry.term.write(slice);
       if (entry._lazyBuf) setTimeout(step, 0);
       else entry._flushing = false;
     };
@@ -5828,15 +5868,18 @@
     // Clean terminals (and privacy off) skip the mask.
     const soon = () => {
       if (raf || microQueued) return;
+      // A scan racing terminal disposal (pending microtask/rAF after the tab
+      // closed) must fail quietly, not as an uncaught exception per keystroke.
+      const runScan = () => { try { scan(); } catch { } };
       if (scansThisFrame < 4) {
-        microQueued = true; queueMicrotask(scan);
+        microQueued = true; queueMicrotask(runScan);
         if (!frameReset) { frameReset = true; requestAnimationFrame(() => { scansThisFrame = 0; frameReset = false; }); }
         return;
       }
       if (term._maybePrivate !== false && (hideEmails || threadSettings.usernames === 'blur')) {
         term.element?.classList.add('privacy-pending');
       }
-      raf = requestAnimationFrame(scan);
+      raf = requestAnimationFrame(runScan);
     };
     term._refreshPrivacy = soon;
     term.onRender(() => { if (waiting) soon(); });
@@ -6627,6 +6670,10 @@
           try {
             if (entry.term) { _disposeTermRenderers(entry.term); entry.term.dispose(); }
           } catch { }
+          // Null the disposed xterm so stale closures (held-chunk timers,
+          // fit/focus rAFs, lazy flushes) see "no terminal" and take their
+          // buffered/ack paths instead of writing into a disposed terminal.
+          entry.term = null; entry.fit = null;
           _phoneTerms.delete(termId); // release the phone-mirror ring (up to 512KB of decoded output) with the terminal
         });
       }
@@ -6634,11 +6681,15 @@
       if (entry._msgCleanup) entry._msgCleanup();
       if (entry._resizeObs) { entry._resizeObs.disconnect(); entry._resizeObs = null; }
       if (entry._suspendTimer) { clearTimeout(entry._suspendTimer); entry._suspendTimer = null; }
+      if (entry._loadTimer) { clearTimeout(entry._loadTimer); entry._loadTimer = null; }
+      const cw = entry.browserContainer?.querySelector('.browser-content');
+      if (cw?._waitRo) { cw._waitRo.disconnect(); cw._waitRo = null; } // pre-size waiter: never fires on a removed tab
       if (entry.browserContainer) { entry.browserContainer.remove(); entry.browserContainer = null; }
       if (entry._viewCreated && window.electronAPI) { window.electronAPI.browserDestroy(entry.id); browserEventHooks.delete(entry.id); }
     }
     if (entry.el) {
       try { _termFitObserver.unobserve(entry.el); } catch { }
+      try { browserSlotRo.unobserve(entry.el); } catch { } // browser slots: stop observing the detached slot (leaked its webview subtree)
       if (entry.term) {
         if (entry.term._fitObserverRaf) cancelAnimationFrame(entry.term._fitObserverRaf);
         delete entry.term._fitObserverRaf;
@@ -8027,10 +8078,14 @@
 
       groupEl.appendChild(body);
 
-      // Hide split/browser/maximize buttons when group is too narrow
-      new ResizeObserver(() => {
+      // Hide split/browser/maximize buttons when group is too narrow. Skip
+      // while detached (cached workspace DOM re-attaches on switch-back, so
+      // the observer must stay alive; it just must not toggle a dead header).
+      const headerRo = new ResizeObserver(() => {
+        if (!groupEl.isConnected) return;
         header.classList.toggle('compact', groupEl.clientWidth < 300);
-      }).observe(groupEl);
+      });
+      headerRo.observe(groupEl);
 
       return groupEl;
     }
@@ -8518,8 +8573,13 @@
         // logs an ERR_ABORTED stack in main. Once the guest is attached, call
         // loadURL ourselves and swallow the benign abort.
         function setSurfaceUrl(surface, url) {
-          if (surface._guestReady && surface.loadURL) surface.loadURL(url).catch(() => { });
-          else surface.src = url;
+          // loadURL throws synchronously on an unattached/destroyed guest
+          // (e.g. the did-fail-load retry firing after the tab was closed);
+          // fall back to src, which is the pre-attach navigation path.
+          try {
+            if (surface._guestReady && surface.loadURL) surface.loadURL(url)?.catch(() => { });
+            else surface.src = url;
+          } catch { try { surface.src = url; } catch { } }
         }
 
         entry._loadUrl = loadUrl;
@@ -10469,12 +10529,14 @@
     if (!entry.dead) sendControl({ type: 'close', id: entry.id });
     clearTimeout(entry._resizeTimeout);
     cancelAnimationFrame(entry._fitObserverRaf);
-    _termFitObserver.unobserve(entry.el);
-    _disposeTermRenderers(entry.term);
-    entry.term.dispose();
+    if (entry.el) { try { _termFitObserver.unobserve(entry.el); } catch { } }
+    // entry.term is null when the bottom terminal was never opened (or its
+    // creation failed): disposing unguarded threw and aborted the close.
+    try { _disposeTermRenderers(entry.term); entry.term?.dispose(); } catch { }
+    entry.term = null; entry.fit = null;
     _phoneTerms.delete(entry.id); // as in removeTerminal: drop the phone-mirror ring with the terminal
-    const shown = !entry.el.hidden;
-    entry.el.remove();
+    const shown = entry.el ? !entry.el.hidden : false;
+    entry.el?.remove();
     if (owner._bottomTerminal !== entry) { renderChatBottomTabs(owner); return; }
     const next = list[i] || list[i - 1];
     if (next) { showChatBottomTerm(owner, next, shown); return; }
@@ -10489,7 +10551,7 @@
     entry.el.hidden = false;
     owner.el.classList.add('chat-bottom-open');
     renderChatBottomTabs(owner);
-    requestAnimationFrame(() => { fitTerm(entry, true); if (focus) entry.term.focus(); });
+    requestAnimationFrame(() => { fitTerm(entry, true); if (focus) entry.term?.focus(); });
   }
   // Inline rename in the tab strip: Enter or blur keeps it, Escape cancels; empty restores the default name.
   function renameChatBottomTerm(owner, entry) {
@@ -10503,7 +10565,7 @@
       if (done) return; done = true;
       if (keep) entry._title = input.value.trim().slice(0, 40) || 'Terminal';
       renderChatBottomTabs(owner);
-      entry.term.focus();
+      entry.term?.focus();
     };
     input.addEventListener('keydown', e => {
       e.stopPropagation(); // not the tablist's arrows/Delete
@@ -10615,7 +10677,7 @@
     if (!entry) { toggleChatBottomTerminal(owner, cmd); return; }
     if (entry.el.hidden) toggleChatBottomTerminal(owner);
     _sendStdinRaw(entry.id, new TextEncoder().encode(cmd));
-    entry.term.focus();
+    entry.term?.focus();
   }
   function toggleChatBottomTerminal(owner, runCmd) {
     owner = chatRightPanelHost(owner) || owner; // a side chat in the panel: the thread it belongs to gets the terminal
@@ -10653,9 +10715,11 @@
     entry.el = panel;
     bindChatBottomResize(owner, entry);
     if (typeof ensureTerminal === 'function') ensureTerminal(entry);
-    entry.term.open(panel.querySelector('.chat-bottom-screen'));
-    entry._termOpened = true;
-    setupTerminalWheel(entry);
+    if (entry.term) {
+      entry.term.open(panel.querySelector('.chat-bottom-screen'));
+      entry._termOpened = true;
+      setupTerminalWheel(entry);
+    }
     entry.opened = true;
     // Keep the chat as the active tab when its shell receives focus.
     panel.addEventListener('mousedown', e => { e.stopPropagation(); focusSlot(owner); });
@@ -16246,7 +16310,7 @@
     wv.addEventListener('did-navigate', sync);
     wv.addEventListener('did-navigate-in-page', e => { if (e.isMainFrame) sync(e); });
     wv.addEventListener('page-title-updated', e => name(e.title || host(input.value)));
-    wv.addEventListener('new-window', e => { e.preventDefault(); wv.loadURL(e.url).catch(() => {}); }); // stays in this page
+    wv.addEventListener('new-window', e => { e.preventDefault(); try { wv.loadURL(e.url)?.catch(() => {}); } catch { try { wv.src = e.url; } catch { } } }); // stays in this page
     // The page's icon on its tab (the globe until one arrives, and again on a new page).
     const setIcon = src => {
       const old = page._tab.querySelector(':scope > i, :scope > .cfp-tab-favicon');
@@ -16275,14 +16339,17 @@
         + `<span>Can’t reach ${escHtml(host(e.validatedURL || input.value))}</span><button type="button" class="cfp-empty-btn" data-web="retry">Try again</button></div>`);
     });
     wv.addEventListener('did-navigate', () => body.querySelector('.cfp-web-error')?.remove());
+    // getURL()/focus() throw on an unattached guest; the address bar is the fallback.
+    const urlNow = () => { try { return wv.getURL() || input.value; } catch { return input.value; } };
     const go = raw => {
       const v = raw.trim();
       if (!v) return;
       const u = /^[a-z][\w+.-]*:\/\//i.test(v) ? v : /^(localhost|127\.0\.0\.1)(:\d+)?(\/|$)/.test(v) ? 'http://' + v
         : /^[^\s]+\.[^\s]+$/.test(v) ? 'https://' + v : 'https://www.google.com/search?q=' + encodeURIComponent(v); // an address, else a search
-      wv.loadURL(u).catch(() => {});
+      // Before dom-ready (or after the panel closed) loadURL throws sync; src navigates instead.
+      try { wv.loadURL(u)?.catch(() => {}); } catch { try { wv.src = u; } catch { } }
     };
-    input.addEventListener('keydown', e => { e.stopPropagation(); if (e.key === 'Enter') { go(input.value); wv.focus(); } else if (e.key === 'Escape') { input.value = wv.getURL?.() || input.value; wv.focus(); } });
+    input.addEventListener('keydown', e => { e.stopPropagation(); if (e.key === 'Enter') { go(input.value); try { wv.focus(); } catch { } } else if (e.key === 'Escape') { input.value = urlNow(); try { wv.focus(); } catch { } } });
     input.addEventListener('focus', () => input.select());
     page.addEventListener('click', e => {
       const b = e.target.closest('[data-web]'), act = b?.dataset.web;
@@ -16297,12 +16364,12 @@
           e.stopPropagation(); // the document click handler would close the menu right away
           if (ctxEl.classList.contains('open') && ctxEl._owner === b) { hideCtxMenu(); return; }
           const r = b.getBoundingClientRect();
-          showCtxMenu({ pageX: r.right, pageY: r.bottom + 6, alignRight: true }, 'panel-web-more', { wv, url: () => wv.getURL?.() || input.value, panel: page.parentElement, page });
+          showCtxMenu({ pageX: r.right, pageY: r.bottom + 6, alignRight: true }, 'panel-web-more', { wv, url: urlNow, panel: page.parentElement, page });
           ctxEl._owner = b;
         }
       } catch {} // the webview API throws before its page is attached
       if (act === 'float') floatChatBrowser(page);
-      else if (act === 'tab') { const ws = wsOf(owner); if (ws) { addBrowserTab(ws.id, null, wv.getURL?.() || input.value); closeChatPanelTab(owner, page); } }
+      else if (act === 'tab') { const ws = wsOf(owner); if (ws) { addBrowserTab(ws.id, null, urlNow()); closeChatPanelTab(owner, page); } }
     });
     return page;
   }
@@ -22220,7 +22287,7 @@
         .filter(process => !_isHiddenWsProc(process.name));
       _wsProcsCache.set(wsp.id, { processes, termIds, ts: Date.now() });
       renderWsProcs(procsEl, processes, wsp.id);
-    });
+    }).catch(() => { _wsProcsCache.delete(wsp.id); }); // a failed poll must not repeat as an unhandled rejection every second
   }
 
   // Enter / Ctrl+C / Ctrl+D usually start or stop a process: re-check right
