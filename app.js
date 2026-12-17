@@ -1190,7 +1190,13 @@
   const THREAD_SHELVES = [['drafts', 'Drafts', 'ph-note-pencil'], ['pinned', 'Pinned', 'ph-push-pin'], ['working', 'Working', 'ph-circle-notch'],
     ['active', 'Threads', 'ph-chats-circle'], ['settled', 'Settled', 'ph-check-circle']];
   // sideModel ("harness|model") and sideEffort: a new side chat's picks; '' = the same as its thread.
-  let threadSettings = { harness: '', folder: 'scratch', titles: 'agent', usageDisplay: 'consumed', markdown: 'on', usernames: 'show', sideModel: '', sideEffort: '', dictation: 'vosk-model-small-en-us-0.15' };
+  let threadSettings = { harness: '', folder: 'scratch', titles: 'agent', usageDisplay: 'consumed', markdown: 'on', usernames: 'show', sideModel: '', sideEffort: '', dictation: 'vosk-model-small-en-us-0.15', maxMessages: '20' };
+  const threadMaxMessages = () => {
+    const raw = threadSettings.maxMessages;
+    if (raw === '' || raw == null) return 20;
+    const n = Number(raw);
+    return Number.isFinite(n) && n >= 0 ? Math.floor(n) : 20;
+  };
   const _workUsernameRecords = new Map(), _workUsernameMarkup = new WeakMap();
   const loadThreadSettings = s => {
     if (s && typeof s === 'object') threadSettings = { ...threadSettings, ...s };
@@ -20140,7 +20146,9 @@
     const prompts = interruptions.length ? [...flow.querySelectorAll(':is(.thr-msg.user, .thr-resumed, .thr-merge-status)[data-ts]')] : [];
     // A history over MAX_ITEMS shows only its latest items: a stop before them lost the prompt that followed it,
     // and with nothing to go before its row would drop to the bottom, under the turn running now.
-    const shownFrom = Math.max(0, ...[...flow.querySelectorAll('.thr-note[data-from]')].map(el => Number(el.dataset.from) || 0));
+    const olderPill = flow.querySelector('.thr-load-older-wrap');
+    const firstPromptTs = olderPill && prompts[0] ? (Number(prompts[0].dataset.ts) || 0) : 0;
+    const shownFrom = Math.max(firstPromptTs, ...[...flow.querySelectorAll('.thr-note[data-from]')].map(el => Number(el.dataset.from) || 0));
     // Where each interruption row belongs, ignoring the rows already shown (placed by an earlier call).
     const want = [];
     for (const { at, promptTs, why } of interruptions.sort((a, b) => a.at - b.at)) {
@@ -20309,13 +20317,17 @@
     flow.querySelectorAll('.thr-chat-error').forEach(el => el.remove());
     flow.querySelectorAll('.thr-msg[data-claude-sign-in]').forEach(addClaudeSignIn);
     const boundaries = [...flow.querySelectorAll(':is(.thr-msg.user, .thr-resumed, .thr-merge-status)[data-ts], .thr-interruption-status')];
+    const olderPill = flow.querySelector('.thr-load-older-wrap');
+    const firstVisibleTs = olderPill ? (Number(boundaries.find(el => el.dataset.ts)?.dataset.ts) || 0) : 0;
     // Claude Code's "[ede_diagnostic] …" closes a turn the user stopped; saved as an error before chat-sdk.js dropped it.
     for (const error of (tab.chat?.errors || []).filter(e => !/\[ede_diagnostic\]/.test(e.message))) {
+      if (firstVisibleTs && error.at && error.at < firstVisibleTs) continue;
       flow.querySelector('.thr-empty')?.remove();
       let next = boundaries.find(el => el.dataset.interruptedAt
         ? Number(el.dataset.interruptedAt) >= error.at
         : Number(el.dataset.ts) > error.at);
       while (next?.previousElementSibling?.matches('.thr-seg, .thr-note')) next = next.previousElementSibling;
+      if (olderPill && next === olderPill) next = olderPill.nextElementSibling;
       // Claude Code also writes an API error into the transcript as a reply: show that reply in red, not the error twice.
       const reply = [...flow.querySelectorAll('.thr-msg.assistant')].filter(el => !next || el.compareDocumentPosition(next) & Node.DOCUMENT_POSITION_FOLLOWING).at(-1);
       const signIn = /^Claude Code: /i.test(error.message) && claudeSignInRequired(error.message.replace(/^Claude Code: /i, ''));
@@ -20998,7 +21010,8 @@
     if (remaining.length) _pendingMsgs.set(ws.id, remaining); else _pendingMsgs.delete(ws.id);
     const awaitingTurnPrompt = !!_turns.get(ws.id)?.awaitingPrompt || remaining.some(p => !p.steer);
     const ctx = contextLines(ws);
-    const sigP = sig + '|r' + [...resumed].join(',') + '|p' + remaining.length + (working ? '|w' : '') + (awaitingTurnPrompt ? '|awaiting-prompt' : '') + '|c' + ctx.key + (flow._fullHistory ? '|all' : '');
+    const maxTurns = threadMaxMessages();
+    const sigP = sig + '|r' + [...resumed].join(',') + '|p' + remaining.length + (working ? '|w' : '') + (awaitingTurnPrompt ? '|awaiting-prompt' : '') + '|c' + ctx.key + '|m' + maxTurns + (flow._fullHistory ? '|all' : '');
     flow._lastPollLocalKey = `${segs.length}|${remaining.length}|${working ? 1 : 0}|${awaitingTurnPrompt ? 1 : 0}|${liveThreadAgent(ws) ? 1 : 0}|${ctx.key}|${t?.resumes?.length || 0}|${t?.stopped?.length || 0}`;
     if (sigP === (surface === thrPage ? _flowSig : flow.dataset.signature)) return;
     // Below the unchanged-return: same hist ⇒ same max, already computed. Loop, not flatMap+spread (arg-limit risk on long chats).
@@ -21109,15 +21122,8 @@
           + (bg.tail?.trim() ? `<pre class="thr-tool-output thr-bg-out" tabindex="0" role="region" aria-label="Latest output">${escHtml(bg.tail.trimEnd())}</pre>` : '<div class="thr-bg-empty">No output yet</div>')
           + '</div>').join('')}</div></details>`;
     };
-    // Windowing pre-pass: over THREAD_WINDOW_TURNS turns only the last 120
-    // reach the DOM (see below), but every turn's HTML (mdLite, highlight,
-    // userTextHtml) was still being built. Count turns cheaply first; the
-    // build below then skips windowed-out turns entirely, leaving an empty
-    // placeholder chunk per skipped turn so chunk indices/counts — and the
-    // existing _windowStart/_hiddenHead logic — are unchanged. Expansion
-    // (showFullThreadHistory) and find set _fullHistory, which disables
-    // skipping and rebuilds everything.
-    const THREAD_WINDOW_TURNS = 300;
+    // Windowing pre-pass: show only the latest `maxTurns` messages (default 20, customizable in Settings)
+    // until the reader clicks the centered "Load N older messages" pill at the top (or searches via Find).
     let _turnTotal = 0;
     for (let i = 0; i < segs.length; i++) {
       const res = hist[i];
@@ -21125,9 +21131,12 @@
       for (const m of res.items) if (m.role === 'user' || (m.role === 'event' && !m.inTurn)) _turnTotal++;
     }
     let _skipUntilTurn = 0, _turnIdx = 0, _builtChunkStart = -1;
-    if (!flow._fullHistory && !(surface === thrPage && thrFind.q) && _turnTotal > THREAD_WINDOW_TURNS) {
-      if (flow._seenFor !== ws.id) flow._windowStartTurn = undefined;
-      _skipUntilTurn = Math.min(flow._windowStartTurn ??= (_turnTotal - 120), _turnTotal - 1);
+    if (maxTurns > 0 && !flow._fullHistory && !(surface === thrPage && thrFind.q) && _turnTotal > maxTurns) {
+      if (flow._seenFor !== ws.id || flow._windowMax !== maxTurns) {
+        flow._windowStartTurn = undefined;
+        flow._windowMax = maxTurns;
+      }
+      _skipUntilTurn = Math.min(flow._windowStartTurn ??= (_turnTotal - maxTurns), _turnTotal - 1);
     }
     segs.forEach((seg, i) => {
       if (forkNote && !seg.frozen) { html += forkNote; forkNote = ''; lastHead = ''; }
@@ -21376,18 +21385,16 @@
     // A very long chat renders only its latest turns until the reader scrolls near the top (or searches / jumps
     // back): a chat tab switch lays out every rendered row, so 600+ rows cost ~250ms per switch. The window's start
     // stays put as turns arrive, so a new message adds one chunk instead of shifting (and re-rendering) them all.
-    if (flow._seenFor !== ws.id) { flow._fullHistory = false; flow._windowStart = undefined; flow._windowStartTurn = undefined; }
+    if (flow._seenFor !== ws.id) { flow._fullHistory = false; flow._windowStart = undefined; flow._windowStartTurn = undefined; flow._windowMax = maxTurns; }
     if (surface === thrPage && thrFind.q) flow._fullHistory = true; // an open find searches the whole chat
-    // ponytail: over 300 chunks only the last 120 render, and the rest comes in at once; page it if one expand gets slow.
     let start = 0;
-    if (_skipUntilTurn > 0 && _builtChunkStart >= 0) start = Math.min(_builtChunkStart, chunks.length - 1); // placeholders already blank the head
-    else if (!flow._fullHistory && chunks.length > 300) start = Math.min(flow._windowStart ??= chunks.length - 120, chunks.length - 1);
-    flow._hiddenHead = start;
-    if (start && !flow._windowScroll) {
-      flow._windowScroll = true;
-      flow.addEventListener('scroll', () => { if (flow._hiddenHead && flow.scrollTop < flow.clientHeight) showFullThreadHistory(flow); }, { passive: true });
+    if (_skipUntilTurn > 0 && _builtChunkStart >= 0) start = Math.min(_builtChunkStart, chunks.length - 1);
+    flow._hiddenHead = _skipUntilTurn > 0 ? start || _skipUntilTurn : 0;
+    const shownChunks = start ? chunks.slice(start) : chunks;
+    if (_skipUntilTurn > 0) {
+      shownChunks.unshift(`<div class="thr-load-older-wrap"><button type="button" class="thr-load-older" data-act="load-older"><i class="ph ph-clock-counter-clockwise" aria-hidden="true"></i><span>Load ${_skipUntilTurn} older message${_skipUntilTurn === 1 ? '' : 's'}</span></button></div>`);
     }
-    const content = updateThreadHistory(flow, start ? chunks.slice(start) : chunks);
+    const content = updateThreadHistory(flow, shownChunks);
     // Fade in assistant replies the first time they appear (not on re-renders or when opening a thread).
     const firstPaint = flow._seenFor !== ws.id;
     if (firstPaint) { flow._seenFor = ws.id; flow._seenMsgs = new Set(); }
@@ -21726,6 +21733,8 @@
     // scrollTop instead of compensating), jumping the reading position on close. The toggle
     // handler below re-applies the pre-click distance-from-bottom after fill.
     flow.addEventListener('click', e => {
+      const olderBtn = e.target.closest('.thr-load-older');
+      if (olderBtn) { e.preventDefault(); showFullThreadHistory(flow); return; }
       const sc = e.target.closest?.('.thr-turn-scroll');
       if (sc) flow._fadeAnchor = { sc, top: sc.scrollTop, h: sc.scrollHeight, at: Date.now() };
     }, { capture: true });
@@ -26345,8 +26354,10 @@
     // Threads
     refreshThreadHarnessSetting();
     // (set-thread-titles is filled and set by refreshThreadHarnessSetting, which maps older picks.)
-    for (const [id, key] of [['set-thread-harness', 'harness'], ['set-thread-side-effort', 'sideEffort'], ['set-thread-folder', 'folder'], ['set-thread-usage', 'usageDisplay'], ['set-thread-markdown', 'markdown']]) {
-      document.getElementById(id).value = threadSettings[key];
+    for (const [id, key] of [['set-thread-harness', 'harness'], ['set-thread-side-effort', 'sideEffort'], ['set-thread-folder', 'folder'], ['set-thread-usage', 'usageDisplay'], ['set-thread-markdown', 'markdown'], ['set-thread-max-messages', 'maxMessages']]) {
+      const el = document.getElementById(id);
+      if (!el) continue;
+      el.value = String(threadSettings[key] ?? (key === 'maxMessages' ? '20' : ''));
       const dd = document.querySelector(`.custom-dropdown[data-for="${id}"]`);
       if (dd) initCustomDropdown(dd);
     }
@@ -28928,11 +28939,16 @@
       saveState();
     });
   }
-  for (const [id, key] of [['set-thread-harness', 'harness'], ['set-thread-side-model', 'sideModel'], ['set-thread-side-effort', 'sideEffort'], ['set-thread-folder', 'folder'], ['set-thread-titles', 'titles'], ['set-thread-usage', 'usageDisplay'], ['set-thread-markdown', 'markdown']])
-    document.getElementById(id).addEventListener('change', e => {
+  for (const [id, key] of [['set-thread-harness', 'harness'], ['set-thread-side-model', 'sideModel'], ['set-thread-side-effort', 'sideEffort'], ['set-thread-folder', 'folder'], ['set-thread-titles', 'titles'], ['set-thread-usage', 'usageDisplay'], ['set-thread-markdown', 'markdown'], ['set-thread-max-messages', 'maxMessages']])
+    document.getElementById(id)?.addEventListener('change', e => {
       threadSettings = { ...threadSettings, [key]: e.target.value };
       if (key === 'usageDisplay') { renderUsageModal(); document.querySelectorAll('.thr-ctx-ring').forEach(el => setUsageMeter(el, 'meterPlan', el.dataset.meterPlan && JSON.parse(el.dataset.meterPlan))); }
       if (key === 'markdown') syncChatInputLinks();
+      if (key === 'maxMessages') {
+        const flow = thrPage?.querySelector('#sbr-thread-flow');
+        if (flow) { flow._fullHistory = false; flow._windowStart = undefined; flow._windowStartTurn = undefined; flow._windowMax = undefined; }
+        if (curChat()) void refreshThreadFlow(curChat());
+      }
       saveState();
     });
 

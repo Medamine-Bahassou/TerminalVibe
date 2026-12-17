@@ -67,6 +67,17 @@
 #sbr-thread .thr-seg-meta { font-family:var(--mono-font); font-size:11px; }
 #sbr-thread .thr-note { display:flex; align-items:center; gap:6px; font-size:12px; color:var(--dim-text); }
 #sbr-thread .thr-note i { font-size:13px; }
+:is(#sbr-thread, .thr-flow) .thr-load-older-wrap { display:flex; justify-content:center; padding:8px 0 6px; }
+body :is(#sbr-thread, .thr-flow) .thr-load-older {
+  display:inline-flex; align-items:center; gap:6px; height:28px; padding:0 12px;
+  border-radius:999px !important; border:1px solid var(--border); background:var(--ui-surface);
+  color:var(--muted-text); font:500 12px/1 var(--ui-font); cursor:pointer;
+  transition:background-color 140ms, border-color 140ms, color 140ms;
+}
+body :is(#sbr-thread, .thr-flow) .thr-load-older > i { font-size:13px; }
+body :is(#sbr-thread, .thr-flow) .thr-load-older:hover { background:var(--ui-hover); border-color:color-mix(in srgb,var(--fg) 22%,transparent); color:var(--fg); }
+body :is(#sbr-thread, .thr-flow) .thr-load-older:focus-visible { outline:none; box-shadow:0 0 0 2px var(--bg), 0 0 0 4px color-mix(in srgb,var(--accent) 60%,transparent); }
+@media (prefers-reduced-motion: reduce) { body :is(#sbr-thread, .thr-flow) .thr-load-older { transition:none; } }
 /* Your prompt: soft rounded bubble on the right. */
 #sbr-thread .thr-msg { display:flex; flex-direction:column; gap:4px; min-width:0; contain:style; }
 /* Full-width row so hovering anywhere beside the bubble shows copy + time; the bubble stays right. */

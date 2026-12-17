@@ -1098,6 +1098,23 @@ The quick brown fox jumps over the lazy dog
               </div>
               <div data-setting class="settings-row flex items-center justify-between px-3 py-2.5 gap-4 hover:bg-white/[0.01]">
                 <div class="flex flex-col gap-1">
+                  <label for="set-thread-max-messages" class="settings-row-title text-[12.5px] font-medium text-[var(--fg)]">Max visible messages</label>
+                  <span class="settings-row-desc text-[11px] text-[var(--muted-text)] leading-tight">Initial messages shown per thread. Older messages can be loaded with one click</span>
+                </div>
+                <div class="flex items-center justify-end gap-3 shrink-0">
+                  <select id="set-thread-max-messages" class="native-select-hidden">
+                    <option value="10">10 messages</option>
+                    <option value="20">20 messages</option>
+                    <option value="40">40 messages</option>
+                    <option value="80">80 messages</option>
+                    <option value="150">150 messages</option>
+                    <option value="0">All messages</option>
+                  </select>
+                  <div class="custom-dropdown" data-for="set-thread-max-messages"></div>
+                </div>
+              </div>
+              <div data-setting class="settings-row flex items-center justify-between px-3 py-2.5 gap-4 hover:bg-white/[0.01]">
+                <div class="flex flex-col gap-1">
                   <label for="set-thread-usage" class="settings-row-title text-[12.5px] font-medium text-[var(--fg)]">Usage display</label>
                   <span class="settings-row-desc text-[11px] text-[var(--muted-text)] leading-tight">Show remaining or consumed quota in usage limits</span>
                 </div>
