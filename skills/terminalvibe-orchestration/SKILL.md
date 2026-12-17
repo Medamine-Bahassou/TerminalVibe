@@ -331,6 +331,58 @@ displayed. The acknowledgment confirms a navigation request, not page-load
 success. No terminal keystrokes or external desktop browser are needed. If a
 mutation times out, inspect `list` before retrying to avoid duplicate panes.
 
+## Drive the page: e2e `act` with a live cursor preview
+
+`act` performs real clicks, typing, scrolling, hover and key presses inside an
+existing browser pane — the e2e counterpart of `read`. The tab is brought to
+the front, and the user watches a live preview: an "Agent is controlling this
+tab" badge, the AI cursor diving to the target along an arc, a ring around
+the target element, and a ripple on click. Check `browserAct` in
+`list.capabilities` first; if absent, the running backend/page needs updating
+(do not work around it).
+
+Target one element per call, most specific first: `{"ref":"c0"}` or
+`{"ref":"l2"}` from a browser `read` (refs are per-read; re-read after
+navigations or major re-renders), `{"selector":"#submit"}`, `{"text":"Sign in"}`
+(visible text, exact match preferred), `{"label":"Search"}` (aria-label,
+placeholder or associated label), or `{"x":120,"y":300}` in page coordinates.
+
+```sh
+node scripts/tv.js act '{"paneId":"BROWSER_ID","action":"click","target":{"text":"Sign in"}}'
+node scripts/tv.js act '{"paneId":"BROWSER_ID","action":"type","target":{"label":"Search"},"text":"youtube","submit":true}'
+node scripts/tv.js act '{"paneId":"BROWSER_ID","action":"scroll","dy":900}'
+node scripts/tv.js act '{"paneId":"BROWSER_ID","action":"press","key":"Escape"}'
+node scripts/tv.js act '{"paneId":"BROWSER_ID","action":"wait","ms":800}'
+```
+
+Actions: `click`, `hover`, `type` (replaces the field value unless
+`"clear":false`; `"submit":true` presses Enter afterwards), `scroll`
+(`dy`/`dx` pixels, default one viewport; or a target to scroll into view),
+`press` (one key: a character or Enter/Escape/Tab/Backspace/Arrow…, sent to
+the focused element), `wait` (`ms` 0–10000). The AI cursor appears on the
+first action of a workflow and stays visible between steps for as long as
+the workflow/test runs — it never auto-hides: pass `"finish":true` on the
+last act to fade it then. Only the dive trail (3s) and the action tooltip
+(5s) time out after each step arrives. The result reports `acted`,
+the new `url`/`title`, and what it targeted; `acted:false` with a `reason`
+means nothing was clicked or typed (target gone, password field, cross-origin
+iframe) — adjust the target or `read` again instead of retrying blindly.
+Typing into password fields is refused: the user enters credentials
+themselves (see the secret flow). After a navigation-causing click, `read`
+the pane to confirm the new page before continuing. In web mode only
+same-origin iframes can be driven; cross-origin pages return `acted:false`.
+
+Chat panes: a browser opened from the chat UI lives merged in the chat tab's
+right panel (beside the conversation), not in a separate browser tab — chat
+links open there by default. `list` shows it as `panelBrowser: {url}` on the
+chat pane. `navigate`, `act` and browser-parameter `read`
+(`maxChars`/`offset`/`full`, or `"browser":true`) addressed to that chat
+paneId operate on the panel page in place (results carry
+`"via":"chat-panel"`); `navigate` opens the panel if none is up. A plain
+chat `read` with `lines` still returns the transcript. Prefer this merged
+panel over launching a separate browser tab when the user is working in a
+chat and wants to watch the agent drive the page beside the conversation.
+
 ## Inspect terminals and browser tabs
 
 For "what is each terminal doing?", run `list` once and `read` each relevant

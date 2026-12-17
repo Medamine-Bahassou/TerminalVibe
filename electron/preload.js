@@ -234,6 +234,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // Native WebContentsView browser tabs (owned in the main process)
   browserCreate: (id, url) => ipcRenderer.send('browser:create', id, url),
   browserRead: (id, options) => ipcRenderer.invoke('browser:read', id, options),
+  browserAct: (id, act) => ipcRenderer.invoke('browser:act', id, act),
   browserResize: (id, rect) => ipcRenderer.send('browser:resize', id, rect),
   browserShow: (id) => ipcRenderer.send('browser:show', id),
   browserHide: (id) => ipcRenderer.send('browser:hide', id),

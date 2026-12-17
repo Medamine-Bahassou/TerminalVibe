@@ -102,6 +102,7 @@ async function dispatchWithCapabilities(request, dispatch) {
     if (!state.capabilities?.launchAsTab) throw new Error('The running TerminalVibe page lacks launchAsTab. No panes were changed. Save active terminal work, then refresh the page or restart Electron to load the update.');
   }
   const capability = request.method === 'navigate' ? 'browserNavigate'
+    : request.method === 'act' ? 'browserAct'
     : request.method === 'launch' && hasBrowser(request.params?.layout) ? 'browserLaunch'
     : (['secret-request', 'secret-list', 'secret-exec'].includes(request.method) || (request.method === 'launch' && hasSecrets(request.params?.layout))) ? 'secretRequest'
     : null;

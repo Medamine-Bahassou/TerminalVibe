@@ -145,7 +145,7 @@ async function main(args) {
   const originalArgs = [...args];
   const method = args.shift();
   if (!method || method === '--help') {
-    console.log('tv.js pair --provider claude|codex [--prompt TEXT] [--cwd DIR]\ntv.js context [--provider claude|codex]\ntv.js instances | list | launch|arrange --file FILE|- | read|send|focus|resize|place|navigate JSON\ntv.js secret-list | secret-request JSON | secret-exec JSON\nsecret-request: {name:"API_KEY",reason:"Why it is needed",replace?:false} (prompts user; returns only variable name, never value)\nsecret-exec: {secrets:["API_KEY"],cwd:"/abs/dir",command:"..."|argv:[...],timeoutMs?:60000} (injects secrets and redacts output)\nnavigate: {paneId,url:"https://example.com/"}\nlaunch in current split: {workspaceId,anchorPaneId,placement:{mode:"tab"},layout:LEAF}\nlaunch browser leaf: {name:"Browser",type:"browser",url:"https://example.com/"}\nread: terminal {paneId,lines:100} or browser {paneId,maxChars:20000,offset:0}\nresize: {paneId,width:"min"|"auto"|PIXELS,height:"min"|"auto"|PIXELS}\nplace: {paneId,anchorPaneId,side:"left"|"right"|"top"|"bottom",compact:true}\nThe instance hosting this process is selected automatically, then TERMINALVIBE_CONTROL_FILE, then a sole live instance. Use --instance FILE otherwise.\nlaunch --inspect includes pane snapshots. JSON also accepts --file FILE|- (UTF-8 BOM supported).');
+    console.log('tv.js pair --provider claude|codex [--prompt TEXT] [--cwd DIR]\ntv.js context [--provider claude|codex]\ntv.js instances | list | launch|arrange --file FILE|- | read|send|focus|resize|place|navigate|act JSON\ntv.js secret-list | secret-request JSON | secret-exec JSON\nsecret-request: {name:"API_KEY",reason:"Why it is needed",replace?:false} (prompts user; returns only variable name, never value)\nsecret-exec: {secrets:["API_KEY"],cwd:"/abs/dir",command:"..."|argv:[...],timeoutMs?:60000} (injects secrets and redacts output)\nnavigate: {paneId,url:"https://example.com/"}\nact (browser e2e; the user sees the AI cursor dive to the target first, and it stays up for the whole workflow): {paneId,action:"click"|"type"|"scroll"|"hover"|"press"|"wait",target:{ref|selector|text|label|x,y},text?,clear?,submit?,key?,dy?,dx?,ms?,finish?} — finish:true on the last step fades the cursor; type refuses password fields\nlaunch in current split: {workspaceId,anchorPaneId,placement:{mode:"tab"},layout:LEAF}\nlaunch browser leaf: {name:"Browser",type:"browser",url:"https://example.com/"}\nread: terminal {paneId,lines:100} or browser {paneId,maxChars:20000,offset:0}\nresize: {paneId,width:"min"|"auto"|PIXELS,height:"min"|"auto"|PIXELS}\nplace: {paneId,anchorPaneId,side:"left"|"right"|"top"|"bottom",compact:true}\nThe instance hosting this process is selected automatically, then TERMINALVIBE_CONTROL_FILE, then a sole live instance. Use --instance FILE otherwise.\nlaunch --inspect includes pane snapshots. JSON also accepts --file FILE|- (UTF-8 BOM supported).');
     return;
   }
   let descriptor = process.env.TERMINALVIBE_CONTROL_FILE;
@@ -172,7 +172,7 @@ async function main(args) {
     console.log(JSON.stringify(found, null, 2));
     return;
   }
-  if (!['context', 'pair', 'list', 'launch', 'arrange', 'read', 'send', 'focus', 'resize', 'place', 'navigate', 'secret-request', 'secret-list', 'secret-exec'].includes(method)) throw new Error('Unknown method (use --help)');
+  if (!['context', 'pair', 'list', 'launch', 'arrange', 'read', 'send', 'focus', 'resize', 'place', 'navigate', 'act', 'secret-request', 'secret-list', 'secret-exec'].includes(method)) throw new Error('Unknown method (use --help)');
   if (index === -1) descriptor = selectInstance(found, descriptor);
   if (!descriptor) throw new Error('No live instance found. Start TerminalVibe or pass --instance FILE from the backend OS.');
   if (method === 'context' || method === 'pair') {
@@ -228,6 +228,7 @@ async function main(args) {
     throw new Error('The running TerminalVibe backend/page lacks launchAsTab. No panes were changed. Save active terminal work, restart the backend and refresh the page (or restart Electron), then retry.');
   }
   const capability = method === 'navigate' ? 'browserNavigate'
+    : method === 'act' ? 'browserAct'
     : method === 'launch' && hasBrowser(params.layout) ? 'browserLaunch'
     : (['secret-request', 'secret-list', 'secret-exec'].includes(method) || (method === 'launch' && hasSecrets(params.layout))) ? 'secretRequest'
     : null;

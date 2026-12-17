@@ -115,7 +115,7 @@ function clearPendingSecrets(reason = 'Secret request cancelled') {
   }
 }
 async function dispatchAgentRequest(request) {
-  if (!request || !['list', 'launch', 'read', 'send', 'focus', 'arrange', 'resize', 'place', 'navigate', 'secret-request', 'secret-list', 'secret-exec'].includes(request.method)) throw new Error('Unknown method');
+  if (!request || !['list', 'launch', 'read', 'send', 'focus', 'arrange', 'resize', 'place', 'navigate', 'act', 'secret-request', 'secret-list', 'secret-exec'].includes(request.method)) throw new Error('Unknown method');
   if (request.method === 'secret-list') {
     const paneId = typeof request.params?.paneId === 'string' && request.params.paneId.trim() ? request.params.paneId.trim() : null;
     return { secrets: getSecretStore().listNames(paneId) };
@@ -2334,6 +2334,13 @@ ipcMain.handle('browser:read', async (event, id, options = {}) => {
   if (!guest || guest.isDestroyed()) throw new Error('Browser page is not ready');
   const snapshot = require('../browser-snapshot');
   return guest.executeJavaScript(`(${snapshot.toString()})(document, ${JSON.stringify(options)})`);
+});
+ipcMain.handle('browser:act', async (event, id, act) => {
+  if (!mainWindow || event.sender !== mainWindow.webContents) throw new Error('Unauthorized browser actor');
+  const guest = bviews.get(id)?.webContents;
+  if (!guest || guest.isDestroyed()) throw new Error('Browser page is not ready');
+  const actOnBrowserPage = require('../browser-act');
+  return guest.executeJavaScript(`(${actOnBrowserPage.toString()})(document, ${JSON.stringify(act)})`);
 });
 // Keys pressed inside a <webview> guest never reach the renderer's keydown
 // listeners, so app shortcuts (pushed here by the renderer) are matched on the

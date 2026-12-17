@@ -680,11 +680,14 @@
 
   function hoverWebLink(term, termId, uri) { claudeRefHovered = { el: term.element, term, open: e => openTerminalLink(termId, uri, e) }; }
 
-  // A web link in the chat follows the same setting as terminal links (default: a TerminalVibe browser tab in the
-  // chat's workspace); Shift+click, or other=true, picks the other place.
+  // A web link in the chat opens merged into the chat tab: the right-panel browser beside the
+  // conversation (agent-drivable there in place), unless Settings say external; Shift+click, or
+  // other=true, picks the other place. Browser mode has no panel webview, so its fallback stays a tab.
   function openChatWebLink(href, other = false) {
-    const inTab = (terminalLinkTarget !== 'external') !== !!other, ws = wsOf(curChat()) || activeWs();
-    if (inTab && ws) addBrowserTab(ws.id, null, href); else openExternalUrl(href);
+    const inTab = (terminalLinkTarget !== 'external') !== !!other, ws = wsOf(curChat()) || activeWs(), chat = curChat();
+    if (inTab && chat && isDesktop()) openChatBrowserPanel(chat, href);
+    else if (inTab && ws) addBrowserTab(ws.id, null, href);
+    else openExternalUrl(href);
   }
 
   // Runs inside a browser tab's page (stringified): highlight the hovered element, resolve with the clicked
@@ -8451,6 +8454,7 @@
         document.getElementById('pane-area').appendChild(bc);
         entry.browserContainer = bc;
         entry._pageView = pageView;
+        attachAgentCursor(contentWrap, entry);
         // Desktop only: browser mode's iframe has no zoom level, so the indicator stays hidden there.
         // Keep remote web pages at >= 1040px CSS viewport width when the pane is narrower (split/floating/sidebar)
         // so desktop sites (e.g. Kick.com's 1024px breakpoint) keep keyboard shortcuts enabled and avoid
@@ -16697,6 +16701,204 @@
     if (openFile?.path) void showFile(openFile.path, openFile.line || 0, openFile.attachment ?? true);
     else void showDir(initialDir);
   }
+  // Agent e2e cursor layer, shared by browser tabs and chat right-panel pages: a host-DOM layer
+  // above the surface so the user watches the AI dive to its target, highlight it and act.
+  function attachAgentCursor(container, host) {
+    // Agent e2e cursor: a host-DOM layer above the surface so the user watches
+    // the AI dive to its target, highlight it and act (the live preview).
+    const agentLayer = document.createElement('div');
+    agentLayer.className = 'browser-agent-layer';
+    agentLayer.hidden = true;
+    agentLayer.innerHTML = `<svg class="browser-agent-trail" aria-hidden="true"><path d=""/></svg>`
+      + `<div class="browser-agent-ripple"></div><div class="browser-agent-notes"></div>`
+      + `<div class="browser-agent-cursor"><span class="browser-agent-cursor-glyph"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3L4 20l8-5 8 5Z"/></svg></span><span class="browser-agent-cursor-label"></span></div>`;
+    container.appendChild(agentLayer);
+    const agentTrail = agentLayer.querySelector('.browser-agent-trail path');
+    const agentRipple = agentLayer.querySelector('.browser-agent-ripple');
+    const agentCursorEl = agentLayer.querySelector('.browser-agent-cursor');
+    const agentCursorGlyph = agentLayer.querySelector('.browser-agent-cursor-glyph svg');
+    const agentCursorLabel = agentLayer.querySelector('.browser-agent-cursor-label');
+    const agentNotes = agentLayer.querySelector('.browser-agent-notes');
+    const agentAnnotations = new Map(); // id -> { els, timer }
+    const agentPos = { x: null, y: null };
+    let agentRaf = 0, agentShowSeq = 0, agentWatchdog = 0, agentLabelTimer = 0, agentTrailTimer = 0;
+    // Direction-of-travel rotation: the glyph turns to face where the dive is heading
+    // (tangent of the swoop curve), smoothed so reversals don't spin. The rounded solid
+    // accent triangle-arrow points up at rest (-90deg screen angle).
+    const AGENT_CURSOR_BASE = -90;
+    let agentRot = 0, agentRotAt = 0;
+    const agentAngleWrap = a => ((a + 180) % 360 + 360) % 360 - 180;
+    const rotateAgentCursor = (dx, dy, snap = false) => {
+      if (!dx && !dy) return;
+      const target = agentAngleWrap(Math.atan2(dy, dx) * 180 / Math.PI - AGENT_CURSOR_BASE);
+      const now = performance.now();
+      if (snap || !agentRotAt) { agentRot = target; }
+      else {
+        const alpha = 1 - Math.exp(-Math.max(1, now - agentRotAt) / 35);
+        agentRot += agentAngleWrap(target - agentRot) * alpha;
+      }
+      agentRotAt = now;
+      agentRot = agentAngleWrap(agentRot);
+      agentCursorGlyph.style.transform = `rotate(${agentRot}deg)`;
+    };
+    const agentReducedMotion = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const placeAgentCursor = (x, y) => {
+      agentPos.x = x; agentPos.y = y;
+      agentCursorEl.style.transform = `translate3d(${x}px, ${y}px, 0)`;
+    };
+    // Persistent for the whole test/workflow: shown from the first action until the agent
+    // finishes (finish:true hides it now); it never auto-hides between steps, however long
+    // the agent pauses. Only the trail line (3s) and the action tooltip (5s) time out
+    // after arriving (scheduleAgentFade below).
+    const hideAgentCursorNow = () => {
+      clearTimeout(agentLabelTimer); clearTimeout(agentTrailTimer);
+      host._clearAgentAnnotations?.();
+      const seq = agentShowSeq;
+      agentLayer.classList.remove('show');
+      setTimeout(() => { if (seq === agentShowSeq) agentLayer.hidden = true; }, 300);
+    };
+    const hideAgentCursor = now => { if (now) hideAgentCursorNow(); };
+    const scheduleAgentFade = () => {
+      clearTimeout(agentLabelTimer); clearTimeout(agentTrailTimer);
+      agentLabelTimer = setTimeout(() => { agentCursorLabel.style.opacity = '0'; }, 5000);
+      agentTrailTimer = setTimeout(() => { agentTrail.style.opacity = '0'; }, 3000);
+    };
+    // Agent comments painted on the page: a shape around the target plus a floating text
+    // tooltip the user reads in place (to indicate something, or ask about it). They persist
+    // until replaced (same id), their ttl, or the workflow finishes — never on a timer by default.
+    const removeAgentAnnotation = id => {
+      const old = agentAnnotations.get(id);
+      if (!old) return;
+      clearTimeout(old.timer);
+      old.els.forEach(el => el.remove());
+      agentAnnotations.delete(id);
+    };
+    host._clearAgentAnnotations = () => { for (const id of [...agentAnnotations.keys()]) removeAgentAnnotation(id); };
+    host._agentAnnotate = spec => {
+      const w = container.clientWidth, h = container.clientHeight;
+      if (!w || !h || !spec?.viewport?.w || !spec?.viewport?.h || typeof spec.text !== 'string' || !spec.text) return false;
+      const id = String(spec.id || 'main').slice(0, 40);
+      removeAgentAnnotation(id);
+      agentLayer.hidden = false;
+      agentLayer.classList.add('show');
+      agentShowSeq++;
+      const els = [];
+      let anchorTop = null, anchorBottom = null, centerX = w / 2;
+      if (spec.rect) {
+        const rx = spec.rect.x / spec.viewport.w * w, ry = spec.rect.y / spec.viewport.h * h;
+        const rw = Math.max(12, spec.rect.width / spec.viewport.w * w), rh = Math.max(12, spec.rect.height / spec.viewport.h * h);
+        centerX = rx + rw / 2;
+        if (spec.shape === 'circle') {
+          const d = Math.max(rw, rh) * 1.3;
+          const el = document.createElement('div');
+          el.className = 'browser-agent-note-shape shape-circle';
+          Object.assign(el.style, { left: `${centerX - d / 2}px`, top: `${ry + rh / 2 - d / 2}px`, width: `${d}px`, height: `${d}px` });
+          agentNotes.append(el); els.push(el);
+          anchorTop = ry + rh / 2 - d / 2; anchorBottom = ry + rh / 2 + d / 2;
+        } else if (spec.shape === 'box') {
+          const el = document.createElement('div');
+          el.className = 'browser-agent-note-shape shape-box';
+          Object.assign(el.style, { left: `${rx - 6}px`, top: `${ry - 6}px`, width: `${rw + 12}px`, height: `${rh + 12}px` });
+          agentNotes.append(el); els.push(el);
+          anchorTop = ry - 6; anchorBottom = ry + rh + 6;
+        }
+      } else if (Number.isFinite(spec.x) && Number.isFinite(spec.y)) {
+        centerX = spec.x / spec.viewport.w * w;
+        anchorTop = anchorBottom = spec.y / spec.viewport.h * h;
+      }
+      const bubble = document.createElement('div');
+      bubble.className = 'browser-agent-note-bubble';
+      bubble.textContent = spec.text;
+      agentNotes.append(bubble); els.push(bubble);
+      const bw = bubble.offsetWidth || 180, bh = bubble.offsetHeight || 32;
+      const bx = Math.max(8, Math.min(w - bw - 8, centerX - bw / 2));
+      let by = anchorTop !== null ? anchorTop - bh - 10 : 8;
+      if (by < 8) by = anchorBottom !== null ? anchorBottom + 10 : 8;
+      Object.assign(bubble.style, { left: `${bx}px`, top: `${by}px` });
+      const timer = spec.ttl > 0 ? setTimeout(() => removeAgentAnnotation(id), spec.ttl * 1000) : 0;
+      agentAnnotations.set(id, { els, timer });
+      return true;
+    };
+    host._animateAgentCursor = aim => new Promise(resolve => {
+      const w = container.clientWidth, h = container.clientHeight;
+      if (!w || !h || !aim?.viewport?.w || !aim?.viewport?.h || !Number.isFinite(aim.x) || !Number.isFinite(aim.y)) { resolve(false); return; }
+      const tx = Math.max(0, Math.min(w, aim.x / aim.viewport.w * w));
+      const ty = Math.max(0, Math.min(h, aim.y / aim.viewport.h * h));
+      agentShowSeq++;
+      clearTimeout(agentLabelTimer); clearTimeout(agentTrailTimer);
+      clearTimeout(agentWatchdog);
+      cancelAnimationFrame(agentRaf);
+      agentLayer.hidden = false;
+      agentLayer.querySelector('.browser-agent-trail').setAttribute('viewBox', `0 0 ${w} ${h}`);
+      agentCursorLabel.textContent = aim.label || 'Agent';
+      agentCursorLabel.style.opacity = '1';
+      clearTimeout(agentLabelTimer);
+      Object.assign(agentRipple.style, { left: `${tx}px`, top: `${ty}px` });
+      requestAnimationFrame(() => agentLayer.classList.add('show'));
+      const sx = agentPos.x ?? w / 2, sy = agentPos.y ?? h * 0.35;
+      const dist = Math.hypot(tx - sx, ty - sy);
+      agentTrail.style.opacity = '';
+      if (agentReducedMotion() || dist < 2) {
+        placeAgentCursor(tx, ty);
+        rotateAgentCursor(tx - sx, ty - sy, true);
+        agentTrail.setAttribute('d', `M ${sx} ${sy} L ${tx} ${ty}`);
+        scheduleAgentFade();
+        resolve(true);
+        return;
+      }
+      // Skydive swoop: arc the dive above the straight line, bulging upward. Fast and tight.
+      const lift = Math.max(24, Math.min(120, dist * 0.3));
+      let px = -(ty - sy) / dist, py = (tx - sx) / dist;
+      if (py > 0) { px = -px; py = -py; }
+      const cx = (sx + tx) / 2 + px * lift, cy = (sy + ty) / 2 + py * lift;
+      agentTrail.setAttribute('d', `M ${sx} ${sy} Q ${cx} ${cy} ${tx} ${ty}`);
+      agentTrail.style.strokeDasharray = '100';
+      agentTrail.style.strokeDashoffset = '100';
+      const duration = Math.max(110, Math.min(320, 90 + dist * 0.35));
+      const startedAt = performance.now();
+      // A minimized/occluded window pauses rAF; never stall the agent on the dive.
+      const watchdog = agentWatchdog = setTimeout(() => { cancelAnimationFrame(agentRaf); placeAgentCursor(tx, ty); rotateAgentCursor(tx - cx, ty - cy, true); scheduleAgentFade(); resolve(true); }, duration + 400);
+      const step = now => {
+        const t = Math.min(1, (now - startedAt) / duration);
+        const e = t * t * t * (t * (t * 6 - 15) + 10); // smootherstep: gentler accel/decel between steps
+        const u = 1 - e;
+        placeAgentCursor(u * u * sx + 2 * u * e * cx + e * e * tx, u * u * sy + 2 * u * e * cy + e * e * ty);
+        rotateAgentCursor(2 * u * (cx - sx) + 2 * e * (tx - cx), 2 * u * (cy - sy) + 2 * e * (ty - cy));
+        agentTrail.style.strokeDashoffset = String(100 * (1 - e));
+        if (t < 1) agentRaf = requestAnimationFrame(step);
+        else { clearTimeout(watchdog); scheduleAgentFade(); resolve(true); }
+      };
+      agentRaf = requestAnimationFrame(step);
+    });
+    host._agentCursorPulse = (kind, holdMs) => {
+      if (agentLayer.hidden) return;
+      agentCursorEl.classList.remove('pulse');
+      void agentCursorEl.offsetWidth;
+      agentCursorEl.classList.add('pulse');
+      if (kind === 'click') {
+        agentRipple.classList.remove('go');
+        void agentRipple.offsetWidth;
+        agentRipple.classList.add('go');
+      }
+      scheduleAgentFade(); // trail fades at 3s, tooltip at 5s; the cursor itself stays until finish
+    };
+    host._hideAgentCursor = hideAgentCursor;
+  }
+  // The chat pane's open right-panel browser page (merged into the chat tab), if any.
+  function chatPanelWebPage(owner) {
+    if (!owner) return null;
+    const roots = [owner._filePanel?.isConnected ? owner._filePanel : null, owner.el].filter(Boolean);
+    for (const root of roots) {
+      const page = [...root.querySelectorAll('.cfp-page')].find(p => p.querySelector(':scope .cfp-webview'));
+      if (page) return page;
+    }
+    return null;
+  }
+  function chatPanelWebUrl(owner) {
+    const page = chatPanelWebPage(owner), wv = page?.querySelector('.cfp-webview');
+    if (!wv) return null;
+    try { return wv.getURL() || null; } catch { return page.querySelector('.cfp-web-url')?.value || null; }
+  }
   // A web page in the chat's right panel, a tab in its strip beside side chats and files (desktop: a <webview>).
   // Its bar: back, forward, reload, the address, and "Open as tab" to move it to a full browser tab.
   function openChatBrowserPanel(owner, url) {
@@ -16715,10 +16917,11 @@
     wv.setAttribute('allowpopups', '');
     wv.src = url || 'about:blank'; input.value = url;
     page.querySelector('.cfp-web-body').append(wv);
+    attachAgentCursor(page.querySelector('.cfp-web-body'), page); // agent e2e acts here too, cursor and all
     // Its shadow iframe must stretch on both axes, or the guest stays 150px tall (as the browser tab's pinIframe).
     const pin = () => { const f = wv.shadowRoot?.querySelector('iframe'); if (f) f.style.cssText = 'display:block;flex:1 1 auto;width:100%;height:100%;min-width:0;min-height:0;border:0'; return !!f; };
     if (!pin()) { const mo = new MutationObserver(() => { if (pin()) mo.disconnect(); }); mo.observe(wv, { childList: true, subtree: true }); }
-    wv.addEventListener('dom-ready', pin);
+    wv.addEventListener('dom-ready', () => { page._webReady = true; pin(); });
     if (!url) { input.placeholder = 'Search or enter URL…'; setTimeout(() => input.focus(), 0); }
     const name = text => {
       page._tab.querySelector('.cfp-tab-name').textContent = text; page._tab.title = input.value; page.setAttribute('aria-label', text);
@@ -23208,7 +23411,7 @@
       if (/^https?:/i.test(data)) {
         item('<i class="ph ph-arrow-square-out"></i>', 'Open link', '', () => openChatWebLink(data));
         if (isDesktop() && curChat()) item('<i class="ph ph-sidebar-right"></i>', 'Open beside chat', '', () => openChatBrowserPanel(curChat(), data));
-        item(`<i class="ph ${terminalLinkTarget === 'external' ? 'ph-browser' : 'ph-globe'}"></i>`, terminalLinkTarget === 'external' ? 'Open in a browser tab' : 'Open in system browser', '', () => openChatWebLink(data, true));
+        item(`<i class="ph ${terminalLinkTarget === 'external' ? 'ph-sidebar-right' : 'ph-globe'}"></i>`, terminalLinkTarget === 'external' ? 'Open beside chat' : 'Open in system browser', '', () => openChatWebLink(data, true));
         item('<i class="ph ph-copy"></i>', 'Copy link', '', () => copy(data));
       } else {
         const owner = curChat(), { path, rel, line, column } = chatLinkPath(data, owner);
@@ -23276,9 +23479,9 @@
       const reveal = path && window.electronAPI?.showInFolder ? () => window.electronAPI.showInFolder(path) : null;
       const inTab = terminalLinkTarget !== 'external';
       if (file.url) {
-        item('<i class="ph ph-globe"></i>', inTab ? 'Open in browser tab' : 'Open in default browser', '', () => openChatWebLink(file.url));
+        item('<i class="ph ph-globe"></i>', inTab ? 'Open beside chat' : 'Open in default browser', '', () => openChatWebLink(file.url));
         if (isDesktop() && curChat()) item('<i class="ph ph-sidebar-right"></i>', 'Open beside chat', '', () => openChatBrowserPanel(curChat(), file.url));
-        item('<i class="ph ph-arrow-square-out"></i>', inTab ? 'Open in default browser' : 'Open in browser tab', 'Shift+Click', () => openChatWebLink(file.url, true));
+        item('<i class="ph ph-arrow-square-out"></i>', inTab ? 'Open in default browser' : 'Open beside chat', 'Shift+Click', () => openChatWebLink(file.url, true));
         sep();
         item('<i class="ph ph-copy"></i>', 'Copy link', '', () => copy(file.url));
       } else if (file.element) {
@@ -28689,11 +28892,12 @@
         const rect = document.getElementById('group-' + group?.id)?.getBoundingClientRect();
         return { id: t.id, name: t.label, cwd: t.cwd, dead: !!t.dead, type: t.type || 'terminal',
           ...(t.type === 'browser' ? { url: t.url } : {}),
+          ...(t.threadHistory && typeof chatPanelWebUrl === 'function' ? (u => u ? { panelBrowser: { url: u } } : {})(chatPanelWebUrl(t)) : {}),
           agentManaged: !!t.agentManaged, groupId: group?.id, size: group?.size,
           bounds: rect ? { x: rect.x, y: rect.y, width: rect.width, height: rect.height } : null };
       }) });
     if (method === 'list') return {
-      capabilities: { launchAsTab: true, launchIntoWorkspace: true, launchBesidePane: true, paneSizing: true, panePlacement: true, compactPanes: true, browserRead: true, browserLaunch: true, browserNavigate: true, secretRequest: true },
+      capabilities: { launchAsTab: true, launchIntoWorkspace: true, launchBesidePane: true, paneSizing: true, panePlacement: true, compactPanes: true, browserRead: true, browserLaunch: true, browserNavigate: true, browserAct: true, secretRequest: true },
       minimumPaneSize: { width: SPLIT_MIN_PX, height: SPLIT_MIN_PX },
       activeWorkspaceId: activeWsId,
       activePaneId: findWs(activeWsId)?.activeTermId || null,
@@ -28857,13 +29061,134 @@
       return { paneId: t.id };
     }
     if (method === 'navigate') {
-      if (t.type !== 'browser') throw new Error('Expected a browser pane');
       const url = agentBrowserUrl(p.url);
+      // A chat pane navigates its right-panel browser, merged into the chat tab (opened here if
+      // none is up), so the conversation and the page under the agent stay side by side.
+      if (t.threadHistory && typeof chatPanelWebPage === 'function' && typeof openChatBrowserPanel === 'function') {
+        const page = chatPanelWebPage(t);
+        if (page) {
+          const wv = page.querySelector('.cfp-webview'), input = page.querySelector('.cfp-web-url');
+          if (input) input.value = url;
+          try { if (page._webReady && wv.loadURL) wv.loadURL(url)?.catch(() => {}); else wv.src = url; } catch { try { wv.src = url; } catch {} }
+          if (typeof activateChatPanelTab === 'function') activateChatPanelTab(page);
+        } else openChatBrowserPanel(t, url);
+        activateWorkspace(wsp.id);
+        activateTerminal(wsp.id, t.id);
+        saveState();
+        return { paneId: t.id, type: 'chat', via: 'chat-panel', url, navigated: true,
+          note: 'Navigation requested in the chat right-panel browser; page load success is not confirmed.' };
+      }
+      if (t.type !== 'browser') throw new Error('Expected a browser pane or a chat pane (its right-panel browser opens merged in the chat tab)');
       if (t._loadUrl) await t._loadUrl(url);
       else t.url = url; // A lazy, unopened tab loads this URL on first display.
       saveState();
       return { paneId: t.id, type: 'browser', url, navigated: true,
         note: 'Navigation requested; page load success is not confirmed.' };
+    }
+    if (method === 'act') {
+      // A chat pane acts on the browser merged into its right panel, when one is open there.
+      const panelPage = t.type !== 'browser' && t.threadHistory && typeof chatPanelWebPage === 'function' ? chatPanelWebPage(t) : null;
+      if (t.type !== 'browser' && !panelPage) throw new Error('Expected a browser pane or a chat pane with an open right-panel browser (navigate one there first)');
+      const action = p.action;
+      if (!['click', 'type', 'scroll', 'hover', 'press', 'wait'].includes(action)) throw new Error('action must be one of click, type, scroll, hover, press, wait');
+      const target = (p.target && typeof p.target === 'object' && !Array.isArray(p.target)) ? p.target : {};
+      const hasTarget = target.ref !== undefined || target.selector !== undefined || target.text !== undefined || target.label !== undefined || (Number.isFinite(target.x) && Number.isFinite(target.y));
+      if (['click', 'type', 'hover'].includes(action) && !hasTarget) throw new Error('click, type and hover need a target: {ref} from a browser read, {selector}, {text}, {label}, or {x, y} in page coordinates');
+      if (target.selector !== undefined && (typeof target.selector !== 'string' || !target.selector.trim() || target.selector.length > 500)) throw new Error('target.selector must be a CSS selector string (max 500 chars)');
+      if (target.text !== undefined && (typeof target.text !== 'string' || !target.text.trim() || target.text.length > 200)) throw new Error('target.text must be non-empty text (max 200 chars)');
+      if (target.label !== undefined && (typeof target.label !== 'string' || !target.label.trim() || target.label.length > 200)) throw new Error('target.label must be non-empty text (max 200 chars)');
+      if (target.ref !== undefined && (typeof target.ref !== 'string' || !/^[a-z]\d+$/.test(target.ref))) throw new Error('target.ref must be a ref from a browser read (e.g. "c0", "l2")');
+      if (target.x !== undefined || target.y !== undefined) {
+        if (!Number.isFinite(target.x) || !Number.isFinite(target.y) || target.x < 0 || target.y < 0) throw new Error('target.x and target.y must be nonnegative page coordinates');
+      }
+      if (action === 'type' && (typeof p.text !== 'string' || p.text.length > 2000)) throw new Error('type needs text (max 2000 chars)');
+      if (action === 'press' && (typeof p.key !== 'string' || !p.key.trim() || p.key.length > 20)) throw new Error('press needs a key (single character or Enter, Escape, Tab, Backspace, ArrowUp, …)');
+      if (p.finish !== undefined && typeof p.finish !== 'boolean') throw new Error('finish must be boolean (true on the last act of a workflow fades the cursor)');
+      if (action === 'scroll') {
+        for (const axis of ['dy', 'dx']) if (p[axis] !== undefined && (!Number.isFinite(p[axis]) || Math.abs(p[axis]) > 100000)) throw new Error(`${axis} must be a finite pixel amount (max 100000)`);
+      }
+      let waitMs = 500;
+      if (action === 'wait') {
+        waitMs = p.ms === undefined ? 500 : p.ms;
+        if (!Number.isInteger(waitMs) || waitMs < 0 || waitMs > 10000) throw new Error('wait ms must be an integer 0–10000');
+      }
+      if (typeof actOnBrowserPage !== 'function') return { paneId: t.id, action, acted: false, reason: 'The running page lacks browserAct support; refresh the page or restart Electron to load the update.' };
+      // Live preview: bring the tab (or the chat, panel page up) forward so the user watches.
+      activateWorkspace(wsp.id);
+      activateTerminal(wsp.id, t.id);
+      if (panelPage && typeof activateChatPanelTab === 'function') activateChatPanelTab(panelPage);
+      const cursorHost = panelPage || t;
+      const aimUrl = () => panelPage ? (typeof chatPanelWebUrl === 'function' ? chatPanelWebUrl(t) : '') || '' : t.url;
+      const guestParams = { action, phase: 'resolve',
+        ...(hasTarget ? { target } : {}),
+        ...(action === 'type' ? { text: p.text, clear: p.clear !== false, submit: p.submit === true } : {}),
+        ...(action === 'press' ? { key: p.key } : {}),
+        ...(action === 'scroll' ? { dy: p.dy, dx: p.dx } : {}) };
+      const runGuest = async params => {
+        const surface = panelPage ? panelPage.querySelector('.cfp-webview') : t.browserContainer?.querySelector('.browser-surface');
+        if (surface?.tagName?.toLowerCase() === 'webview') {
+          return surface.executeJavaScript(`(${actOnBrowserPage.toString()})(document, ${JSON.stringify(params)})`);
+        } else if (t._viewCreated && window.electronAPI?.browserAct) {
+          return window.electronAPI.browserAct(t.id, params);
+        } else if (surface) {
+          const doc = surface.contentDocument;
+          if (!doc) throw new Error('Cross-origin iframe content is inaccessible');
+          return actOnBrowserPage(doc, params);
+        }
+        throw new Error('Browser page has not been opened or loaded');
+      };
+      const verb = action === 'click' ? 'Click' : action === 'type' ? `Type “${String(p.text).slice(0, 24)}”` : action === 'hover' ? 'Hover' : action === 'scroll' ? 'Scroll' : action === 'press' ? `Press ${p.key}` : `Wait ${waitMs}ms`;
+      try {
+        if (action === 'wait') {
+          const wrap = panelPage ? panelPage.querySelector('.cfp-web-body') : t.browserContainer?.querySelector('.browser-content');
+          await cursorHost._animateAgentCursor?.({ x: wrap?.clientWidth ? wrap.clientWidth / 2 : 0, y: wrap?.clientHeight ? wrap.clientHeight / 2 : 0, rect: null, viewport: { w: wrap?.clientWidth || 1, h: wrap?.clientHeight || 1 }, label: verb })?.catch(() => {});
+          cursorHost._agentCursorPulse?.('wait', waitMs + 2500); // keep the cursor up through the wait
+          await new Promise(resolve => setTimeout(resolve, waitMs));
+          return { paneId: t.id, action, acted: true, waitedMs: waitMs, ...(panelPage ? { via: 'chat-panel' } : {}), url: aimUrl() };
+        }
+        const aim = await runGuest(guestParams);
+        if (!aim?.found) return { paneId: t.id, action, acted: false, reason: aim?.reason || 'Target not found', ...(panelPage ? { via: 'chat-panel' } : {}), url: aim?.url || aimUrl() };
+        await cursorHost._animateAgentCursor?.({ x: aim.x, y: aim.y, rect: aim.rect, viewport: aim.viewport, label: verb })?.catch(() => {});
+        cursorHost._agentCursorPulse?.(action);
+        let performed;
+        try {
+          performed = await runGuest({ ...guestParams, phase: 'perform' });
+        } catch (error) {
+          // A click that navigates destroys the guest context mid-call; the
+          // action was still dispatched on the page.
+          if (action !== 'click') return { paneId: t.id, action, acted: false, reason: error.message, ...(panelPage ? { via: 'chat-panel' } : {}), url: aimUrl() };
+          performed = { acted: true, note: `Action dispatched; the page navigated during it (${error.message}).` };
+        }
+        return { paneId: t.id, action, acted: !!performed?.acted, ...(performed?.reason ? { reason: performed.reason } : {}),
+          ...(performed?.note ? { note: performed.note } : {}),
+          ...(performed?.valueLength !== undefined ? { valueLength: performed.valueLength } : {}),
+          ...(panelPage ? { via: 'chat-panel' } : {}),
+          url: performed?.url || aim.url || aimUrl(), title: performed?.title || aim.title || '',
+          target: aim.label || aim.tag ? { tag: aim.tag || '', label: aim.label || '' } : undefined };
+      } finally {
+        // The cursor stays up between workflow steps; only the last act (finish:true) fades
+        // it now — otherwise the idle timeout in attachAgentCursor does, if the agent stops.
+        if (p.finish) cursorHost._hideAgentCursor?.(true);
+      }
+    }
+    // A chat pane read with browser parameters snapshots the browser merged into its right
+    // panel; a plain read (lines) still returns the chat/terminal transcript below.
+    if (t.threadHistory && method === 'read' && typeof chatPanelWebPage === 'function' &&
+        (p.browser === true || p.maxChars !== undefined || p.offset !== undefined || p.full === true)) {
+      const page = chatPanelWebPage(t);
+      if (page) {
+        const options = { maxChars: p.maxChars ?? 20000, offset: p.offset ?? 0, ...(p.full === true ? {full:true} : {}) };
+        if (!Number.isInteger(options.maxChars) || options.maxChars < 1 || options.maxChars > 100000 ||
+            !Number.isInteger(options.offset) || options.offset < 0) throw new Error('Use maxChars 1–100000 and a nonnegative integer offset');
+        const metadata = { paneId: t.id, type: 'chat', via: 'chat-panel', storedUrl: typeof chatPanelWebUrl === 'function' ? chatPanelWebUrl(t) : null };
+        try {
+          const snapshot = await page.querySelector('.cfp-webview').executeJavaScript(`(${snapshotBrowserPage.toString()})(document, ${JSON.stringify(options)})`);
+          return { ...metadata, accessible: true, ...snapshot };
+        } catch (error) {
+          return { ...metadata, accessible: false, reason: error.message,
+            note: 'Only stored metadata is available; do not infer page content or search terms from it.' };
+        }
+      }
     }
     if (t.type === 'browser' && method === 'read') {
       const options = { maxChars: p.maxChars ?? 20000, offset: p.offset ?? 0, ...(p.full === true ? {full:true} : {}) };

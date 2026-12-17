@@ -1168,3 +1168,30 @@ body.low-cpu :is(#close-confirm-overlay, #chat-schedule, #agent-updates, #prov-a
 @media (prefers-reduced-motion: no-preference) {
   body.ui-animations #splash.hide { display:none; transition:opacity 160ms ease-out, visibility 0s linear 160ms, display 0s linear 160ms; transition-behavior:allow-discrete; }
 }
+
+/* ── Browser agent cursor: the e2e live preview. A host-DOM layer above the
+   page surface (pointer-events none, so it never blocks the page or the user):
+   only the cursor itself shows — it dives along a swooping arc with a fading
+   trail, turns into its direction of travel, ripples on click, and its action
+   tooltip fades about a second after arriving while the cursor stays up for
+   the whole workflow. No target container, no badge chrome. ── */
+.browser-agent-layer { position:absolute; inset:0; z-index:6; overflow:hidden; pointer-events:none; opacity:0; transition:opacity 180ms ease-out; }
+.browser-agent-layer.show { opacity:1; }
+.browser-agent-layer[hidden] { display:none; }
+.browser-agent-trail { position:absolute; inset:0; width:100%; height:100%; overflow:visible; }
+.browser-agent-trail path { fill:none; stroke:var(--accent); stroke-width:2; stroke-linecap:round; opacity:.55; transition:opacity 300ms ease-out; }
+.browser-agent-layer:not(.show) .browser-agent-trail path { opacity:0; }
+.browser-agent-ripple { position:absolute; width:38px; height:38px; margin:-19px 0 0 -19px; border:2px solid var(--accent); border-radius:50% !important; corner-shape:round; opacity:0; }
+.browser-agent-ripple.go { animation:browser-agent-ripple 450ms ease-out; }
+@keyframes browser-agent-ripple { 0% { transform:scale(.35); opacity:.9; } 100% { transform:scale(1.5); opacity:0; } }
+.browser-agent-cursor { position:absolute; left:0; top:0; width:24px; height:24px; will-change:transform; filter:drop-shadow(0 2px 6px #0008); }
+.browser-agent-cursor-glyph { display:block; }
+.browser-agent-cursor svg { display:block; width:30px; height:30px; margin:-4px 0 0 -15px; transform-origin:50% 12%; }
+.browser-agent-cursor svg path { fill:var(--accent); stroke:var(--accent); stroke-width:2.6; stroke-linejoin:round; }
+.browser-agent-cursor.pulse .browser-agent-cursor-glyph { animation:browser-agent-dip 220ms ease-out; }
+@keyframes browser-agent-dip { 0% { transform:scale(1); } 40% { transform:scale(.82); } 100% { transform:scale(1); } }
+.browser-agent-cursor-label { position:absolute; left:15px; top:15px; max-width:180px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; background:var(--accent); color:#0d1017; font:500 11px/1 var(--ui-font); padding:4px 7px; border-radius:6px !important; transition:opacity 250ms ease-out; }
+@media (prefers-reduced-motion: reduce) {
+  .browser-agent-layer, .browser-agent-trail path, .browser-agent-cursor-label { transition:none; }
+  .browser-agent-cursor.pulse .browser-agent-cursor-glyph, .browser-agent-ripple.go { animation:none; }
+}

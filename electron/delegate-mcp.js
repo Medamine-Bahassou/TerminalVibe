@@ -325,7 +325,7 @@ const INSTRUCTIONS = 'You are running inside TerminalVibe. When asked to open, a
 const GUIDE = {
   name: 'orchestration_guide',
   description: 'How to control TerminalVibe: open agents, terminals or browser tabs in existing or new splits, navigate browser panes, '
-    + 'arrange panes, read terminal output and browser content, send follow-up input, and securely request user secrets as environment '
+    + 'drive browser pages e2e (click/type/scroll with a live AI-cursor preview), arrange panes, read terminal output and browser content, send follow-up input, and securely request user secrets as environment '
     + 'variable names without seeing plaintext values. Call this before doing any of that; it returns the full instructions and CLI path.',
   inputSchema: { type: 'object', properties: {} },
   annotations: { title: 'TerminalVibe orchestration guide', readOnlyHint: true, destructiveHint: false, openWorldHint: false },
