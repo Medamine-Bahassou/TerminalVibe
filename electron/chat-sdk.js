@@ -626,7 +626,7 @@ class AcpSession extends Session {
   record(item) {
     if (this.replaying || !this.dir || !this.sessionId) return;
     try {
-      fs.mkdirSync(this.dir, { recursive: true });
+      if (this._dirReady !== this.dir) { fs.mkdirSync(this.dir, { recursive: true }); this._dirReady = this.dir; }
       fs.appendFileSync(path.join(this.dir, this.sessionId + '.jsonl'), JSON.stringify({ ...item, ts: item.ts || new Date().toISOString() }) + '\n');
     } catch (err) { console.error('[chat-sdk] acp transcript', err.message); }
   }
@@ -1193,7 +1193,7 @@ class OpenCodeSession extends Session {
     sid = sid && this.children.has(sid) ? sid : this.sessionId;
     if (!this.dir || !sid) return;
     try {
-      fs.mkdirSync(this.dir, { recursive: true });
+      if (this._dirReady !== this.dir) { fs.mkdirSync(this.dir, { recursive: true }); this._dirReady = this.dir; }
       fs.appendFileSync(path.join(this.dir, sid + '.jsonl'), JSON.stringify({ ...item, ts: new Date().toISOString() }) + '\n');
     } catch (err) { console.error('[chat-sdk] opencode transcript', err.message); }
   }

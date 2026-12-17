@@ -28,25 +28,53 @@ async function walkFiles(cwd) {
   }
   return files;
 }
+const _filesCache = new Map();
+const _filesInFlight = new Map();
 async function listFiles(cwd) {
   if (typeof cwd !== 'string' || !path.isAbsolute(cwd)) return { files: [], dirs: [] };
-  const files = (await gitFiles(cwd)) || await walkFiles(cwd);
-  const dirs = new Set();
-  for (const f of files) for (let i = f.indexOf('/'); i > 0; i = f.indexOf('/', i + 1)) dirs.add(f.slice(0, i));
-  return { files, dirs: [...dirs] };
+  const cached = _filesCache.get(cwd);
+  if (cached && Date.now() - cached.ts < 5000) return cached.value;
+  const inFlight = _filesInFlight.get(cwd);
+  if (inFlight) return inFlight;
+  const promise = (async () => {
+    const files = (await gitFiles(cwd)) || await walkFiles(cwd);
+    const dirs = new Set();
+    for (const f of files) for (let i = f.indexOf('/'); i > 0; i = f.indexOf('/', i + 1)) dirs.add(f.slice(0, i));
+    const value = { files, dirs: [...dirs] };
+    if (!_filesCache.has(cwd) && _filesCache.size >= 32) _filesCache.delete(_filesCache.keys().next().value);
+    _filesCache.set(cwd, { ts: Date.now(), value });
+    return value;
+  })();
+  _filesInFlight.set(cwd, promise);
+  try { return await promise; } finally { _filesInFlight.delete(cwd); }
 }
 
+const _describeCache = new Map();
 // A command file's description: frontmatter `description:`, else its first non-empty line.
 function describe(file) {
+  let st;
+  try { st = fs.statSync(file, { bigint: true }); } catch { _describeCache.delete(file); return ''; }
+  const cached = _describeCache.get(file);
+  if (cached && cached.mtimeNs === st.mtimeNs && cached.size === st.size && cached.ctimeNs === st.ctimeNs) return cached.value;
   let text = '';
+  let fd;
   // CRLF files (written on Windows) too: normalize before matching the frontmatter.
-  try { text = fs.readFileSync(file, 'utf8').slice(0, 4000).replace(/\r\n?/g, '\n'); } catch { return ''; }
+  try {
+    fd = fs.openSync(file, 'r');
+    const len = Math.min(Number(st.size), 4096);
+    const buf = Buffer.alloc(len);
+    const bytesRead = len > 0 ? fs.readSync(fd, buf, 0, len, 0) : 0;
+    text = buf.subarray(0, bytesRead).toString('utf8').slice(0, 4000).replace(/\r\n?/g, '\n');
+  } catch { return ''; } finally { if (fd !== undefined) fs.closeSync(fd); }
   const front = text.match(/^---\n([\s\S]*?)\n---/);
   let d = front?.[1].match(/^description:\s*["']?(.*?)["']?\s*$/m)?.[1];
   // A YAML block (`>-`, `|`): the indented lines under it, folded (>) into one line or kept (|).
   const block = /^[>|][+-]?$/.test(d || '') && front[1].match(/^description:.*\n((?:[ \t]+.*(?:\n|$)|\n)+)/m)?.[1];
   if (block) d = block.split('\n').map(l => l.trim()).join(d[0] === '>' ? ' ' : '\n').replace(/\s+$/, '');
-  return (d || text.replace(/^---\n[\s\S]*?\n---/, '').split('\n').find(l => l.trim()) || '').replace(/^#+\s*/, '').trim().slice(0, 1024);
+  const value = (d || text.replace(/^---\n[\s\S]*?\n---/, '').split('\n').find(l => l.trim()) || '').replace(/^#+\s*/, '').trim().slice(0, 1024);
+  if (!_describeCache.has(file) && _describeCache.size >= 512) _describeCache.delete(_describeCache.keys().next().value);
+  _describeCache.set(file, { mtimeNs: st.mtimeNs, size: st.size, ctimeNs: st.ctimeNs, value });
+  return value;
 }
 // *.md under a folder as "a:b" names (sub-folders become namespaces).
 function mdCommands(dir, prefix = '') {
@@ -237,7 +265,18 @@ worktree|start or continue a conversation in a new worktree`),
   // The chat runs OpenCode through its server (chat-sdk.js post), not its TUI: only what the server can do.
   opencode: [{ name: 'compact', description: 'compact the session to free up context' }],
 };
-const readJson = file => { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; } };
+const _jsonCache = new Map();
+function readJson(file) {
+  let st;
+  try { st = fs.statSync(file, { bigint: true }); } catch { _jsonCache.delete(file); return null; }
+  const cached = _jsonCache.get(file);
+  if (cached && cached.mtimeNs === st.mtimeNs && cached.size === st.size && cached.ctimeNs === st.ctimeNs) return cached.value;
+  let value;
+  try { value = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; }
+  if (_jsonCache.size >= 256) _jsonCache.delete(_jsonCache.keys().next().value);
+  _jsonCache.set(file, { mtimeNs: st.mtimeNs, size: st.size, ctimeNs: st.ctimeNs, value });
+  return value;
+}
 // Enabled plugins' commands and skills, named "plugin:name" like the TUI shows them.
 function pluginCommands(config) {
   const installed = readJson(path.join(config, 'plugins', 'installed_plugins.json'))?.plugins || {};

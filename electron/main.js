@@ -58,12 +58,6 @@ if (process.platform !== 'win32') {
       if (shellPath) process.env.PATH = [...new Set([...shellPath.split(':'), ...(process.env.PATH || '').split(':')])].filter(Boolean).join(':');
     });
 }
-// node-pty forks a helper (conpty_console_list_agent) each time a terminal is closed, without windowsHide, so a
-// console window flashes on Windows. Every other child process of ours already passes windowsHide.
-if (process.platform === 'win32') {
-  const cp = require('child_process'), realFork = cp.fork;
-  cp.fork = (mod, args, opts) => Array.isArray(args) ? realFork(mod, args, { windowsHide: true, ...opts }) : realFork(mod, { windowsHide: true, ...args });
-}
 let agentControl = null;
 const agentRequests = new Map();
 const secretStore = createSecretStore();
@@ -1265,8 +1259,14 @@ ipcMain.handle('config:readImage', async (_e, id) => {
   } catch { return null; }
 });
 
+// notifyEnabled() cache (declared here so config:writeState can update it
+// immediately on settings changes, without waiting for the stat TTL below).
+const NOTIFY_STAT_TTL = 5000;
+let _notifyCache = { path: null, mtime: 0, checkedAt: 0, enabled: false };
+
 ipcMain.handle('config:writeState', (_e, state) => {
   if (state?.bootBg) saveBootBg(state.bootBg);
+  _notifyCache = { path: currentStatePath(), mtime: Date.now(), checkedAt: Date.now(), enabled: !!state && state.notifyOnCommandFinish !== false };
   return writeConfigFileAsync(currentStatePath(), state, true);
 });
 
@@ -1304,6 +1304,29 @@ ipcMain.handle('config:listThemeFiles', () => {
 // ── IPC: native PTY (node-pty runs here in the main process) ──
 const ptys = new Map();
 const ptyFlow = new Map();
+const exitWatchers = new Map(); // id -> { t, finishExit }
+let _exitWatchTimer = null;
+function watchPtyExit(id, t, finishExit) {
+  if (process.platform !== 'win32') return;
+  exitWatchers.set(id, { t, finishExit });
+  if (_exitWatchTimer) return;
+  _exitWatchTimer = setInterval(() => {
+    for (const [wid, entry] of exitWatchers) {
+      if (ptys.get(wid) !== entry.t) { exitWatchers.delete(wid); continue; }
+      if (!entry.t.pid || entry.t.pid <= 1) continue;
+      let alive = true;
+      try { process.kill(entry.t.pid, 0); } catch (e) { alive = e.code !== 'ESRCH'; }
+      if (!alive) { exitWatchers.delete(wid); entry.finishExit(-1); }
+    }
+    if (exitWatchers.size === 0) { clearInterval(_exitWatchTimer); _exitWatchTimer = null; }
+  }, 250);
+  _exitWatchTimer.unref?.();
+}
+function unwatchPtyExit(id, t) {
+  const cur = exitWatchers.get(id);
+  if (cur && cur.t === t) exitWatchers.delete(id);
+  if (exitWatchers.size === 0 && _exitWatchTimer) { clearInterval(_exitWatchTimer); _exitWatchTimer = null; }
+}
 const sendToRenderer = (channel, payload) => {
   if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(channel, payload);
 };
@@ -1951,11 +1974,11 @@ function createTerminal(_e, { id, cols, rows, cwd, argv, executable, replaceIdle
       sendToRenderer('terminal:data', { id, data });
       outTimer = setTimeout(flushOut, 5);
     });
-    let exited = false, exitWatch = null;
+    let exited = false;
     const finishExit = (exitCode) => {
       if (exited) return;
       exited = true;
-      clearInterval(exitWatch);
+      unwatchPtyExit(id, t);
       if (startup.tmpDir) {
         try { fs.rmSync(startup.tmpDir, { recursive: true, force: true }); } catch {}
       }
@@ -1985,14 +2008,8 @@ function createTerminal(_e, { id, cols, rows, cwd, argv, executable, replaceIdle
     // event, so watch the pid itself and finish as soon as it is gone. The
     // real onExit stays as the backstop (and supplies the exit code); a dead
     // pid found here exits with code -1, which only an agent-kept pane shows.
-    exitWatch = setInterval(() => {
-      if (ptys.get(id) !== t) { clearInterval(exitWatch); return; }
-      if (!t.pid || t.pid <= 1) return;
-      let alive = true;
-      try { process.kill(t.pid, 0); } catch (e) { alive = e.code !== 'ESRCH'; }
-      if (!alive) finishExit(-1);
-    }, 100);
-    exitWatch.unref?.();
+    // Windows only (ConPTY); shared single timer instead of one per PTY.
+    watchPtyExit(id, t, finishExit);
 
     return true;
   } catch (err) {
@@ -2135,16 +2152,21 @@ ipcMain.on('terminal:kill-all', () => {
 const notifyBusy = new Map(); // termId -> { wasBusy, name, agentSince }
 const ptyIO = new Map();      // termId -> { out, in, hasCommand }
 const { finishStep } = require('./finish-notify');
-// Re-parse state.json only when its mtime changes (this runs every second).
-let _notifyCache = { path: null, mtime: 0, enabled: false };
+// Re-parse state.json only when its mtime changes, and stat at most once per
+// NOTIFY_STAT_TTL (this tick runs every second). _notifyCache/NOTIFY_STAT_TTL
+// are declared above config:writeState so settings writes update it instantly.
 function notifyEnabled() {
   const fp = currentStatePath();
+  const now = Date.now();
+  if (_notifyCache.path === fp && now - _notifyCache.checkedAt < NOTIFY_STAT_TTL) return _notifyCache.enabled;
   let mtime = 0;
-  try { mtime = fs.statSync(fp).mtimeMs; } catch { return false; }
+  try { mtime = fs.statSync(fp).mtimeMs; } catch { _notifyCache = { path: fp, mtime: 0, checkedAt: now, enabled: false }; return false; }
   if (_notifyCache.path !== fp || _notifyCache.mtime !== mtime) {
     const state = readConfigFile(fp);
     // Default ON to match the Settings toggle (absent key ≠ disabled).
-    _notifyCache = { path: fp, mtime, enabled: !!state && state.notifyOnCommandFinish !== false };
+    _notifyCache = { path: fp, mtime, checkedAt: now, enabled: !!state && state.notifyOnCommandFinish !== false };
+  } else {
+    _notifyCache.checkedAt = now;
   }
   return _notifyCache.enabled;
 }

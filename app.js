@@ -183,15 +183,26 @@
     const normalize = root => {
       if (!(root instanceof Element)) return;
       convertTitle(root);
+      if (root.childElementCount === 0) {
+        if (root.tagName.toLowerCase() === 'title' && root.parentElement?.namespaceURI === 'http://www.w3.org/2000/svg') {
+          const owner = root.parentElement;
+          if (!owner.hasAttribute('data-tip')) owner.dataset.tip = root.textContent;
+          if (!owner.hasAttribute('aria-label')) owner.setAttribute('aria-label', root.textContent);
+          root.remove();
+        }
+        return;
+      }
       root.querySelectorAll('[title]').forEach(convertTitle);
       // SVG <title> is another native-tooltip source; preserve its accessible name.
-      const svgTitles = [...root.querySelectorAll('svg title')];
-      if (root.matches('svg title')) svgTitles.push(root);
-      for (const node of svgTitles) {
-        const owner = node.parentElement;
-        if (!owner.hasAttribute('data-tip')) owner.dataset.tip = node.textContent;
-        if (!owner.hasAttribute('aria-label')) owner.setAttribute('aria-label', node.textContent);
-        node.remove();
+      if (root.namespaceURI === 'http://www.w3.org/2000/svg' || root.getElementsByTagName('svg').length > 0) {
+        const svgTitles = [...root.querySelectorAll('svg title')];
+        if (root.matches('svg title')) svgTitles.push(root);
+        for (const node of svgTitles) {
+          const owner = node.parentElement;
+          if (!owner.hasAttribute('data-tip')) owner.dataset.tip = node.textContent;
+          if (!owner.hasAttribute('aria-label')) owner.setAttribute('aria-label', node.textContent);
+          node.remove();
+        }
       }
     };
     normalize(document.documentElement);
@@ -220,7 +231,14 @@
           else if (record.attributeName?.startsWith('data-tip')) pendingTips.add(record.target);
           // Other attribute records (none arrive with the filter below) are skipped.
         }
-        else for (const node of record.addedNodes) pendingNodes.add(node);
+        else {
+          if (record.target.nodeType === 1 && record.target.closest?.('.xterm')) continue;
+          for (const node of record.addedNodes) {
+            if (node.nodeType !== 1) continue;
+            if (node.classList?.contains('xterm')) continue;
+            pendingNodes.add(node);
+          }
+        }
       }
       if (!tipObserverRaf && (pendingNodes.size || pendingTitles.size || pendingTips.size)) tipObserverRaf = requestAnimationFrame(flushTipMutations);
     }).observe(document.documentElement, { subtree: true, childList: true, attributes: true, attributeFilter: ['title', 'data-tip', 'data-tip-processes', 'data-tip-rows'] });
@@ -2212,25 +2230,40 @@
   function findWs(id) { return workspaces.find(w => w.id === id); }
   function activeWs() { return findWs(activeWsId); }
 
+  function _collectTerms(node, out) {
+    if (!node) return;
+    if (node.type === 'group') {
+      for (let i = 0; i < node.terminals.length; i++) out.push(node.terminals[i]);
+    } else if (node.type === 'split') {
+      for (let i = 0; i < node.children.length; i++) _collectTerms(node.children[i], out);
+    }
+  }
+
   function getWorkspaceTerminals(wsp) {
     if (!wsp || !wsp.layout) return [];
+    if (wsp.layout.type === 'group') return wsp.layout.terminals.slice();
     const terms = [];
-    function recurse(node) {
-      if (!node) return;
-      if (node.type === 'group') {
-        terms.push(...node.terminals);
-      } else if (node.type === 'split') {
-        node.children.forEach(recurse);
-      }
-    }
-    recurse(wsp.layout);
+    _collectTerms(wsp.layout, terms);
     return terms;
   }
 
   function _layoutHasTerm(node, term) {
     if (!node) return false;
-    if (node.type === 'group') return node.terminals.some(t => t === term || t._bottomTerms?.includes(term));
-    return node.type === 'split' && node.children.some(c => _layoutHasTerm(c, term));
+    if (node.type === 'group') {
+      const ts = node.terminals;
+      for (let i = 0; i < ts.length; i++) {
+        const t = ts[i];
+        if (t === term) return true;
+        const bt = t._bottomTerms;
+        if (bt && bt.includes(term)) return true;
+      }
+      return false;
+    }
+    if (node.type === 'split') {
+      const ch = node.children;
+      for (let i = 0; i < ch.length; i++) if (_layoutHasTerm(ch[i], term)) return true;
+    }
+    return false;
   }
 
   function findTermById(id) {
@@ -2243,8 +2276,18 @@
       for (const ws of workspaces) {
         if ((pass === 0) !== (ws === active)) continue; // active workspace first, then the rest in order
         const terms = getWorkspaceTerminals(ws);
-        let term = terms.find(x => x.id === id);
-        if (!term) for (const x of terms) { term = (x._bottomTerms || []).find(y => y.id === id); if (term) break; }
+        let term = null;
+        for (let i = 0; i < terms.length; i++) {
+          if (terms[i].id === id) { term = terms[i]; break; }
+        }
+        if (!term) for (let i = 0; i < terms.length; i++) {
+          const bt = terms[i]._bottomTerms;
+          if (!bt) continue;
+          for (let j = 0; j < bt.length; j++) {
+            if (bt[j].id === id) { term = bt[j]; break; }
+          }
+          if (term) break;
+        }
         if (!term) continue;
         if (cache.size > 512) cache.clear(); // closed ids linger until next looked up; bound the map
         cache.set(id, { ws, term });
@@ -12458,19 +12501,34 @@
   // A sent @path chip is drawn as typed; once on screen, check it exists. A missing path goes back to plain text,
   // and an existing one gets the right icon (a folder vs. an extensionless file like Makefile).
   const _pathKinds = new Map(); // absolute path -> Promise<'dir' | 'file' | null>
-  new MutationObserver(() => {
+  const pendingPathNodes = new Set();
+  let pathCheckRaf = 0;
+  const checkAtRef = a => {
+    if (a.dataset.checked) return;
+    a.dataset.checked = '1';
+    const abs = chatLinkPath(a.dataset.path).path;
+    if (!_pathKinds.has(abs)) _pathKinds.set(abs, window.electronAPI.pathKind(abs).catch(() => 'file')); // unknown: leave it a chip
+    _pathKinds.get(abs).then(kind => {
+      if (!a.isConnected) return;
+      if (!kind) { (a.closest('.thr-inline-ref') || a).replaceWith('@' + a.dataset.path); return; }
+      const name = a.lastElementChild?.textContent || '';
+      a.querySelector('i').className = `ph ${kind === 'dir' ? 'ph-folder ft-folder' : linkFileIcon(name.replace(/:\d+$/, ''))}`;
+    });
+  };
+  new MutationObserver(records => {
     if (!window.electronAPI?.pathKind) return;
-    for (const a of thrPage.querySelectorAll('.thr-msg a.thr-at-ref[data-path]:not([data-checked])')) {
-      a.dataset.checked = '1';
-      const abs = chatLinkPath(a.dataset.path).path;
-      if (!_pathKinds.has(abs)) _pathKinds.set(abs, window.electronAPI.pathKind(abs).catch(() => 'file')); // unknown: leave it a chip
-      _pathKinds.get(abs).then(kind => {
-        if (!a.isConnected) return;
-        if (!kind) { (a.closest('.thr-inline-ref') || a).replaceWith('@' + a.dataset.path); return; }
-        const name = a.lastElementChild?.textContent || '';
-        a.querySelector('i').className = `ph ${kind === 'dir' ? 'ph-folder ft-folder' : linkFileIcon(name.replace(/:\d+$/, ''))}`;
-      });
-    }
+    for (const record of records) for (const node of record.addedNodes) if (node.nodeType === 1) pendingPathNodes.add(node);
+    if (pendingPathNodes.size && !pathCheckRaf) pathCheckRaf = requestAnimationFrame(() => {
+      pathCheckRaf = 0;
+      for (const node of pendingPathNodes) {
+        if (!node.isConnected) continue;
+        if (node.matches('a.thr-at-ref[data-path]:not([data-checked])') && node.closest('.thr-msg')) checkAtRef(node);
+        else if (node.childElementCount > 0) {
+          for (const a of node.querySelectorAll('a.thr-at-ref[data-path]:not([data-checked])')) if (a.closest('.thr-msg')) checkAtRef(a);
+        }
+      }
+      pendingPathNodes.clear();
+    });
   }).observe(thrPage, { childList: true, subtree: true });
   // A linked file: shown read-only beside the chat when it reads as text (at its #L line), else in the file manager.
   // attachment: a file that can't be shown as text gets a tab saying why (with Show in folder) instead.
@@ -17100,12 +17158,17 @@
     scrollEndBtn.hidden = contentVisible;
   }
   let scrollEndFrame = 0;
+  let promptNavDirty = false;
   const scheduleScrollEnd = () => {
-    if (!scrollEndFrame) scrollEndFrame = requestAnimationFrame(() => { scrollEndFrame = 0; syncScrollEnd(); syncCheckpointVisibility(); });
+    if (!scrollEndFrame) scrollEndFrame = requestAnimationFrame(() => {
+      scrollEndFrame = 0;
+      if (promptNavDirty) { promptNavDirty = false; renderPromptNav(); }
+      syncScrollEnd(); syncCheckpointVisibility();
+    });
   };
-  const historyChanges = new MutationObserver(() => {
+  const historyChanges = new MutationObserver(records => {
+    if (records.some(r => r.type === 'childList' && r.target === observedFlow)) promptNavDirty = true;
     scheduleScrollEnd();
-    renderPromptNav();
   });
   const historySize = new ResizeObserver(scheduleScrollEnd);
   let observedFlow;
@@ -18070,14 +18133,19 @@
     if (completedAt >= first.after && completedAt > (ws._queueCompletionAt || 0) && ws.chat.queuedMessages?.find(message => !message.sendAt) === first && !ws.chat.queuePaused && !ws._editingQueued && findTermById(ws.id)) await sendQueuedMessage(ws, first.id, false, completedAt);
   }
   setInterval(() => {
-    if (!document.hidden) updateScheduleCountdowns(document); // cosmetic labels only; queue draining below runs while hidden
     const open = curChat();
+    // data-countdown-at is only created for scheduled queued messages (see renderChatQueue);
+    // quotaResume/scheduleDialog gates are kept per spec so a pending resume/open dialog
+    // also keeps the (cheap, gated) scan alive. Skip the full-document scan when idle.
+    let hasCountdown = !!scheduleDialog?.open || !!open?.chat?.quotaResume || !!open?.chat?.queuedMessages?.some(m => m.sendAt);
     if (open?.chat && threadQuotaEvent(open.chat)) renderQuotaResume(open);
     for (const ws of workspaces) for (const tab of getWorkspaceTerminals(ws)) {
+      if (tab.chat?.quotaResume || tab.chat?.queuedMessages?.some(m => m.sendAt)) hasCountdown = true;
       if (!tab.threadHistory) continue;
       if (tab.chat?.quotaResume) void drainQuotaResume(tab);
       else if (tab.chat?.queuedMessages?.length) drainChatQueue(tab);
     }
+    if (!document.hidden && hasCountdown) updateScheduleCountdowns(document); // cosmetic labels only; queue draining above runs while hidden
   }, 1000);
 
   // ── Threads sidebar: open and closed chats across workspaces ──
@@ -18219,10 +18287,25 @@
   }
   function renderThreadsSidebar() {
     if (!tsOpen) return;
+    const tipDateTime = renderThreadsSidebar._dt || (renderThreadsSidebar._dt = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' }));
+    // One flattened scan + lookup maps per render; finders below used to re-flatten per thread/row (O(N²)).
+    const allTabs = allChatTabs();
+    const tabById = new Map(), tabByKey = new Map(), sidesByParent = new Map();
+    for (const t of allTabs) {
+      tabById.set(t.id, t);
+      const k = threadKey(t);
+      if (!tabByKey.has(k)) tabByKey.set(k, t);
+      const parentId = t.chat?.side?.parentId;
+      if (parentId && (threadHasMessages(t) || _chatStarting.has(t.id))) {
+        if (!sidesByParent.has(parentId)) sidesByParent.set(parentId, []);
+        sidesByParent.get(parentId).push(t);
+      }
+    }
+    for (const bucket of sidesByParent.values()) bucket.sort((a, b) => (a.chat.createdAt || 0) - (b.chat.createdAt || 0));
     const q = tsSearch.value.trim().toLowerCase();
     const matches = x => (!q || `${x.title} ${x.folder} ${x.branch} ${x.openIn?.label || ''}`.toLowerCase().includes(q))
       && (tsProject == null || tsProjectKey(x) === tsProject);
-    const all = chatThreads().map(threadInfo).filter(matches).sort((a, b) => b.updated - a.updated);
+    const all = allTabs.filter(t => !t.chat?.side && !t.chat?.subagent && (threadHasMessages(t) || threadDraft(t))).map(threadInfo).filter(matches).sort((a, b) => b.updated - a.updated);
     // T3 Code's sidebar logic: one-line rows ([agent] title [pin] · time, the time giving way to a Settle /
     // Un-settle action on hover); shelves Pinned · Working · the active list · Settled (10, then 25 more per click).
     // Settling is the user's "done": new activity after it brings the thread back to the active list.
@@ -18243,19 +18326,18 @@
       clocks.set(x.w.id, { time: ago(x.updated), status: x.work ? (x.work.wait ? end : `Working ${end}`) : '' });
       return [x.w.id, x.draft ? 1 : 0, x.unsent ? 1 : 0, x.title, x.folder, x.branch, x.cwd, x.project || '',
         x.work ? (x.work.wait ? 2 : 1) : 0, x.updated,
-        x.w.chat?.pinned ? 1 : 0, x.w.chat?.unseenCompletion ? 1 : 0, x.w._titling ? 1 : 0,
+        x.w.chat?.pinned ? 1 : 0, x.w.chat?.kidsOpen ? 1 : 0, x.w.chat?.unseenCompletion ? 1 : 0, x.w._titling ? 1 : 0,
         threadSettledAt(x.w.chat, x.updated),
         (!x.draft && !x.work) ? threadQuotaError(x.w.chat) : '',
-        x.w.chat?.forkOf || '', x.w.chat?.forkOf ? (findThreadByKey(x.w.chat.forkOf)?.chat?.title || '') : '',
+        x.w.chat?.forkOf || '', x.w.chat?.forkOf ? (tabByKey.get(x.w.chat.forkOf)?.chat?.title || '') : '',
         x.hs.map(h => h.id + '|' + (h.name || '') + '|' + (h.color || '') + '|' + (h.bin || '')).join(','),
         x.models.map(m => m.h.id + ':' + m.text).join(','),
         x.openIn?.label || '',
-        x.draft ? '' : sideChatsOf(x.w).map(s => [s.id, s.chat?.title || s.label || '', sideChatState(s), harnessOf(chatOpts(s).harness)?.bin || '', s._idleAt || s.chat?.updatedAt || s.chat?.createdAt || 0].join('|')).join(',')
+        x.draft ? '' : (sidesByParent.get(threadKey(x.w)) || []).map(s => [s.id, s.chat?.title || s.label || '', sideChatState(s), harnessOf(chatOpts(s).harness)?.bin || '', s._idleAt || s.chat?.updatedAt || s.chat?.createdAt || 0].join('|')).join(',')
       ].join('\x1f');
     }).join('\x1e');
     const sigHit = tsList._sig === threadSig && tsList._html != null;
     if (sigHit && tsList.querySelector('.ts-rename')) return; // an inline rename is open: don't touch the DOM under it
-    const tipDateTime = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
     const row = (x, shelf) => {
       const quota = !x.draft && !x.work && threadQuotaError(x.w.chat);
       const quotaStatus = quota ? '<span class="ts-status quota"><i class="ph ph-warning-circle" aria-hidden="true"></i>Quota</span>' : '';
@@ -18265,14 +18347,12 @@
         { icon: 'ph-folder', text: x.cwd || 'No project', mono: !!x.cwd },
         ...(x.openIn ? [{ icon: 'ph-squares-four', text: x.openIn.label }] : []),
         ...(x.branch ? [{ icon: 'ph-git-branch', text: x.branch, mono: true }] : []),
-        ...(x.w.chat.forkOf ? [{ icon: 'ph-git-fork', text: `Forked from ${findThreadByKey(x.w.chat.forkOf)?.chat?.title || 'a deleted thread'}` }] : []),
+        ...(x.w.chat.forkOf ? [{ icon: 'ph-git-fork', text: `Forked from ${tabByKey.get(x.w.chat.forkOf)?.chat?.title || 'a deleted thread'}` }] : []),
       ];
       const agentRows = x.models.map(m => ({ proc: m.h.bin, text: m.name, right: m.effort, agent: true }));
       const tipRows = agentRows.length ? [...metaRows, { sep: true }, ...agentRows] : metaRows;
-      const parent = x.w.chat.forkOf && findThreadByKey(x.w.chat.forkOf);
+      const parent = x.w.chat.forkOf && tabByKey.get(x.w.chat.forkOf);
       const forkBtn = parent ? `<button type="button" class="ts-pin ts-fork" data-act="parent" aria-label="Open parent thread" data-tip="Open parent: ${escHtml(parent.chat?.title || parent.label || 'thread')}"><i class="ph ph-git-fork" aria-hidden="true"></i></button>` : '';
-      const end = x.work ? (x.work.wait ? 'Waiting' : fmtSecs(Math.max(0, Math.round((Date.now() - x.work.since) / 1000)))) : ago(x.updated);
-      clocks.set(x.w.id, { time: ago(x.updated), status: x.work ? (x.work.wait ? end : `Working ${end}`) : '' });
       const action = shelf === 'project' || x.draft || x.work ? ''
         : shelf === 'settled' ? '<button type="button" class="ts-act" data-act="unsettle" aria-label="Un-settle thread"><i class="ph ph-arrow-u-up-left" aria-hidden="true"></i><span class="ts-act-label">Un-settle</span></button>'
         : '<button type="button" class="ts-act" data-act="settle" aria-label="Settle thread"><i class="ph ph-check" aria-hidden="true"></i><span class="ts-act-label">Settle</span></button>';
@@ -18291,7 +18371,7 @@
         const status = x.work ? '<span class="ts-status working"><i class="ph ph-circle-notch ts-spin" aria-hidden="true"></i></span>' : '';
         // Its side chats show inside the card only after its count button opens them (remembered per thread).
         // The open state isn't in the markup (syncThreadKids sets it), so a toggle changes the DOM in place and animates.
-        const sides = x.draft ? [] : sideChatsOf(x.w);
+        const sides = x.draft ? [] : (sidesByParent.get(threadKey(x.w)) || []);
         const kidsBtn = sides.length ? '<button type="button" class="ts-kids-btn" data-act="kids" aria-expanded="false" aria-label="Show side chats" data-what="side chats" data-tip="Side chats">'
           + '<i class="ph ph-chat-circle-dots" aria-hidden="true"></i></button>' : '';
         return (sides.length ? '<div class="ts-thread">' : '') + `<div role="button" tabindex="0" class="ts-card${x.draft ? ' draft' : ''}${unsent}${x.work ? ' working' : ''}" draggable="${!x.draft}" data-tab="${x.w.id}"`
@@ -18354,37 +18434,59 @@
         || '<div class="ts-empty">All sections are hidden. Right-click here to choose which ones show.</div>')
       : `<div class="ts-empty">${q ? 'No threads match' : tsProject != null ? `No threads in ${escHtml(tsProject === '' ? 'No project' : chatFolderName(tsProject))}` : 'No threads yet. Open a Chat tab in a workspace and send a message.'}</div>`);
     if (tsList.querySelector('.ts-rename')) return; // an inline rename is open: don't rebuild under it
-    if (tsList._html !== html) { tsList._html = html; tsList.innerHTML = html; } // rebuild only on change (keeps hover and focus)
+    const rebuilt = tsList._html !== html;
+    if (rebuilt) { tsList._html = html; tsList.innerHTML = html; } // rebuild only on change (keeps hover and focus)
     tsList._sig = threadSig;
     // Set in the same task as a rebuild, so fresh cards start in place; only a toggle on live DOM transitions.
-    tsList.querySelectorAll('.ts-thread').forEach(el => {
-      const open = !!findChatThread(el.querySelector('.ts-card')?.dataset.tab)?.chat?.kidsOpen, btn = el.querySelector('.ts-kids-btn');
+    // A sigHit leaves kidsOpen unchanged (it's in threadSig now), so its open state is already applied;
+    // a kidsOpen-only toggle changes the sig but not the HTML, so the loop must still run for it (!sigHit).
+    if (rebuilt || !sigHit) tsList.querySelectorAll('.ts-thread').forEach(el => {
+      const open = !!tabById.get(el.querySelector('.ts-card')?.dataset.tab)?.chat?.kidsOpen, btn = el.querySelector('.ts-kids-btn');
       el.classList.toggle('open', open);
       el.querySelector('.ts-kids').inert = !open;
       if (btn) { btn.setAttribute('aria-expanded', open); btn.setAttribute('aria-label', `${open ? 'Hide' : 'Show'} ${btn.dataset.what}`); }
     });
-    // Countdown ticks must preserve cards, tooltip anchors, focus, and spinner animations.
-    tsList.querySelectorAll('.ts-card').forEach(card => {
-      const clock = clocks.get(card.dataset.tab);
-      if (!clock) return;
-      const time = card.querySelector('.ts-time');
-      if (time && time.textContent !== clock.time) time.textContent = clock.time;
-      const status = card.querySelector('.ts-status.working');
-      if (status) {
-        const text = status.lastChild;
-        if (text?.nodeType === Node.TEXT_NODE) { if (text.nodeValue !== clock.status) text.nodeValue = clock.status; }
-        else status.append(document.createTextNode(clock.status));
-      }
-    });
-    // Side-chat row times tick in place too, so a signature hit stays current.
-    tsList.querySelectorAll('.ts-worker').forEach(el => {
-      const wt = el.querySelector('.ts-worker-time');
-      if (!wt) return;
-      const w = findChatThread(el.dataset.worker);
-      if (!w) return;
-      const txt = sideChatState(w) === 'idle' ? ago(w._idleAt || w.chat.updatedAt || w.chat.createdAt) : '';
-      if (wt.textContent !== txt) wt.textContent = txt;
-    });
+    // Skip the in-place clock/worker scans when nothing ticked; a rebuild always repopulates fresh DOM.
+    const workerTimes = new Map();
+    for (const bucket of sidesByParent.values()) for (const w of bucket)
+      workerTimes.set(w.id, sideChatState(w) === 'idle' ? ago(w._idleAt || w.chat.updatedAt || w.chat.createdAt) : '');
+    let clocksChanged = rebuilt, workersChanged = rebuilt;
+    if (!rebuilt) {
+      const prevClocks = tsList._lastClocks;
+      if (!prevClocks || prevClocks.size !== clocks.size) clocksChanged = true;
+      else for (const [id, clock] of clocks) if (prevClocks.get(id) !== clock.time + '|' + clock.status) { clocksChanged = true; break; }
+      const prevWorkers = tsList._lastWorkerTimes;
+      if (!prevWorkers || prevWorkers.size !== workerTimes.size) workersChanged = true;
+      else for (const [id, txt] of workerTimes) if (prevWorkers.get(id) !== txt) { workersChanged = true; break; }
+    }
+    if (clocksChanged) {
+      // Countdown ticks must preserve cards, tooltip anchors, focus, and spinner animations.
+      tsList.querySelectorAll('.ts-card').forEach(card => {
+        const clock = clocks.get(card.dataset.tab);
+        if (!clock) return;
+        const time = card.querySelector('.ts-time');
+        if (time && time.textContent !== clock.time) time.textContent = clock.time;
+        const status = card.querySelector('.ts-status.working');
+        if (status) {
+          const text = status.lastChild;
+          if (text?.nodeType === Node.TEXT_NODE) { if (text.nodeValue !== clock.status) text.nodeValue = clock.status; }
+          else status.append(document.createTextNode(clock.status));
+        }
+      });
+      const nextClocks = new Map();
+      for (const [id, clock] of clocks) nextClocks.set(id, clock.time + '|' + clock.status);
+      tsList._lastClocks = nextClocks;
+    }
+    if (workersChanged) {
+      // Side-chat row times tick in place too, so a signature hit stays current.
+      tsList.querySelectorAll('.ts-worker').forEach(el => {
+        const wt = el.querySelector('.ts-worker-time');
+        if (!wt || !workerTimes.has(el.dataset.worker)) return;
+        const txt = workerTimes.get(el.dataset.worker);
+        if (wt.textContent !== txt) wt.textContent = txt;
+      });
+      tsList._lastWorkerTimes = workerTimes;
+    }
     syncThreadSelection();
   }
   tsList.addEventListener('click', e => {
@@ -20490,7 +20592,12 @@
     ws._handoffNext = !!segs.at(-1)?.handoff && !hist[segs.length - 1]?.items.length;
     const open = new Set([...flow.querySelectorAll('[data-key].open, details[data-key][open]')].map(el => el.dataset.key));
     const folded = new Set([...flow.querySelectorAll('.thr-turn-live:not([open])')].map(el => el.dataset.key));
-    const mountedTools = new Set(Array.from(flow.querySelectorAll('.thr-tools:has(> .thr-tool-list)'), el => el.dataset.key));
+    const mountedTools = new Set();
+    for (const el of flow.querySelectorAll('.thr-tools')) {
+      for (let c = el.firstElementChild; c; c = c.nextElementSibling) {
+        if (c.classList.contains('thr-tool-list')) { mountedTools.add(el.dataset.key); break; }
+      }
+    }
     const outputScroll = new Map([...flow.querySelectorAll('details[open] > .thr-tool-output')].map(el => [el.parentElement.dataset.key, { top: el.scrollTop, left: el.scrollLeft }]));
     // Fade scrollers (tool list / turn steps) reset to scrollTop 0 on rebuild, which brings the
     // bottom fade back and jumps the list to the top mid-read. Save/restore like tool outputs.
@@ -20562,7 +20669,8 @@
     // At the end of the chat while any run: what, for how long, and (opened) each one's command and latest output.
     const bgNowHtml = () => {
       if (ws._sdk?.alive && ws._sdk.bgTasks?.length) return ''; // the composer's background-tasks bubble shows them (one control per job)
-      const running = hist.flatMap(h => h.items).filter(m => m.bg && bgState(m.bg) === 'running');
+      const running = [];
+      for (const h of hist) for (const m of h.items) if (m.bg && bgState(m.bg) === 'running') running.push(m);
       if (!running.length) return '';
       const one = running.length === 1 ? running[0].bg : null;
       const since = Math.min(...running.map(m => Date.parse(m.bg.startedAt || m.ts) || Date.now()));
@@ -20883,12 +20991,12 @@
     syncWorking(ws, surface);
     if (surface !== thrPage) disableSnapshotHistoryFocus(flow);
     if (surface === thrPage && thrFind.q) thrFindRun(true);
-    for (const el of flow.querySelectorAll('.thr-tool-list, .thr-turn-steps, .thr-turn-scroll')) {
+    if (listScroll.size) for (const el of flow.querySelectorAll('.thr-tool-list, .thr-turn-steps, .thr-turn-scroll')) {
       const k = listKey(el);
       const saved = k && listScroll.get(k);
       if (saved != null) el.scrollTop = saved;
     }
-    for (const el of newOutputs) {
+    if (outputScroll.size) for (const el of newOutputs) {
       const saved = outputScroll.get(el.parentElement.dataset.key);
       if (saved) { el.scrollTop = saved.top; el.scrollLeft = saved.left; }
     }
@@ -20967,7 +21075,10 @@
   }
   function observeThreadImages(flow) {
     flow._imageObserver?.disconnect();
-    const pending = flow.querySelectorAll('img[data-deferred-preview], .thr-img-link[data-path]:not([data-preview-tried]):has(.thr-inline-image-icon > .ph-image)');
+    const pending = [];
+    for (const el of flow.querySelectorAll('img[data-deferred-preview], .thr-img-link[data-path]:not([data-preview-tried])')) {
+      if (el.tagName === 'IMG' || el.querySelector('.thr-inline-image-icon > .ph-image')) pending.push(el);
+    }
     if (!pending.length) return;
     flow._imageObserver ||= new IntersectionObserver(entries => {
       for (const { target, isIntersecting } of entries) {
@@ -20976,7 +21087,7 @@
         if (target.matches('img[data-deferred-preview]')) {
           target.removeAttribute('data-deferred-preview');
         } else {
-          if (!target.matches('.thr-img-link:not([data-preview-tried]):has(.thr-inline-image-icon > .ph-image)')) continue;
+          if (!target.matches('.thr-img-link:not([data-preview-tried])') || !target.querySelector('.thr-inline-image-icon > .ph-image')) continue;
           target.setAttribute('data-preview-tried', '');
         }
         void hydrateThreadImage(target);
