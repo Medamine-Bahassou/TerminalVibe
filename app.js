@@ -46,11 +46,15 @@
     if (document.hidden) return;
     const now = Date.now();
     for (const p of _pollers) {
-      if (p.when && !p.when()) continue;
-      if (now - p.lastAt < p.every) continue;
-      if (p.sig) { const s = p.sig(); if (s === p.lastSig) continue; p.lastSig = s; }
-      p.lastAt = now;
-      p.fn();
+      try {
+        if (p.when && !p.when()) continue;
+        if (now - p.lastAt < p.every) continue;
+        if (p.sig) { const s = p.sig(); if (s === p.lastSig) continue; p.lastSig = s; }
+        p.lastAt = now;
+        p.fn();
+      } catch (err) {
+        console.error('[poller] error:', err);
+      }
     }
   }
 
@@ -2734,13 +2738,14 @@
       };
     }
     if (node.type === 'group') {
+      const liveIds = new Set(node.terminals.map(t => t.id));
       return {
         type: 'group',
         id: node.id,
         activeTermId: node.activeTermId,
         ...(node.size ? { size: node.size } : {}),
         ...(node.tabGroups?.length ? { tabGroups: node.tabGroups } : {}),
-        history: node._history || [],
+        history: (node._history || []).filter(id => liveIds.has(id)),
         terminals: node.terminals.map(t => {
           const o = { id: t.id, label: t.label };
           if (t.color) o.color = t.color;
@@ -2778,13 +2783,14 @@
       };
     }
     if (data.type === 'group') {
+      const liveIds = new Set((data.terminals || []).map(t => t.id));
       const group = {
         type: 'group',
         id: data.id,
         activeTermId: data.activeTermId,
         ...(data.size ? { size: data.size } : {}),
         ...(Array.isArray(data.tabGroups) ? { tabGroups: data.tabGroups } : {}),
-        _history: data.history || [],
+        _history: Array.isArray(data.history) ? data.history.filter(id => liveIds.has(id)) : [],
         terminals: []
       };
       for (const tData of data.terminals) {
@@ -2938,6 +2944,7 @@
   // Writes image files first (so refs never dangle), then the state itself to
   // disk and localStorage. On desktop the state holds { image: id } refs;
   // plain-browser mode falls back to base64 data URLs in localStorage.
+  let _lastWrittenImagesKey = null;
   function persistStateToStorage(state, key) {
     const api = configApi();
     const images = (api && api.configWriteImages) ? collectStateImages(state) : [];
@@ -2955,7 +2962,14 @@
       }
       return write;
     };
-    if (images.length) return api.configWriteImages(images).then(commit).catch(commit);
+    const hasNewImg = images.some(i => typeof i.dataUrl === 'string');
+    const imgKey = key + '\x1f' + (typeof _activeProfileId !== 'undefined' ? _activeProfileId : '') + '\x1f' + images.map(i => i.id).sort().join(',');
+    if (images.length && (hasNewImg || imgKey !== _lastWrittenImagesKey)) {
+      return api.configWriteImages(images)
+        .then(() => { _lastWrittenImagesKey = imgKey; return commit(); })
+        .catch(() => { _lastWrittenImagesKey = null; return commit(); });
+    }
+    if (!images.length) _lastWrittenImagesKey = imgKey;
     return commit();
   }
 
@@ -3032,6 +3046,35 @@
     ].join('|');
   }
 
+  // Closed threads carry the bulk of saved state (snaps, turnOptions,
+  // procEvents, segments). Walking them deeply on every save flush took ~90ms
+  // with ~300 threads. _stateSig() is only ever compared in-session against
+  // _lastSavedSig, so identify each closed chat object by a monotonic WeakMap
+  // id (invalidated on reopen/close) paired with its mutable metadata stamp.
+  const _closedChatObjSig = new WeakMap();
+  let _closedChatSeq = 0;
+  function _closedChatSig(chat) {
+    if (!chat || typeof chat !== 'object') return '';
+    let uid = _closedChatObjSig.get(chat);
+    if (!uid) _closedChatObjSig.set(chat, uid = ++_closedChatSeq);
+    const segs = Array.isArray(chat.segments) ? chat.segments : null;
+    const last = segs && segs.length ? segs[segs.length - 1] : null;
+    return [
+      uid, Object.keys(chat).length,
+      chat.storeId || '', chat.sessionId || '', chat.title || '',
+      chat.updatedAt || 0, chat.createdAt || 0, chat.settledAt || 0,
+      chat.pinned ? 1 : 0, chat.unseenCompletion ? 1 : 0,
+      chat.branch || '', chat.draft || '', chat.draftFiles?.length || 0,
+      chat.forkOf || '', chat.side?.parentId || '',
+      chat.worktree?.root || '', chat.worktree?.project || '',
+      chat.quotaError ? 1 : 0, chat.error ? 1 : 0,
+      segs ? segs.length : 0,
+      last ? (last.harness || '') + ':' + (last.model || '') + ':' + (last.effort || '') + ':' + (last.used ? 1 : 0) + ':' + (last.since || 0) : '',
+      chat.snaps?.length || 0, chat.procEvents?.length || 0, chat.turnOptions?.length || 0,
+      chat.messages?.length || 0,
+    ].join('\x1d');
+  }
+
   function _stateSig() {
     const sb = document.getElementById('sidebar');
     const wsSig = workspaces.map(ws => [
@@ -3040,9 +3083,12 @@
       ws.bgOpacity == null ? '' : ws.bgOpacity, _sigValue(ws.chat || null), ws.cwd || '',
       _sigLayout(ws.layout),
     ].join('\x1f')).join('\x1e');
-    const closedSig = closedThreads.map(t => Object.keys(t)
-      .filter(k => k !== '_files' && k !== '_flowHtml' && k !== '_open').sort()
-      .map(k => k + '=' + _sigValue(t[k])).join(',')).join('\x1e');
+    const closedSig = closedThreads.map(t => [
+      t.id || '', t.label || '', t.cwd || '', t.workspaceId || '', t.workspaceLabel || '',
+      t.threadHistory ? 1 : 0, t._draft || '',
+      t._scrollState ? _sigValue(t._scrollState) : '',
+      _closedChatSig(t.chat),
+    ].join('\x1f')).join('\x1e');
     const folderSig = folders.map(f => [f.id, f.label, f.collapsed ? 1 : 0, f.color || '', f.pinned ? 1 : 0].join('\x1f')).join('\x1e');
     const sideSig = sideOrder.map(e => e.type + ':' + e.id).join('\x1e');
     return [STATE_KEY, 'main', _sigSettings(),
@@ -4432,6 +4478,9 @@
       });
       term.loadAddon(addon);
       entry._webglLastUse = performance.now();
+      // If WebGL reports different CSS cell metrics than the DOM renderer
+      // used for an earlier fit, re-fit immediately (no-op when metrics match).
+      if (entry._fitCache && entry.el?.isConnected && entry.el.style.display !== 'none' && typeof fitTerm === 'function') fitTerm(entry);
     } catch (e) {
       entry._webglUnavailable = true;
       _releaseWebgl(entry);
@@ -5424,7 +5473,10 @@
     if (entry._termOpened) {
       const shown = !!entry.el && entry.el.offsetParent !== null && entry.el.style.display !== 'none';
       _syncWebgl(entry, shown, true);
-      if (shown) _flushLazyOutput(entry); // replay output buffered while hidden (ensureTerminal flushes too; no-op then)
+      if (shown) {
+        _flushLazyOutput(entry); // replay output buffered while hidden (ensureTerminal flushes too; no-op then)
+        if (entry.term.element?.classList.contains('privacy-pending')) entry.term._refreshPrivacy?.();
+      }
       return;
     }
     const wrap = entry.el?.querySelector(':scope > .term-wrap');
@@ -5580,6 +5632,7 @@
         if (!thrPage.contains(document.activeElement)) thrInput.focus({ preventScroll: true });
       };
     }
+    if (entry._maybePrivate !== undefined) term._maybePrivate = entry._maybePrivate;
     _openTermIfSlot(entry);
     _flushLazyOutput(entry);
     return term;
@@ -5825,9 +5878,12 @@
     // is not enough: a TUI or shell redraw landing just before a keystroke
     // echo exhausted it every letter, masking the screen (and, under
     // visibility:hidden, dropping keyboard focus to <body> for good).
-    // Clean terminals (and privacy off) skip the mask.
+    // Clean terminals (and privacy off) skip the mask and redundant scans.
     const soon = () => {
       if (raf || microQueued) return;
+      if (term._maybePrivate === false || (threadSettings.usernames !== 'blur' && !hideEmails)) {
+        if (!waiting && !decos.length && !term.element?.classList.contains('privacy-pending')) return;
+      }
       if (scansThisFrame < 4) {
         microQueued = true; queueMicrotask(scan);
         if (!frameReset) { frameReset = true; requestAnimationFrame(() => { scansThisFrame = 0; frameReset = false; }); }
@@ -6999,12 +7055,20 @@
     // tab renders blank the next time it is activated. A later fit when the
     // slot becomes visible (activateTerminal / syncBrowserSlots path) picks
     // the correct size up.
-    if (entry.el.style.display === 'none' || entry.el.offsetParent === null) return;
+    if (entry.el.style.display === 'none' || entry.el.offsetParent === null) { entry._fitRetry = 0; return; }
     // Guard against zero-size slots (flex not settled yet) — FitAddon would
     // measure 0x0 and resize the terminal to 1x1, corrupting the buffer.
     // The slot observer passes its contentRect so this fit need not
     // re-measure in the rAF; any settle delta self-corrects on the next
     // ResizeObserver fire.
+    const opts = entry.term.options || {};
+    const cell = entry.term._core?._renderService?.dimensions?.css?.cell;
+    const cellW = cell?.width || 0, cellH = cell?.height || 0;
+    const cellOk = !cell || (cellW > 0 && cellH > 0);
+    const cacheMatches = (fc, w, h) => !!fc && cellOk && fc.w === w && fc.h === h
+      && fc.cols === entry.term.cols && fc.rows === entry.term.rows
+      && fc.fontSize === opts.fontSize && fc.fontFamily === opts.fontFamily && fc.lineHeight === opts.lineHeight
+      && (!cell || (fc.cellW === cellW && fc.cellH === cellH));
     // Fast path with NO layout read: the ResizeObserver already reported
     // this slot's exact size after layout (_slotSize, null while hidden or
     // zero). If the last fit used that size and the grid/font still match,
@@ -7013,9 +7077,8 @@
     // display flip. A resize while hidden nulls _slotSize (zero rect), so
     // the first show after it always takes the measuring path.
     if (!rectHint) {
-      const fc0 = entry._fitCache, ss = entry._slotSize;
-      if (fc0 && ss && fc0.w === ss.w && fc0.h === ss.h && fc0.cols === entry.term.cols && fc0.rows === entry.term.rows
-        && fc0.fontSize === entry.term.options.fontSize && fc0.fontFamily === entry.term.options.fontFamily && fc0.lineHeight === entry.term.options.lineHeight) {
+      const ss = entry._slotSize;
+      if (ss && cacheMatches(entry._fitCache, ss.w, ss.h)) {
         if (immediate) syncTerminalSize(entry);
         return;
       }
@@ -7034,16 +7097,39 @@
     // (switch/resize paths refit constantly). The font-metric fields guard
     // zoom/settings changes, which must refit at the same pixel size. A
     // pending resize timer is left alone — it syncs the (correct) grid.
-    const fc = entry._fitCache;
-    if (fc && fc.w === sizeW && fc.h === sizeH && fc.cols === entry.term.cols && fc.rows === entry.term.rows
-      && fc.fontSize === entry.term.options.fontSize && fc.fontFamily === entry.term.options.fontFamily && fc.lineHeight === entry.term.options.lineHeight) {
+    if (cacheMatches(entry._fitCache, sizeW, sizeH)) {
       if (immediate) syncTerminalSize(entry);
       return;
     }
     try {
+      // FitAddon.fit() silently no-ops when xterm hasn't measured cell metrics
+      // yet (proposeDimensions() returns undefined). Never poison _fitCache or
+      // send the stale 80x24 grid in that case; retry on the next animation
+      // frame so the terminal fits as soon as metrics land.
+      if (typeof entry.fit.proposeDimensions === 'function') {
+        const proposed = entry.fit.proposeDimensions();
+        if (!proposed || !Number.isFinite(proposed.cols) || !Number.isFinite(proposed.rows) || proposed.cols < 1 || proposed.rows < 1) {
+          const tries = entry._fitRetry || 0;
+          if (tries < 10 && !entry._fitRetryRaf && typeof requestAnimationFrame === 'function') {
+            entry._fitRetry = tries + 1;
+            entry._fitRetryRaf = requestAnimationFrame(() => {
+              entry._fitRetryRaf = 0;
+              fitTerm(entry, immediate);
+            });
+          }
+          return;
+        }
+        entry._fitRetry = 0;
+      }
       // Frontend fits instantly for snappy visual feedback
       entry.fit.fit();
-      entry._fitCache = { w: sizeW, h: sizeH, cols: entry.term.cols, rows: entry.term.rows, fontSize: entry.term.options.fontSize, fontFamily: entry.term.options.fontFamily, lineHeight: entry.term.options.lineHeight };
+      const postCell = entry.term._core?._renderService?.dimensions?.css?.cell;
+      const postW = postCell?.width || 0, postH = postCell?.height || 0;
+      if (!postCell || (postW > 0 && postH > 0)) {
+        entry._fitCache = { w: sizeW, h: sizeH, cols: entry.term.cols, rows: entry.term.rows, fontSize: opts.fontSize, fontFamily: opts.fontFamily, lineHeight: opts.lineHeight, cellW: postW, cellH: postH };
+      } else {
+        entry._fitCache = null;
+      }
       // Keep drag updates coalesced, but never capture a stale grid in a timer.
       if (entry._resizeTimeout) clearTimeout(entry._resizeTimeout);
       if (immediate) syncTerminalSize(entry);
@@ -7065,19 +7151,22 @@
       const id = slot.id.slice(5);
       const found = findTermById(id);
       if (!found || !found.term || found.term.type === 'browser' || found.term._draggingBottomTerminal) continue;
-      // Record the RO-reported size for fitTerm's no-layout-read fast path;
+      // Record the RO-reported border-box size (matching getBoundingClientRect
+      // even when .term-slot has padding) for fitTerm's no-layout-read fast path;
       // a zero rect (hidden / collapsing) invalidates it.
-      found.term._slotSize = (en.contentRect.width >= 20 && en.contentRect.height >= 20)
-        ? { w: en.contentRect.width, h: en.contentRect.height } : null;
+      const bb = en.borderBoxSize?.[0];
+      const rw = bb ? bb.inlineSize : en.contentRect.width;
+      const rh = bb ? bb.blockSize : en.contentRect.height;
+      found.term._slotSize = (rw >= 20 && rh >= 20) ? { w: rw, h: rh } : null;
       if (found.term.el && (found.term.el.style.display === 'none' || found.term.el.offsetParent === null)) continue;
       // Skip zero-size transients (flex not yet settled)
-      if (en.contentRect.width < 20 || en.contentRect.height < 20) continue;
-      // Pass the RO contentRect into fitTerm: redundant same-size fires are
+      if (rw < 20 || rh < 20) continue;
+      // Pass the RO size into fitTerm: redundant same-size fires are
       // skipped there against a cache refreshed by every fit path and
       // validated against the terminal's current cols/rows, so a pane
       // fitted elsewhere (e.g. after a suppressed sash/window resize) can
       // never be skipped with a stale-size grid.
-      const rect = { width: en.contentRect.width, height: en.contentRect.height };
+      const rect = { width: rw, height: rh };
       if (found.term._fitObserverRaf) cancelAnimationFrame(found.term._fitObserverRaf);
       found.term._fitObserverRaf = requestAnimationFrame(() => {
         found.term._fitObserverRaf = null;
@@ -10247,7 +10336,7 @@
     syncThreadPanel(true);
   }
 
-  const wsOf = tab => tab && findTermById(tab.id)?.ws;
+  const wsOf = tab => tab && !tab._closed ? findTermById(tab.id)?.ws : null;
   // A chat's history is a list of agent sessions ("segments"), oldest first. `ws` here (and in the
   // chat functions below) is the Chat tab: it carries the chat, its folder (cwd) and its label.
   function threadSegments(ws) {
@@ -10898,6 +10987,7 @@
       reopened._chatShellUnused = true;
       reopened._draft = tab._draft ?? tab.chat?.draft ?? ''; reopened._files = tab._files || tab.chat?.draftFiles || [];
       reopened._scrollState = tab._scrollState;
+      if (typeof _closedChatObjSig !== 'undefined' && tab.chat) _closedChatObjSig.delete(tab.chat);
       closedThreads = closedThreads.filter(t => t !== tab);
       if (typeof document !== 'undefined') {
         const card = document.querySelector(`#ts-list .ts-card[data-tab="${tab.id}"]`);
@@ -10939,6 +11029,7 @@
     const saved = { id: tab.id, label: tab.label, cwd: tab.cwd || ws.cwd, workspaceId: ws.id, workspaceLabel: ws.label,
       threadHistory: true, _closed: true, chat: tab.chat, _draft: tab._draft || '',
       _files: tab._files || [], _scrollState: tab._scrollState };
+    if (typeof _closedChatObjSig !== 'undefined' && tab.chat) _closedChatObjSig.delete(tab.chat);
     closedThreads = closedThreads.filter(t => (t.chat.storeId || t.id) !== saved.chat.storeId);
     closedThreads.push(saved);
   }
@@ -12171,12 +12262,12 @@
     ? [{ id: 'default', name: 'OpenCode default', efforts: ['default'], defaultEffort: 'default' },
       ...(openCodeCatalog(chatCwd(ws)) || [])]
     : harness === 'zcode' ? [{ id: 'default', name: 'ZCode default', efforts: ['default'], defaultEffort: 'default' }, ...CHAT_AGENTS.zcode.models]
-    : CHAT_AGENTS[harness].models.length ? CHAT_AGENTS[harness].models
-    : [{ id: 'default', name: harnessOf(harness).name, efforts: CHAT_AGENTS[harness].efforts || ['default', 'low', 'medium', 'high'], defaultEffort: 'default' }];
+    : CHAT_AGENTS[harness]?.models?.length ? CHAT_AGENTS[harness].models
+    : [{ id: 'default', name: harnessOf(harness)?.name || harness || 'Agent', efforts: CHAT_AGENTS[harness]?.efforts || ['default', 'low', 'medium', 'high'], defaultEffort: 'default' }];
   // Offer supported agents until the PATH check narrows the list to installed agents.
   const chatAgentIds = () => Object.keys(CHAT_AGENTS).filter(id => {
     const h = harnessOf(id);
-    return !h.retired && (!_chatAgentsFound || _chatAgentsFound[h.bin]);
+    return !!h && !h.retired && (!_chatAgentsFound || _chatAgentsFound[h.bin]);
   });
   window.electronAPI?.chatModels?.().then(r => {
     if (r?.codex?.length) CHAT_AGENTS.codex.models = r.codex;
@@ -12343,7 +12434,7 @@
   // Display names: "Opus" for the chip, "Claude Opus" in the list.
   const modelName = (o, short, ws) => {
     const m = chatModels(o.harness, ws).find(x => x.id === o.model);
-    const name = m && o.model !== 'default' ? m.name : o.harness === 'opencode' && o.model !== 'default' ? o.model : harnessOf(o.harness).name;
+    const name = m && o.model !== 'default' ? m.name : (o.harness === 'opencode' || !CHAT_AGENTS[o.harness]) && o.model && o.model !== 'default' ? o.model : harnessOf(o.harness)?.name || o.harness || 'Agent';
     return short && o.harness === 'claude' && o.model !== 'default' ? name.replace(/^Claude /, '') : name;
   };
   // The floating composer covers the bottom of the history: pad the history by its height so
@@ -12754,18 +12845,40 @@
     }).finally(() => { entry.pending = null; syncThreadComposer(curChat()); });
     return entry.pending;
   }
-  function refreshChatGitBranch(cwd) {
+  let _branchSidebarRaf = 0;
+  function refreshChatGitBranch(cwd, maxAge = 2000) {
     if (!cwd || !window.electronAPI?.gitBranch) return Promise.resolve();
     if (_gitBranchPending.has(cwd)) return _gitBranchPending.get(cwd);
-    if (_gitBranch.has(cwd) && Date.now() - (_gitBranchChecked.get(cwd) ?? -Infinity) < 2000) return Promise.resolve();
+    if (_gitBranch.has(cwd) && Date.now() - (_gitBranchChecked.get(cwd) ?? -Infinity) < maxAge) return Promise.resolve();
     _gitBranchChecked.set(cwd, Date.now());
     const request = Promise.resolve().then(() => window.electronAPI.gitBranch(cwd)).then(value => {
-      const branch = value || null, changed = _gitBranch.get(cwd) !== branch;
+      const prev = _gitBranch.get(cwd), branch = value || null;
       _gitBranch.set(cwd, branch);
-      if (!changed) return;
+      // First lookup of a non-repo returns null; don't churn the sidebar or trigger saveState.
+      if (prev === branch || (prev === undefined && branch === null)) {
+        if (prev === undefined && branch === null) {
+          const cur = curChat();
+          if (cur?.chat?.branch && typeof chatCwd === 'function' && chatCwd(cur) === cwd) syncThreadComposer(cur);
+        }
+        return;
+      }
       // Threads follow the project's branch: a checkout (terminal, agent, merge) updates every thread in this folder.
-      if (branch) for (const t of allChatTabs()) if (t.chat?.branch && t.chat.branch !== branch && chatCwd(t) === cwd) t.chat.branch = branch;
-      saveState(); syncThreadComposer(curChat()); renderThreadsSidebar();
+      let updatedThread = false;
+      if (branch && typeof allChatTabs === 'function') {
+        for (const t of allChatTabs()) {
+          if (t.chat?.branch && t.chat.branch !== branch && chatCwd(t) === cwd) {
+            t.chat.branch = branch;
+            updatedThread = true;
+          }
+        }
+      }
+      if (updatedThread && typeof saveState === 'function') saveState();
+      syncThreadComposer(curChat());
+      if (typeof requestAnimationFrame === 'function') {
+        if (!_branchSidebarRaf) _branchSidebarRaf = requestAnimationFrame(() => { _branchSidebarRaf = 0; renderThreadsSidebar(); });
+      } else {
+        renderThreadsSidebar();
+      }
     }).catch(() => {}).finally(() => _gitBranchPending.delete(cwd));
     _gitBranchPending.set(cwd, request);
     return request;
@@ -15311,7 +15424,7 @@
           if (kind === 'slash') items = await api.chatCommands(harness, cwd);
           else {
             const agents = harness === 'claude' ? null : await loadChatAgents();
-            items = await api.chatSdkSkills(harness, tabId, agents?.found?.[harnessOf(harness).bin], cwd);
+            items = await api.chatSdkSkills(harness, tabId, agents?.found?.[harnessOf(harness)?.bin], cwd);
           }
         } catch { /* Keep the last catalog available if a refresh fails. */ }
         if (Array.isArray(items)) catalog.items = items;
@@ -17782,6 +17895,7 @@
       if (!s.from || !to) continue;
       const key = s.from + '..' + to;
       if (_turnDiffs.has(key)) continue;
+      if (s.from === to) { _turnDiffs.set(key, []); continue; }
       _turnDiffs.set(key, 'pending');
       jobs.push(window.electronAPI.gitTurnDiff(s.cwd, s.from, to).then(
         files => {
@@ -17789,7 +17903,7 @@
           // A render that found this diff still loading drew the card without it: draw it again now.
           if (files?.length && ws._diffWaiting) {
             clearTimeout(ws._diffRerender);
-            ws._diffRerender = setTimeout(() => { ws._diffWaiting = false; _flowSig = ''; if (curChat() === ws) refreshThreadFlow(ws); }, 20);
+            ws._diffRerender = setTimeout(() => { ws._diffWaiting = false; _flowSig = ''; if (curChat() === ws) refreshThreadFlow(ws); }, 120);
           }
         },
         () => _turnDiffs.set(key, [])
@@ -17838,6 +17952,7 @@
     const key = s.from + '..' + to, hit = _turnDiffs.get(key);
     if (hit === 'pending') { ws._diffWaiting = true; return null; } // prefetchTurnDiffs re-renders when it lands
     if (hit) { hit.range ||= { cwd: s.cwd, from: s.from, to }; return hit; } // the changes card's Undo reverses this range
+    if (s.from === to) { const empty = []; _turnDiffs.set(key, empty); return empty; }
     _turnDiffs.set(key, 'pending');
     ws._diffPending = (ws._diffPending || 0) + 1;
     window.electronAPI.gitTurnDiff(s.cwd, s.from, to).then(files => {
@@ -18238,8 +18353,9 @@
     input.addEventListener('blur', () => finish(true));
     for (const ev of ['click', 'dblclick', 'mousedown']) input.addEventListener(ev, e => e.stopPropagation());
   }
+  const _agoDateFmt = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' });
   const ago = t => { const m = (Date.now() - t) / 6e4;
-    return !t ? '' : m < 1 ? 'now' : m < 60 ? `${m | 0}m` : m < 1440 ? `${m / 60 | 0}h` : m < 10080 ? `${m / 1440 | 0}d` : new Date(t).toLocaleDateString([], { month: 'short', day: 'numeric' }); };
+    return !t ? '' : m < 1 ? 'now' : m < 60 ? `${m | 0}m` : m < 1440 ? `${m / 60 | 0}h` : m < 10080 ? `${m / 1440 | 0}d` : _agoDateFmt.format(t); };
   // A thread shows once it has messages (or one is on its way); before that only as a draft, if text is typed.
   function threadHasMessages(t) { return !!t.chat?.title || !!t.chat?.stopped?.length || !!t.chat?.queuedMessages?.length || threadSegments(t).some(s => s.used) || _pendingMsgs.has(t.id) || !!chatWorking(t); }
   function threadDraft(t) { return threadHasMessages(t) ? '' : (t.chat?.draft || '').trim(); }
@@ -18253,10 +18369,17 @@
   const sideChatsOf = t => allChatTabs().filter(x => x.chat?.side?.parentId === threadKey(t) && (threadHasMessages(x) || _chatStarting.has(x.id)))
     .sort((a, b) => (a.chat.createdAt || 0) - (b.chat.createdAt || 0));
   // `w` is a Chat tab.
-  function threadInfo(w) {
+  function threadInfo(w, ctx) {
     const segs = threadSegments(w), last = segs[segs.length - 1], h = harnessOf(last?.harness);
     const cwd = chatCwd(w);
-    void refreshChatGitBranch(cwd);
+    if (cwd && (!w._closed || !isScratchDir(cwd))) {
+      const maxAge = w._closed ? (_gitBranch.get(cwd) === null ? 300000 : 60000) : 2000;
+      const prevAge = ctx?.seenBranchCwds?.get(cwd);
+      if (prevAge === undefined || maxAge < prevAge) {
+        ctx?.seenBranchCwds?.set(cwd, maxAge);
+        void refreshChatGitBranch(cwd, maxAge);
+      }
+    }
     // "Opus · Low": a session's short model name (without provider prefixes) and effort.
     const shortModel = seg => {
       if (!seg?.model || seg.model === 'default') return harnessOf(seg?.harness)?.name || '';
@@ -18281,20 +18404,25 @@
       return { h: x, name, effort, text: effort ? `${name} · ${effort}` : name };
     });
     const draft = threadDraft(w);
-    return { w, ws: wsOf(w) || findWs(w.workspaceId), h, hs, cwd, project: chatProject(w), folder: chatFolderName(cwd), branch: w.chat?.branch || _gitBranch.get(cwd) || '',
+    const openWs = w._closed ? null : wsOf(w);
+    const project = ctx?.worktrees && isWorktreeDir(cwd)
+      ? (ctx.worktrees.find(wt => cwd.startsWith(wt.root))?.project || cwd)
+      : chatProject(w);
+    return { w, ws: openWs || findWs(w.workspaceId), h, hs, cwd, project, folder: chatFolderName(cwd), branch: w.chat?.branch || _gitBranch.get(cwd) || '',
       draft: !!(w._closed && draft), unsent: !!w.chat.draft?.trim(), title: w.chat.title || draft.split('\n')[0].slice(0, 80) || w.label, updated: w.chat.updatedAt || last?.since || w.chat.createdAt || 0, work: chatWorking(w),
-      model: modelLabel(last), models, openIn: w._closed ? null : wsOf(w) };
+      model: modelLabel(last), models, openIn: openWs };
   }
   function renderThreadsSidebar() {
     if (!tsOpen) return;
     const tipDateTime = renderThreadsSidebar._dt || (renderThreadsSidebar._dt = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' }));
     // One flattened scan + lookup maps per render; finders below used to re-flatten per thread/row (O(N²)).
     const allTabs = allChatTabs();
-    const tabById = new Map(), tabByKey = new Map(), sidesByParent = new Map();
+    const tabById = new Map(), tabByKey = new Map(), sidesByParent = new Map(), worktrees = [];
     for (const t of allTabs) {
       tabById.set(t.id, t);
       const k = threadKey(t);
       if (!tabByKey.has(k)) tabByKey.set(k, t);
+      if (t.chat?.worktree?.project && t.chat.worktree.root) worktrees.push(t.chat.worktree);
       const parentId = t.chat?.side?.parentId;
       if (parentId && (threadHasMessages(t) || _chatStarting.has(t.id))) {
         if (!sidesByParent.has(parentId)) sidesByParent.set(parentId, []);
@@ -18302,15 +18430,17 @@
       }
     }
     for (const bucket of sidesByParent.values()) bucket.sort((a, b) => (a.chat.createdAt || 0) - (b.chat.createdAt || 0));
+    const infoCtx = { worktrees, seenBranchCwds: new Map() };
     const q = tsSearch.value.trim().toLowerCase();
     const matches = x => (!q || `${x.title} ${x.folder} ${x.branch} ${x.openIn?.label || ''}`.toLowerCase().includes(q))
       && (tsProject == null || tsProjectKey(x) === tsProject);
-    const all = allTabs.filter(t => !t.chat?.side && !t.chat?.subagent && (threadHasMessages(t) || threadDraft(t))).map(threadInfo).filter(matches).sort((a, b) => b.updated - a.updated);
+    const all = allTabs.filter(t => !t.chat?.side && !t.chat?.subagent && (threadHasMessages(t) || threadDraft(t))).map(t => threadInfo(t, infoCtx)).filter(matches).sort((a, b) => b.updated - a.updated);
     // T3 Code's sidebar logic: one-line rows ([agent] title [pin] · time, the time giving way to a Settle /
     // Un-settle action on hover); shelves Pinned · Working · the active list · Settled (10, then 25 more per click).
     // Settling is the user's "done": new activity after it brings the thread back to the active list.
     const settled = x => !x.work && threadSettledAt(x.w.chat, x.updated) > 0;
     const clocks = new Map();
+    const nowMs = Date.now();
     // Cheap signature of everything the row HTML depends on (ids, status,
     // updated, draft, titles, pin/settle state, shelf state, project icons).
     // When unchanged, the previously built DOM is identical except for the
@@ -18322,8 +18452,9 @@
       (threadSettings.shelvesHidden || []).join(','),
       (typeof _projIcons !== 'undefined' ? [..._projIcons.entries()].map(([k, v]) => k + '=' + (v.value || '')).join(',') : ''),
       window.PROC_ICON_PATHS ? 1 : 0].join('\x1f') + '\x1f' + all.map(x => {
-      const end = x.work ? (x.work.wait ? 'Waiting' : fmtSecs(Math.max(0, Math.round((Date.now() - x.work.since) / 1000)))) : ago(x.updated);
-      clocks.set(x.w.id, { time: ago(x.updated), status: x.work ? (x.work.wait ? end : `Working ${end}`) : '' });
+      const tAgo = ago(x.updated);
+      const end = x.work ? (x.work.wait ? 'Waiting' : fmtSecs(Math.max(0, Math.round((nowMs - x.work.since) / 1000)))) : tAgo;
+      clocks.set(x.w.id, { time: tAgo, status: x.work ? (x.work.wait ? end : `Working ${end}`) : '' });
       return [x.w.id, x.draft ? 1 : 0, x.unsent ? 1 : 0, x.title, x.folder, x.branch, x.cwd, x.project || '',
         x.work ? (x.work.wait ? 2 : 1) : 0, x.updated,
         x.w.chat?.pinned ? 1 : 0, x.w.chat?.kidsOpen ? 1 : 0, x.w.chat?.unseenCompletion ? 1 : 0, x.w._titling ? 1 : 0,
@@ -29091,7 +29222,6 @@
           renderPaneArea();
         }
       }
-      if (tsOpen) renderThreadsSidebar();
       if (isDesktop()) connectNativePTY();
       else {
         // Build the initial pane while the socket connects so the splash never
@@ -29101,6 +29231,15 @@
         }
         connectWS();
       }
+      if (tsOpen) {
+        try { renderThreadsSidebar(); }
+        catch (tsErr) { console.error('[BOOT-ERROR] threads sidebar:', tsErr); }
+      }
+      document.fonts?.ready?.then(() => {
+        const w = activeWs();
+        if (!w) return;
+        for (const t of getWorkspaceTerminals(w)) if (t.type !== 'browser' && t.term) fitTerm(t);
+      }).catch(() => {});
       // Mount and hydrate the active chat right away so its messages are already painted when the splash lifts.
       if (!SETTINGS_ONLY) {
         syncThreadPanel();
