@@ -649,7 +649,7 @@ body.ui-animations.resizing #threads-sidebar { transition:none; }
 #sbr-thread .thr-file.cite { max-width:100%; min-height:24px; height:auto; padding:0; background:transparent; }
 #sbr-thread .thr-cite-link { min-width:0; padding:0; border:0; background:transparent; color:var(--accent); font:inherit; text-align:left; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; text-decoration:underline; text-decoration-color:color-mix(in srgb,var(--accent) 45%,transparent); text-underline-offset:3px; cursor:pointer; }
 #sbr-thread .thr-cite-link:hover { text-decoration-color:var(--accent); }
-#sbr-thread .thr-cite-link:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+#sbr-thread .thr-cite-link:focus-visible { outline:1px solid color-mix(in srgb,currentColor 60%,transparent); outline-offset:1px; border-radius:10px !important; corner-shape:squircle; }
 
 /* Keep native text editing, with clickable image mentions at their exact text positions. */
 #sbr-thread .thr-input-wrap { position:relative; min-width:0; }
@@ -659,7 +659,7 @@ body.ui-animations.resizing #threads-sidebar { transition:none; }
 #sbr-thread .thr-image-ref { color:var(--accent); text-decoration:none; pointer-events:auto; cursor:pointer; }
 #sbr-thread :not(.thr-inline-ref) > .thr-image-ref > span:not(.thr-inline-image-icon) { text-decoration:underline; text-decoration-color:color-mix(in srgb,var(--accent) 45%,transparent); text-underline-offset:3px; }
 #sbr-thread :not(.thr-inline-ref) > .thr-image-ref:hover > span:not(.thr-inline-image-icon) { text-decoration-color:var(--accent); }
-#sbr-thread .thr-image-ref:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+#sbr-thread .thr-image-ref:focus-visible { outline:1px solid color-mix(in srgb,currentColor 60%,transparent); outline-offset:1px; border-radius:10px !important; corner-shape:squircle; }
 #sbr-thread .thr-input-wrap textarea:disabled ~ .thr-input-links { opacity:.6; }
 
 /* Model picker fades in and out without moving the controls. */
@@ -691,7 +691,7 @@ body.ui-animations .tv-model-picker.closing { animation:tv-model-picker-out 120m
 #sbr-thread .thr-inline-image-icon img { width:100%; height:100%; object-fit:cover; }
 #sbr-thread .thr-image-ref small { font:400 11px/1.4 var(--ui-font); }
 #sbr-thread .thr-image-ref > span:not(.thr-inline-image-icon) { max-width:min(240px,44vw); overflow:hidden; text-overflow:ellipsis; }
-#sbr-thread .thr-inline-ref :is(a,button):focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+#sbr-thread :is(.thr-inline-ref :is(a,button), a.thr-thread-mention):focus-visible { outline:1px solid color-mix(in srgb,currentColor 60%,transparent); outline-offset:1px; border-radius:10px !important; corner-shape:squircle; }
 #sbr-thread :is(.thr-file.image, .thr-msg.user > .thr-images > .thr-img-wrap) { width:64px; height:64px; }
 
 /* Queued prompts are quiet outgoing chat messages, above the floating composer. */
@@ -720,7 +720,7 @@ body.ui-animations .tv-model-picker.closing { animation:tv-model-picker-out 120m
 /* Markdown links in chat messages: accent text, underline on hover, file links lead with their type icon. */
 #sbr-thread .thr-link { display:inline; padding:0; background:none; border:0; font:inherit; text-align:left; color:var(--accent); text-decoration:underline; text-decoration-color:transparent; text-underline-offset:3px; overflow-wrap:anywhere; cursor:pointer; transition:text-decoration-color 140ms; }
 #sbr-thread .thr-link:hover { text-decoration-color:var(--accent); }
-#sbr-thread .thr-link:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+#sbr-thread .thr-link:focus-visible { outline:1px solid color-mix(in srgb,currentColor 60%,transparent); outline-offset:1px; border-radius:10px !important; corner-shape:squircle; }
 #sbr-thread .thr-link > i { display:inline-block; font-size:14px; margin-right:3px; vertical-align:-2px; color:var(--muted-text); }
 
 /* Threads sidebar: a chat with only unsent text is a draft card, tinted with the warning color. */
@@ -1587,7 +1587,7 @@ body.thr-hide-ctx .thr-composer .thr-ctx-ring { display:none !important; }
 /* Sent message citation chip: a link back to the quoted passage */
 #sbr-thread a.thr-cite { text-decoration:none; cursor:pointer; }
 #sbr-thread a.thr-cite:hover > span { text-decoration-color:var(--accent); }
-#sbr-thread a.thr-cite:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+#sbr-thread a.thr-cite:not(.thr-cite-reply):focus-visible { outline:1px solid color-mix(in srgb,currentColor 60%,transparent); outline-offset:1px; border-radius:10px !important; corner-shape:squircle; }
 
 /* GitHub sign-in dialog (opened from the chat's Pull requests chip) */
 body dialog.gh-login { width:400px; max-width:calc(100vw - 32px); margin:auto; padding:20px; border:1px solid var(--border); border-radius:19px !important; background:var(--ui-surface); color:var(--fg); box-shadow:0 16px 48px #0006; font:400 13px/20px var(--ui-font); }
@@ -3974,7 +3974,7 @@ body.has-chat-bg #sbr-thread:not(.thr-new) .thr-composer-wrap { background:trans
   #sbr-thread::before { transition:none; }
 }
 
-/* ── Chat history: hard cut under the composer footer (no top/bottom fade, user removed it), keeping the
+/* ── Chat history: clip only behind the composer's bottom edge (no cut above the composer), keeping the
    scrollbar strip unmasked and the background seamless behind the composer and its footer. ── */
 @supports (animation-timeline: scroll(self)) {
   /* Turn steps, the threads list and the model lists fade like the tool list: only at an edge with more beyond it. */
@@ -3991,9 +3991,8 @@ body.has-chat-bg #sbr-thread:not(.thr-new) .thr-composer-wrap { background:trans
   #sbr-thread .thr-turn-live > .thr-turn-scroll { animation-direction:reverse !important; } /* column-reverse: its scroll starts at the bottom */
   #sbr-thread:not(.thr-new) .thr-composer-wrap { background:transparent; }
   #sbr-thread:not(.thr-new) .thr-flow {
-    --thr-flow-cut-bottom:max(0px, calc(var(--thr-composer-pad, 46px) - 44px));
     mask-image:
-      linear-gradient(to bottom, black calc(100% - var(--thr-flow-cut-bottom)), transparent calc(100% - var(--thr-flow-cut-bottom))),
+      linear-gradient(to bottom, black calc(100% - 46px), transparent calc(100% - 46px)),
       linear-gradient(to right, transparent calc(100% - 14px), black calc(100% - 14px));
     mask-composite:add;
   }
@@ -4250,6 +4249,9 @@ body .browser-btn.browser-zoom[hidden] { display:none !important; }
    The strip also names the tab at its left, since a terminal has no address bar to say what it is. ── */
 body .tab-float { position:absolute; display:flex; flex-direction:column; min-width:240px; min-height:160px; overflow:hidden; background:var(--bg); border:1px solid color-mix(in srgb,var(--bg) 86%,var(--fg)); border-radius:16px !important; box-shadow:0 1px 2px #0006, 0 8px 24px #0006, 0 32px 80px #0008; }
 body .tab-float > .term-slot { position:relative; inset:auto; flex:1; }
+body .tab-float > .browser-slot-placeholder { margin:0 3px 3px; }
+body .browser-slot.floating { border-radius:0 0 13px 13px !important; }
+body .browser-slot.floating.focused::after { display:none; }
 .tab-float-title { position:absolute; left:12px; max-width:calc(50% - 24px); top:0; /* stops short of the centered grip */ line-height:24px; font-size:12px; font-weight:500; color:var(--muted-text); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; pointer-events:none; }
 
 /* ── Side chat / subagent open as its own tab: its floating corner buttons (.tg-float, 32px) sit centered in the 36px
@@ -4379,11 +4381,11 @@ body.thr-hide-mic .thr-composer .thr-mic { display:none !important; }
 #sbr-thread .thr-composer.recording .thr-input-wrap { display:none; }
 #sbr-thread .thr-mic-strip { display:flex; align-items:center; gap:2px; height:44px; padding:0 6px; overflow:hidden; }
 #sbr-thread .thr-mic-strip[hidden] { display:none; }
-#sbr-thread .thr-mic-strip i { display:block; width:3px; height:3px; flex:none; background:var(--accent); border-radius:2px !important; }
+#sbr-thread .thr-mic-strip i { display:block; width:3px; height:3px; flex:none; background:color-mix(in srgb,var(--fg) 58%,var(--ui-surface)); border-radius:2px !important; }
 /* While the final segment transcribes, the composer is disabled (dimmed like a disabled textarea) until it lands. */
 #sbr-thread .thr-composer.transcribing .thr-input-links,
 #sbr-thread .thr-composer.transcribing .thr-composer-bar { opacity:.6; }
-/* Live stop: filled red square (the send button's stop, in --ui-error); the wave keeps the accent. */
+/* Live stop: filled red square (the send button's stop, in --ui-error); the wave stays neutral gray. */
 #sbr-thread .thr-mic[data-state="live"] > i { width:10px; height:10px; flex:none; background:var(--ui-error); border-radius:4px !important; font-size:0; }
 #sbr-thread .thr-mic[data-state="live"] > i::before { content:none; }
 
@@ -4428,7 +4430,7 @@ html body #chat-schedule :is(.chat-schedule-countdown, .chat-clock-readout) { ba
 #sbr-thread :is(.thr-msg-text, .thr-thought-text) dt { font-weight:500; }
 #sbr-thread :is(.thr-msg-text, .thr-thought-text) dd { margin:2px 0 0 16px; }
 #sbr-thread :is(.thr-msg-text, .thr-thought-text) dd + dt { margin-top:8px; }
-#sbr-thread :is(.thr-msg-text, .thr-thought-text) :is(figcaption, caption, small, .thr-quote footer) { font-size:12px; color:var(--muted-text); }
+#sbr-thread :is(.thr-msg-text, .thr-thought-text) :is(figcaption, caption, small:not(.thr-img-size), .thr-quote footer) { font-size:12px; color:var(--muted-text); }
 #sbr-thread :is(.thr-msg-text, .thr-thought-text) figcaption { margin-top:4px; }
 #sbr-thread :is(.thr-msg-text, .thr-thought-text) .thr-quote footer { margin-top:4px; }
 #sbr-thread :is(.thr-msg-text, .thr-thought-text) caption { padding-bottom:4px; text-align:left; }

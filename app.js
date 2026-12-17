@@ -1342,6 +1342,7 @@
     if (entry.type === 'browser' && entry.browserContainer) {
       entry.browserContainer.classList.add('focused');
     }
+    if (entry.float) entry._bringFloatFront?.();
     const found = findTermById(entry.id);
     if (found && found.ws) {
       found.ws.activeTermId = entry.id;
@@ -1455,7 +1456,7 @@
     window.electronAPI.onBrowserDevToolsToggle?.(id => browserTabOfPage(id)?._toggleDevTools?.());
     window.electronAPI.onBrowserFind?.(id => { const t = browserTabOfPage(id); if (t) openBrowserFind(t); });
     window.electronAPI.onBrowserHistory?.(id => browserTabOfPage(id)?._toggleHistory?.());
-    window.electronAPI.onBrowserZoom?.(id => browserTabOfPage(id)?._syncZoom?.());
+    window.electronAPI.onBrowserZoom?.(id => browserTabOfPage(id)?._syncZoom?.(true));
     // "Open link/image in new tab" (the page's right-click menu): a browser tab next to it, in the same pane.
     window.electronAPI.onBrowserOpenTab?.(({ id, url } = {}) => {
       const t = browserTabOfPage(id), ws = t && findTermById(t.id)?.ws;
@@ -1483,7 +1484,8 @@
       if (!ws) return;
       for (const t of getWorkspaceTerminals(ws)) {
         const w = t.type === 'browser' && t.browserContainer?.querySelector('webview.browser-surface');
-        if (!w || !w.offsetWidth) continue;
+        if (!w || !w.offsetWidth || w === document.fullscreenElement) continue;
+        t._applyAutoZoom?.();
         w.style.width = 'calc(100% - 1px)';
         requestAnimationFrame(() => { w.style.width = '100%'; });
       }
@@ -1526,7 +1528,11 @@
     if (ws) {
       for (const t of getWorkspaceTerminals(ws)) {
         if (t.type === 'browser' && t.browserContainer) {
+          if (document.fullscreenElement && t.browserContainer.contains(document.fullscreenElement)) continue;
           if (!t.el || !t.el.isConnected || t.el.style.display === 'none' || t.el.offsetWidth === 0) {
+            // Window minimized to taskbar: don't shrink an active browser container to 0x0
+            // (which tears down/restarts video players when restored).
+            if (document.hidden && t.el?.isConnected && t.el.style.display !== 'none' && t.browserContainer.style.visibility === 'visible') continue;
             // OPTIMIZATION: Offscreen positioning instead of display:none prevents iframe reloads
             updates.push({ container: t.browserContainer, x: -9999, y: -9999, w: 0, h: 0 });
             if (t._viewCreated) viewUpdates.push({ id: t.id, entry: t, show: false });
@@ -1555,7 +1561,11 @@
             // reads above, forcing a sync layout before the next tab measured.
             updates.push({
               container: t.browserContainer,
-              maximized: !!t.el.closest('.term-group.maximized'),
+              maximized: !t.float && !!t.el.closest('.term-group.maximized'),
+              floating: !!t.float,
+              // Strictly above its own .tab-float shell (z) so DOM order after renderPaneArea()
+              // cannot paint the opaque shell over the browser overlay; newer floats start at z + 2.
+              zIndex: t.float ? (Number(t.el.closest('.tab-float')?.style.zIndex) || 62) + 1 : 50,
               x: slotRect.left - paneRect.left,
               y: slotRect.top - paneRect.top,
               w: slotRect.width,
@@ -1597,6 +1607,8 @@
       const h = `${u.h}px`;
       if (bc.style.height !== h) bc.style.height = h;
       if (u.maximized !== undefined && bc.classList.contains('maximized') !== u.maximized) bc.classList.toggle('maximized', u.maximized);
+      if (u.floating !== undefined && bc.classList.contains('floating') !== u.floating) bc.classList.toggle('floating', u.floating);
+      if (u.zIndex !== undefined && bc.style.zIndex !== String(u.zIndex)) bc.style.zIndex = String(u.zIndex);
     }
 
     if (window.electronAPI) {
@@ -4169,7 +4181,8 @@
       const active = getWorkspaceTerminals(wsp).find(x => x.id === wsp.activeTermId);
       if (active && active.el && isTermOnScreen(wsp, active.id)) {
         focusSlot(active);
-        if (active.type !== 'browser') active.term?.focus();
+        if (active.type === 'browser') { if (!active._focusUrlOnActivate) { try { active.browserContainer?.querySelector('.browser-surface')?.focus({ preventScroll: true }); } catch {} } }
+        else active.term?.focus();
       }
     }
 
@@ -4188,7 +4201,8 @@
       const active = all.find(x => x.id === wsp.activeTermId);
       if (active && active.el && isTermOnScreen(wsp, active.id)) {
         focusSlot(active);
-        if (active.type !== 'browser') active.term?.focus();
+        if (active.type === 'browser') { if (!active._focusUrlOnActivate) { try { active.browserContainer?.querySelector('.browser-surface')?.focus({ preventScroll: true }); } catch {} } }
+        else active.term?.focus();
       }
       _syncVisibleRenderers(wsp); // layout settled + focus set: attach WebGL, blink only on focused
       updateFocusedGroup();
@@ -6520,10 +6534,15 @@
         if (activeWsId !== wsId || wsp.activeTermId !== termId) return;
         syncBrowserSlots();
         const t = getWorkspaceTerminals(wsp).find(x => x.id === termId);
-        if (t && t.type === 'browser' && t._focusUrlOnActivate) {
-          t._focusUrlOnActivate = false;
-          const urlInput = t.browserContainer?.querySelector('.browser-url');
-          if (urlInput) { urlInput.focus(); urlInput.select(); }
+        if (t && t.type === 'browser') {
+          if (t._focusUrlOnActivate) {
+            t._focusUrlOnActivate = false;
+            const urlInput = t.browserContainer?.querySelector('.browser-url');
+            if (urlInput) { urlInput.focus(); urlInput.select(); }
+          } else if (t.browserContainer && !t.browserContainer.contains(document.activeElement)) {
+            const s = t.browserContainer.querySelector('.browser-surface');
+            if (s) { if (!s._guestReady && s.tagName === 'WEBVIEW') t._pendingFocus = true; try { s.focus({ preventScroll: true }); } catch {} }
+          }
         }
       };
       requestAnimationFrame(() => requestAnimationFrame(syncOverlay));
@@ -7463,7 +7482,8 @@
     const active = all.find(x => x.id === wsp.activeTermId);
     if (active && active.el) {
       focusSlot(active);
-      if (active.type !== 'browser') active.term?.focus();
+      if (active.type === 'browser') { try { active.browserContainer?.querySelector('.browser-surface')?.focus({ preventScroll: true }); } catch {} }
+      else active.term?.focus();
     }
     updateFocusedGroup();
     // Maximize hid the other groups and restore rebuilt this one: re-sync
@@ -8432,16 +8452,48 @@
         entry.browserContainer = bc;
         entry._pageView = pageView;
         // Desktop only: browser mode's iframe has no zoom level, so the indicator stays hidden there.
+        // Keep remote web pages at >= 1040px CSS viewport width when the pane is narrower (split/floating/sidebar)
+        // so desktop sites (e.g. Kick.com's 1024px breakpoint) keep keyboard shortcuts enabled and avoid
+        // swapping between mobile and desktop video players when entering/exiting fullscreen.
+        const BROWSER_MIN_DESKTOP_WIDTH = 1040;
         const zoomedPage = () => contentWrap.querySelector('webview.browser-surface');
-        entry._syncZoom = () => {
+        entry._applyAutoZoom = (forceWidth = 0) => {
+          if (entry._manualZoom) return;
+          const page = zoomedPage();
+          if (!page?._guestReady) return;
+          let url = entry.url || '';
+          try { url = page.getURL() || url; } catch {}
+          if (!/^https?:\/\//i.test(url) || isLocalUrl(url)) return;
+          const inFs = document.fullscreenElement === page;
+          const w = inFs ? Math.max(window.innerWidth, BROWSER_MIN_DESKTOP_WIDTH) : (forceWidth || contentWrap.clientWidth || page.offsetWidth);
+          if (!w) return;
+          const factor = w < BROWSER_MIN_DESKTOP_WIDTH ? Math.max(0.4, w / BROWSER_MIN_DESKTOP_WIDTH) : 1;
+          const level = Math.log(factor) / Math.log(1.2);
+          try {
+            const cur = page.getZoomLevel() || 0;
+            if (Math.abs(cur - level) > 0.01) page.setZoomLevel(level);
+            entry._autoZoomLevel = level;
+          } catch {}
+          entry._syncZoom?.(false);
+        };
+        entry._syncZoom = (manual = false) => {
           let level = 0; try { level = zoomedPage()?.getZoomLevel() || 0; } catch {}
+          if (manual) entry._manualZoom = Math.abs(level) > 0.01 ? true : (contentWrap.clientWidth < BROWSER_MIN_DESKTOP_WIDTH);
           const pct = `${Math.round(1.2 ** level * 100)}%`;
-          btnZoom.hidden = !level;
+          const isAutoOnly = !entry._manualZoom && Math.abs(level - (entry._autoZoomLevel || 0)) <= 0.02;
+          btnZoom.hidden = !level || isAutoOnly;
           btnZoom.textContent = pct;
           btnZoom.title = `Zoom ${pct} · Click to reset (Ctrl+0)`;
           btnZoom.setAttribute('aria-label', `Zoom ${pct}, reset to 100%`);
         };
-        btnZoom.addEventListener('click', () => { try { zoomedPage()?.setZoomLevel(0); } catch {} entry._syncZoom(); });
+        btnZoom.addEventListener('click', () => {
+          entry._manualZoom = false;
+          entry._autoZoomLevel = 0;
+          try { zoomedPage()?.setZoomLevel(0); } catch {}
+          entry._applyAutoZoom?.();
+          entry._syncZoom();
+          try { zoomedPage()?.focus({ preventScroll: true }); } catch {}
+        });
 
         let loading = false;
         const reloadIcon = btnReload.innerHTML;
@@ -8571,7 +8623,15 @@
               surface.addEventListener('focus', () => {
                 if (entry.type === 'browser') focusSlot(entry);
               });
-              surface.addEventListener('dom-ready', () => { surface._guestReady = true; pinIframe(); });
+              surface.addEventListener('dom-ready', () => {
+                surface._guestReady = true;
+                pinIframe();
+                entry._applyAutoZoom?.();
+                if (entry._pendingFocus && (typeof urlInput === 'undefined' || document.activeElement !== urlInput)) {
+                  entry._pendingFocus = false;
+                  try { surface.focus({ preventScroll: true }); } catch {}
+                }
+              });
               surface.addEventListener('render-process-gone', () => { surface._guestReady = false; showLoading(false); showCrashPanel(); });
               // The DevTools' own close button ends them without the toolbar button.
               surface.addEventListener('devtools-closed', () => entry._closeDevTools?.());
@@ -8584,7 +8644,7 @@
               });
               // The main frame committed: the site answered, so the load timeout can't call it unreachable.
               // Chromium keeps zoom per site, so another site can bring its own level: the indicator follows.
-              surface.addEventListener('did-navigate', e => { clearTimeout(entry._loadTimer); setBrowserTabFavicon(entry, []); syncUrl(e.url); entry._syncZoom?.(); });
+              surface.addEventListener('did-navigate', e => { clearTimeout(entry._loadTimer); setBrowserTabFavicon(entry, []); syncUrl(e.url); entry._applyAutoZoom?.(); entry._syncZoom?.(); });
               surface.addEventListener('did-navigate-in-page', e => syncUrl(e.url));
               surface.addEventListener('page-favicon-updated', e => setBrowserTabFavicon(entry, e.favicons));
               surface.addEventListener('page-title-updated', e => setBrowserHistoryTitle(entry.url, e.title));
@@ -8706,7 +8766,13 @@
           // Electron records the final (post-redirect) URL via did-navigate → syncUrl.
           if (!(isDesktop() && window.electronAPI)) recordBrowserHistory(url);
           updateNavButtons();
-          if (!entry.pinLabel) entry.label = url.replace(/^https?:\/\/(www\.)?/, '').split('/')[0].substring(0, 28) || 'browser';
+          if (!entry.pinLabel) {
+            entry.label = url.replace(/^https?:\/\/(www\.)?/, '').split('/')[0].substring(0, 28) || 'browser';
+            if (entry.float) {
+              const titleEl = document.querySelector(`.tab-float[data-termid="${entry.id}"] .tab-float-title`);
+              if (titleEl) titleEl.textContent = terminalTabLabel(entry);
+            }
+          }
           renderSidebar();
 
           /* DOM surface slot (reference technique): the page renders in a
@@ -8747,7 +8813,13 @@
         function syncUrl(url) {
           entry.url = url;
           urlInput.value = url;
-          if (!entry.pinLabel) entry.label = url.replace(/^https?:\/\/(www\.)?/, '').split('/')[0].substring(0, 28) || 'browser';
+          if (!entry.pinLabel) {
+            entry.label = url.replace(/^https?:\/\/(www\.)?/, '').split('/')[0].substring(0, 28) || 'browser';
+            if (entry.float) {
+              const titleEl = document.querySelector(`.tab-float[data-termid="${entry.id}"] .tab-float-title`);
+              if (titleEl) titleEl.textContent = terminalTabLabel(entry);
+            }
+          }
           if (entry._history[entry._historyIdx] !== url) {
             entry._history = entry._history.slice(0, entry._historyIdx + 1);
             entry._history.push(url);
@@ -8771,9 +8843,16 @@
           if (raw) loadUrl(raw);
         };
 
+        const focusBrowserSurface = () => {
+          const surface = contentWrap.querySelector('.browser-surface');
+          if (!surface) { entry._pendingFocus = true; return; }
+          if (surface.tagName === 'WEBVIEW' && !surface._guestReady) entry._pendingFocus = true;
+          try { surface.focus({ preventScroll: true }); } catch {}
+        };
+
         urlInput.addEventListener('keydown', e => {
-          if (e.key === 'Enter') { e.preventDefault(); navigate(); }
-          else if (e.key === 'Escape') { e.preventDefault(); urlInput.value = entry.url || ''; urlInput.blur(); }
+          if (e.key === 'Enter') { e.preventDefault(); navigate(); urlInput.blur(); focusBrowserSurface(); }
+          else if (e.key === 'Escape') { e.preventDefault(); urlInput.value = entry.url || ''; urlInput.blur(); focusBrowserSurface(); }
           e.stopPropagation();
         });
         urlInput.addEventListener('focus', () => urlInput.select());
@@ -8785,6 +8864,7 @@
             urlInput.value = url;
             loadUrl(url);
           }
+          focusBrowserSurface();
         });
         btnFwd.addEventListener('click', () => {
           if (entry._historyIdx < entry._history.length - 1) {
@@ -8793,6 +8873,7 @@
             urlInput.value = url;
             loadUrl(url);
           }
+          focusBrowserSurface();
         });
         btnReload.addEventListener('click', () => {
           if (loading && !entry._suspended) {
@@ -8801,9 +8882,11 @@
             if (entry._retryTimer) { clearTimeout(entry._retryTimer); entry._retryTimer = null; }
             try { surface.stop(); } catch { try { surface?.contentWindow?.stop(); } catch { } }
             showLoading(false);
+            focusBrowserSurface();
             return;
           }
           loadUrl(entry.url);
+          focusBrowserSurface();
         });
         btnHistory.dataset.historyToggle = ''; // the drawer's outside-click close leaves its own toggle alone
         btnHistory.addEventListener('click', () => toggleBrowserHistoryDrawer(entry, contentWrap));
@@ -12897,9 +12980,13 @@
       openChatFilesPanel(owner, null, { path, line, attachment });
       return;
     }
+    const pageGen = targetPage ? (targetPage._cfpGen = (targetPage._cfpGen || 0) + 1) : 0;
+    const stale = () => !!(targetPage && (!targetPage.isConnected || targetPage._cfpGen !== pageGen));
     let r = await window.electronAPI?.readAttachmentPreview?.(path).catch(() => null);
+    if (stale()) return;
     const panelOf = rows => {
       if (targetPage) {
+        if (stale()) return targetPage;
         targetPage._cfpGen = (targetPage._cfpGen || 0) + 1;
         targetPage.dataset.path = path;
         const body = targetPage.querySelector('.cfp-body');
@@ -12919,6 +13006,7 @@
     const office = /\.(xlsx|xlsm|xlsb|xls|ods|numbers|docx?|docm|odt|rtf|pages|pptx?|pptm|odp|key)$/i.test(path); // .rtf reads as text, but its markup isn't the document
     if (/\.(xlsx|xlsm)$/i.test(path)) {
       const o = await window.electronAPI?.readOfficePreview?.(path).catch(() => null);
+      if (stale()) return;
       if (o?.parts) { panelOf(`<div class="cfp-office">${officePreviewHtml(o)}</div>`); return; }
       r = o?.error ? o : null;
     } else if (office) r = { error: `.${path.split('.').pop().toLowerCase()} files can’t be previewed here`, external: true };
@@ -12930,6 +13018,7 @@
     // Not text: an image (sniffed by content) shows as itself in the tab.
     // Audio/video (by extension) plays in the tab with the native controls, a PDF in Chromium's viewer.
     const img = !office && r?.text == null && r?.error !== 'Not a file' ? await window.electronAPI?.readImageFile?.(path, { media: true }).catch(() => null) : null;
+    if (stale()) return;
     if (img?.mediaType === 'application/pdf') {
       // ponytail: the blob URL lives until reload; revoke on tab close if many big PDFs get opened.
       const url = URL.createObjectURL(new Blob([Uint8Array.fromBase64(img.data)], { type: img.mediaType }));
@@ -12942,7 +13031,11 @@
       return;
     }
     if (img?.error === 'too-large') r = { error: 'File is too large to preview (20 MB limit)', external: /\.pdf$/i.test(path) };
-    if (r?.text == null && !office && r?.error === 'Not a file') { window.electronAPI?.showInFolder?.(path); return; }
+    if (r?.text == null && !office && r?.error === 'Not a file') {
+      if (targetPage?._cfxNav) { void targetPage._cfxNav.showDir(path); return; }
+      window.electronAPI?.showInFolder?.(path);
+      return;
+    }
     if (r?.text == null) {
       // A document that can't be shown here opens in its own app (documents only, see shell:open-document).
       const open = r?.external && window.electronAPI?.openDocument ? '<button type="button" class="cfp-empty-btn" data-act="open-external">Open in default app</button>' : '';
@@ -15055,7 +15148,7 @@
           }
         }
         if (!(e.key === 'Enter' && !e.shiftKey) && !((e.key === 'ArrowUp' || e.key === 'ArrowDown') && !e.shiftKey)
-          && !(e.key.toLowerCase() === 's' && (e.ctrlKey || e.metaKey)) && e.key !== 'Escape' || e.isComposing) return; // Ctrl+S: the prompt stash; Escape: cancel edit / stop
+          && !(e.key.toLowerCase() === 's' && (e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey) && e.key !== 'Escape' || e.isComposing) return; // Ctrl+S: the prompt stash; Escape: cancel edit / stop
         const forwarded = new KeyboardEvent('keydown', { key: e.key, ctrlKey: e.ctrlKey, metaKey: e.metaKey, altKey: e.altKey, cancelable: true });
         thrInput.dispatchEvent(forwarded);
         if (forwarded.defaultPrevented) { e.preventDefault(); e.stopPropagation(); }
@@ -16305,10 +16398,10 @@
     };
     const parentOf = p => {
       const n = norm(p);
-      if (n === rootNorm) return null;
-      if (!isUnderRoot(n)) return rootNorm;
+      if (n === rootNorm || n === sep || /^[a-zA-Z]:$/.test(n)) return null;
       const up = n.replace(/[\\/][^\\/]+$/, '');
-      return up && up.length >= rootNorm.length ? norm(up) : rootNorm;
+      if (!up || up === n) return isUnderRoot(n) ? rootNorm : (n.startsWith('/') ? '/' : null);
+      return isUnderRoot(n) && up.length < rootNorm.length ? rootNorm : norm(up);
     };
     const relOf = p => {
       const n = norm(p);
@@ -16425,20 +16518,14 @@
     };
     const syncHead = () => {
       const target = curFile || curDir;
-      const canGoUp = Boolean(curFile || parentOf(curDir));
-      const backBtn = canGoUp
-        ? '<button type="button" class="cfp-icon cfx-back" data-fx="up" aria-label="Go back" data-tip="Back (Backspace)"><i class="ph ph-arrow-left" aria-hidden="true"></i></button>'
-        : '';
       if (curFile) {
         searchBar.hidden = true;
-        head.innerHTML = backBtn
-          + `<span class="cfp-crumbs" title="${escHtml(curFile)}">${buildCrumbs(curFile)}</span>`
+        head.innerHTML = `<span class="cfp-crumbs" title="${escHtml(curFile)}">${buildCrumbs(curFile)}</span>`
           + '<button type="button" class="cfp-icon" data-act="copy-path" aria-label="Copy path" data-tip="Copy path"><i class="ph ph-copy" aria-hidden="true"></i></button>'
           + (window.electronAPI?.showInFolder ? '<button type="button" class="cfp-icon" data-act="reveal" aria-label="Show in folder" data-tip="Show in folder"><i class="ph ph-folder-open" aria-hidden="true"></i></button>' : '');
       } else {
         searchBar.hidden = !searchOpen;
-        head.innerHTML = backBtn
-          + `<span class="cfp-crumbs" title="${escHtml(curDir)}">${buildCrumbs(curDir)}</span>`
+        head.innerHTML = `<span class="cfp-crumbs" title="${escHtml(curDir)}">${buildCrumbs(curDir)}</span>`
           + `<button type="button" class="cfp-icon" data-fx="search" aria-pressed="${searchOpen}" aria-label="Filter files" data-tip="Filter files (Ctrl+F)"><i class="ph ph-magnifying-glass" aria-hidden="true"></i></button>`
           + (window.electronAPI?.createPath ? '<button type="button" class="cfp-icon" data-fx="new-file" aria-label="New file" data-tip="New file"><i class="ph ph-plus" aria-hidden="true"></i></button>'
             + '<button type="button" class="cfp-icon" data-fx="new-folder" aria-label="New folder" data-tip="New folder"><i class="ph ph-folder-simple-plus" aria-hidden="true"></i></button>' : '')
@@ -16511,6 +16598,7 @@
       if (searchOpen && searchInput.value.trim()) renderSearch();
       else body.replaceChildren(listEl);
       syncHead();
+      if (!searchOpen && document.activeElement === document.body) body.focus({ preventScroll: true });
       await loadDirPage(curDir, selectPath, reloadGit);
     };
     const showFile = async (filePath, line = 0, attachment = true) => {
@@ -16561,7 +16649,7 @@
     body.addEventListener('keydown', e => {
       if (e.target.closest('input, textarea')) return;
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f' && !curFile) { e.preventDefault(); toggleSearch(true); return; }
-      if (e.key === 'Backspace') { e.preventDefault(); goUp(); return; }
+      if (e.key === 'Backspace' || (e.altKey && e.key === 'ArrowLeft')) { e.preventDefault(); goUp(); return; }
       if (curFile) return;
       const items = [...body.querySelectorAll('.cfx-item')];
       if (!items.length) return;
@@ -16826,8 +16914,7 @@
   function placeTabFloat(win, b) { for (const k in b) win.style[k] = b[k] + '%'; }
   function canFloatTab(wsp, termId) {
     const group = wsp && findGroupContainingTerm(wsp.layout, termId), t = group?.terminals.find(x => x.id === termId);
-    // ponytail: browser tabs stay docked: their overlay sits above the pane area (z 50), so a floating window would cover it or be covered.
-    return !!t && !t.float && t.type !== 'browser' && group.terminals.some(x => x !== t && !x.float);
+    return !!t && !t.float && group.terminals.some(x => x !== t && !x.float);
   }
   function floatTab(wsId, termId) {
     const wsp = findWs(wsId);
@@ -16844,6 +16931,11 @@
     const wsp = findWs(wsId), group = wsp && findGroupContainingTerm(wsp.layout, termId), t = group?.terminals.find(x => x.id === termId);
     if (!t) return;
     delete t.float;
+    delete t._bringFloatFront;
+    if (t.type === 'browser' && t.browserContainer) {
+      t.browserContainer.classList.remove('floating');
+      t.browserContainer.style.zIndex = '50';
+    }
     group.activeTermId = termId;
     renderPaneArea();
     activateTerminal(wsId, termId);
@@ -16861,10 +16953,15 @@
       + ['n', 's', 'e', 'w', 'ne', 'nw', 'se', 'sw'].map(d => `<div class="cfp-float-grip" data-dir="${d}" aria-hidden="true"></div>`).join('');
     styleTerminalTabLabel(win.querySelector('.tab-float-title'), t, floatLabel);
     placeTabFloat(win, t.float);
-    const front = () => { win.style.zIndex = tabFloatWindow.z = (tabFloatWindow.z || 20) + 1; };
+    const front = () => {
+      const z = tabFloatWindow.z = (tabFloatWindow.z || 60) + 2;
+      win.style.zIndex = z;
+      if (t.type === 'browser' && t.browserContainer) t.browserContainer.style.zIndex = z + 1;
+    };
+    t._bringFloatFront = front;
     front();
     const slot = getOrCreateSlot(t, wsp, win);
-    slot.style.display = 'block';
+    slot.style.display = t.type === 'browser' ? 'flex' : 'block';
     win.append(slot);
     if (t.type !== 'browser') ensureTerminal(t); // a floating tab is always shown
     win.addEventListener('mousedown', () => {
@@ -16875,9 +16972,12 @@
       if (e.target.closest('.cfp-float-dock')) dockTab(wsp.id, t.id);
       else if (e.target.closest('.cfp-float-close')) removeTerminal(wsp.id, t.id);
     });
+    const placeFloat = t.type === 'browser'
+      ? (el, b) => { placeTabFloat(el, b); syncBrowserSlots(); }
+      : placeTabFloat;
     // While it moves or resizes, the terminal keeps its grid (refitting on every pointer move flickered); it fits
     // once on release, like a split sash drag.
-    bindChatBrowserFloat(win, t.float, placeTabFloat,
+    bindChatBrowserFloat(win, t.float, placeFloat,
       () => { _suppressResize = false; stopResizing(); if (t.term && !t.dead && (!t.threadHistory || t._cliView)) fitTerm(t); saveState(); },
       () => { _suppressResize = true; startResizing(); });
     return win;
@@ -27621,7 +27721,7 @@
       const visible = sel => { const el = document.querySelector(sel); return !!el && el.getClientRects().length > 0 && getComputedStyle(el).display !== 'none' && getComputedStyle(el).visibility !== 'hidden'; };
       return visible('#tab-search') || visible('#profile-picker') || visible('#pulls-overlay') || visible('#pick-overlay') || visible('.claude-image-viewer') || visible('#splash:not(.hide)');
     })();
-  const shortcutsSuppressed = e => e.key !== 'Escape' && (anyModalOpen() || isTextField(e.target));
+  const shortcutsSuppressed = e => e.key !== 'Escape' && anyModalOpen();
 
   // Capture-phase — intercepts before xterm.js
   document.addEventListener('keydown', e => {
@@ -27653,20 +27753,19 @@
       if (wsp && wsp.activeTermId) removeTerminal(wsp.id, wsp.activeTermId);
       return;
     }
-    // Copy
+    // Copy / paste — leave text-field editing to the focused input or chat composer
+    const inTextField = isTextField(e.target);
     if (matchShortcut(e, 'copy')) {
       const t = keyTerminal();
       // Text selected outside the terminal (a chat message) beats a leftover terminal selection.
       const page = getSelection();
       const elsewhere = page && !page.isCollapsed && !t?.term?.element?.contains(page.anchorNode);
-      if (t && t.type !== 'browser' && t.term?.hasSelection() && !elsewhere) {
+      if (t && t.type !== 'browser' && t.term?.hasSelection() && !elsewhere && !inTextField) {
         e.preventDefault(); e.stopPropagation();
         void copyPrivateTerminal(t.term).catch(() => {});
       }
       return;
     }
-    // Paste — leave it to the focused text field
-    const inTextField = isTextField(e.target);
     if (matchShortcut(e, 'paste')) {
       const t = keyTerminal();
       if (t && t.type !== 'browser' && !inTextField) {
@@ -27764,8 +27863,8 @@
       const b = matchShortcut(e, a) && document.getElementById(id);
       if (b && !b.hidden) { e.preventDefault(); e.stopPropagation(); b.click(); return; }
     }
-    // Arrow key tab switching (legacy)
-    if (e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey) {
+    // Arrow key tab switching (legacy) — leave word selection to text fields
+    if (e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey && !isTextField(e.target)) {
       if (e.code === 'ArrowLeft') { e.preventDefault(); prevTab(); return; }
       if (e.code === 'ArrowRight') { e.preventDefault(); nextTab(); return; }
     }
@@ -29586,29 +29685,52 @@
   });
   ro.observe(document.getElementById('pane-area'));
 
+  // Preserve <webview> keyboard focus and desktop-fit zoom across HTML video fullscreen enter/exit so
+  // website shortcuts (Space, f, m, arrows, Escape) continue working without re-clicking and narrow
+  // panes don't drop below 1024px desktop breakpoints on exit.
+  let _lastFullscreenWebview = null;
+  document.addEventListener('fullscreenchange', () => {
+    const fsEl = document.fullscreenElement;
+    if (fsEl && fsEl.tagName === 'WEBVIEW') {
+      _lastFullscreenWebview = fsEl;
+      try { browserTabOfPage(fsEl.getWebContentsId())?._applyAutoZoom?.(window.innerWidth); } catch {}
+      requestAnimationFrame(() => { if (document.fullscreenElement === fsEl) { try { fsEl.focus({ preventScroll: true }); } catch {} } });
+    } else if (!fsEl && _lastFullscreenWebview?.isConnected) {
+      const wv = _lastFullscreenWebview;
+      _lastFullscreenWebview = null;
+      try { browserTabOfPage(wv.getWebContentsId())?._applyAutoZoom?.(); } catch {}
+      requestAnimationFrame(() => { if (wv.isConnected) { try { wv.focus({ preventScroll: true }); } catch {} } });
+    }
+  });
+
   // Suppress ResizeObserver during window maximize/minimize animation
   let _winResizeTimer = null;
   let _savedBrowserBg = null;
   window.addEventListener('resize', () => {
+    // Never hide or put a drag-shield over a fullscreen <webview>: toggling visibility
+    // during fullscreen enter/exit drops guest focus and can reset video players.
+    if (document.fullscreenElement) return;
     _suppressResize = true;
     startResizing();
     if (_winResizeTimer) clearTimeout(_winResizeTimer);
-    // Hide browser iframes & their white background to prevent flicker
+    // Hide plain browser-mode iframes & their white background to prevent flicker;
+    // never hide Electron <webview> guests (they resize natively without flicker and
+    // hiding them disrupts video playback and keyboard focus).
     if (!_savedBrowserBg) {
       const bcs = document.querySelectorAll('.browser-content');
       _savedBrowserBg = [];
       bcs.forEach(el => {
         _savedBrowserBg.push(el.style.background);
-        el.style.background = 'transparent';
+        if (el.querySelector('iframe.browser-fallback')) el.style.background = 'transparent';
       });
     }
-    document.querySelectorAll('.browser-fallback').forEach(f => f.style.visibility = 'hidden');
+    document.querySelectorAll('iframe.browser-fallback').forEach(f => f.style.visibility = 'hidden');
     _winResizeTimer = setTimeout(() => {
       _winResizeTimer = null;
       _suppressResize = false;
       stopResizing();
       // Restore browser iframes
-      document.querySelectorAll('.browser-fallback').forEach(f => f.style.visibility = '');
+      document.querySelectorAll('iframe.browser-fallback').forEach(f => f.style.visibility = '');
       if (_savedBrowserBg) {
         const bcs = document.querySelectorAll('.browser-content');
         bcs.forEach((el, i) => { el.style.background = _savedBrowserBg[i] || ''; });

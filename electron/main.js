@@ -2484,7 +2484,7 @@ function inspectBrowserAt(wc, x, y) {
   }, 50);
 }
 function matchBrowserShortcut(input) {
-  return browserShortcuts.some(s => s && s.key
+  return browserShortcuts.some(s => s && s.key && (s.ctrl || s.alt || s.meta)
     && (s.key.length === 1 ? input.key.toLowerCase() === s.key.toLowerCase() : input.key === s.key || input.code === s.key)
     && !!input.control === !!s.ctrl && !!input.shift === !!s.shift
     && !!input.alt === !!s.alt && !!input.meta === !!s.meta);
