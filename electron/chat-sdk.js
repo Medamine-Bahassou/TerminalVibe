@@ -521,12 +521,36 @@ const ACP_CLIENT = { protocolVersion: 1, clientCapabilities: { fs: { readTextFil
 // The picker's models from a session's config options: each model with the thinking levels it offers.
 // Agents without a model config option list models the other ACP way (models.availableModels,
 // switched with session/set_model) — antigravity advertises both, most registry agents only the latter.
+function acpOptionValues(opt) {
+  const out = [];
+  for (const o of opt?.options || []) {
+    if (Array.isArray(o?.options)) {
+      for (const sub of o.options) if (sub?.value != null) out.push(sub);
+    } else if (o?.value != null) out.push(o);
+  }
+  return out;
+}
+function acpEffortOption(configOptions) {
+  const opts = configOptions || [];
+  return opts.find(c => c?.category === 'thought_level')
+    || opts.find(c => c?.id === 'thought_level')
+    || opts.find(c => c?.id === 'effort')
+    || null;
+}
+function acpModelEfforts(configOptions) {
+  const level = acpEffortOption(configOptions);
+  const efforts = acpOptionValues(level).map(o => String(o.value));
+  return {
+    efforts: efforts.length ? efforts : ['default'],
+    defaultEffort: String(level?.currentValue || efforts[0] || 'default'),
+  };
+}
 function acpModels(r) {
-  const opts = r?.configOptions || [], model = opts.find(c => c.id === 'model'), level = opts.find(c => c.id === 'thought_level') || opts.find(c => c.id === 'effort');
-  const efforts = level?.options?.map(o => String(o.value)) || [];
-  const withEfforts = list => list.map(m => ({ ...m,
-    efforts: efforts.length ? efforts : ['default'], defaultEffort: String(level?.currentValue || 'default') }));
-  if (model?.options?.length) return withEfforts(model.options.map(o => ({ id: String(o.value), name: String(o.name || o.value) })));
+  const opts = r?.configOptions || [], model = opts.find(c => c?.category === 'model' || c?.id === 'model');
+  const { efforts, defaultEffort } = acpModelEfforts(opts);
+  const withEfforts = list => list.map(m => ({ ...m, efforts, defaultEffort }));
+  const modelOpts = acpOptionValues(model);
+  if (modelOpts.length) return withEfforts(modelOpts.map(o => ({ id: String(o.value), name: String(o.name || o.value) })));
   const available = (r?.models?.availableModels || [])
     .map(m => ({ id: String(m.modelId || m.id || ''), name: String(m.name || m.modelId || m.id || '') })).filter(m => m.id);
   return available.length ? withEfforts(available) : null;
@@ -612,20 +636,41 @@ class AcpSession extends Session {
   async apply(o = {}) {
     const set = async (configId, value) => {
       if (!value || value === 'default' || this.applied[configId] === value) return;
-      if (!this.config.some(c => c.id === configId && c.options?.some(x => x.value === value))) {
+      if (!this.config.some(c => c.id === configId && acpOptionValues(c).some(x => String(x.value) === String(value)))) {
         // No model config option: the agent switches models with session/set_model instead.
         if (configId === 'model' && this.modelIds?.includes(value)) {
           const r = await this.rpc('session/set_model', { sessionId: this.sessionId, modelId: value }).catch(() => null);
-          if (r && !r.error) this.applied.model = value;
+          if (r && !r.error) {
+            this.applied.model = value;
+            if (r.configOptions) {
+              this.config = r.configOptions;
+              const mode = this.applied.mode;
+              this.applied = Object.fromEntries(this.config.filter(c => c?.id).map(c => [c.id, c.currentValue]));
+              this.applied.model = value;
+              if (mode !== undefined) this.applied.mode = mode;
+              this.emit('model-efforts', { harness: this.harness, model: value, ...acpModelEfforts(r.configOptions) });
+            }
+          }
         }
         return;
       }
       const r = await this.rpc('session/set_config_option', { sessionId: this.sessionId, configId, value }).catch(() => null);
-      if (r) { this.applied[configId] = value; if (r.configOptions) this.config = r.configOptions; }
+      if (r) {
+        this.applied[configId] = value;
+        if (r.configOptions) {
+          this.config = r.configOptions;
+          if (configId === 'model') this.emit('model-efforts', { harness: this.harness, model: value, ...acpModelEfforts(r.configOptions) });
+        }
+      }
     };
-    await set('model', o.model);
-    await set('thought_level', o.effort);
-    await set('effort', o.effort); // other ACP agents name the same config 'effort' (set() no-ops without it)
+    const modelCfgId = this.config.find(c => c?.category === 'model' || c?.id === 'model')?.id || 'model';
+    await set(modelCfgId, o.model);
+    const effortCfgId = acpEffortOption(this.config)?.id;
+    if (effortCfgId) await set(effortCfgId, o.effort);
+    else {
+      await set('thought_level', o.effort);
+      await set('effort', o.effort);
+    }
     const mode = o.access && o.access !== 'full' ? o.access : null;
     if (mode && !this.full && this.applied.mode !== mode && await this.rpc('session/set_mode', { sessionId: this.sessionId, modeId: mode }).then(() => true, () => false)) this.applied.mode = mode;
   }
@@ -687,6 +732,19 @@ class AcpSession extends Session {
         const cost = Number.isFinite(u.cost?.amount) ? u.cost.amount : null;
         this.record({ role: 'usage', used, max, ...(this.applied?.model ? { model: this.applied.model } : {}), ...(cost != null ? { cost } : {}) });
       }
+      return;
+    }
+    if (u.sessionUpdate === 'config_option_update' && Array.isArray(u.configOptions)) {
+      const prevModel = this.applied?.model, prevMode = this.applied?.mode;
+      this.config = u.configOptions;
+      this.applied = Object.fromEntries(this.config.filter(c => c?.id).map(c => [c.id, c.currentValue]));
+      const modelCfgId = this.config.find(c => c?.category === 'model' || c?.id === 'model')?.id;
+      if (modelCfgId && this.applied[modelCfgId] !== undefined) this.applied.model = String(this.applied[modelCfgId]);
+      else if (prevModel !== undefined) this.applied.model = prevModel;
+      if (prevMode !== undefined) this.applied.mode = prevMode;
+      const models = acpModels({ configOptions: this.config, models: { availableModels: (this.modelIds || []).map(id => ({ modelId: id })) } });
+      if (models) this.emit('models', { models });
+      if (this.applied.model) this.emit('model-efforts', { harness: this.harness, model: this.applied.model, ...acpModelEfforts(this.config) });
       return;
     }
     if (this.replaying) return;
@@ -1683,6 +1741,58 @@ function register(ipcMain, { send, env: makeEnv, args: launchArgs = () => [], ve
     if (harness !== 'antigravity' || typeof bin !== 'string') return [];
     if (!modelCache.has(bin)) modelCache.set(bin, acpProbeModels(bin, makeEnv('models-probe', harness), require('os').tmpdir()).catch(() => { modelCache.delete(bin); return []; }));
     return modelCache.get(bin);
+  });
+  // Per-model effort probe for ACP agents whose effort/reasoning options depend on the selected model
+  // (e.g. Kilo returns only the default model's effort on session/new and sends each model's real
+  // effort options in session/set_config_option). Keeps a warm probe session for 20s while browsing.
+  const acpEffortProbes = new Map(); // harness -> { session, timer, queue }
+  ipcMain.handle('chat-sdk:model-efforts', async (_e, harness, modelId) => {
+    if (typeof harness !== 'string' || typeof modelId !== 'string' || !modelId || modelId === 'default') return null;
+    const acpCfg = require('./providers').load()[harness];
+    if (!acpCfg?.source && harness !== 'antigravity') return null;
+    let entry = acpEffortProbes.get(harness);
+    if (!entry) {
+      entry = { session: null, timer: null, queue: Promise.resolve() };
+      acpEffortProbes.set(harness, entry);
+    }
+    const run = async () => {
+      clearTimeout(entry.timer);
+      if (!entry.session?.alive) {
+        const env = makeEnv('effort-probe', harness);
+        const s = new AcpSession('effort-probe:' + harness, harness, () => {});
+        const cwd = require('os').tmpdir();
+        try {
+          if (acpCfg?.source) {
+            const launch = await require('./acp-registry').resolveLaunch({ ...acpCfg, agentId: acpCfg.agentId || harness }, env, { prepare: false });
+            await s.start({ env, launch, fullAccessArgs: [], extraArgs: [], cwd, clientVersion: version });
+          } else {
+            return null;
+          }
+          entry.session = s;
+        } catch {
+          s.stop();
+          return null;
+        }
+      }
+      const s = entry.session;
+      const modelCfgId = s.config.find(c => c?.category === 'model' || c?.id === 'model')?.id || 'model';
+      let r = await s.rpc('session/set_config_option', { sessionId: s.sessionId, configId: modelCfgId, value: modelId }).catch(() => null);
+      if (r?.configOptions) s.config = r.configOptions;
+      else if (s.modelIds?.includes(modelId)) {
+        const r2 = await s.rpc('session/set_model', { sessionId: s.sessionId, modelId }).catch(() => null);
+        if (r2?.configOptions) { s.config = r2.configOptions; r = r2; }
+      }
+      entry.timer = setTimeout(() => {
+        entry.timer = null;
+        if (entry.session) { try { entry.session.stop(); } catch {} entry.session = null; }
+        acpEffortProbes.delete(harness);
+      }, 20000);
+      entry.timer.unref?.();
+      return r?.configOptions ? acpModelEfforts(r.configOptions) : null;
+    };
+    const p = entry.queue.then(run, run);
+    entry.queue = p.catch(() => {});
+    return p;
   });
   const emit = (key, ev) => send('chat-sdk:event', { key, ...ev });
   const get = key => { const s = sessions.get(key); return s?.alive ? s : null; };

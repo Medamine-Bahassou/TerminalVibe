@@ -593,6 +593,43 @@ function createCatalog(opts = {}) {
 
 const catalog = createCatalog();
 
+// Detect interactive CLI flags (--session / --resume / --conversation, --model, --auto) from --help
+// so switching an ACP chat thread (e.g. Kilo) to Terminal mode resumes the exact same session.
+const _cliResumeCache = new Map();
+function parseCliResumeFlags(helpText) {
+  const clean = String(helpText || '').replace(ANSI_RE, '');
+  const sessionFlag = /(?:^|[\s,])--session\b/m.test(clean) ? '--session'
+    : /(?:^|[\s,])--resume\b/m.test(clean) ? '--resume'
+    : /(?:^|[\s,])--conversation\b/m.test(clean) ? '--conversation'
+    : null;
+  const modelFlag = /(?:^|[\s,])--model\b/m.test(clean) ? '--model' : null;
+  const effortFlag = /(?:^|[\s,])--effort\b/m.test(clean) ? '--effort'
+    : /(?:^|[\s,])--reasoning-effort\b/m.test(clean) ? '--reasoning-effort'
+    : null;
+  const autoFlag = /(?:^|[\s,])--auto\b/m.test(clean) ? '--auto'
+    : /(?:^|[\s,])--dangerously-skip-permissions\b/m.test(clean) ? '--dangerously-skip-permissions'
+    : null;
+  return { sessionFlag, modelFlag, effortFlag, autoFlag };
+}
+function detectCliResumeFlags(file, env = process.env) {
+  if (!file || typeof file !== 'string') return Promise.resolve({ sessionFlag: null, modelFlag: null, effortFlag: null, autoFlag: null });
+  if (_cliResumeCache.has(file)) return Promise.resolve(_cliResumeCache.get(file));
+  const runner = createHelpRunner(execFile, env);
+  return runner(file, ['--help']).then(text => {
+    const flags = parseCliResumeFlags(text);
+    _cliResumeCache.set(file, flags);
+    return flags;
+  }, () => ({ sessionFlag: null, modelFlag: null, effortFlag: null, autoFlag: null }));
+}
+function buildCliResumeArgs(flags, { sessionId, model, effort, access } = {}) {
+  const args = [];
+  if (flags?.modelFlag && model && model !== 'default') args.push(flags.modelFlag, model);
+  if (flags?.effortFlag && effort && effort !== 'default') args.push(flags.effortFlag, effort);
+  if (flags?.autoFlag && access === 'full') args.push(flags.autoFlag);
+  if (flags?.sessionFlag && sessionId) args.push(flags.sessionFlag, sessionId);
+  return args;
+}
+
 module.exports = {
   ACP_REGISTRY_URL, REGISTRY_SEARCH_MAX_AGE_MS,
   createCatalog, catalog,
@@ -605,6 +642,7 @@ module.exports = {
   normalizeAgent, normalizeRegistryIndex, searchRank, searchAgents, agentSummary,
   platformTargetFor, platformCandidates, resolveDistribution, normalizeCommandPath, archiveKind,
   helpCommands, detectLoginArgs, localCommandNames, helpKnowsAcpArgs,
+  parseCliResumeFlags, detectCliResumeFlags, buildCliResumeArgs,
 };
 
 if (require.main === module) {

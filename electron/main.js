@@ -751,20 +751,19 @@ ipcMain.handle('git:status', (_e, cwd) => {
   if (typeof cwd !== 'string' || !path.isAbsolute(cwd)) return Promise.resolve({});
   const hit = _gitStatusInFlight.get(cwd);
   if (hit) return hit.then(map => ({ ...map }));
-  const opts = { cwd, timeout: 5000, maxBuffer: 8 << 20, windowsHide: true };
-  const cp = require('child_process');
-  const run = args => new Promise(resolve => cp.execFile('git', args, opts, (err, out) => resolve(err ? null : out)));
+  const run = args => runGit(cwd, args).then(r => r.ok ? r.out : null, () => null);
   const tracked = Promise.all([
     run(['rev-parse', '--show-toplevel']),
     run(['status', '--porcelain', '-z', '--untracked-files=all']),
   ]).then(([top, out]) => {
     if (top == null || out == null) return {};
+    const topHost = gitHostPath(cwd, top.trim());
     const map = {}, parts = out.split('\0');
     for (let i = 0; i < parts.length; i++) {
       const xy = parts[i].slice(0, 2), rel = parts[i].slice(3);
       if (!rel) continue;
       if (xy[0] === 'R' || xy[0] === 'C') i++; // a rename's old path follows it
-      map[path.join(top.trim(), rel)] = xy === '??' ? 'U' : /A/.test(xy) ? 'A' : /D/.test(xy) ? 'D' : 'M';
+      map[path.join(topHost, rel)] = xy === '??' ? 'U' : /A/.test(xy) ? 'A' : /D/.test(xy) ? 'D' : 'M';
     }
     return map;
   }).finally(() => { if (_gitStatusInFlight.get(cwd) === tracked) _gitStatusInFlight.delete(cwd); });
@@ -2118,8 +2117,31 @@ function unwatchPtyExit(id, t) {
   if (cur && cur.t === t) exitWatchers.delete(id);
   if (exitWatchers.size === 0 && _exitWatchTimer) { clearInterval(_exitWatchTimer); _exitWatchTimer = null; }
 }
-ipcMain.handle('terminal:create', async (e, spec) => createTerminal(e,
-  spec?.provider === 'opencode' && spec.executable ? { ...spec, openCodeV2: await openCodeIsV2(spec.executable) } : spec || {}));
+ipcMain.handle('terminal:create', async (e, spec) => {
+  const s = spec ? { ...spec } : {};
+  if (s.provider === 'opencode' && s.executable) s.openCodeV2 = await openCodeIsV2(s.executable);
+  if (s.acpResume && typeof s.provider === 'string') {
+    try {
+      const reg = require('./acp-registry');
+      const env = providers.envFor(s.provider, terminalEnv());
+      let bin = s.executable;
+      if (!bin) {
+        const cfg = providers.load()[s.provider];
+        if (cfg?.source) {
+          const launch = await reg.resolveLaunch({ ...cfg, agentId: cfg.agentId || s.provider }, env, { prepare: false });
+          if (launch?.file) bin = launch.file;
+        }
+      }
+      if (bin) {
+        s.executable = bin;
+        const flags = await reg.detectCliResumeFlags(bin, env);
+        const extra = reg.buildCliResumeArgs(flags, s.acpResume);
+        if (extra.length) s.argv = [...(s.argv || []), ...extra];
+      }
+    } catch {}
+  }
+  return createTerminal(e, s);
+});
 ipcMain.on('terminal:resize', (_e, opts) => {
   const { id, cols, rows } = opts || {};
   const t = ptys.get(id);
@@ -2189,7 +2211,7 @@ function loadChatSdk() {
   }
   return chatSdk;
 }
-for (const channel of ['chat-sdk:models', 'chat-sdk:skills', 'chat-sdk:start', 'chat-sdk:send', 'chat-sdk:interrupt', 'chat-sdk:stop-task', 'chat-sdk:respond', 'chat-sdk:set-access', 'chat-sdk:stop', 'chat-sdk:status']) {
+for (const channel of ['chat-sdk:models', 'chat-sdk:model-efforts', 'chat-sdk:skills', 'chat-sdk:start', 'chat-sdk:send', 'chat-sdk:interrupt', 'chat-sdk:stop-task', 'chat-sdk:respond', 'chat-sdk:set-access', 'chat-sdk:stop', 'chat-sdk:status']) {
   ipcMain.handle(channel, (e, ...args) => { loadChatSdk(); return chatHandlers.get(channel)(e, ...args); });
 }
 // Settings > Providers (providers.js).

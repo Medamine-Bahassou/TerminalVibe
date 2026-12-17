@@ -204,6 +204,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   chatSdkSetAccess: (key, access) => ipcRenderer.invoke('chat-sdk:set-access', key, access),
   chatSdkStop: (key) => ipcRenderer.invoke('chat-sdk:stop', key),
   chatSdkModels: (harness, bin, cwd) => ipcRenderer.invoke('chat-sdk:models', harness, bin, cwd),
+  chatSdkModelEfforts: (harness, model) => ipcRenderer.invoke('chat-sdk:model-efforts', harness, model),
   chatSdkSkills: (harness, key, bin, cwd) => ipcRenderer.invoke('chat-sdk:skills', harness, key, bin, cwd),
   onChatSdkEvent: (cb) => {
     const l = (_e, d) => cb(d);

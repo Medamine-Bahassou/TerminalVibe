@@ -27,10 +27,33 @@
   const str = v => v == null ? '' : typeof v === 'object' ? JSON.stringify(v) : String(v);
   const md = (ctx, cls, text) => { const d = h('div', cls); if (ctx.opts.markdown) d.innerHTML = ctx.opts.markdown(str(text)); else d.textContent = str(text); return d; };
   const kids = (list, ctx) => (Array.isArray(list) ? list : [list]).filter(isEl).map(n => build(n, ctx));
+  // A failed component/block is shown, not blank: a short message plus the raw source, collapsed.
+  const shortErr = e => { const m = (e && e.message) || String(e || ''); return m.length > 200 ? `${m.slice(0, 197)}…` : m; };
+  function errorBox(detail, raw) {
+    const el = h('div', 'openui-error');
+    el.setAttribute('role', 'alert');
+    const msg = detail ? shortErr(detail) : '';
+    const head = h('div', 'openui-error-head');
+    head.append(icon('ph-warning-circle'), h('span', 'openui-error-title', 'Component failed to render'));
+    el.append(head);
+    if (msg) el.append(h('div', 'openui-error-msg', msg));
+    const src = raw == null ? '' : String(raw);
+    if (src) {
+      const det = h('details', 'openui-error-source');
+      det.append(h('summary', '', 'Show source'), h('pre', 'openui-error-pre', src));
+      el.append(det);
+    }
+    return el;
+  }
   function build(node, ctx) {
     const make = C[node.typeName];
     try { return make ? make(node.props || {}, ctx) : document.createTextNode(''); }
-    catch (e) { console.warn('[openui]', node.typeName, e); return document.createTextNode(''); } // one bad component, not a blank block
+    catch (e) {
+      console.warn('[openui]', node.typeName, e);
+      let snippet = '';
+      try { snippet = `${node.typeName} ${JSON.stringify(node.props || {}).slice(0, 300)}`; } catch { snippet = String(node.typeName); }
+      return errorBox(e, snippet); // one bad component, not a blank block
+    }
   }
 
   const safeUrl = u => /^(https?:|data:(image|video|audio)\/)/i.test(u) ? u : '';
@@ -105,8 +128,8 @@
       const img = fadeIn(h('img', 'oui-image oui-zoomable')), u = str(p.src);
       img.alt = str(p.alt); img.referrerPolicy = 'no-referrer'; img.loading = 'lazy'; img.decoding = 'async';
       if (safeUrl(u)) img.src = u;
-      else if (u && isLocal(u)) ctx.opts.loadImage?.(u.replace(/^file:\/\//i, '')).then(s => { if (s) img.src = s; }).catch(() => {});
-      else if (!u && p.alt) ctx.opts.searchImage?.(str(p.alt)).then(s => { if (safeUrl(s || '')) img.src = s; }).catch(() => {});
+      else if (u && isLocal(u)) Promise.resolve(ctx.opts.loadImage?.(u.replace(/^file:\/\//i, ''))).then(s => { if (s) img.src = s; else img.replaceWith(brokenImage(img.alt)); }).catch(() => img.replaceWith(brokenImage(img.alt)));
+      else if (!u && p.alt) Promise.resolve(ctx.opts.searchImage?.(str(p.alt))).then(s => { if (safeUrl(s || '')) img.src = s; else img.replaceWith(brokenImage(img.alt)); }).catch(() => img.replaceWith(brokenImage(img.alt)));
       // Click to open it full screen (with every picture of the block); inside a clickable card or option the click is
       // the card's, so there it only joins the viewer's set.
       img.classList.add('oui-viewable');
@@ -282,7 +305,8 @@
     },
     FormControl(p, ctx) {
       const el = h('div', 'oui-field'), lab = h('label', 'oui-label', p.label), err = h('span', 'oui-error');
-      err.hidden = true;
+      const errId = `oui-error-${++uid}`, hintId = `oui-hint-${++uid}`;
+      err.id = errId; err.setAttribute('role', 'alert'); err.hidden = true;
       const slot = { label: str(p.label), error: e => {
         err.textContent = e || ''; err.hidden = !e; el.classList.toggle('invalid', !!e);
         el.querySelectorAll('input, textarea, select').forEach(c => c.setAttribute('aria-invalid', String(!!e))); // red edge: the shared input rule
@@ -291,7 +315,10 @@
       // A single text control gets the label's click; groups label themselves.
       if (control.matches?.('input, textarea, select')) { control.id = `oui-${++uid}`; lab.htmlFor = control.id; }
       el.append(lab, control);
-      if (p.hint) el.append(h('span', 'oui-hint', p.hint));
+      let hint = null;
+      if (p.hint) { hint = h('span', 'oui-hint', p.hint); hint.id = hintId; el.append(hint); }
+      if (control && typeof control === 'object' && control.setAttribute)
+        control.setAttribute('aria-describedby', hint ? `${hintId} ${errId}` : errId);
       el.append(err);
       return el;
     },
@@ -456,8 +483,14 @@
       el.append(...(p.items || []).filter(isEl).map((n, i) => {
         const x = n.props, li = h('li'), row = h(x.action ? 'button' : 'div', 'oui-list-row'), body = h('div', 'oui-list-body');
         if (x.action) { row.type = 'button'; row.addEventListener('click', () => act(ctx, x.title, x.action)); }
-        if (p.variant === 'image' && x.image?.src) {
-          const img = h('img', 'oui-list-img oui-viewable'); img.src = safeUrl(str(x.image.src)); img.alt = str(x.image.alt); img.referrerPolicy = 'no-referrer';
+        if (p.variant === 'image' && x.image && (x.image.src || x.image.alt)) {
+          const img = h('img', 'oui-list-img oui-viewable'), u = str(x.image.src);
+          img.alt = str(x.image.alt); img.referrerPolicy = 'no-referrer';
+          if (safeUrl(u)) img.src = u;
+          else if (u && isLocal(u)) Promise.resolve(ctx.opts.loadImage?.(u.replace(/^file:\/\//i, ''))).then(s => { if (s) img.src = s; else img.replaceWith(brokenImage(img.alt)); }).catch(() => img.replaceWith(brokenImage(img.alt)));
+          else if (!u && x.image.alt) Promise.resolve(ctx.opts.searchImage?.(str(x.image.alt))).then(s => { if (safeUrl(s || '')) img.src = s; else img.replaceWith(brokenImage(img.alt)); }).catch(() => img.replaceWith(brokenImage(img.alt)));
+          else Promise.resolve().then(() => img.replaceWith(brokenImage(img.alt))).catch(() => {});
+          img.addEventListener('error', () => { if (img.getAttribute('src')) img.replaceWith(brokenImage(img.alt)); });
           if (!x.action) { img.classList.add('oui-zoomable'); img.addEventListener('click', () => { if (img.naturalWidth) viewImage(ctx, img); }); }
           row.append(img);
         }
@@ -537,12 +570,28 @@
       bar.role = 'tablist';
       const tabs = (p.items || []).filter(isEl).map(n => {
         const b = h('button', 'oui-tab', n.props.trigger), pane = h('div', 'oui-tabpane');
+        const tabId = `oui-tab-${++uid}`, paneId = `oui-tabpane-${++uid}`;
+        b.id = tabId; b.setAttribute('aria-controls', paneId);
+        pane.id = paneId; pane.setAttribute('aria-labelledby', tabId);
         b.type = 'button'; b.role = 'tab'; pane.role = 'tabpanel';
         pane.append(...kids(n.props.content, ctx));
         return { b, pane };
       });
-      const pick = i => tabs.forEach((t, k) => { t.b.setAttribute('aria-selected', String(k === i)); t.b.tabIndex = k === i ? 0 : -1; t.pane.hidden = k !== i; });
+      let selected = 0;
+      const pick = i => { selected = i; tabs.forEach((t, k) => { t.b.setAttribute('aria-selected', String(k === i)); t.b.tabIndex = k === i ? 0 : -1; t.pane.hidden = k !== i; }); };
       tabs.forEach((t, i) => { t.b.onclick = () => pick(i); });
+      bar.addEventListener('keydown', e => {
+        if (!tabs.length) return;
+        const cur = tabs.findIndex(t => t.b === e.target);
+        const from = cur >= 0 ? cur : selected;
+        let next;
+        if (e.key === 'ArrowRight') next = (from + 1) % tabs.length;
+        else if (e.key === 'ArrowLeft') next = (from - 1 + tabs.length) % tabs.length;
+        else if (e.key === 'Home') next = 0;
+        else if (e.key === 'End') next = tabs.length - 1;
+        else return;
+        e.preventDefault(); pick(next); tabs[next].b.focus();
+      });
       bar.append(...tabs.map(t => t.b));
       el.append(bar, ...tabs.map(t => t.pane));
       pick(0);
@@ -799,18 +848,19 @@
 
   // One ```openui block: its own runtime (store, actions) and element.
   function mount(src, opts = {}) {
-    const el = h('div', 'oui-block'), b = { el, opts, forms: new Map(), locked: false, view: null };
+    const el = h('div', 'oui-block'), b = { el, opts, forms: new Map(), locked: false, view: null, src: String(src) };
     blocks.set(el, b);
     // A runtime/render throw on one block must not abort the caller's whole
-    // chat-flow render: fall back to the empty host element.
+    // chat-flow render: show the error (and the source) instead of a blank block.
     try {
-      const rt = O.createRendererRuntime({ library: O.library, callbacks: () => ({ onAction: ev => onAction(b, ev), onError: () => {} }) });
+      const rt = O.createRendererRuntime({ library: O.library, callbacks: () => ({ onAction: ev => onAction(b, ev), onError: err => console.warn('[openui]', err) }) });
       rt.mount();
-      const { view, tree } = rt.render(String(src), false);
+      const { view, tree } = rt.render(b.src, false);
       rt.commit();
       b.view = view;
       if (tree.root) el.append(build(tree.root, { view, opts, block: b, formName: undefined, form: null }));
-    } catch (e) { console.warn('[openui]', e); }
+      else el.append(errorBox(new Error('No root component in program'), b.src));
+    } catch (e) { console.warn('[openui]', e); el.append(errorBox(e, b.src)); }
     return el;
   }
 

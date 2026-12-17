@@ -4523,3 +4523,46 @@ body.low-cpu #sbr-thread .oui-item-thumb.loading::before { animation:none; }
 .chat-file-panel .cfp-sheet .cfp-table-scroll { flex:1; min-height:0; margin:0; border:0; border-radius:0 !important; }
 .chat-file-panel .cfp-sheet table { min-width:100%; }
 .chat-file-panel .cfp-sheet td { height:29px; } /* empty filler rows keep a data row's height */
+
+/* ── Visible failure / empty states: an OpenUI component that failed to render, a crashed browser tab,
+   the workspace-offline banner, and an empty branch list. Tokens only; every corner is a squircle
+   (the global squircle rule in workspace.css), radii on the design-system scale. ── */
+/* OpenUI render failure (openui.js errorBox): warning icon, one-line message, source behind a <details>. */
+.openui-error { display:flex; flex-direction:column; gap:6px; min-width:0; padding:12px; background:color-mix(in srgb,var(--ui-error) 8%,var(--ui-surface)); border:1px solid color-mix(in srgb,var(--ui-error) 35%,var(--border)); border-radius:var(--ui-radius) !important; color:var(--fg); font:400 13px/1.5 var(--ui-font); }
+.openui-error-head { display:flex; align-items:center; gap:8px; min-width:0; }
+.openui-error-head > i { flex:none; font-size:16px; color:var(--ui-error); }
+.openui-error-title { font-weight:500; }
+.openui-error-msg { color:var(--muted-text); font-size:12px; overflow-wrap:anywhere; user-select:text; -webkit-user-select:text; }
+.openui-error-source summary { display:inline-flex; align-items:center; gap:6px; min-height:24px; padding:2px 6px; margin-left:-6px; border-radius:10px !important; color:var(--muted-text); font-size:12px; font-weight:500; cursor:pointer; transition:background-color 140ms, color 140ms; }
+.openui-error-source summary:hover { background:var(--ui-hover); color:var(--fg); }
+.openui-error-source summary:focus-visible { outline:none; box-shadow:0 0 0 2px var(--bg), 0 0 0 4px color-mix(in srgb,var(--accent) 60%,transparent); color:var(--fg); }
+.openui-error-pre { margin:8px 0 0; padding:10px 12px; max-height:240px; overflow:auto; background:var(--bg); border:1px solid var(--border); border-radius:13px !important; color:var(--fg); font:400 12px/1.5 var(--mono-font); white-space:pre; user-select:text; -webkit-user-select:text; scrollbar-width:thin; scrollbar-color:var(--border) transparent; }
+/* Crashed browser tab: a centered card where the page was. */
+.browser-crash-panel { display:flex; flex-direction:column; align-items:center; justify-content:center; gap:6px; max-width:420px; margin:auto; padding:24px 20px; background:var(--ui-surface); border:1px solid var(--border); border-radius:16px !important; color:var(--muted-text); font:400 13px/1.5 var(--ui-font); text-align:center; }
+.browser-crash-panel[hidden] { display:none !important; }
+.browser-crash-panel > i { font-size:28px; color:var(--ui-error); }
+.browser-crash-panel :is(.browser-crash-title, > h1, > h2, > h3, > strong) { color:var(--fg); font-size:14px; font-weight:600; }
+.browser-crash-panel > :is(p, span, .browser-crash-msg, .browser-crash-detail) { overflow-wrap:anywhere; }
+.browser-crash-panel button { display:inline-flex; align-items:center; gap:6px; height:32px; margin-top:10px; padding:0 14px; background:transparent; border:1px solid var(--border); border-radius:10px !important; color:var(--fg); font:500 13px var(--ui-font); cursor:pointer; transition:background-color 140ms, border-color 140ms, color 140ms, box-shadow 140ms; }
+.browser-crash-panel button:hover { background:var(--ui-hover); }
+.browser-crash-panel button:focus-visible { outline:none; box-shadow:0 0 0 2px var(--ui-surface), 0 0 0 4px color-mix(in srgb,var(--accent) 60%,transparent); }
+/* Workspace offline: a slim strip (full width, or a floating pill when the markup rounds it itself). */
+.ws-offline-banner { position:fixed; top:44px; left:50%; transform:translateX(-50%); z-index:9999; display:flex; align-items:center; gap:8px; min-width:0; padding:8px 14px; background:color-mix(in srgb,var(--ui-error) 10%,var(--ui-surface)); border:1px solid color-mix(in srgb,var(--ui-error) 35%,var(--border)); border-radius:var(--ui-radius) !important; box-shadow:0 8px 24px #0005; color:var(--fg); font:400 12.5px/1.4 var(--ui-font); }
+.ws-offline-banner[hidden] { display:none !important; }
+.ws-offline-banner > i { flex:none; font-size:14px; color:var(--ui-error); }
+.ws-offline-banner :is(.ws-offline-msg, > span) { flex:1; min-width:0; overflow-wrap:anywhere; }
+.ws-offline-banner button { flex:none; display:inline-flex; align-items:center; gap:6px; height:26px; padding:0 10px; background:transparent; border:1px solid var(--border); border-radius:10px !important; color:var(--fg); font:500 12px var(--ui-font); cursor:pointer; transition:background-color 140ms, border-color 140ms, color 140ms, box-shadow 140ms; }
+.ws-offline-banner button:hover { background:var(--ui-hover); }
+.ws-offline-banner button:focus-visible { outline:none; box-shadow:0 0 0 2px var(--ui-surface), 0 0 0 4px color-mix(in srgb,var(--accent) 60%,transparent); }
+/* Empty branch list: a quiet centered placeholder, like the chat's empty state. */
+.branch-empty-state { display:flex; flex-direction:column; align-items:center; gap:6px; padding:16px 12px; background:transparent; color:var(--muted-text); font:400 12px/1.5 var(--ui-font); text-align:center; }
+.branch-empty-state[hidden] { display:none !important; }
+.branch-empty-state > i { font-size:24px; color:var(--dim-text); }
+.branch-empty-state :is(.branch-empty-title, > strong, > h1, > h2, > h3) { color:var(--fg); font-size:13px; font-weight:500; }
+.branch-empty-state > :is(p, span) { overflow-wrap:anywhere; }
+.branch-empty-state button { display:inline-flex; align-items:center; gap:6px; height:28px; margin-top:6px; padding:0 10px; background:transparent; border:1px solid var(--border); border-radius:10px !important; color:var(--accent); font:500 12px var(--ui-font); cursor:pointer; transition:background-color 140ms, border-color 140ms, color 140ms, box-shadow 140ms; }
+.branch-empty-state button:hover { background:var(--ui-hover); border-color:var(--accent); }
+.branch-empty-state button:focus-visible { outline:none; box-shadow:0 0 0 2px var(--bg), 0 0 0 4px color-mix(in srgb,var(--accent) 60%,transparent); }
+@media (prefers-reduced-motion: reduce) {
+  :is(.openui-error-source summary, .browser-crash-panel button, .ws-offline-banner button, .branch-empty-state button) { transition:none; }
+}

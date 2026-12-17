@@ -473,7 +473,8 @@ wss.on("connection", (ws) => {
       const sid = buf.slice(0, ID_LEN).toString("utf-8").trim();
       const data = buf.slice(ID_LEN);
       const session = SESSIONS[sid];
-      if (session) session.write(data.toString("utf-8"));
+      if (session?._running) session.write(data.toString("utf-8"));
+      else ws.send(JSON.stringify({ type: 'error', id: sid, message: 'Session ended' }));
     } else {
       let msg;
       try {
