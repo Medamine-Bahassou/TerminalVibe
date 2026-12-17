@@ -9393,9 +9393,15 @@
     if (!sideOrder.length && (workspaces.length || folders.length)) rebuildSideOrder();
     // Threads docked in the left sidebar sit between the workspaces and the footer.
     const actionsEl = sb.querySelector('#threads-sidebar') || sb.querySelector('.sidebar-actions');
+    let wsPane = sb.querySelector(':scope > .sb-ws-pane');
+    if (!wsPane) {
+      wsPane = document.createElement('div');
+      wsPane.className = 'sb-ws-pane';
+      sb.insertBefore(wsPane, actionsEl);
+    }
     const sig = _sidebarSig(sb);
-    if (sb._wsSig === sig && sb.querySelector(':scope > .ws-header')) return;
-    sb.querySelectorAll('.ws-header, .ws-folder-row, .ws-btn, .ws-pin-label, .ws-pin-sep').forEach(e => e.remove());
+    if (sb._wsSig === sig && wsPane.querySelector(':scope > .ws-header')) return;
+    wsPane.querySelectorAll('.ws-header, .ws-folder-row, .ws-btn, .ws-pin-label, .ws-pin-sep').forEach(e => e.remove());
 
     const clearDropMarks = () => {
       sb.querySelectorAll('.ws-btn.drop-above, .ws-btn.drop-below, .ws-btn.drop-into').forEach(el => el.classList.remove('drop-above', 'drop-below', 'drop-into'));
@@ -9529,7 +9535,7 @@
     headerActions.appendChild(folderBtn);
 
     header.appendChild(headerActions);
-    sb.insertBefore(header, sb.firstChild);
+    wsPane.insertBefore(header, wsPane.firstChild);
 
     // ── Workspace button builder (shared by root list and folders) ──
     // slot is the sideOrder index for top-level buttons (undefined for folder children)
@@ -9926,7 +9932,7 @@
       }
       unpinnedSlot++;
     }
-    sb.insertBefore(batch, actionsEl);
+    wsPane.appendChild(batch);
     sb._wsSig = sig;
   }
 
@@ -16265,8 +16271,8 @@
     }
     return page;
   }
-  // Files: tree-based folder explorer + in-place file viewer in one Files tab, with clickable breadcrumbs,
-  // toggleable quick filter, New file/folder, hover @ mention, indent guides, dimmed noise dirs, and keyboard nav.
+  // Files: page-based folder explorer + in-place file viewer in one Files tab, with back navigation,
+  // clickable breadcrumbs, toggleable quick filter, New file/folder, hover @ mention, dimmed noise dirs, and keyboard nav.
   const CFX_DIM_DIRS = new Set(['node_modules', 'dist', 'release', 'build', '.git', '.next', '.nuxt', '.cache', 'out', 'coverage', '__pycache__', 'target', '.venv', 'venv']);
   function openChatFilesPanel(owner, initialDir = null, openFile = null) {
     owner = chatRightPanelHost(owner) || owner;
@@ -16280,13 +16286,24 @@
       if (wsp && owner._panelGuest) { owner._panelGuest = null; activateTerminal(wsp.id, owner.id); }
       else if (wsp) syncChatPanels(wsp);
       if (openFile?.path) void existing._cfxNav.showFile(openFile.path, openFile.line || 0, openFile.attachment ?? true);
-      else void existing._cfxNav.showTree(initialDir);
+      else void existing._cfxNav.showDir(initialDir);
       return;
     }
     const sep = root.includes('\\') && !root.includes('/') ? '\\' : '/';
     const norm = p => String(p || '').replace(/[\\/]+$/, '') || sep;
     const rootNorm = norm(root);
     const rootName = rootNorm.split(/[\\/]/).filter(Boolean).pop() || rootNorm;
+    const isUnderRoot = p => {
+      const n = norm(p);
+      return n === rootNorm || n.startsWith(rootNorm + sep) || n.startsWith(rootNorm + '/');
+    };
+    const parentOf = p => {
+      const n = norm(p);
+      if (n === rootNorm) return null;
+      if (!isUnderRoot(n)) return rootNorm;
+      const up = n.replace(/[\\/][^\\/]+$/, '');
+      return up && up.length >= rootNorm.length ? norm(up) : rootNorm;
+    };
     const relOf = p => {
       const n = norm(p);
       return n.startsWith(rootNorm + sep) || n.startsWith(rootNorm + '/') ? n.slice(rootNorm.length + 1) : n;
@@ -16305,13 +16322,14 @@
         + '<div class="cfx-search-bar" hidden><label class="cfx-search-box"><i class="ph ph-magnifying-glass" aria-hidden="true"></i>'
         + '<input type="text" class="cfx-search-input" placeholder="Filter files…" aria-label="Filter files" autocomplete="off" spellcheck="false">'
         + '<button type="button" class="cfx-search-x" aria-label="Clear filter" hidden><i class="ph ph-x" aria-hidden="true"></i></button></label></div>'
-        + '<div class="cfp-body cfx-body" tabindex="0" role="tree" aria-label="Files"></div>' });
+        + '<div class="cfp-body cfx-body" tabindex="0" role="listbox" aria-label="Files"></div>' });
     if (!page) return;
     const head = page.querySelector('.cfx-head'), body = page.querySelector('.cfp-body');
     const searchBar = page.querySelector('.cfx-search-bar'), searchInput = page.querySelector('.cfx-search-input'), searchClear = page.querySelector('.cfx-search-x');
-    const treeEl = document.createElement('div');
-    treeEl.className = 'cfx-tree';
-    let curFile = null, status = {}, dirStatus = {}, treeLoaded = false, treeScroll = 0, searchOpen = false, allFilesCache = null;
+    const listEl = document.createElement('div');
+    listEl.className = 'cfx-page';
+    let curDir = rootNorm, curFile = null, status = {}, dirStatus = {}, statusLoaded = false, dirGen = 0, searchOpen = false, allFilesCache = null;
+    const dirScroll = new Map();
     const computeDirStatus = map => {
       const out = {};
       for (const [fp, st] of Object.entries(map || {})) {
@@ -16327,22 +16345,16 @@
     };
     const promptCreate = (targetDir, isDir) => {
       if (!window.electronAPI?.createPath) return;
-      const baseDir = norm(targetDir || rootNorm);
+      const baseDir = norm(targetDir || curDir || rootNorm);
       showPrompt(isDir ? 'New folder' : 'New file', '', { labelIcon: isDir ? 'ph-folder-simple-plus' : 'ph-plus', placeholder: isDir ? 'folder-name' : 'file.js' }, async name => {
         name = (name || '').trim();
         if (!name) return;
         const created = await window.electronAPI.createPath(baseDir, name, isDir);
         if (!created) { zoomBadge(`Could not create ${name}`); return; }
         allFilesCache = null;
-        await refreshTree();
-        if (isDir) await revealInTree(created);
-        else void showFile(created);
+        if (isDir) await showDir(created, null, true);
+        else { await refreshDir(); void showFile(created); }
       });
-    };
-    const selectedDir = () => {
-      const sel = treeEl.querySelector('.cfx-item.sel');
-      if (!sel) return rootNorm;
-      return sel.hasAttribute('aria-expanded') ? sel.dataset.path : norm(sel.dataset.path).replace(/[\\/][^\\/]+$/, '') || rootNorm;
     };
     const toggleSearch = (open = !searchOpen) => {
       if (curFile) return;
@@ -16356,13 +16368,13 @@
         }
       } else {
         searchInput.value = ''; searchClear.hidden = true;
-        if (!curFile && body.firstElementChild !== treeEl) { body.replaceChildren(treeEl); body.scrollTop = treeScroll; }
+        if (!curFile && body.firstElementChild !== listEl) { body.replaceChildren(listEl); body.scrollTop = dirScroll.get(curDir) || 0; }
       }
     };
     const renderSearch = () => {
       const q = searchInput.value.trim().toLowerCase();
       searchClear.hidden = !q;
-      if (!q) { body.replaceChildren(treeEl); body.scrollTop = treeScroll; return; }
+      if (!q) { body.replaceChildren(listEl); body.scrollTop = dirScroll.get(curDir) || 0; return; }
       const list = (allFilesCache || []).filter(f => !f.dir && f.rel.toLowerCase().includes(q)).slice(0, 80);
       if (!list.length) {
         body.innerHTML = '<div class="cfp-empty"><i class="ph ph-magnifying-glass" aria-hidden="true"></i><span>No matching files</span></div>';
@@ -16372,51 +16384,58 @@
         const full = rootNorm + sep + f.rel.replace(/\//g, sep);
         const name = f.rel.split('/').pop(), dir = f.rel.includes('/') ? f.rel.slice(0, f.rel.lastIndexOf('/')) : '';
         const st = status[full];
-        return `<div class="cfx-item" role="treeitem" data-path="${escHtml(full)}" style="--d:0" title="${escHtml(full)}">`
+        return `<div class="cfx-item" role="option" data-path="${escHtml(full)}" title="${escHtml(full)}">`
           + `<i class="ph ${linkFileIcon(name)}" aria-hidden="true"></i>`
           + `<span class="cfx-name">${escHtml(name)}${dir ? `<span class="cfx-rel">${escHtml(dir)}</span>` : ''}</span>`
           + '<button type="button" class="cfx-at" data-at-path="' + escHtml(full) + '" aria-label="Mention in chat" data-tip="Mention in chat">@</button>'
           + (st ? `<span class="cfx-git" data-git="${st}">${st}</span>` : '') + '</div>';
       }).join('')}</div>`;
     };
+    const buildCrumbs = targetPath => {
+      const target = norm(targetPath);
+      const segs = [];
+      if (isUnderRoot(target)) {
+        segs.push({ name: rootName, path: rootNorm });
+        const rel = target.slice(rootNorm.length).replace(/^[\\/]+/, '');
+        let acc = rootNorm;
+        for (const part of rel ? rel.split(/[\\/]/) : []) {
+          acc = acc === sep ? sep + part : acc + sep + part;
+          segs.push({ name: part, path: acc });
+        }
+      } else {
+        const parts = target.split(/[\\/]/).filter(Boolean);
+        let acc = '';
+        for (const part of parts) {
+          acc = acc ? acc + sep + part : (target.startsWith('/') ? '/' + part : part);
+          segs.push({ name: part, path: acc });
+        }
+      }
+      return segs.map((s, idx) =>
+        (idx ? '<i class="ph ph-caret-right cfp-crumb-sep" aria-hidden="true"></i>' : '')
+        + (idx === segs.length - 1
+          ? `<span class="cfp-crumb-leaf">${escHtml(s.name)}</span>`
+          : `<button type="button" class="cfp-crumb-btn" data-fx="crumb" data-path="${escHtml(s.path)}">${escHtml(s.name)}</button>`)
+      ).join('');
+    };
     const syncHead = () => {
-      const target = curFile || rootNorm;
+      const target = curFile || curDir;
+      const canGoUp = Boolean(curFile || parentOf(curDir));
+      const backBtn = canGoUp
+        ? '<button type="button" class="cfp-icon cfx-back" data-fx="up" aria-label="Go back" data-tip="Back (Backspace)"><i class="ph ph-arrow-left" aria-hidden="true"></i></button>'
+        : '';
       if (curFile) {
         searchBar.hidden = true;
-        const underRoot = curFile === rootNorm || curFile.startsWith(rootNorm + sep) || curFile.startsWith(rootNorm + '/');
-        const segs = [];
-        if (underRoot) {
-          segs.push({ name: rootName, path: rootNorm });
-          const rel = curFile.slice(rootNorm.length).replace(/^[\\/]+/, '');
-          let acc = rootNorm;
-          for (const part of rel ? rel.split(/[\\/]/) : []) {
-            acc = acc === sep ? sep + part : acc + sep + part;
-            segs.push({ name: part, path: acc });
-          }
-        } else {
-          const parts = curFile.split(/[\\/]/).filter(Boolean);
-          let acc = '';
-          for (const part of parts) {
-            acc = acc ? acc + sep + part : (curFile.startsWith('/') ? '/' + part : part);
-            segs.push({ name: part, path: acc });
-          }
-        }
-        const crumbHtml = segs.map((s, idx) =>
-          (idx ? '<i class="ph ph-caret-right cfp-crumb-sep" aria-hidden="true"></i>' : '')
-          + (idx === segs.length - 1
-            ? `<span class="cfp-crumb-leaf">${escHtml(s.name)}</span>`
-            : `<button type="button" class="cfp-crumb-btn" data-fx="crumb" data-path="${escHtml(s.path)}">${escHtml(s.name)}</button>`)
-        ).join('');
-        head.innerHTML = `<span class="cfp-crumbs" title="${escHtml(curFile)}">${crumbHtml}</span>`
+        head.innerHTML = backBtn
+          + `<span class="cfp-crumbs" title="${escHtml(curFile)}">${buildCrumbs(curFile)}</span>`
           + '<button type="button" class="cfp-icon" data-act="copy-path" aria-label="Copy path" data-tip="Copy path"><i class="ph ph-copy" aria-hidden="true"></i></button>'
           + (window.electronAPI?.showInFolder ? '<button type="button" class="cfp-icon" data-act="reveal" aria-label="Show in folder" data-tip="Show in folder"><i class="ph ph-folder-open" aria-hidden="true"></i></button>' : '');
       } else {
         searchBar.hidden = !searchOpen;
-        head.innerHTML = `<span class="cfp-crumbs" title="${escHtml(rootNorm)}"><span class="cfp-crumb-leaf">${escHtml(rootName)}</span></span>`
+        head.innerHTML = backBtn
+          + `<span class="cfp-crumbs" title="${escHtml(curDir)}">${buildCrumbs(curDir)}</span>`
           + `<button type="button" class="cfp-icon" data-fx="search" aria-pressed="${searchOpen}" aria-label="Filter files" data-tip="Filter files (Ctrl+F)"><i class="ph ph-magnifying-glass" aria-hidden="true"></i></button>`
           + (window.electronAPI?.createPath ? '<button type="button" class="cfp-icon" data-fx="new-file" aria-label="New file" data-tip="New file"><i class="ph ph-plus" aria-hidden="true"></i></button>'
             + '<button type="button" class="cfp-icon" data-fx="new-folder" aria-label="New folder" data-tip="New folder"><i class="ph ph-folder-simple-plus" aria-hidden="true"></i></button>' : '')
-          + '<button type="button" class="cfp-icon" data-fx="collapse" aria-label="Collapse folders" data-tip="Collapse folders"><i class="ph ph-arrows-in-line-vertical" aria-hidden="true"></i></button>'
           + '<button type="button" class="cfp-icon" data-fx="refresh" aria-label="Refresh" data-tip="Refresh"><i class="ph ph-arrow-clockwise" aria-hidden="true"></i></button>';
       }
       const tab = page._tab;
@@ -16429,82 +16448,81 @@
         page.setAttribute('aria-label', label);
       }
     };
-    const rowHtml = (e, depth) => {
+    const rowHtml = e => {
       const st = e.dir ? dirStatus[norm(e.path)] : status[e.path];
       const dim = e.dir && CFX_DIM_DIRS.has(e.name) ? ' cfx-dim' : '';
-      return `<div class="cfx-item${dim}" role="treeitem"${e.dir ? ' aria-expanded="false"' : ''}${depth > 0 ? ' data-guide="1"' : ''} data-path="${escHtml(e.path)}" style="--d:${depth}" title="${escHtml(e.path)}">`
-        + `<i class="ph ${e.dir ? 'ph-caret-right' : ''} cfx-caret" aria-hidden="true"></i><i class="ph ${e.dir ? 'ph-folder ft-folder' : linkFileIcon(e.name)}" aria-hidden="true"></i>`
+      return `<div class="cfx-item${dim}" role="option"${e.dir ? ' data-dir="1"' : ''} data-path="${escHtml(e.path)}" title="${escHtml(e.path)}">`
+        + `<i class="ph ${e.dir ? 'ph-folder ft-folder' : linkFileIcon(e.name)}" aria-hidden="true"></i>`
         + `<span class="cfx-name">${escHtml(e.name)}</span>`
         + (e.dir ? '' : `<button type="button" class="cfx-at" data-at-path="${escHtml(e.path)}" aria-label="Mention in chat" data-tip="Mention in chat">@</button>`)
-        + (st ? `<span class="cfx-git" data-git="${st}">${st}</span>` : '') + '</div>';
+        + (st ? `<span class="cfx-git" data-git="${st}">${st}</span>` : '')
+        + (e.dir ? '<i class="ph ph-caret-right cfx-chevron" aria-hidden="true"></i>' : '') + '</div>';
     };
-    const loadDir = async (dir, after, depth) => {
+    const loadDirPage = async (dir, selectPath = null, reloadGit = false) => {
+      const gen = ++dirGen;
+      if (reloadGit || !statusLoaded) {
+        status = await window.electronAPI.gitStatus?.(rootNorm).catch(() => ({})) || {};
+        dirStatus = computeDirStatus(status);
+        statusLoaded = true;
+      }
       const list = await window.electronAPI.listDir(dir).catch(() => null);
-      if (!list) { if (!after) treeEl.innerHTML = '<div class="cfp-empty"><i class="ph ph-warning-circle" aria-hidden="true"></i><span>Couldn’t read this folder</span></div>'; return; }
-      const html = `<div class="cfx-group">${list.map(e => rowHtml(e, depth)).join('')}</div>`;
-      after ? after.insertAdjacentHTML('afterend', html) : (treeEl.innerHTML = html);
+      if (gen !== dirGen) return;
+      if (!list) {
+        listEl.innerHTML = '<div class="cfp-empty"><i class="ph ph-warning-circle" aria-hidden="true"></i><span>Couldn’t read this folder</span></div>';
+        return;
+      }
+      if (!list.length) {
+        listEl.innerHTML = '<div class="cfp-empty"><i class="ph ph-folder-open" aria-hidden="true"></i><span>This folder is empty</span></div>';
+        return;
+      }
+      listEl.innerHTML = `<div class="cfx-group">${list.map(rowHtml).join('')}</div>`;
+      if (selectPath) {
+        const targetNorm = norm(selectPath);
+        const match = [...listEl.querySelectorAll('.cfx-item')].find(i => norm(i.dataset.path) === targetNorm);
+        if (match) { match.classList.add('sel'); match.scrollIntoView({ block: 'nearest' }); return; }
+      }
+      if (!searchOpen) body.scrollTop = dirScroll.get(dir) || 0;
     };
-    const toggle = async item => {
-      const open = item.getAttribute('aria-expanded') === 'true';
-      item.setAttribute('aria-expanded', String(!open));
-      item.querySelector('.cfx-caret').className = `ph ${open ? 'ph-caret-right' : 'ph-caret-down'} cfx-caret`;
-      item.querySelector('.cfx-caret + i').className = `ph ${open ? 'ph-folder' : 'ph-folder-open'} ft-folder`;
-      if (open) item.nextElementSibling?.classList.contains('cfx-group') && item.nextElementSibling.remove();
-      else await loadDir(item.dataset.path, item, +item.style.getPropertyValue('--d') + 1);
-    };
-    const refreshTree = async () => {
-      const opened = [...treeEl.querySelectorAll('.cfx-item[aria-expanded="true"]')].map(i => i.dataset.path);
-      status = await window.electronAPI.gitStatus?.(rootNorm).catch(() => ({})) || {};
-      dirStatus = computeDirStatus(status);
+    const refreshDir = async () => {
       allFilesCache = null;
-      await loadDir(rootNorm, null, 0);
-      treeLoaded = true;
-      for (const p of opened) { const it = [...treeEl.querySelectorAll('.cfx-item')].find(i => i.dataset.path === p); if (it) await toggle(it); }
+      const selPath = listEl.querySelector('.cfx-item.sel')?.dataset.path || null;
+      await loadDirPage(curDir, selPath, true);
       if (searchOpen && searchInput.value.trim() && window.electronAPI?.chatFiles) {
         allFilesCache = await window.electronAPI.chatFiles(rootNorm).catch(() => []) || [];
         renderSearch();
       }
     };
-    const revealInTree = async dirPath => {
-      const target = norm(dirPath);
-      if (!target || target === rootNorm || !(target.startsWith(rootNorm + sep) || target.startsWith(rootNorm + '/'))) return;
-      const parts = target.slice(rootNorm.length).replace(/^[\\/]+/, '').split(/[\\/]/).filter(Boolean);
-      let acc = rootNorm, lastEl = null;
-      for (const part of parts) {
-        acc = acc === sep ? sep + part : acc + sep + part;
-        const el = [...treeEl.querySelectorAll('.cfx-item[aria-expanded]')].find(i => norm(i.dataset.path) === acc);
-        if (!el) break;
-        if (el.getAttribute('aria-expanded') !== 'true') await toggle(el);
-        lastEl = el;
-      }
-      if (lastEl) {
-        treeEl.querySelector('.cfx-item.sel')?.classList.remove('sel');
-        lastEl.classList.add('sel');
-        lastEl.scrollIntoView({ block: 'nearest' });
-      }
-    };
-    const showTree = async (focusDir = null) => {
+    const showDir = async (dirPath = null, selectPath = null, reloadGit = false) => {
+      if (!curFile && !searchOpen) dirScroll.set(curDir, body.scrollTop);
       page._cfpGen = (page._cfpGen || 0) + 1;
       curFile = null;
-      page.dataset.path = rootNorm;
+      const nextDir = norm(dirPath || curDir || rootNorm);
+      if (dirPath && searchOpen) toggleSearch(false);
+      curDir = nextDir;
+      page.dataset.path = curDir;
       page.classList.remove('cfp-page-pdf', 'cfp-page-sheet');
       body.classList.add('cfx-body');
       if (searchOpen && searchInput.value.trim()) renderSearch();
-      else body.replaceChildren(treeEl);
+      else body.replaceChildren(listEl);
       syncHead();
-      if (!treeLoaded) await refreshTree();
-      if (focusDir && norm(focusDir) !== rootNorm) {
-        if (searchOpen) toggleSearch(false);
-        await revealInTree(focusDir);
-      } else if (!searchOpen) body.scrollTop = treeScroll;
+      await loadDirPage(curDir, selectPath, reloadGit);
     };
     const showFile = async (filePath, line = 0, attachment = true) => {
-      if (!curFile && !searchOpen) treeScroll = body.scrollTop;
+      if (!curFile && !searchOpen) dirScroll.set(curDir, body.scrollTop);
       curFile = filePath;
       syncHead();
       await openChatFileLink(owner, filePath, line, attachment, page);
     };
-    page._cfxNav = { showTree, showFile };
+    const goUp = () => {
+      if (curFile) {
+        const fileParent = parentOf(curFile);
+        void showDir(fileParent || curDir, curFile);
+        return;
+      }
+      const up = parentOf(curDir);
+      if (up) void showDir(up, curDir);
+    };
+    page._cfxNav = { showTree: showDir, showDir, showFile };
     searchInput.addEventListener('input', renderSearch);
     searchInput.addEventListener('keydown', e => {
       if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); toggleSearch(false); body.focus({ preventScroll: true }); }
@@ -16516,12 +16534,12 @@
       const btn = e.target.closest('[data-fx]');
       if (!btn) return;
       const fx = btn.dataset.fx;
-      if (fx === 'crumb') void showTree(btn.dataset.path);
+      if (fx === 'up') goUp();
+      else if (fx === 'crumb') void showDir(btn.dataset.path);
       else if (fx === 'search') toggleSearch();
-      else if (fx === 'new-file') promptCreate(selectedDir(), false);
-      else if (fx === 'new-folder') promptCreate(selectedDir(), true);
-      else if (fx === 'refresh') void refreshTree();
-      else if (fx === 'collapse') treeEl.querySelectorAll('.cfx-item[aria-expanded="true"]').forEach(i => { if (i.isConnected) void toggle(i); });
+      else if (fx === 'new-file') promptCreate(curDir, false);
+      else if (fx === 'new-folder') promptCreate(curDir, true);
+      else if (fx === 'refresh') void refreshDir();
     });
     body.addEventListener('click', e => {
       if (curFile) return;
@@ -16531,13 +16549,13 @@
       if (!item) return;
       body.querySelector('.cfx-item.sel')?.classList.remove('sel');
       item.classList.add('sel');
-      if (item.hasAttribute('aria-expanded')) void toggle(item);
+      if (item.dataset.dir === '1') void showDir(item.dataset.path);
       else void showFile(item.dataset.path);
     });
     body.addEventListener('keydown', e => {
       if (e.target.closest('input, textarea')) return;
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f' && !curFile) { e.preventDefault(); toggleSearch(true); return; }
-      if (e.key === 'Backspace' && curFile) { e.preventDefault(); void showTree(); return; }
+      if (e.key === 'Backspace') { e.preventDefault(); goUp(); return; }
       if (curFile) return;
       const items = [...body.querySelectorAll('.cfx-item')];
       if (!items.length) return;
@@ -16545,20 +16563,15 @@
       const pick = el => { if (!el) return; cur?.classList.remove('sel'); el.classList.add('sel'); el.scrollIntoView({ block: 'nearest' }); };
       if (e.key === 'ArrowDown') { e.preventDefault(); pick(items[Math.min(items.length - 1, idx + 1)]); }
       else if (e.key === 'ArrowUp') { e.preventDefault(); pick(items[Math.max(0, idx <= 0 ? 0 : idx - 1)]); }
-      else if (e.key === 'ArrowRight' && cur?.hasAttribute('aria-expanded')) {
+      else if (e.key === 'ArrowRight' && cur?.dataset.dir === '1') {
         e.preventDefault();
-        if (cur.getAttribute('aria-expanded') !== 'true') void toggle(cur);
-        else pick(items[idx + 1]);
-      } else if (e.key === 'ArrowLeft' && cur) {
+        void showDir(cur.dataset.path);
+      } else if (e.key === 'ArrowLeft') {
         e.preventDefault();
-        if (cur.getAttribute('aria-expanded') === 'true') void toggle(cur);
-        else {
-          const grp = cur.parentElement;
-          if (grp?.classList.contains('cfx-group') && grp.previousElementSibling?.classList.contains('cfx-item')) pick(grp.previousElementSibling);
-        }
+        goUp();
       } else if (e.key === 'Enter' && cur) {
         e.preventDefault();
-        if (cur.hasAttribute('aria-expanded')) void toggle(cur);
+        if (cur.dataset.dir === '1') void showDir(cur.dataset.path);
         else void showFile(cur.dataset.path);
       } else if (e.key === 'F2' && cur && window.electronAPI?.renamePath) {
         e.preventDefault();
@@ -16566,12 +16579,12 @@
         showPrompt('Rename', base, { labelIcon: 'ph-pencil-simple' }, async name => {
           name = (name || '').trim();
           if (name && name !== base) await window.electronAPI.renamePath(p, name);
-          void refreshTree();
+          void refreshDir();
         });
       } else if (e.key === 'Delete' && cur && window.electronAPI?.trashPath) {
         e.preventDefault();
         const p = cur.dataset.path, base = p.split(/[\\/]/).pop();
-        showConfirm(`Move “${base}” to the trash?`, async () => { await window.electronAPI.trashPath(p); void refreshTree(); }, null, { okLabel: 'Move to trash', danger: true });
+        showConfirm(`Move “${base}” to the trash?`, async () => { await window.electronAPI.trashPath(p); void refreshDir(); }, null, { okLabel: 'Move to trash', danger: true });
       }
     });
     body.addEventListener('contextmenu', e => {
@@ -16581,14 +16594,14 @@
       e.preventDefault();
       body.querySelector('.cfx-item.sel')?.classList.remove('sel');
       item.classList.add('sel');
-      const isDir = item.hasAttribute('aria-expanded');
+      const isDir = item.dataset.dir === '1';
       showCtxMenu(e, 'files-item', { path: item.dataset.path, dir: isDir, root: rootNorm,
-        open: () => item.click(), refresh: refreshTree, mention: !isDir ? () => mentionInChat(item.dataset.path) : null,
+        open: () => item.click(), refresh: refreshDir, mention: !isDir ? () => mentionInChat(item.dataset.path) : null,
         newFile: isDir ? () => promptCreate(item.dataset.path, false) : null,
         newFolder: isDir ? () => promptCreate(item.dataset.path, true) : null });
     });
     if (openFile?.path) void showFile(openFile.path, openFile.line || 0, openFile.attachment ?? true);
-    else void showTree(initialDir);
+    else void showDir(initialDir);
   }
   // A web page in the chat's right panel, a tab in its strip beside side chats and files (desktop: a <webview>).
   // Its bar: back, forward, reload, the address, and "Open as tab" to move it to a full browser tab.
@@ -24610,6 +24623,7 @@
       ['New browser tab', 'browserTab', 'ph-globe-hemisphere-west', () => { const w = wsp(), t = act(); const g = w && (t ? findGroupContainingTerm(w.layout, t.id) : findFirstGroup(w.layout)); if (g) addBrowserTab(w.id, g.id); }],
       ['Search in terminal', 'search', 'ph-magnifying-glass', () => openSearch()],
       ['Go to tab…', 'tabSearch', 'ph-browsers', () => openPalette('tabs')],
+      ['Search all threads…', null, 'ph-chats-circle', () => openPalette('threads')],
       ['Snippets…', 'snippets', 'ph-lightning', () => openPalette('snips')],
       ['Browser history…', null, 'ph-clock-counter-clockwise', () => openPalette('history')],
       ['Next tab', 'nextTab', 'ph-arrow-right', () => nextTab()],
@@ -24860,13 +24874,92 @@
     return projects;
   }
 
+  let tsThreadHits = new Map(), tsThreadSearchQuery = '', tsThreadSearchGen = 0, tsThreadSearchTimer = null, tsThreadSearching = false;
+  function collectThreadItems() {
+    const list = allChatTabs()
+      .filter(t => !t.chat?.side && !t.chat?.subagent && (threadHasMessages(t) || threadDraft(t)))
+      .map(threadInfo)
+      .sort((a, b) => b.updated - a.updated);
+    return list.map(x => {
+      const tid = threadKey(x.w);
+      const baseSub = [x.folder, x.branch].filter(Boolean).join(' · ');
+      const baseMeta = ago(x.updated);
+      return {
+        threadId: tid,
+        label: x.title || 'Untitled thread',
+        sub: baseSub,
+        baseSub,
+        meta: baseMeta,
+        baseMeta,
+        metaUi: true,
+        icon: 'ph-chat-circle-text',
+        search: `${x.title || ''} ${x.folder || ''} ${x.branch || ''} ${x.openIn?.label || ''} ${threadDraft(x.w) || ''}`,
+        run: () => {
+          const findQ = tsThreadSearchQuery;
+          openChatTab(x.w);
+          if (findQ) {
+            const applyFind = () => {
+              const bar = thrFindEl(''), input = thrFindEl('-input');
+              if (!bar || !input) return;
+              bar.hidden = false;
+              input.value = findQ;
+              thrFind.q = findQ;
+              thrFindRun(true);
+            };
+            Promise.resolve(refreshThreadFlow(x.w)).then(() => requestAnimationFrame(applyFind)).catch(() => setTimeout(applyFind, 120));
+          }
+        },
+      };
+    });
+  }
+  function scheduleThreadPaletteSearch(rawQ) {
+    clearTimeout(tsThreadSearchTimer);
+    const q = String(rawQ || '').trim();
+    tsThreadSearchQuery = q;
+    if (!q || !window.electronAPI?.searchThreads) {
+      tsThreadHits = new Map();
+      tsThreadSearching = false;
+      return;
+    }
+    const gen = ++tsThreadSearchGen;
+    tsThreadSearching = true;
+    const ids = tsItems.map(it => it.threadId).filter(Boolean);
+    tsThreadSearchTimer = setTimeout(async () => {
+      const res = await window.electronAPI.searchThreads(q, ids).catch(() => []);
+      if (gen !== tsThreadSearchGen || tsMode !== 'threads' || tabSearchEl.style.display === 'none') return;
+      tsThreadSearching = false;
+      tsThreadHits = new Map((Array.isArray(res) ? res : []).map(r => [r.id, r]));
+      renderTabSearch();
+    }, 120);
+  }
+
   function renderTabSearch() {
     const q = tsInput.value;
-    tsShown = tsItems
-      .map((it, i) => ({ it, i, score: it.always ? 1e9 : it.pin ? (q ? Infinity : 1e9) : fuzzyScore(q, it.search || it.label) }))
-      .filter(x => x.score !== Infinity)
-      .sort((a, b) => a.score - b.score || (tsMode === 'history' || tsMode === 'projects' ? a.i - b.i : a.it.label.localeCompare(b.it.label)))
-      .map(x => x.it);
+    const qTrim = q.trim();
+    if (tsMode === 'threads') {
+      const rolePrefix = { user: 'You', assistant: 'Reply', tool: 'Tool', thinking: 'Thought', event: 'Event' };
+      tsShown = tsItems
+        .map((it, i) => {
+          const hit = qTrim ? tsThreadHits.get(it.threadId) : null;
+          const titleScore = fuzzyScore(q, it.search || it.label);
+          const score = hit ? Math.min(titleScore, 50) : titleScore;
+          const display = hit ? {
+            ...it,
+            sub: `${rolePrefix[hit.role] || 'Match'}: ${hit.snippet}`,
+            meta: `${hit.matches >= 99 ? '99+' : hit.matches} · ${it.baseMeta}`,
+          } : it;
+          return { it: display, i, score };
+        })
+        .filter(x => x.score !== Infinity)
+        .sort((a, b) => a.score - b.score || a.i - b.i)
+        .map(x => x.it);
+    } else {
+      tsShown = tsItems
+        .map((it, i) => ({ it, i, score: it.always ? 1e9 : it.pin ? (q ? Infinity : 1e9) : fuzzyScore(q, it.search || it.label) }))
+        .filter(x => x.score !== Infinity)
+        .sort((a, b) => a.score - b.score || (tsMode === 'history' || tsMode === 'projects' ? a.i - b.i : a.it.label.localeCompare(b.it.label)))
+        .map(x => x.it);
+    }
     tsResults.innerHTML = '';
     if (tsMode === 'projects') tsResults.append(tsProjectHeading); // scrolls with the list
     tsInput.removeAttribute('aria-activedescendant');
@@ -24874,7 +24967,10 @@
     if (!tsShown.length) {
       const empty = document.createElement('div');
       empty.className = 'ts-empty';
-      empty.textContent = q ? 'No matches. Try a different search or category.' : tsMode === 'tabs' ? 'No open tabs. Open a terminal to get started.' : 'Nothing here yet.';
+      empty.textContent = (tsMode === 'threads' && tsThreadSearching) ? 'Searching threads…'
+        : q ? 'No matches. Try a different search or category.'
+        : tsMode === 'tabs' ? 'No open tabs. Open a terminal to get started.'
+        : tsMode === 'threads' ? 'No threads yet.' : 'Nothing here yet.';
       tsResults.appendChild(empty);
       tsSelected = -1;
       return;
@@ -24930,18 +25026,22 @@
     item.run(e);
   }
 
-  const TS_PLACEHOLDERS = { tabs: 'Search tabs…', cmds: 'Type a command…', snips: 'Search snippets… (Ctrl+Enter runs)', history: 'Search browser history…', projects: 'Search projects…' };
+  const TS_PLACEHOLDERS = { tabs: 'Search tabs…', threads: 'Search inside all threads…', cmds: 'Type a command…', snips: 'Search snippets… (Ctrl+Enter runs)', history: 'Search browser history…', projects: 'Search projects…' };
   function openPalette(mode, query) {
     if (!tabSearchEl || tsResults.contains(document.activeElement)) return;
     if (tabSearchEl.style.display === 'none') tsReturnFocus = document.activeElement;
     tsMode = mode;
+    clearTimeout(tsThreadSearchTimer);
+    tsThreadHits = new Map();
+    tsThreadSearching = false;
     tabSearchEl.dataset.mode = mode;
     tabSearchEl.querySelector('[role="dialog"]').setAttribute('aria-label', mode === 'projects' ? 'Choose a project for the new thread' : 'Find tabs and commands');
     tsResults.setAttribute('aria-label', mode === 'projects' ? 'Projects' : 'Search results');
     document.getElementById('ts-enter-label').textContent = mode === 'projects' ? 'Select' : 'Open';
     document.querySelectorAll('[data-palette-mode]').forEach(btn => btn.setAttribute('aria-pressed', String(btn.dataset.paletteMode === mode)));
     tsItems = mode === 'cmds' ? collectCommandItems() : mode === 'snips' ? collectSnippetItems()
-      : mode === 'history' ? collectHistoryItems() : mode === 'projects' ? collectProjectItems() : collectTabItems();
+      : mode === 'history' ? collectHistoryItems() : mode === 'projects' ? collectProjectItems()
+      : mode === 'threads' ? collectThreadItems() : collectTabItems();
     tsInput.placeholder = TS_PLACEHOLDERS[mode];
     tsInput.setAttribute('aria-label', TS_PLACEHOLDERS[mode]);
     tsInput.setAttribute('aria-expanded', 'true');
@@ -24949,6 +25049,7 @@
     tabSearchEl.style.display = 'flex';
     syncBrowserSlots();
     tsInput.value = query || '';
+    if (mode === 'threads') scheduleThreadPaletteSearch(tsInput.value);
     renderTabSearch();
     tsInput.focus();
   }
@@ -24956,6 +25057,8 @@
 
   function closeTabSearch() {
     if (!tabSearchEl) return;
+    clearTimeout(tsThreadSearchTimer);
+    tsThreadSearching = false;
     tabSearchEl.inert = true;
     tabSearchEl.style.display = 'none';
     syncBrowserSlots();
@@ -24981,7 +25084,10 @@
     if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
     else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
   });
-  tsInput.addEventListener('input', renderTabSearch);
+  tsInput.addEventListener('input', () => {
+    if (tsMode === 'threads') scheduleThreadPaletteSearch(tsInput.value);
+    renderTabSearch();
+  });
   tsInput.addEventListener('keydown', e => {
     if (e.key === 'Escape') { e.stopPropagation(); closeTabSearch(); }
     else if (e.key === 'ArrowDown') { e.preventDefault(); setTsSelected(Math.min(tsSelected + 1, tsShown.length - 1)); }

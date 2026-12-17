@@ -1333,7 +1333,87 @@ async function deleteThread(id, home = os.homedir(), root = threadsRoot(home)) {
   });
 }
 
-module.exports = { detectAgents, saveThreadAttachment, syncThread, threadHistory, threadHistorySince, threadHistoryPreview, subagentStatus, writeHandoff, forkThread, deleteThread, toolSummary, toolOutput, parseClaude, parseCodex, parseAcp, acpFile, fileChange, openCodeFiles, openCodeDbPath };
+// Full-text search across all saved thread histories. Uses in-memory savedHistories when warm,
+// and pre-filters raw JSON text before JSON.parse so scanning dozens of threads stays fast.
+function makeSearchSnippet(text, idx, len) {
+  const flat = String(text || '').replace(/\s+/g, ' ');
+  const start = Math.max(0, idx - 42);
+  const end = Math.min(flat.length, idx + len + 76);
+  let out = flat.slice(start, end).trim();
+  if (start > 0) out = '…' + out;
+  if (end < flat.length) out = out + '…';
+  return out;
+}
+function scanThreadSegments(segments, needle) {
+  let matches = 0, best = null, bestRank = 99;
+  const roleRank = { user: 0, assistant: 1, tool: 2, thinking: 3, event: 4 };
+  for (const seg of segments || []) {
+    for (const it of seg?.items || []) {
+      if (!it || it.role === 'usage') continue;
+      const fields = it.role === 'tool'
+        ? [it.summary, it.detail, it.output, it.name]
+        : [it.text];
+      for (const raw of fields) {
+        if (typeof raw !== 'string' || !raw) continue;
+        const flat = raw.replace(/\s+/g, ' ');
+        const lower = flat.toLowerCase();
+        let pos = lower.indexOf(needle);
+        if (pos === -1) continue;
+        const rank = roleRank[it.role] ?? 5;
+        if (!best || rank < bestRank) {
+          best = { role: it.role, snippet: makeSearchSnippet(flat, pos, needle.length) };
+          bestRank = rank;
+        }
+        while (pos !== -1) {
+          matches++;
+          if (matches >= 99) break;
+          pos = lower.indexOf(needle, pos + needle.length);
+        }
+      }
+    }
+  }
+  return matches ? { matches, role: best.role, snippet: best.snippet } : null;
+}
+async function searchThreads(query, threadIds = null, home = os.homedir(), root = threadsRoot(home)) {
+  const needle = String(query || '').trim().toLowerCase();
+  if (!needle) return [];
+  let ids = Array.isArray(threadIds) ? threadIds.filter(Boolean).map(String) : null;
+  if (!ids) {
+    try {
+      const ents = await fs.promises.readdir(root, { withFileTypes: true });
+      ids = ents.filter(e => e.isDirectory()).map(e => e.name);
+    } catch { return []; }
+  }
+  const results = [];
+  const CONCURRENCY = 12;
+  let cursor = 0;
+  async function worker() {
+    while (cursor < ids.length) {
+      const id = ids[cursor++];
+      const dir = threadDir(id, root);
+      let segments = null;
+      const cached = savedHistories.get(dir);
+      if (cached?.segments) {
+        segments = cached.segments;
+      } else {
+        try {
+          const raw = await fs.promises.readFile(path.join(dir, 'history.json'), 'utf8');
+          if (!raw.toLowerCase().includes(needle)) continue;
+          const data = JSON.parse(raw);
+          segments = (Array.isArray(data?.segments) ? data.segments : [])
+            .filter(s => s && typeof s === 'object' && !Array.isArray(s))
+            .map(s => ({ ...s, items: Array.isArray(s.items) ? s.items : [] }));
+        } catch { continue; }
+      }
+      const hit = scanThreadSegments(segments, needle);
+      if (hit) results.push({ id, ...hit });
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(CONCURRENCY, ids.length) }, worker));
+  return results.slice(0, 60);
+}
+
+module.exports = { detectAgents, saveThreadAttachment, syncThread, threadHistory, threadHistorySince, threadHistoryPreview, searchThreads, subagentStatus, writeHandoff, forkThread, deleteThread, toolSummary, toolOutput, parseClaude, parseCodex, parseAcp, acpFile, fileChange, openCodeFiles, openCodeDbPath };
 
 if (require.main === module) {
   const assert = require('assert');

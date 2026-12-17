@@ -142,6 +142,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   threadHistory: (query) => ipcRenderer.invoke('threads:history', query),
   threadHistorySince: (query, rev) => ipcRenderer.invoke('threads:history-since', query, rev),
   threadHistoryPreview: (query) => ipcRenderer.invoke('threads:history-preview', query),
+  searchThreads: (query, ids) => ipcRenderer.invoke('threads:search', query, ids),
   threadSubagentStatus: (query, call) => ipcRenderer.invoke('threads:subagent-status', query, call),
   threadHandoff: (query) => ipcRenderer.invoke('threads:handoff', query),
   threadFork: (query) => ipcRenderer.invoke('threads:fork', query),

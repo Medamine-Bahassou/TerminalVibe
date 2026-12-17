@@ -2996,17 +2996,35 @@ body #prompt-ok.danger:focus-visible { outline:none; box-shadow:0 0 0 2px var(--
 #sbr-thread .thr-sides:not(.collapsed) > :is(.thr-sides-label, .thr-sides-toggle) { position:sticky; top:0; z-index:1; background:color-mix(in srgb,var(--fg) 3%,var(--bg)) !important; } /* !important: beats the hover rule that clears it */
 
 /* ── Threads docked in the left sidebar (Settings → Threads position: Left). The aside moves into #sidebar-inner
-   between the workspaces and the footer; it fills the free height and its list scrolls. Hidden on the collapsed rail. ── */
-body #sidebar #threads-sidebar { flex:1 1 0; min-height:160px; width:auto; align-self:stretch; background:transparent; border:0; border-top:1px solid var(--ui-line); margin-top:6px; }
+   between the workspaces and the footer; both split panes render as framed squircle islands separated by a quiet gap. ── */
+.sb-ws-pane { display:contents; }
+body #sidebar.expanded #sidebar-inner { min-width:0; }
+body #sidebar.expanded:not(.hover-overlay) #sidebar-inner { width:100%; }
+body.threads-left #sidebar.expanded #sidebar-inner { padding:6px 6px 4px; gap:6px; background:var(--bg); overflow:hidden; }
+body.threads-left #sidebar.expanded .sb-ws-pane {
+  display:flex; flex-direction:column; gap:2px; flex:1 1 0; min-width:0; min-height:96px;
+  padding:6px 0; overflow-y:auto; overflow-x:hidden; scrollbar-width:none;
+  background:var(--ui-sidebar); border:1px solid var(--ui-line); border-radius:16px !important;
+}
+body.threads-left #sidebar.expanded .sb-ws-pane::-webkit-scrollbar { display:none; }
+body.threads-left #sidebar.expanded .sb-ws-pane .ws-header { margin-bottom:4px; }
+body #sidebar #threads-sidebar {
+  flex:0 1 var(--ts-left-h, 64%); min-width:0; max-width:100%; min-height:140px; width:auto;
+  align-self:stretch; margin-top:0; overflow:visible;
+  background:var(--ui-sidebar); border:1px solid var(--ui-line); border-radius:16px !important;
+}
 body #sidebar #threads-sidebar.collapsed { width:auto; }
-body #sidebar #threads-sidebar > :not(.ts-sash), body #sidebar #threads-sidebar .ts-list { width:auto; }
+body #sidebar #threads-sidebar > :not(.ts-sash), body #sidebar #threads-sidebar .ts-list { width:auto; min-width:0; max-width:100%; }
 body.threads-left #btn-threads { display:none; }
-/* Docked: resizable from its top edge (a row-resize sash over the divider). Height from the drag (--ts-left-h),
-   else it fills the free space; extra room sits above it, under the workspaces. */
-body #sidebar #threads-sidebar { flex:0 1 var(--ts-left-h, 100%); margin-top:auto; }
-body #sidebar #threads-sidebar .ts-sash { left:0; right:0; top:0; bottom:auto; width:auto; height:4px; cursor:row-resize; }
+/* Docked: resize hit-target sits in the empty gap between the two islands, no colored bar. */
+body #sidebar #threads-sidebar .ts-sash {
+  left:0; right:0; top:-7px; bottom:auto; width:auto; height:8px;
+  cursor:row-resize; background:transparent;
+}
+body #sidebar #threads-sidebar .ts-sash:hover,
+body #sidebar #threads-sidebar .ts-sash.dragging { background:transparent; }
 #sidebar:not(.expanded) #threads-sidebar { display:none !important; }
-body #sidebar #threads-sidebar + .sidebar-actions { margin-top:0; }
+body #sidebar #threads-sidebar + .sidebar-actions { margin-top:0; border-top:0; padding-top:2px; padding-bottom:2px; }
 /* ── Browser toolbar: element picker. While picking, the button stays lit (accent icon on the hover tile). ── */
 body .browser-toolbar .browser-pick-btn[aria-pressed="true"] { background:var(--ui-hover); color:var(--accent); }
 
@@ -3414,7 +3432,7 @@ body :is(.chat-file-panel, .tab-float) .cfp-float-btn { display:grid; place-item
 body.cfp-float-dragging { user-select:none; }
 body.cfp-float-dragging :is(webview, iframe) { pointer-events:none; }
 
-/* ── Chat right panel: Files tab (tree of the chat's folder) ── */
+/* ── Chat right panel: Files tab (page-based folder explorer) ── */
 .chat-file-panel .cfx-head .cfp-title { flex:none; font-weight:500; }
 .chat-file-panel .cfx-head .cfp-path { flex:1; min-width:0; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; direction:rtl; text-align:left; font:400 11px var(--mono-font); color:var(--dim-text); }
 .chat-file-panel .cfx-body { padding:4px 6px 24px; cursor:default; user-select:none; -webkit-user-select:none; }
@@ -3429,12 +3447,10 @@ body.cfp-float-dragging :is(webview, iframe) { pointer-events:none; }
 .chat-file-panel .cfx-search-x[hidden] { display:none; }
 .chat-file-panel .cfx-search-x:hover { background:var(--ui-hover); color:var(--fg); }
 .chat-file-panel .cfp-head-crumb .cfp-icon[aria-pressed="true"] { background:var(--ui-hover); color:var(--fg); }
-.chat-file-panel .cfx-item { position:relative; display:flex; align-items:center; gap:6px; height:26px; padding:0 8px 0 calc(6px + var(--d, 0) * 16px); border-radius:10px !important; color:var(--fg); font:400 12.5px/18px var(--ui-font); cursor:pointer; transition:background-color 140ms; }
+.chat-file-panel .cfx-item { position:relative; display:flex; align-items:center; gap:8px; height:28px; padding:0 8px; border-radius:10px !important; color:var(--fg); font:400 12.5px/18px var(--ui-font); cursor:pointer; transition:background-color 140ms; }
 .chat-file-panel .cfx-item.cfx-dim { opacity:.48; }
-.chat-file-panel .cfx-item[data-guide]::before { content:''; position:absolute; left:calc(12px + (var(--d) - 1) * 16px); top:0; bottom:0; width:1px; background:var(--ui-line); pointer-events:none; }
 .chat-file-panel .cfx-item:hover, .chat-file-panel .cfx-item.sel { background:var(--ui-hover); }
 .chat-file-panel .cfx-item > i { flex:none; width:16px; font-size:14px; color:var(--muted-text); text-align:center; }
-.chat-file-panel .cfx-item > .cfx-caret { width:14px; font-size:12px; color:var(--dim-text); }
 .chat-file-panel .cfx-item > .cfx-chevron { width:14px; font-size:12px; color:var(--dim-text); opacity:.7; }
 .chat-file-panel .cfx-item:hover > .cfx-chevron { color:var(--muted-text); opacity:1; }
 .chat-file-panel .cfx-name { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }

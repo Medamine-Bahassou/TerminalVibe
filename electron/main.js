@@ -1387,6 +1387,7 @@ ipcMain.handle('threads:save-attachment', (_e, id, name, bytes) => require('./th
 ipcMain.handle('threads:history', (_e, query) => require('./threads').threadHistory(query));
 ipcMain.handle('threads:history-since', (_e, query, rev) => require('./threads').threadHistorySince(query, rev));
 ipcMain.handle('threads:history-preview', (_e, query) => require('./threads').threadHistoryPreview(query));
+ipcMain.handle('threads:search', (_e, query, ids) => require('./threads').searchThreads(query, ids));
 ipcMain.handle('threads:subagent-status', (_e, query, call) => require('./threads').subagentStatus(query, call));
 ipcMain.handle('threads:handoff', (_e, query) => require('./threads').writeHandoff(query));
 ipcMain.handle('threads:fork', (_e, query) => require('./threads').forkThread(query));
