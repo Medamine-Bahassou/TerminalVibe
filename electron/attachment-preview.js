@@ -18,8 +18,9 @@ async function readAttachmentPreview(file) {
   } catch { return { error: 'Cannot preview this file as text' }; }
   finally { await handle?.close(); }
 }
-// .xlsx: the XML parts a preview needs, unzipped with zlib (an Office file is a zip of XML).
-const OFFICE_PARTS = { xlsx: /^xl\/(workbook\.xml|_rels\/workbook\.xml\.rels|sharedStrings\.xml|styles\.xml|worksheets\/[^/]+\.xml)$/ };
+// .xlsx / .xlsm: the XML parts a preview needs, unzipped with zlib (an Office file is a zip of XML).
+const XLSX_PARTS = /^xl\/(workbook\.xml|_rels\/workbook\.xml\.rels|sharedStrings\.xml|styles\.xml|worksheets\/[^/]+\.xml)$/;
+const OFFICE_PARTS = { xlsx: XLSX_PARTS, xlsm: XLSX_PARTS };
 const MAX_OFFICE_BYTES = 20 * 1024 * 1024;
 async function readOfficePreview(file) {
   if (typeof file !== 'string' || file.length > 4096 || !path.isAbsolute(file)) return { error: 'Invalid path' };
@@ -33,7 +34,7 @@ async function readOfficePreview(file) {
   } catch { return { error: `Couldn’t preview this .${kind} file`, external: true }; }
 }
 // Opening a file in its default app is allowed only for documents (never scripts or executables).
-const OPENABLE_EXT = /^(pdf|docx?|odt|rtf|xlsx?|ods|csv|pptx?|odp)$/;
+const OPENABLE_EXT = /^(pdf|docx?|docm|odt|rtf|pages|xlsx?|xlsm|xlsb|ods|numbers|csv|tsv|pptx?|pptm|odp|key)$/;
 const canOpenDocument = file => typeof file === 'string' && path.isAbsolute(file) && OPENABLE_EXT.test(path.extname(file).slice(1).toLowerCase());
 // Entries whose name matches `want`, as UTF-8 text. Stored (0) and deflated (8) entries only, as Office writes them.
 function unzipParts(buf, want) {

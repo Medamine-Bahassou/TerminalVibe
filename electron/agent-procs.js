@@ -29,19 +29,26 @@ const isBareShell = p => /^-?(ba|z|da|fi|k)?sh$/.test(path.basename(p.args?.[0] 
 // scan serves both (750ms). Reads are async: the sync version blocked the main thread ~30ms per poll, which is
 // exactly when the user is typing in the open chat.
 let _scanCache = null; // { key, at, all }
+let _scanInFlight = null; // { key, promise }
+let _bootTimeMs = 0;
+async function linuxBootTimeMs(fsp) {
+  if (_bootTimeMs) return _bootTimeMs;
+  try { _bootTimeMs = Number(/^btime (\d+)/m.exec(await fsp.readFile('/proc/stat', 'utf8'))?.[1]) * 1000 || 0; } catch {}
+  return _bootTimeMs;
+}
 async function scanLinux(paneId, ids = []) {
   const key = `${paneId}\0${ids.join(',')}`;
   if (_scanCache?.key === key && Date.now() - _scanCache.at < 750) return _scanCache.all;
-  const all = await scanLinuxFresh(paneId, ids);
-  _scanCache = { key, at: Date.now(), all };
-  return all;
+  if (_scanInFlight?.key === key) return _scanInFlight.promise;
+  const promise = scanLinuxFresh(paneId, ids).then(all => { _scanCache = { key, at: Date.now(), all }; return all; }).finally(() => { if (_scanInFlight?.promise === promise) _scanInFlight = null; });
+  _scanInFlight = { key, promise };
+  return promise;
 }
 async function scanLinuxFresh(paneId, ids = []) {
   const fsp = fs.promises;
   const needle = Buffer.from(`\0TERMINALVIBE_PANE_ID=${paneId}\0`), first = Buffer.from(`TERMINALVIBE_PANE_ID=${paneId}\0`);
   const ticks = 100; // USER_HZ on every Linux build Node targets
-  let boot = 0;
-  try { boot = Number(/^btime (\d+)/m.exec(await fsp.readFile('/proc/stat', 'utf8'))?.[1]) * 1000 || 0; } catch {}
+  const boot = await linuxBootTimeMs(fsp);
   const all = new Map(); // pid -> { ppid, match, ... }
   const names = (await fsp.readdir('/proc').catch(() => [])).filter(n => /^\d+$/.test(n));
   const readP = async name => {
@@ -51,6 +58,8 @@ async function scanLinuxFresh(paneId, ids = []) {
     const close = stat.lastIndexOf(')'), comm = stat.slice(stat.indexOf('(') + 1, close), f = stat.slice(close + 2).split(' ');
     const p = { pid, ppid: Number(f[1]), comm, match: false, ticks: Number(f[11]) + Number(f[12]) }; // CPU time used (utime + stime)
     all.set(pid, p);
+    // Kernel threads (kthreadd pid 2 and all its children) never have cmdline or environ.
+    if (pid === 2 || p.ppid === 2) return;
     const jobs = [];
     if (ids.length) jobs.push((async () => { // a process with the session id as an argument (--resume <id>, --session-id=<id>) has the conversation open
       try { p.args = (await fsp.readFile(path.join(dir, 'cmdline'), 'utf8')).split('\0').filter(Boolean); } catch { p.args = []; }
@@ -98,8 +107,11 @@ const APP = /^(electron|terminalvibe)$/i;
 const foreignOf = all => pid => { let other = false; for (let p = all.get(pid)?.ppid, hops = 0; p && hops < 128; p = all.get(p)?.ppid, hops++) { if (p === process.pid) return false; if (APP.test(all.get(p)?.comm || '')) other = true; } return other; };
 
 const MIN_AGE_MS = 3000;
+const ELECTRON_SCRIPTS = new Set((() => {
+  try { return fs.readdirSync(__dirname).filter(f => f.endsWith('.js')); } catch { return []; }
+})());
 const isAppHelper = p => APP.test(path.basename(p.args?.[0] || p.comm)) && (p.args || []).slice(1)
-  .some(a => /\.js$/.test(a) && path.basename(path.dirname(a)) === 'electron' && fs.existsSync(path.join(__dirname, path.basename(a))));
+  .some(a => /\.js$/.test(a) && path.basename(path.dirname(a)) === 'electron' && ELECTRON_SCRIPTS.has(path.basename(a)));
 
 // Only a process the agent left listening on a port is a server it left running: a tool command (git, a build)
 // inherits the pane id too, but isn't one. URLs are attached to the row owning the whole tree, so a listener's

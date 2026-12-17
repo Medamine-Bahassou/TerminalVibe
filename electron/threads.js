@@ -150,7 +150,7 @@ function addImages(items, start, ts, images) {
 
 // The whole transcript, so a long thread keeps its middle (a cut-out middle ran a turn on into a much later one and
 // lost the prompts the chat places its lines by). Transcripts only grow: after the first read, only new bytes are parsed.
-const PARSED_BYTES = 96 * 1024 * 1024; // the cache holds at most this much transcript (its rows), newest files kept
+const PARSED_BYTES = 24 * 1024 * 1024; // the cache holds at most this much transcript (its rows), newest files kept; rows AND parse results are both retained (~2-3x heap of source bytes)
 async function parseFile(file, parse, filter = null) {
   const st = await fs.promises.stat(file);
   const hit = parsed.get(file);
@@ -486,10 +486,42 @@ async function backgroundTails(items) {
   }));
 }
 // Each subagent keeps its own transcript and a meta file naming the Agent call that started it (toolUseId).
+// Cache readdir names by dir mtime (add/remove updates it) and each parsed .meta.json by
+// (filePath, mtimeMs, size), so a content edit is still picked up via the per-file stat.
+const _subagentMetaCache = new Map(); // dir -> { dirMtimeMs, names }
+const _subagentFileCache = new Map(); // filePath -> { mtimeMs, size, parsed }
 async function subagentMetas(dir) {
-  let names = []; try { names = await fs.promises.readdir(dir); } catch { return []; }
-  return (await Promise.all(names.filter(n => n.endsWith('.meta.json')).map(async n => {
-    try { return { ...JSON.parse(await fs.promises.readFile(path.join(dir, n), 'utf8')), file: path.join(dir, n.replace(/\.meta\.json$/, '.jsonl')) }; } catch { return null; }
+  let dirStat;
+  try { dirStat = await fs.promises.stat(dir); } catch { _subagentMetaCache.delete(dir); return []; }
+  const entry = _subagentMetaCache.get(dir);
+  let names;
+  if (entry && entry.dirMtimeMs === dirStat.mtimeMs) {
+    names = entry.names;
+    _subagentMetaCache.delete(dir); _subagentMetaCache.set(dir, entry);
+  } else {
+    try { names = (await fs.promises.readdir(dir)).filter(n => n.endsWith('.meta.json')); }
+    catch { _subagentMetaCache.delete(dir); return []; }
+    _subagentMetaCache.delete(dir);
+    _subagentMetaCache.set(dir, { dirMtimeMs: dirStat.mtimeMs, names });
+    while (_subagentMetaCache.size > 64) _subagentMetaCache.delete(_subagentMetaCache.keys().next().value);
+  }
+  return (await Promise.all(names.map(async n => {
+    const filePath = path.join(dir, n);
+    let fst;
+    try { fst = await fs.promises.stat(filePath); } catch { _subagentFileCache.delete(filePath); return null; }
+    let parsed;
+    const cached = _subagentFileCache.get(filePath);
+    if (cached && cached.mtimeMs === fst.mtimeMs && cached.size === fst.size) {
+      parsed = cached.parsed;
+      _subagentFileCache.delete(filePath); _subagentFileCache.set(filePath, cached);
+    } else {
+      try { parsed = JSON.parse(await fs.promises.readFile(filePath, 'utf8')); } catch { parsed = null; }
+      _subagentFileCache.delete(filePath);
+      _subagentFileCache.set(filePath, { mtimeMs: fst.mtimeMs, size: fst.size, parsed });
+      while (_subagentFileCache.size > 256) _subagentFileCache.delete(_subagentFileCache.keys().next().value);
+    }
+    if (!parsed || typeof parsed !== 'object') return null;
+    return { ...parsed, file: path.join(dir, n.replace(/\.meta\.json$/, '.jsonl')) };
   }))).filter(x => x?.toolUseId);
 }
 async function claudeSubagents(items, dir) {
@@ -783,9 +815,12 @@ async function acpSegment(seg, home) {
 }
 
 async function readSegment(seg = {}, home = os.homedir()) {
+  // A dynamic ACP provider (providers.json source) records its chat like Antigravity's ACP sessions.
+  let acpProvider = false;
+  try { acpProvider = !!require('./providers').load()[seg.harness]?.source; } catch {}
   const r = seg.harness === 'claude' ? await claudeSegment(seg, home)
     : seg.harness === 'codex' ? await codexSegment(seg, home)
-    : ['antigravity', 'opencode', 'zcode'].includes(seg.harness) ? await acpSegment(seg, home)
+    : ['antigravity', 'opencode', 'zcode'].includes(seg.harness) || acpProvider ? await acpSegment(seg, home)
     : { items: [], unsupported: true };
   await delegatedSubagents(r.items, home);
   if (r._src && r.items.some(x => (x.bg?.status === 'running' && !x.bg.file) || x.agent?.status === 'running')) delete r._src;
@@ -915,7 +950,7 @@ const written = new Map(); // dir -> metadata and parsed item references from th
 const savedHistories = new Map();
 const latestHistoryCache = new Map(); // dir -> { rev, metaKey, items, segments }
 let historyRevSeq = 0;
-const HISTORY_CACHE_LIMIT = 64;
+const HISTORY_CACHE_LIMIT = 8; // per-dir caches retain raw JSON + parsed segments/items in main (~2x the history.json size per dir, measured); 24 dirs was ~112MB worst-case
 async function readSavedRecord(dir) {
   const file = path.join(dir, 'history.json');
   try {
@@ -964,6 +999,8 @@ function buildPreviewSegments(segments) {
   }));
 }
 
+const fileExists = p => fs.promises.access(p).then(() => true, () => false);
+
 // Refresh a thread's folder from the agents' transcripts and return its full history.
 // A session whose transcript is gone (deleted, cleaned up) keeps the copy saved earlier.
 async function syncThread(meta = {}, home = os.homedir(), root = threadsRoot(home)) {
@@ -971,6 +1008,11 @@ async function syncThread(meta = {}, home = os.homedir(), root = threadsRoot(hom
   const segs = (Array.isArray(meta.segments) ? meta.segments : []).slice(-20);
   const savedRec = await readSavedRecord(dir);
   const saved = savedRec.segments;
+  const savedByKey = new Map();
+  for (const x of saved) {
+    const key = `${x.harness}\0${x.since ?? ''}`;
+    if (!savedByKey.has(key)) savedByKey.set(key, x);
+  }
   const savedSources = savedRec.sources;
   const fresh = new Array(segs.length);
   const sources = {};
@@ -983,7 +1025,7 @@ async function syncThread(meta = {}, home = os.homedir(), root = threadsRoot(hom
     if (s.frozen) { fresh[i] = { items: [], ...(s.unsupported ? { unsupported: true } : {}) }; continue; }
     if (s.sessionId) {
       const segKey = `${s.harness}:${s.since ?? ''}:${s.sessionId}`;
-      const old = saved.find(x => x.since === s.since && x.harness === s.harness);
+      const old = savedByKey.get(`${s.harness}\0${s.since ?? ''}`);
       const oldSrc = savedSources?.[segKey];
       ready.push((async () => {
         if (oldSrc && await sourceFresh(oldSrc, old)) {
@@ -1017,7 +1059,7 @@ async function syncThread(meta = {}, home = os.homedir(), root = threadsRoot(hom
     fresh[i] = { ...f, items: await saveImages(dir, f.items) };
   }
   const merged = segs.map((s, i) => {
-    const old = saved.find(x => x.since === s.since && x.harness === s.harness);
+    const old = savedByKey.get(`${s.harness}\0${s.since ?? ''}`);
     const f = fresh[i];
     const items = f.items.length || !old ? f.items : old.items;
     return { harness: s.harness, sessionId: f.sessionId || s.sessionId || old?.sessionId || null, since: s.since,
@@ -1030,7 +1072,7 @@ async function syncThread(meta = {}, home = os.homedir(), root = threadsRoot(hom
   const prior = written.get(dir);
   const canSkipSerialize = allReused && savedRec.raw && savedRec.segments.length === merged.length
     && (!prior || prior.metadata === metadata)
-    && (prior?.threadExists || fs.existsSync(path.join(dir, 'thread.json')));
+    && (prior?.threadExists || await fileExists(path.join(dir, 'thread.json')));
   if (canSkipSerialize) {
     if (!prior) {
       if (written.size >= HISTORY_CACHE_LIMIT) written.delete(written.keys().next().value);
@@ -1042,7 +1084,7 @@ async function syncThread(meta = {}, home = os.homedir(), root = threadsRoot(hom
     const cleanSegments = merged.map(({ unsupported, ...s }) => s);
     const hasSources = Object.keys(sources).length > 0;
     const history = JSON.stringify(hasSources ? { segments: cleanSegments, sources } : { segments: cleanSegments });
-    const unchangedOnDisk = !prior && savedRec.raw === history && fs.existsSync(path.join(dir, 'thread.json'));
+    const unchangedOnDisk = !prior && savedRec.raw === history && await fileExists(path.join(dir, 'thread.json'));
     if (!unchangedOnDisk && (prior?.metadata !== metadata || prior.history !== history)) {
       await fs.promises.mkdir(dir, { recursive: true });
       const writes = [

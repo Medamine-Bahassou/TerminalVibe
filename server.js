@@ -134,6 +134,10 @@ const MIME_TYPES = {
 const skillManager = require('./electron/skill-manager').createSkillManager();
 try { skillManager.syncBundled(); } catch {}
 
+// Static-file cache: path -> { mtimeMs, size, body }. Revalidated by stat on
+// every request, re-read only when the file changed (dev rebuilds stay fresh).
+const staticCache = new Map();
+
 const appServer = http.createServer((req, res) => {
   // Refuse DNS-rebinding: a hostile page resolving its own name to 127.0.0.1 could otherwise read /local/* and kill servers.
   if (!/^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/.test(req.headers.host || '')) { res.writeHead(403); res.end(); return; }
@@ -226,7 +230,9 @@ const appServer = http.createServer((req, res) => {
     return;
   }
 
-  if (!fs.existsSync(fullPath) || !fs.statSync(fullPath).isFile()) {
+  let stat;
+  try { stat = fs.statSync(fullPath); } catch { stat = null; }
+  if (!stat || !stat.isFile()) {
     res.writeHead(404);
     res.end("Not found");
     return;
@@ -234,7 +240,15 @@ const appServer = http.createServer((req, res) => {
 
   const ext = path.extname(fullPath).toLowerCase();
   const contentType = MIME_TYPES[ext] || "application/octet-stream";
-  const body = fs.readFileSync(fullPath);
+  let cached = staticCache.get(fullPath);
+  if (!cached || cached.mtimeMs !== stat.mtimeMs || cached.size !== stat.size) {
+    let fresh;
+    try { fresh = fs.readFileSync(fullPath); }
+    catch { res.writeHead(404); res.end("Not found"); return; }
+    cached = { mtimeMs: stat.mtimeMs, size: stat.size, body: fresh };
+    staticCache.set(fullPath, cached);
+  }
+  const body = cached.body;
 
   res.writeHead(200, {
     "Content-Type": contentType,
@@ -249,11 +263,13 @@ const appServer = http.createServer((req, res) => {
 // ─────────────────────────────────────────────────────────────
 
 class PTYSession {
-  constructor(sessionId, cols, rows, sendCb, cwd, executable, argv, returnToShell = false, secretEnv = null) {
+  constructor(sessionId, cols, rows, sendCb, cwd, executable, argv, returnToShell = false, secretEnv = null, bufferedAmount = null) {
     this.id = sessionId;
     this.cols = cols;
     this.rows = rows;
     this._send = sendCb;
+    this._bufferedAmount = bufferedAmount;
+    this._bpTimer = null;
     this._proc = null;
     this._running = false;
     this.shell = process.env.SHELL || (process.platform === "win32" ? "powershell.exe" : "/bin/bash");
@@ -297,14 +313,54 @@ class PTYSession {
     });
 
     this._running = true;
+    if (this._bpTimer) { clearTimeout(this._bpTimer); this._bpTimer = null; }
 
     const sidBuf = Buffer.alloc(ID_LEN);
     sidBuf.write(this.id, 0, ID_LEN, "utf-8");
 
+    // WS backpressure, mirroring electron/pty-flow.js semantics (pause above
+    // HIGH, resume below LOW, stall safety) but on ws.bufferedAmount bytes:
+    // a slow browser client otherwise buffers PTY output unboundedly.
+    // Pause/resume only — output is never dropped.
+    const BP_HIGH = 100000, BP_LOW = 50000, BP_STALL_MS = 5000, BP_POLL_MS = 10;
+    let bpPausedAt = 0;
+    const resumePty = () => {
+      if (this._bpTimer) { clearTimeout(this._bpTimer); this._bpTimer = null; }
+      try { this._proc && this._proc.resume(); } catch {}
+    };
+    const pollDrain = () => {
+      this._bpTimer = null;
+      if (!this._running || !this._proc) return;
+      let buffered = 0;
+      try { buffered = this._bufferedAmount() || 0; } catch {}
+      if (buffered >= BP_LOW) {
+        if (Date.now() - bpPausedAt > BP_STALL_MS) { resumePty(); return; }
+        this._bpTimer = setTimeout(pollDrain, BP_POLL_MS);
+        return;
+      }
+      resumePty();
+    };
+    const applyBackpressure = () => {
+      if (!this._bufferedAmount || this._bpTimer || !this._running || !this._proc) return;
+      let buffered = 0;
+      try { buffered = this._bufferedAmount() || 0; } catch { return; }
+      if (buffered <= BP_HIGH) return;
+      bpPausedAt = Date.now();
+      try { this._proc.pause(); } catch { return; }
+      this._bpTimer = setTimeout(pollDrain, BP_POLL_MS);
+    };
+
     // Coalesce output: first chunk sent immediately (echo latency), bursts
     // within 5ms batched into one frame.
     let outBuf = "", outTimer = null;
-    const sendOut = (data) => this._send(Buffer.concat([sidBuf, Buffer.from(data, "utf-8")]));
+    const sendOut = (data) => {
+      const len = Buffer.byteLength(data, "utf-8");
+      const frame = Buffer.allocUnsafe(ID_LEN + len);
+      sidBuf.copy(frame, 0);
+      frame.write(data, ID_LEN, len, "utf-8");
+      this._send(frame);
+      applyBackpressure();
+    };
     const flushOut = () => {
       if (!outBuf || !this._running) { outTimer = null; return; }
       sendOut(outBuf);
@@ -359,6 +415,7 @@ class PTYSession {
 
   close() {
     this._running = false;
+    if (this._bpTimer) { clearTimeout(this._bpTimer); this._bpTimer = null; }
     if (this._proc) {
       this._proc.kill();
       this._proc = null;
@@ -493,7 +550,7 @@ wss.on("connection", (ws) => {
               }
               const session = new PTYSession(sid, cols, rows, (data) => {
                 if (ws.readyState === ws.OPEN) ws.send(data);
-              }, cwd, msg.executable, msg.argv, msg.returnToShell === true, secretEnv);
+              }, cwd, msg.executable, msg.argv, msg.returnToShell === true, secretEnv, () => ws.bufferedAmount);
               session.start();
               SESSIONS[sid] = session;
               if (!localSessions.includes(sid)) localSessions.push(sid);

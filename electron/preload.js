@@ -67,6 +67,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   listDir: (dir) => ipcRenderer.invoke('fs:list-dir', dir),
   gitStatus: (cwd) => ipcRenderer.invoke('git:status', cwd),
   renamePath: (file, name) => ipcRenderer.invoke('fs:rename', file, name),
+  createPath: (dir, name, isDir) => ipcRenderer.invoke('fs:create', dir, name, !!isDir),
   trashPath: (file) => ipcRenderer.invoke('fs:trash', file),
   openInVSCode: (target) => ipcRenderer.invoke('shell:open-in-vscode', target),
   agentSettings: (id, harness) => ipcRenderer.invoke('terminal:agent-settings', id, harness),
@@ -97,6 +98,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   removeSshHost: (name) => ipcRenderer.invoke('ssh:remove-host', name),
   testSshHost: (name) => ipcRenderer.invoke('ssh:test-host', name),
   setDefaultShell: (id) => ipcRenderer.send('shell:set-default', id),
+  setLowMem: (on) => ipcRenderer.send('lowmem:set', !!on),
 
   // Native PTY (node-pty runs in the main process)
   terminalCreate: (o) => ipcRenderer.invoke('terminal:create', o),
@@ -124,6 +126,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
   providersUpdateAgent: id => ipcRenderer.invoke('providers:update-agent', id),
   onProviderUpdateProgress: cb => { ipcRenderer.on('providers:update-progress', (_event, progress) => cb(progress)); },
   providersSave: (config) => ipcRenderer.invoke('providers:save', config),
+  acpRegistrySearch: (query) => ipcRenderer.invoke('acp-registry:search', query),
+  acpRegistryPrepare: (settings) => ipcRenderer.invoke('acp-registry:prepare', settings),
+  acpRegistryLogin: (settings) => ipcRenderer.invoke('acp-registry:login', settings),
+  acpRegistryIcon: (url) => ipcRenderer.invoke('acp-registry:icon', url),
+  onAcpPrepareProgress: cb => { ipcRenderer.on('acp-registry:progress', (_event, progress) => cb(progress)); },
   chatModels: () => ipcRenderer.invoke('chat:models'),
   sttModel: (name) => ipcRenderer.invoke('stt:model', name),
   sttList: () => ipcRenderer.invoke('stt:list'),

@@ -16,6 +16,12 @@ if (process.platform === 'linux') {
   app.commandLine.appendSwitch('in-process-gpu');
   app.commandLine.appendSwitch('enable-features', 'NetworkServiceInProcess,NetworkServiceInProcess2');
 }
+// Weak machines (renderer-side twin: _detectLowPerf in app.js): the spellcheck
+// service costs CPU/memory on every keystroke in chat inputs — off there.
+const _lowCpuMain = (require('os').cpus().length || 8) <= 4;
+// Low-memory mode (Settings toggle writes the flag file via 'lowmem:set'): GPU
+// acceleration off entirely. Read before 'ready', so toggling needs a restart.
+try { if (require('fs').readFileSync(require('path').join(require('os').homedir(), '.terminalvibe', 'lowmem'), 'utf8').trim() === '1') app.commandLine.appendSwitch('disable-gpu'); } catch {}
 const fs = require('fs');
 const path = require('path');
 // node-pty forks a helper (conpty_console_list_agent) on every terminal kill without windowsHide: on Windows a
@@ -29,7 +35,7 @@ if (process.platform === 'win32') {
 // node-pty (native addon + its JS) costs a few MB of RSS in main and is only needed once a terminal
 // exists: load it on the first spawn instead of at boot.
 let pty = null;
-const { hasRunningProcess, runningProcessInfo, runningProcessInfoFresh, processWorkingDirectory } = require('./proc');
+const { hasRunningProcess, runningProcessInfo, runningProcessInfoFresh, processWorkingDirectory, beginProcTick, endProcTick } = require('./proc');
 const { createPtyFlow } = require('./pty-flow');
 const { startAgentControl, validateLaunch, dispatchWithCapabilities, canReplaceSession } = require('./agent-control');
 const { createSecretStore, validateSecretRequestParams, validateSecretName } = require('./secrets');
@@ -51,12 +57,6 @@ if (process.platform !== 'win32') {
       const shellPath = /__TV_PATH__(.*)/.exec(out || '')?.[1];
       if (shellPath) process.env.PATH = [...new Set([...shellPath.split(':'), ...(process.env.PATH || '').split(':')])].filter(Boolean).join(':');
     });
-}
-// node-pty forks a helper (conpty_console_list_agent) each time a terminal is closed, without windowsHide, so a
-// console window flashes on Windows. Every other child process of ours already passes windowsHide.
-if (process.platform === 'win32') {
-  const cp = require('child_process'), realFork = cp.fork;
-  cp.fork = (mod, args, opts) => Array.isArray(args) ? realFork(mod, args, { windowsHide: true, ...opts }) : realFork(mod, { windowsHide: true, ...args });
 }
 let agentControl = null;
 const agentRequests = new Map();
@@ -182,6 +182,13 @@ function saveBootBg(bg) {
   _lastBootBg = bg;
   fs.promises.writeFile(CONFIG_BOOT_BG_FILE, bg, 'utf8').catch(() => {});
 }
+
+ipcMain.on('lowmem:set', (_e, on) => {
+  try {
+    const f = path.join(CONFIG_DIR, 'lowmem');
+    if (on) fs.writeFileSync(f, '1'); else fs.rmSync(f, { force: true });
+  } catch {}
+});
 
 function ensureConfigDir() {
   try {
@@ -531,7 +538,7 @@ function createWindow() {
       nodeIntegration: false,
       sandbox: true,
       webSecurity: true,
-      spellcheck: true,
+      spellcheck: !_lowCpuMain,
       webviewTag: true, // browser tabs render in native <webview>
     },
   });
@@ -542,6 +549,12 @@ function createWindow() {
   } else {
     mainWindow.loadFile(path.join(__dirname, '..', 'dist', 'index.html'));
   }
+  // Warm the node-pty native load while the renderer parses app.js, so the
+  // first terminal:create doesn't pay it. Deliberately NOT spawning the first
+  // PTY here: the renderer owns its id/cols/rows/cwd and the data listener, and
+  // main has no output buffer — a pre-spawned shell's early output would be
+  // dropped, and a fresh create would kill+respawn it anyway (createTerminal).
+  mainWindow.webContents.once('did-start-loading', () => { try { pty ??= require('node-pty'); } catch {} });
 
   // Strip X-Frame-Options and CSP frame-ancestors so <webview> guests can
   // load sites like YouTube that block embedding by default.
@@ -623,6 +636,7 @@ function createSettingsWindow() {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
+      spellcheck: !_lowCpuMain,
     },
   });
 
@@ -733,6 +747,12 @@ ipcMain.handle('fs:rename', async (_e, file, name) => {
   if (fs.existsSync(to)) return false;
   return fs.promises.rename(path.normalize(file), to).then(() => true, () => false);
 });
+ipcMain.handle('fs:create', async (_e, dir, name, isDir) => {
+  if (typeof dir !== 'string' || !path.isAbsolute(dir) || typeof name !== 'string' || !name || name !== path.basename(name) || name === '.' || name === '..') return false;
+  const to = path.join(path.normalize(dir), name);
+  if (fs.existsSync(to)) return false;
+  return (isDir ? fs.promises.mkdir(to) : fs.promises.writeFile(to, '')).then(() => to, () => false);
+});
 ipcMain.handle('fs:trash', (_e, file) => {
   if (typeof file !== 'string' || !path.isAbsolute(file)) return false;
   return shell.trashItem(path.normalize(file)).then(() => true, () => false);
@@ -829,7 +849,8 @@ const IMAGE_SNIFF = [
   ['image/bmp', b => b.toString('latin1', 0, 2) === 'BM'],
 ];
 const MEDIA_TYPES = { wav: 'audio/wav', mp3: 'audio/mpeg', ogg: 'audio/ogg', oga: 'audio/ogg', opus: 'audio/ogg', flac: 'audio/flac',
-  m4a: 'audio/mp4', aac: 'audio/aac', mp4: 'video/mp4', m4v: 'video/mp4', webm: 'video/webm', mov: 'video/quicktime', pdf: 'application/pdf' };
+  m4a: 'audio/mp4', aac: 'audio/aac', mp4: 'video/mp4', m4v: 'video/mp4', webm: 'video/webm', mov: 'video/quicktime', mkv: 'video/x-matroska', ogv: 'video/ogg',
+  avif: 'image/avif', ico: 'image/x-icon', pdf: 'application/pdf' };
 ipcMain.handle('fs:attachment-preview', (_e, file) => require('./attachment-preview').readAttachmentPreview(typeof file === 'string' ? expandHome(file) : file)); // ~/ links too
 ipcMain.handle('fs:office-preview', (_e, file) => require('./attachment-preview').readOfficePreview(typeof file === 'string' ? expandHome(file) : file));
 ipcMain.handle('shell:open-document', async (_e, file) => {
@@ -1238,8 +1259,14 @@ ipcMain.handle('config:readImage', async (_e, id) => {
   } catch { return null; }
 });
 
+// notifyEnabled() cache (declared here so config:writeState can update it
+// immediately on settings changes, without waiting for the stat TTL below).
+const NOTIFY_STAT_TTL = 5000;
+let _notifyCache = { path: null, mtime: 0, checkedAt: 0, enabled: false };
+
 ipcMain.handle('config:writeState', (_e, state) => {
   if (state?.bootBg) saveBootBg(state.bootBg);
+  _notifyCache = { path: currentStatePath(), mtime: Date.now(), checkedAt: Date.now(), enabled: !!state && state.notifyOnCommandFinish !== false };
   return writeConfigFileAsync(currentStatePath(), state, true);
 });
 
@@ -1277,6 +1304,29 @@ ipcMain.handle('config:listThemeFiles', () => {
 // ── IPC: native PTY (node-pty runs here in the main process) ──
 const ptys = new Map();
 const ptyFlow = new Map();
+const exitWatchers = new Map(); // id -> { t, finishExit }
+let _exitWatchTimer = null;
+function watchPtyExit(id, t, finishExit) {
+  if (process.platform !== 'win32') return;
+  exitWatchers.set(id, { t, finishExit });
+  if (_exitWatchTimer) return;
+  _exitWatchTimer = setInterval(() => {
+    for (const [wid, entry] of exitWatchers) {
+      if (ptys.get(wid) !== entry.t) { exitWatchers.delete(wid); continue; }
+      if (!entry.t.pid || entry.t.pid <= 1) continue;
+      let alive = true;
+      try { process.kill(entry.t.pid, 0); } catch (e) { alive = e.code !== 'ESRCH'; }
+      if (!alive) { exitWatchers.delete(wid); entry.finishExit(-1); }
+    }
+    if (exitWatchers.size === 0) { clearInterval(_exitWatchTimer); _exitWatchTimer = null; }
+  }, 250);
+  _exitWatchTimer.unref?.();
+}
+function unwatchPtyExit(id, t) {
+  const cur = exitWatchers.get(id);
+  if (cur && cur.t === t) exitWatchers.delete(id);
+  if (exitWatchers.size === 0 && _exitWatchTimer) { clearInterval(_exitWatchTimer); _exitWatchTimer = null; }
+}
 const sendToRenderer = (channel, payload) => {
   if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(channel, payload);
 };
@@ -1300,7 +1350,7 @@ ipcMain.handle('chat:models', () => {
 ipcMain.handle('threads:agents', (_e, names) => {
   const threadsDir = path.join(CONFIG_DIR, 'threads');
   try { fs.mkdirSync(threadsDir, { recursive: true }); } catch {}
-  return { found: providers.detect(names, terminalEnv()), threadsDir };
+  return { found: providers.detect(names, terminalEnv()), threadsDir, acpProviders: providers.acpProviders() };
 });
 // The agents' plan usage (status bar): asked through each installed CLI with its own login.
 ipcMain.handle('usage:limits', (_e, fresh) => {
@@ -1908,21 +1958,27 @@ function createTerminal(_e, { id, cols, rows, cwd, argv, executable, replaceIdle
     let outBuf = '', outTimer = null;
     const flow = createPtyFlow(t);
     ptyFlow.set(id, flow);
+    const stampOut = () => { const io = ptyIO.get(id); if (io) { io.out = Date.now(); io.seq = (io.seq || 0) + 1; } }; // at flush time, not per chunk in a flood; seq lets the notify tick see output that lands in the same ms
     const flushOut = () => {
       if (!outBuf) { outTimer = null; return; }
+      stampOut();
       sendToRenderer('terminal:data', { id, data: outBuf });
       outBuf = '';
       outTimer = setTimeout(flushOut, 5);
     };
     t.onData((data) => {
       if (ptys.get(id) !== t) return;
-      const io = ptyIO.get(id) || {}; io.out = Date.now(); ptyIO.set(id, io);
       flow.sent(data.length);
       if (outTimer) { outBuf += data; return; }
+      stampOut();
       sendToRenderer('terminal:data', { id, data });
       outTimer = setTimeout(flushOut, 5);
     });
-    t.onExit(({ exitCode }) => {
+    let exited = false;
+    const finishExit = (exitCode) => {
+      if (exited) return;
+      exited = true;
+      unwatchPtyExit(id, t);
       if (startup.tmpDir) {
         try { fs.rmSync(startup.tmpDir, { recursive: true, force: true }); } catch {}
       }
@@ -1945,7 +2001,15 @@ function createTerminal(_e, { id, cols, rows, cwd, argv, executable, replaceIdle
         })) return;
       }
       sendToRenderer('terminal:exit', { id, code: exitCode });
-    });
+    };
+    t.onExit(({ exitCode }) => finishExit(exitCode));
+    // ConPTY can lag a second or more behind the shell process actually dying
+    // (`exit` in a plain tab hung before closing): the tab only closes on this
+    // event, so watch the pid itself and finish as soon as it is gone. The
+    // real onExit stays as the backstop (and supplies the exit code); a dead
+    // pid found here exits with code -1, which only an agent-kept pane shows.
+    // Windows only (ConPTY); shared single timer instead of one per PTY.
+    watchPtyExit(id, t, finishExit);
 
     return true;
   } catch (err) {
@@ -2016,7 +2080,7 @@ ipcMain.handle('terminal:agent-settings', (_e, id, harness) => {
 });
 ipcMain.handle('terminal:hasRunningProcess', (_e, id, fresh) => {
   const t = ptys.get(id);
-  return t ? (fresh ? runningProcessInfoFresh(t.pid, t.tvWsl) : runningProcessInfo(t.pid)) : { running: false, name: null };
+  return t ? (fresh ? runningProcessInfoFresh(t.pid, t.tvWsl) : runningProcessInfo(t.pid, { memo: true })) : { running: false, name: null };
 });
 // Chat tabs' Claude Code / Codex sessions, driven through their structured protocols (chat-sdk.js).
 // chat-sdk (+ delegate-mcp/openui-prompt it pulls) loads on first chat use only: thin handlers for
@@ -2046,6 +2110,27 @@ ipcMain.handle('providers:update-agent', (e, id) => providers.updateAgent(id, te
   if (!e.sender.isDestroyed()) e.sender.send('providers:update-progress', { id, ...progress });
 }));
 ipcMain.handle('providers:save', (_e, config) => providers.save(config));
+// The ACP Registry (acp-registry.js): search the dynamic index, prepare (install) a distribution.
+ipcMain.handle('acp-registry:search', async (_e, query) => require('./acp-registry').search(String(query || ''), Infinity)); // the whole registry; the dialog pages it
+ipcMain.handle('acp-registry:icon', async (_e, url) => {
+  // The dialog inlines registry logos (they are monochrome currentColor glyphs; as <img> they would
+  // render black). Only the registry CDN's own SVGs, size-capped.
+  try {
+    const u = new URL(String(url || ''));
+    if (u.protocol !== 'https:' || u.hostname !== 'cdn.agentclientprotocol.com' || !u.pathname.endsWith('.svg')) return null;
+    const response = await fetch(u, { signal: AbortSignal.timeout(10000) });
+    if (!response.ok) return null;
+    const text = await response.text();
+    return text.length <= 256 * 1024 && text.includes('<svg') ? text : null;
+  } catch { return null; }
+});
+ipcMain.handle('acp-registry:prepare', async (e, settings) => {
+  const agentId = String(settings?.agentId || settings?.id || '');
+  return require('./acp-registry').prepare(settings || {}, terminalEnv(), progress => {
+    if (!e.sender.isDestroyed()) e.sender.send('acp-registry:progress', { agentId, ...progress });
+  });
+});
+ipcMain.handle('acp-registry:login', (_e, settings) => require('./acp-registry').login(settings || {}, terminalEnv()));
 ipcMain.on('terminal:kill-all', () => {
   clearPendingSecrets();
   secretStore.clear();
@@ -2067,29 +2152,54 @@ ipcMain.on('terminal:kill-all', () => {
 const notifyBusy = new Map(); // termId -> { wasBusy, name, agentSince }
 const ptyIO = new Map();      // termId -> { out, in, hasCommand }
 const { finishStep } = require('./finish-notify');
-// Re-parse state.json only when its mtime changes (this runs every second).
-let _notifyCache = { path: null, mtime: 0, enabled: false };
+// Re-parse state.json only when its mtime changes, and stat at most once per
+// NOTIFY_STAT_TTL (this tick runs every second). _notifyCache/NOTIFY_STAT_TTL
+// are declared above config:writeState so settings writes update it instantly.
 function notifyEnabled() {
   const fp = currentStatePath();
+  const now = Date.now();
+  if (_notifyCache.path === fp && now - _notifyCache.checkedAt < NOTIFY_STAT_TTL) return _notifyCache.enabled;
   let mtime = 0;
-  try { mtime = fs.statSync(fp).mtimeMs; } catch { return false; }
+  try { mtime = fs.statSync(fp).mtimeMs; } catch { _notifyCache = { path: fp, mtime: 0, checkedAt: now, enabled: false }; return false; }
   if (_notifyCache.path !== fp || _notifyCache.mtime !== mtime) {
     const state = readConfigFile(fp);
     // Default ON to match the Settings toggle (absent key ≠ disabled).
-    _notifyCache = { path: fp, mtime, enabled: !!state && state.notifyOnCommandFinish !== false };
+    _notifyCache = { path: fp, mtime, checkedAt: now, enabled: !!state && state.notifyOnCommandFinish !== false };
+  } else {
+    _notifyCache.checkedAt = now;
   }
   return _notifyCache.enabled;
 }
+// Perf: this tick used to re-read /proc for every PTY every second — the bulk
+// of main-process idle CPU. Gate per PTY: tick only when output/input changed
+// since the last tick (a finish or prompt redraw always emits output), when
+// an agent-quiet detection is pending (cur.agentSince), or while a busy
+// command might still finish silently within 30s of its last output. A PTY
+// silent >30s with no agent marked running is skipped entirely until its
+// next output/input wakes it. Per-pane visibility is the renderer's call on
+// the 'terminal:finished' event (see above); main has no visibility signal,
+// so activity — not visibility — is the gate here. Snapshots live on cur.
+const NOTIFY_SILENT_SKIP_MS = 30000;
 setInterval(() => {
   if (ptys.size === 0) return;
   if (!notifyEnabled()) return;
   const now = Date.now();
-  for (const [id, t] of ptys) {
-    const cur = notifyBusy.get(id) || { wasBusy: false, name: null, agentSince: 0 };
-    notifyBusy.set(id, cur);
-    const event = finishStep(cur, runningProcessInfo(t.pid), ptyIO.get(id) || {}, now);
-    if (event) sendToRenderer('terminal:finished', { id, ...event });
-  }
+  beginProcTick(); // one stat/cmdline read per pid for the whole tick
+  try {
+    for (const [id, t] of ptys) {
+      const cur = notifyBusy.get(id) || { wasBusy: false, name: null, agentSince: 0 };
+      notifyBusy.set(id, cur);
+      const io = ptyIO.get(id) || {};
+      const outAt = io.out || 0, inAt = io.in || 0, seq = io.seq || 0;
+      const changed = !cur._ticked || cur._out !== outAt || cur._in !== inAt || cur._seq !== seq;
+      const agentRunning = !!cur.agentSince; // finishStep marked a Codex turn awaiting quiet
+      const silentMs = outAt ? now - outAt : Infinity;
+      if (!changed && !agentRunning && !(cur.wasBusy && silentMs <= NOTIFY_SILENT_SKIP_MS)) continue;
+      cur._ticked = true; cur._out = outAt; cur._in = inAt; cur._seq = seq;
+      const event = finishStep(cur, runningProcessInfo(t.pid, { memo: true }), io, now);
+      if (event) sendToRenderer('terminal:finished', { id, ...event });
+    }
+  } finally { endProcTick(); }
 }, 1000);
 
 // Bring the sender's window to front (notification click).
@@ -2366,18 +2476,6 @@ app.whenReady().then(async () => {
   // new / create / no-subcommand → open the GUI (new/create pre-build state)
   if (cliArgs.cmd === 'new' || cliArgs.cmd === 'create') setupCliLaunch(cliArgs);
   createWindow();
-  // Warm the lazily-loaded modules in idle time so the first chat open / first terminal spawn doesn't pay the
-  // require()s at click time (chat-sdk ~15ms, node-pty + node:sqlite load, provider --version probes ~0.5s).
-  // 2.5s in, the renderer has booted and the splash is gone; unref'd so it never delays shutdown.
-  setTimeout(() => {
-    try { loadChatSdk(); } catch {}
-    try { require('./threads'); require('node:sqlite'); } catch {}
-    try { pty ??= require('node-pty'); } catch {}
-    try { providers.status(['claude', 'codex', 'agy', 'opencode'], terminalEnv()).catch(() => {}); } catch {}
-  }, 2500).unref?.();
-  startAgentControl({ directory: path.join(CONFIG_DIR, 'control'), dispatch: dispatchAgentRequest })
-    .then(ctl => { agentControl = ctl; })
-    .catch(err => console.error('[agent-control]', err));
   // Phone companion app (TerminalVibe-mobile): LAN API over the renderer's threads. Off with "enabled": false in mobile.json.
   // Loaded only when enabled (checked by reading the config file, no module load); the pairing handlers
   // load/start it on first use if it was off at boot.
@@ -2390,12 +2488,43 @@ app.whenReady().then(async () => {
     }
     return mobileServer;
   };
-  try { if (JSON.parse(fs.readFileSync(path.join(CONFIG_DIR, 'mobile.json'), 'utf8')).enabled !== false) loadMobile(); }
-  catch { loadMobile(); } // no/invalid config: start() defaults to enabled and creates it
   ipcMain.handle('mobile:pairing', () => loadMobile()?.pairing() || null);
   ipcMain.handle('mobile:new-token', () => loadMobile()?.newToken() || null);
   ipcMain.handle('mobile:firewall', () => { const server = loadMobile(); return server ? mobileMod.firewallStatus(server.pairing().port) : null; });
   ipcMain.handle('mobile:allow-firewall', () => { const server = loadMobile(); return server ? mobileMod.allowFirewall(server.pairing().port) : null; });
+  // Warm the lazily-loaded modules in idle time so the first chat open / first terminal spawn doesn't pay the
+  // require()s at click time (chat-sdk ~15ms, node-pty + node:sqlite load, provider --version probes ~0.5s).
+  // 2.5s after ready, the renderer has booted and the splash is gone; unref'd so it never delays shutdown.
+  // Anchored to whenReady (not ready-to-show) so the warm-up lands in the same idle window as before:
+  // ready-to-show + 2.5s pushed it onto the first interactive spawn.
+  setTimeout(() => {
+    try { loadChatSdk(); } catch {}
+    try { require('./threads'); require('node:sqlite'); } catch {}
+    try { pty ??= require('node-pty'); } catch {}
+    try { providers.status(['claude', 'codex', 'agy', 'opencode'], terminalEnv()).catch(() => {}); } catch {}
+  }, 2500).unref?.();
+  // Deferred boot tasks: agent control and the phone server's initial load wait
+  // until the window's first paint (ready-to-show) plus an idle tick, so
+  // splash/first-terminal boot doesn't compete with them. The mobile handlers
+  // above still load on first use.
+  let deferredBootStarted = false;
+  const startDeferredBootTasks = () => {
+    if (deferredBootStarted) return;
+    deferredBootStarted = true;
+    startAgentControl({ directory: path.join(CONFIG_DIR, 'control'), dispatch: dispatchAgentRequest })
+      .then(ctl => { agentControl = ctl; })
+      .catch(err => console.error('[agent-control]', err));
+    try { if (JSON.parse(fs.readFileSync(path.join(CONFIG_DIR, 'mobile.json'), 'utf8')).enabled !== false) loadMobile(); }
+    catch { loadMobile(); } // no/invalid config: start() defaults to enabled and creates it
+  };
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.once('ready-to-show', () => setTimeout(startDeferredBootTasks, 0).unref?.());
+    // Safety net: never leave deferred tasks unstarted if ready-to-show was
+    // already emitted before the listener attached.
+    setTimeout(startDeferredBootTasks, 10000).unref?.();
+  } else {
+    startDeferredBootTasks();
+  }
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
   });

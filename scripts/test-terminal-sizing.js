@@ -5,7 +5,7 @@ const { terminalEnv } = require('../electron/terminal-env');
 const source = fs.readFileSync(path.join(__dirname, '..', 'app.js'), 'utf8');
 const resizes = [], writes = [], timers = new Map();
 let sequence = 0, current, backend;
-const entry = { id: 'test-pane', term: { cols: 80, rows: 24 }, el: { style: {}, offsetParent: {}, getBoundingClientRect: () => ({ width: 1120, height: 700 }) }, fit: { fit() {} } };
+const entry = { id: 'test-pane', term: { cols: 80, rows: 24, options: {} }, el: { style: {}, offsetParent: {}, getBoundingClientRect: () => ({ width: 1120, height: 700 }) }, fit: { fit() {} } };
 current = entry;
 const context = vm.createContext({
   findTermById: id => current?.id === id ? { term: current } : null,
@@ -38,7 +38,7 @@ entry.el.offsetParent = null; context.fitTerm(entry, true);
 assert.equal(resizes.length, count, 'Hidden panes must never be measured');
 entry.el.offsetParent = {};
 context.fitTerm(entry); current = null;
-[...timers.values()][0](); timers.clear();
+const pendingTimer = [...timers.values()][0]; if (pendingTimer) pendingTimer(); timers.clear(); // a cache hit may leave no timer pending
 assert.equal(resizes.length, count, 'A closed/replaced pane must not get stale resize messages');
 current = entry;
 // Run the actual alternate-buffer callback, including its deferred fit.
@@ -76,15 +76,15 @@ assert(!('COLUMNS' in env) && !('LINES' in env));
   const link = { findTermById: id => id === 'pane' ? { ws: { id: 'ws', layout: {} } } : null,
     findGroupContainingTerm: () => ({ id: 'group' }), addBrowserTab: (...args) => opened.push(args), openExternalUrl: url => external.push(url), URL, terminalLinkTarget: 'tab' };
   vm.runInNewContext(source.slice(source.indexOf('  function openTerminalLink('), source.indexOf('  function openExternalUrl(')), link);
-  link.openTerminalLink('pane', 'http://127.0.0.1:7769/', {});
-  link.openTerminalLink('pane', 'http://127.0.0.1:7769/', { shiftKey: true });
-  link.openTerminalLink('pane', 'mailto:a@b.c', {});
-  link.openTerminalLink('detached', 'https://example.com', {});
+  link.openTerminalLink('pane', 'http://127.0.0.1:7769/', { ctrlKey: true });
+  link.openTerminalLink('pane', 'http://127.0.0.1:7769/', { ctrlKey: true, shiftKey: true });
+  link.openTerminalLink('pane', 'mailto:a@b.c', { ctrlKey: true });
+  link.openTerminalLink('detached', 'https://example.com', { ctrlKey: true });
   assert.deepEqual(opened, [['ws', 'group', 'http://127.0.0.1:7769/']]);
   assert.deepEqual(external, ['http://127.0.0.1:7769/', 'mailto:a@b.c', 'https://example.com']);
   link.terminalLinkTarget = 'external'; opened.length = external.length = 0;
-  link.openTerminalLink('pane', 'https://example.com/', {});
-  link.openTerminalLink('pane', 'https://example.com/', { shiftKey: true });
+  link.openTerminalLink('pane', 'https://example.com/', { ctrlKey: true });
+  link.openTerminalLink('pane', 'https://example.com/', { ctrlKey: true, shiftKey: true });
   assert.deepEqual(external, ['https://example.com/'], 'System-browser setting opens externally');
   assert.deepEqual(opened, [['ws', 'group', 'https://example.com/']], 'Shift+click inverts the setting');
   console.log('PASS: terminal links follow the General setting (tab or system browser), Shift+click inverts, non-web/detached go external');

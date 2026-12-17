@@ -65,13 +65,36 @@ require('./build-icons.js');
 // Always regenerated: the class list changes with every frontend edit.
 require('./build-tailwind.js');
 
-const assets = ['index.html', 'app.js', 'browser-snapshot.js', 'proc-icons.js', 'openui.js', 'style.css', 'workspace.css', 'logo.png', 'logo-app.svg'];
+const assets = ['index.html', 'app.js', 'browser-snapshot.js', 'proc-icons.js', 'acp-icons.js', 'openui.js', 'style.css', 'workspace.css', 'workspace-late.css', 'workspace-settings.css', 'workspace-tasks.css', 'logo.png', 'logo-app.svg'];
 
 fs.rmSync(dist, { recursive: true, force: true });
 fs.mkdirSync(dist, { recursive: true });
 
 for (const a of assets) {
   fs.copyFileSync(path.join(root, a), path.join(dist, a));
+}
+
+// Minify the shipped .js/.css assets in dist/ (the packaged app parses them at
+// boot; the repo copies stay readable for the slice-based tests). esbuild is a
+// devDependency; when it is absent (e.g. a production-only install) this is a
+// no-op and the plain copies ship instead.
+let esbuild = null;
+try { esbuild = require('esbuild'); } catch { console.warn('[build] esbuild not available; dist assets left unminified'); }
+if (esbuild) {
+  let before = 0, after = 0, count = 0;
+  for (const a of assets) {
+    if (!/\.(js|css)$/.test(a)) continue;
+    const file = path.join(dist, a);
+    const src = fs.readFileSync(file, 'utf8');
+    const { code } = esbuild.transformSync(src, a.endsWith('.css')
+      ? { loader: 'css', minify: true }
+      : { loader: 'js', minify: true, keepNames: true, target: 'es2022' });
+    fs.writeFileSync(file, code);
+    before += Buffer.byteLength(src);
+    after += Buffer.byteLength(code);
+    count++;
+  }
+  console.log(`[build] minified ${count} assets with esbuild (${(before / 1024).toFixed(1)} KB -> ${(after / 1024).toFixed(1)} KB)`);
 }
 
 fs.cpSync(path.join(root, 'fonts'), path.join(dist, 'fonts'), { recursive: true });

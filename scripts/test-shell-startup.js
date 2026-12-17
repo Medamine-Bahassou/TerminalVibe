@@ -114,7 +114,7 @@ assert.equal(controls.at(-1).cwd,'/repo/right','Browser tabs must retain the spl
 context.addTerminal(workspace.id,'right',{shell:'ssh:phone'});
 assert.deepEqual([right.terminals.at(-1).label, right.terminals.at(-1).pinLabel], ['phone', true], 'An SSH tab is named after its host, not the local folder');
 const forwarded = [];
-const transport = vm.createContext({isDesktop:()=>true,nativePtyReady:true,findTermById:()=>null,
+const transport = vm.createContext({isDesktop:()=>true,nativePtyReady:true,findTermById:()=>null,TextEncoder,
   window:{electronAPI:{terminalCreate:spec=>{forwarded.push(spec);return Promise.resolve(true);}}}});
 vm.runInContext(source.slice(source.indexOf('  function sendControl('),source.indexOf('  function _sendStdinRaw(')),transport);
 transport.sendControl({type:'create',id:'new',cols:80,rows:24,cwd:'/cached',inheritFromId:'previous'});

@@ -28,6 +28,59 @@
     syncBrowserSlots();
   }
 
+  // ── P6 shared 1s ticker ──
+  // One interval drives the renderer's 1s pollers (tickBgTimes, workspace
+  // procs, agent proc cards, threads sidebar, watchThreadAgents). Each entry
+  // may throttle (`every`, ms), gate on a visible panel (`when`), and skip
+  // unchanged work (`sig`: if the signature matches the last run's, fn is not
+  // called). A hidden window runs nothing; `lastAt` is stamped only on an
+  // actual run, so gated entries fire on the first tick after they reopen.
+  const _pollers = [];
+  let _tickerTimer = null;
+  function poll1s(fn, opts = {}) {
+    _pollers.push({ fn, every: opts.every || 1000, when: opts.when || null, sig: opts.sig || null, lastSig: undefined, lastAt: 0 });
+    if (!_tickerTimer) _tickerTimer = setInterval(tickPollers, 1000);
+  }
+  function tickPollers() {
+    _syncBrowserFocusPoll();
+    if (document.hidden) return;
+    const now = Date.now();
+    for (const p of _pollers) {
+      if (p.when && !p.when()) continue;
+      if (now - p.lastAt < p.every) continue;
+      if (p.sig) { const s = p.sig(); if (s === p.lastSig) continue; p.lastSig = s; }
+      p.lastAt = now;
+      p.fn();
+    }
+  }
+
+  // Browser focus tracker (100ms): the poll exists only while a browser tab
+  // exists. Synced every ticker tick, on browser-tab creation, and at boot;
+  // the poll also stops itself if the last browser tab was closed.
+  let _lastActiveIframe = null, _browserFocusTimer = null;
+  function _browserTabExists() { return workspaces.some(ws => getWorkspaceTerminals(ws).some(t => t.type === 'browser')); }
+  function _syncBrowserFocusPoll() {
+    if (!_browserTabExists()) {
+      if (_browserFocusTimer) { clearInterval(_browserFocusTimer); _browserFocusTimer = null; _lastActiveIframe = null; }
+      return;
+    }
+    if (_browserFocusTimer) return;
+    _browserFocusTimer = setInterval(() => {
+      if (document.hidden) return;
+      if (!_browserTabExists()) { _syncBrowserFocusPoll(); return; }
+      const ae = document.activeElement;
+      if (ae && (ae.tagName === 'IFRAME' || ae.tagName === 'WEBVIEW')) {
+        if (ae !== _lastActiveIframe) {
+          _lastActiveIframe = ae;
+          const bc = ae.closest('.browser-slot');
+          if (bc) bc.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+        }
+      } else {
+        _lastActiveIframe = null;
+      }
+    }, 100);
+  }
+
   // Permanently remove native tooltip sources before any settings boot.
   function setupAppTooltips() {
     const DELAY = 700, SKIP_DELAY = 100, SKIP_WINDOW = 300;
@@ -69,9 +122,15 @@
       }
       if (rows) {
         for (const r of rows) {
-          const row = document.createElement('div'); row.className = 'ws-process-tooltip-row';
+          if (r.sep) { const sep = document.createElement('div'); sep.className = 'ui-tip-sep'; tip.append(sep); continue; }
+          const row = document.createElement('div');
+          row.className = 'ws-process-tooltip-row' + (r.agent ? ' ui-tip-agent' : '');
           row.innerHTML = r.proc ? procIconHtml(r.proc, 'ph-robot') : `<i class="ph ${/^ph-[\w-]+$/.test(r.icon || '') ? r.icon : 'ph-dot'}" aria-hidden="true"></i>`;
-          const text = document.createElement('span'); text.textContent = r.text; row.append(text);
+          const text = document.createElement('span');
+          if (r.mono) text.className = 'ui-tip-mono';
+          text.textContent = r.text;
+          row.append(text);
+          if (r.right) { const right = document.createElement('span'); right.className = 'ui-tip-right'; right.textContent = r.right; row.append(right); }
           tip.append(row);
         }
       }
@@ -124,31 +183,64 @@
     const normalize = root => {
       if (!(root instanceof Element)) return;
       convertTitle(root);
+      if (root.childElementCount === 0) {
+        if (root.tagName.toLowerCase() === 'title' && root.parentElement?.namespaceURI === 'http://www.w3.org/2000/svg') {
+          const owner = root.parentElement;
+          if (!owner.hasAttribute('data-tip')) owner.dataset.tip = root.textContent;
+          if (!owner.hasAttribute('aria-label')) owner.setAttribute('aria-label', root.textContent);
+          root.remove();
+        }
+        return;
+      }
       root.querySelectorAll('[title]').forEach(convertTitle);
       // SVG <title> is another native-tooltip source; preserve its accessible name.
-      const svgTitles = [...root.querySelectorAll('svg title')];
-      if (root.matches('svg title')) svgTitles.push(root);
-      for (const node of svgTitles) {
-        const owner = node.parentElement;
-        if (!owner.hasAttribute('data-tip')) owner.dataset.tip = node.textContent;
-        if (!owner.hasAttribute('aria-label')) owner.setAttribute('aria-label', node.textContent);
-        node.remove();
+      if (root.namespaceURI === 'http://www.w3.org/2000/svg' || root.getElementsByTagName('svg').length > 0) {
+        const svgTitles = [...root.querySelectorAll('svg title')];
+        if (root.matches('svg title')) svgTitles.push(root);
+        for (const node of svgTitles) {
+          const owner = node.parentElement;
+          if (!owner.hasAttribute('data-tip')) owner.dataset.tip = node.textContent;
+          if (!owner.hasAttribute('aria-label')) owner.setAttribute('aria-label', node.textContent);
+          node.remove();
+        }
       }
     };
     normalize(document.documentElement);
+    // Coalesce mutation batches into one rAF pass: terminal/chat DOM churn
+    // would otherwise re-scan added subtrees on every observer tick.
+    const pendingNodes = new Set(), pendingTitles = new Set(), pendingTips = new Set();
+    let tipObserverRaf = null;
+    const flushTipMutations = () => {
+      tipObserverRaf = null;
+      for (const node of pendingNodes) if (node.isConnected) normalize(node);
+      pendingNodes.clear();
+      for (const el of pendingTitles) convertTitle(el);
+      pendingTitles.clear();
+      if (target && pendingTips.has(target)) {
+        if (!target.dataset.tip) release();
+        else if (tip.classList.contains('show')) show();
+      }
+      pendingTips.clear();
+      if (pinned && !pinned.isConnected) pinned = null; // its trigger was re-rendered away
+      if (target && !target.isConnected) release();
+    };
     new MutationObserver(records => {
       for (const record of records) {
         if (record.type === 'attributes') {
-          if (record.attributeName === 'title') convertTitle(record.target);
-          else if (record.target === target) {
-            if (!target.dataset.tip) release();
-            else if (tip.classList.contains('show')) show();
+          if (record.attributeName === 'title') pendingTitles.add(record.target);
+          else if (record.attributeName?.startsWith('data-tip')) pendingTips.add(record.target);
+          // Other attribute records (none arrive with the filter below) are skipped.
+        }
+        else {
+          if (record.target.nodeType === 1 && record.target.closest?.('.xterm')) continue;
+          for (const node of record.addedNodes) {
+            if (node.nodeType !== 1) continue;
+            if (node.classList?.contains('xterm')) continue;
+            pendingNodes.add(node);
           }
         }
-        else for (const node of record.addedNodes) normalize(node);
       }
-      if (pinned && !pinned.isConnected) pinned = null; // its trigger was re-rendered away
-      if (target && !target.isConnected) release();
+      if (!tipObserverRaf && (pendingNodes.size || pendingTitles.size || pendingTips.size)) tipObserverRaf = requestAnimationFrame(flushTipMutations);
     }).observe(document.documentElement, { subtree: true, childList: true, attributes: true, attributeFilter: ['title', 'data-tip', 'data-tip-processes', 'data-tip-rows'] });
     const schedule = () => { clearTimeout(timer); timer = setTimeout(show, Date.now() < warmUntil ? SKIP_DELAY : DELAY); };
     const take = el => {
@@ -676,7 +768,7 @@
             + '<button type="button" class="pk-copy" data-act="chat" title="Add to chat (Ctrl+Enter)" aria-label="Add to chat"><i class="ph ph-chat-circle-plus" aria-hidden="true"></i></button>'
           : '<button type="button" class="pk-copy" data-act="copy" title="Copy prompt (Ctrl+Enter)" aria-label="Copy prompt"><i class="ph ph-copy" aria-hidden="true"></i></button>'}</div></div></div>`;
     const ta = overlay.querySelector('textarea');
-    const close = () => { overlay.remove(); returnFocus?.focus?.(); };
+    const close = () => { overlay.remove(); document.body.classList.remove('pick-open'); returnFocus?.focus?.(); };
     const grow = () => { ta.style.height = 'auto'; ta.style.height = Math.min(ta.scrollHeight, 240) + 'px'; };
     const copy = () => {
       const text = promptText(ta.value), ask = ta.value.trim();
@@ -711,6 +803,7 @@
       else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); chat ? addToChat() : copy(); }
     });
     ta.addEventListener('input', grow);
+    document.body.classList.add('pick-open');
     document.body.appendChild(overlay);
     ta.focus();
   }
@@ -1362,7 +1455,7 @@
       if (window.electronAPI) {
         for (const ws of workspaces) {
           for (const t of getWorkspaceTerminals(ws)) {
-            if (t.type === 'browser' && t._viewCreated) window.electronAPI.browserHide(t.id);
+            if (t.type === 'browser' && t._viewCreated) { t._browserViewShown = false; window.electronAPI.browserHide(t.id); }
           }
         }
         syncDevToolsViews(false);
@@ -1383,10 +1476,27 @@
           if (!t.el || !t.el.isConnected || t.el.style.display === 'none' || t.el.offsetWidth === 0) {
             // OPTIMIZATION: Offscreen positioning instead of display:none prevents iframe reloads
             updates.push({ container: t.browserContainer, x: -9999, y: -9999, w: 0, h: 0 });
-            if (t._viewCreated) viewUpdates.push({ id: t.id, show: false });
+            if (t._viewCreated) viewUpdates.push({ id: t.id, entry: t, show: false });
           } else {
             paneRect ??= paneArea.getBoundingClientRect();
             const slotRect = t.el.getBoundingClientRect();
+            // Read the content box in this phase (before any writes): its offset
+            // inside the container is transform-invariant, so phase 3 can place
+            // the native view from the slot rect without re-measuring after the
+            // phase-2 writes (which forced a sync layout per browser tab).
+            let viewOffs = null, bcW = 0, bcH = 0, cw = null;
+            if (t._viewCreated) {
+              cw = t.browserContainer.querySelector('.browser-content');
+              if (cw) {
+                const bcRect = t.browserContainer.getBoundingClientRect();
+                const cwRect = cw.getBoundingClientRect();
+                bcW = bcRect.width; bcH = bcRect.height;
+                if (bcRect.width > 0 && bcRect.height > 0 && cwRect.width > 0 && cwRect.height > 0) {
+                  viewOffs = { dx: cwRect.left - bcRect.left, dy: cwRect.top - bcRect.top, rw: bcRect.right - cwRect.right, bh: bcRect.bottom - cwRect.bottom };
+                  t._browserContentOffs = viewOffs;
+                } else viewOffs = t._browserContentOffs || null;
+              }
+            }
             // The overlay hides the group's maximized frame; let it draw its own.
             t.browserContainer.classList.toggle('maximized', !!t.el.closest('.term-group.maximized'));
             updates.push({
@@ -1398,11 +1508,8 @@
             });
             // The native view overlays .browser-content (below the toolbar), tracked in
             // viewport coords which map 1:1 to contentView bounds at zoom 1.
-            if (t._viewCreated) {
-              const cw = t.browserContainer.querySelector('.browser-content');
-              if (cw) {
-                viewUpdates.push({ id: t.id, content: cw, show: true });
-              }
+            if (t._viewCreated && cw) {
+              viewUpdates.push({ id: t.id, entry: t, content: cw, show: true, box: { x: slotRect.left, y: slotRect.top, w: slotRect.width, h: slotRect.height }, offs: viewOffs, bcW, bcH });
             }
           }
         }
@@ -1415,7 +1522,7 @@
       for (const t of getWorkspaceTerminals(otherWs)) {
         if (t.type === 'browser' && t.browserContainer) {
           updates.push({ container: t.browserContainer, x: -9999, y: -9999, w: 0, h: 0 });
-          if (t._viewCreated) viewUpdates.push({ id: t.id, show: false });
+          if (t._viewCreated) viewUpdates.push({ id: t.id, entry: t, show: false });
         }
       }
     }
@@ -1432,15 +1539,34 @@
 
     if (window.electronAPI) {
       for (const v of viewUpdates) {
+        const t = v.entry;
         if (v.show) {
-          const r = v.content.getBoundingClientRect();
-          window.electronAPI.browserResize(v.id, {
-            x: Math.round(r.left), y: Math.round(r.top),
-            width: Math.round(r.width), height: Math.round(r.height)
-          });
+          // Bounds from the phase-1 slot rect + stored content offset; only
+          // fall back to measuring here when no offset is known yet (first
+          // show) or a docked DevTools drawer is mid-resize with the slot.
+          let bounds = null;
+          const dockedResizing = !!t?._devtools && (Math.round(v.box.w) !== Math.round(v.bcW) || Math.round(v.box.h) !== Math.round(v.bcH));
+          if (v.offs && !dockedResizing) {
+            const w = v.box.w - v.offs.dx - v.offs.rw, h = v.box.h - v.offs.dy - v.offs.bh;
+            if (w >= 0 && h >= 0) bounds = { x: Math.round(v.box.x + v.offs.dx), y: Math.round(v.box.y + v.offs.dy), width: Math.round(w), height: Math.round(h) };
+          }
+          if (!bounds) {
+            const r = v.content.getBoundingClientRect();
+            bounds = { x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) };
+            const bcR = t.browserContainer.getBoundingClientRect();
+            if (bcR.width > 0 && bcR.height > 0 && r.width > 0 && r.height > 0) {
+              t._browserContentOffs = { dx: r.left - bcR.left, dy: r.top - bcR.top, rw: bcR.right - r.right, bh: bcR.bottom - r.bottom };
+            }
+          }
+          const key = bounds.x + ',' + bounds.y + ',' + bounds.width + ',' + bounds.height;
+          if (t._browserViewShown && t._browserViewBounds === key) continue; // unchanged: skip both IPCs
+          window.electronAPI.browserResize(v.id, bounds);
           window.electronAPI.browserShow(v.id);
+          t._browserViewBounds = key; t._browserViewShown = true;
         } else {
+          if (t._browserViewShown === false) continue;
           window.electronAPI.browserHide(v.id);
+          t._browserViewShown = false;
         }
       }
       syncDevToolsViews(true);
@@ -1461,12 +1587,13 @@
   }
 
   function watchBrowserModalLayers() {
-    const layers = 'dialog, #prompt-overlay, #settings-overlay, #tab-search, #usage-overlay, #pulls-overlay, #task-manager, #profile-picker, .claude-image-viewer';
+    const layers = 'dialog, #splash, #prompt-overlay, #settings-overlay, #tab-search, #usage-overlay, #pulls-overlay, #task-manager, #profile-picker, .claude-image-viewer';
     let previewRequest = null;
     const images = new Set();
     const update = () => {
       const open = [...document.querySelectorAll(layers)].some(layer =>
         (layer.matches('dialog') ? layer.open
+          : layer.matches('#splash') ? !layer.classList.contains('hide')
           : layer.matches('#prompt-overlay, #settings-overlay') ? layer.classList.contains('open')
           : layer.style.display !== 'none' && layer.getClientRects().length > 0) &&
         getComputedStyle(layer).visibility !== 'hidden');
@@ -1561,16 +1688,19 @@
       if (agentBrowserReady) ws.send(JSON.stringify({ type: 'agent:ready' }));
 
       if (workspaces.length) {
-        for (const ws of workspaces) {
-          const terms = getWorkspaceTerminals(ws);
-          for (const t of terms) {
-            if (t.pending) {
-              const slot = getSlotDimensions(t);
-              sendControl({ type: 'create', id: t.id, cols: slot.cols, rows: slot.rows, cwd: t.cwd || null, argv: t.argv || [] });
-              t.pending = false;
+        const endPrefetch = typeof prefetchSlotDimensions === 'function' ? prefetchSlotDimensions(workspaces.flatMap(ws => getWorkspaceTerminals(ws))) : (() => {});
+        try {
+          for (const ws of workspaces) {
+            const terms = getWorkspaceTerminals(ws);
+            for (const t of terms) {
+              if (t.pending) {
+                const slot = getSlotDimensions(t);
+                sendControl({ type: 'create', id: t.id, cols: slot.cols, rows: slot.rows, cwd: t.cwd || null, argv: t.argv || [] });
+                t.pending = false;
+              }
             }
           }
-        }
+        } finally { endPrefetch(); }
       } else {
         try { createWorkspace('Main'); } catch (e) { console.error('createWorkspace failed:', e); }
       }
@@ -1647,6 +1777,7 @@
 
   function _extractOSC7CwdStr(str) {
     // OSC 7: \x1b]7;file://hostname/path\x07  or  \x1b]7;file:///path\x07
+    if (!str.includes('\x1b]7;')) return null; // regex below needs this literal; skip it on ordinary output
     const match = str.match(/\x1b\]7;(file:\/\/[^\x07\x1b]+)/);
     if (match) {
       try {
@@ -1701,6 +1832,7 @@
     }
   }
 
+  const _stdinEncoder = new TextEncoder(); // reused per keystroke/send (was allocated per call)
   function _sendStdinRaw(sid, data) {
     if (isDesktop() && window.electronAPI && nativePtyReady) {
       const entry = findTermById(sid)?.term;
@@ -1713,9 +1845,8 @@
       return;
     }
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
-    const enc = new TextEncoder();
     const sidBytes = new Uint8Array(ID_LEN).fill(32);
-    const sidEnc = enc.encode(sid.substring(0, ID_LEN));
+    const sidEnc = _stdinEncoder.encode(sid.substring(0, ID_LEN));
     sidBytes.set(sidEnc);
     const buf = new Uint8Array(ID_LEN + data.length);
     buf.set(sidBytes);
@@ -1766,10 +1897,24 @@
       if (!match[1].includes('*')) _termUsers.add(match[1]);
     }
   }
+  let _termUserPattern = null, _termUserPatternKey = '';
   function terminalUsernamePattern() {
     if (!_termUsers.size) return;
+    const key = [..._termUsers].join('\n'); // learned names never contain whitespace
+    if (_termUserPattern && _termUserPatternKey === key) return _termUserPattern;
     const names = [..._termUsers].map(user => user.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
-    return new RegExp('(?<![\\w.-])(?:' + names.join('|') + ')(?![\\w.-])', 'gi');
+    _termUserPatternKey = key;
+    return _termUserPattern = new RegExp('(?<![\\w.-])(?:' + names.join('|') + ')(?![\\w.-])', 'gi');
+  }
+  // Cheap gate for the privacy scan (blurTermEmails): a chunk can only put a
+  // private cell on screen if it carries an '@', a home path, or a username
+  // we already know. Sticky per terminal once set.
+  const _HOME_PATH_RE = /[/\\](?:home|Users)[/\\]/i;
+  function dataMaybePrivate(data) {
+    if (typeof data !== 'string' || !data) return false;
+    if (data.includes('@') || _HOME_PATH_RE.test(data)) return true;
+    for (const user of _termUsers) if (user && data.includes(user)) return true;
+    return false;
   }
   function maskLearnedTerminalUsernames(text) {
     const pattern = terminalUsernamePattern();
@@ -1801,6 +1946,7 @@
   }
   function learnTerminalOutputUsernames(data) {
     if (threadSettings.usernames !== 'blur') return;
+    if (!data.includes('/') && !data.includes('\\')) return; // the username pattern needs a path separator; most chunks (TUI redraws) have none
     const visible = data.replace(/\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[PX^_][^\x1b]*\x1b\\|[ -/]*[0-~])/g, '');
     const learned = _termUsers.size;
     const cwd = data.includes('\x1b]7;') && _extractOSC7CwdStr(data);
@@ -1809,31 +1955,92 @@
     if (_termUsers.size !== learned) refreshTerminalTabLabels();
   }
   // Lazy terminals (restored tabs hidden at startup): the PTY runs but no xterm
-  // exists yet (see ensureTerminal). Output is buffered bounded and replayed
-  // into the terminal when it is created; Electron chunks are acked as soon as
-  // they are buffered (below), so main never stalls a hidden shell. A busy
-  // hidden tab that outgrows the buffer gets its terminal created instead of
-  // dropping output, so its scrollback trims exactly like a normal tab's.
-  const LAZY_BUF_MAX = 512 * 1024;
+  // exists yet (see ensureTerminal). Output goes into a capped per-entry ring
+  // and is replayed into the terminal on first visit; Electron chunks are
+  // acked as soon as they are buffered (below), so main never stalls a hidden
+  // shell. A hidden tab that outgrows the ring keeps only its tail instead of
+  // forcing an xterm into existence at startup: shells end at a live prompt
+  // and TUIs repaint in full on the fit/resize first show issues. The same
+  // ring now also takes output for terminals that HAVE an xterm but are
+  // hidden: parsing into an unseen xterm is pure cost, so chunks accumulate
+  // raw here and replay (in order, before live data) on the next show.
+  const LAZY_BUF_MAX = 128 * 1024; // per hidden terminal; shells end at a prompt and TUIs repaint on show, so a smaller ring costs nothing
   function bufferLazyOutput(entry, data) {
     const text = typeof data === 'string' ? data : (entry._lazyDec ||= new TextDecoder()).decode(data, { stream: true });
     if (!text) return;
     learnTerminalOutputUsernames(text);
     entry._lazyBuf = (entry._lazyBuf || '') + text;
-    if (entry._lazyBuf.length > LAZY_BUF_MAX) ensureTerminal(entry);
+    if (entry._lazyBuf.length > LAZY_BUF_MAX) {
+      let cut = entry._lazyBuf.length - (LAZY_BUF_MAX >> 1); // trim to half: trimming to exactly MAX re-slices the whole buffer on every flood chunk
+      const nl = entry._lazyBuf.indexOf('\n', cut); // resume at a line boundary, not mid-escape
+      if (nl !== -1) cut = nl + 1;
+      entry._lazyBuf = '\x1b[0m' + entry._lazyBuf.slice(cut);
+    }
   }
-  // Write into an entry's terminal, buffering instead while it does not exist yet.
+  // Hidden fast path: a terminal that exists but is off screen (slot display:none,
+  // inactive workspace, or an ancestor hiding it) skips the xterm parse entirely;
+  // its chunks go to the same capped _lazyBuf ring as lazy terminals and replay
+  // through term.write on show (ensureTerminal flushes via _flushLazyOutput, so the
+  // privacy scan still lands before the first painted frame). Cheap checks first:
+  // the slot's own display/hidden flags and the workspace id need no layout;
+  // offsetParent (the ancestor-hidden catch-all) is only read for live-looking slots.
+  function _termIsHidden(entry, result) {
+    if (!entry?.term || entry.type === 'browser') return false;
+    const el = entry.el;
+    if (!el) return false; // no slot to judge (e.g. a caller-opened panel): keep live writes
+    if (el.hidden || el.style.display === 'none') return true;
+    if (result?.ws && result.ws.id !== activeWsId) return true; // inactive workspace container is display:none
+    if (entry.float) return false; // floated slots report offsetParent null even when shown
+    return el.offsetParent === null;
+  }
+  // Write into an entry's terminal, buffering instead while it does not exist yet
+  // or is hidden off screen.
   function writeEntryOutput(entry, data) {
     if (!entry || entry.type === 'browser') return;
-    if (entry.term) entry.term.write(data);
-    else bufferLazyOutput(entry, data);
+    if (entry.term && entry._flushing) { bufferLazyOutput(entry, data); return; }
+    if (entry.term && !_termIsHidden(entry)) {
+      if (entry._lazyBuf) _flushLazyOutput(entry); // buffered hidden output lands first
+      if (entry._flushing) bufferLazyOutput(entry, data); // chunked replay running: queue behind
+      else entry.term.write(data);
+    } else bufferLazyOutput(entry, data);
   }
   function writePtyData(result, id, data, flush) {
     const entry = result?.term;
     if (entry) entry._lastOut = Date.now(); // lets a thread wait for an agent to settle
+    if (entry && typeof data === 'string') {
+      entry._maybePrivate = !!entry._maybePrivate || dataMaybePrivate(data);
+      if (entry.term) entry.term._maybePrivate = entry._maybePrivate; // blurTermEmails closes over the xterm
+    }
     if (entry && entry.type !== 'browser' && !entry.term) {
       if (data) bufferLazyOutput(entry, data);
       window.electronAPI.terminalAck?.(id, data.length); // ack when buffered, not when written
+      return;
+    }
+    if (entry && entry.type !== 'browser' && entry.term && _termIsHidden(entry, result)) {
+      // Hidden with an xterm: same ring + immediate ack as the lazy path above, no
+      // parse cost. A chunk held for a sync/redraw window is older stream data, so
+      // it enters the ring first; the held timer is cancelled since we ack now.
+      const held = entry._held || '';
+      entry._held = '';
+      clearTimeout(entry._heldTimer); entry._heldTimer = null;
+      let ackLen = held.length;
+      if (held) bufferLazyOutput(entry, held);
+      if (data) { bufferLazyOutput(entry, data); ackLen += data.length; }
+      window.electronAPI.terminalAck?.(id, ackLen); // ack when buffered, as the lazy path
+      return;
+    }
+    // Replay in progress: live data buffers behind the remaining slices.
+    if (entry?.term && entry._flushing) {
+      bufferLazyOutput(entry, data);
+      window.electronAPI.terminalAck?.(id, data.length);
+      return;
+    }
+    // Visible again with buffered hidden output (a show path that missed the
+    // ensureTerminal flush): land it before any live data so order is preserved.
+    if (entry?.term && entry._lazyBuf && !_termIsHidden(entry, result)) _flushLazyOutput(entry);
+    if (entry?.term && entry._flushing) { // chunked replay just kicked off: queue behind it
+      bufferLazyOutput(entry, data);
+      window.electronAPI.terminalAck?.(id, data.length);
       return;
     }
     const xterm = entry?.type !== 'browser' && entry?.term;
@@ -1870,7 +2077,8 @@
     return st;
   }
   function phoneTermTap(id, data) {
-    const st = phoneTermState(id);
+    const st = _phoneTerms.get(id);
+    if (!st) return; // no phone has subscribed yet (state is created by the termStream/termScreen bridge): skip decode + the 512KB ring
     const text = typeof data === 'string' ? data : st.dec.decode(data, { stream: true });
     if (!text) return;
     st.chunks.push({ seq: ++st.seq, text }); st.size += text.length;
@@ -1888,7 +2096,7 @@
       api.onTerminalData(({ id, data }) => {
         const result = findTermById(id);
         if (result) {
-          const oscCwd = _extractOSC7CwdStr(data);
+          const oscCwd = data.includes('\x1b]7;') && _extractOSC7CwdStr(data);
           if (oscCwd) result.term.cwd = oscCwd;
         }
         writePtyData(result, id, data);
@@ -1923,14 +2131,20 @@
       try { createWorkspace('Main'); } catch (e) { console.error('createWorkspace failed:', e); }
       return;
     }
-    const background = [];
+    const background = [], immediate = [];
     for (const wsp of workspaces) {
       for (const entry of getWorkspaceTerminals(wsp)) {
         if (!entry.pending) continue;
-        if (!nativePtyReady || isTermOnScreen(wsp, entry.id) || entry.runCmd || entry.argv?.length) restorePendingTerminal(entry);
+        if (!nativePtyReady || isTermOnScreen(wsp, entry.id) || entry.runCmd || entry.argv?.length) immediate.push(entry);
         else background.push(entry);
       }
     }
+    // One layout pass for every visible restore below, instead of a forced
+    // reflow per terminal interleaved with its create. (typeof guard: tests
+    // extract this function with stubbed globals.)
+    const endPrefetch = typeof prefetchSlotDimensions === 'function' ? prefetchSlotDimensions(immediate) : (() => {});
+    try { for (const entry of immediate) restorePendingTerminal(entry); }
+    finally { endPrefetch(); }
     const startNext = () => {
       while (background.length) {
         const entry = background.shift();
@@ -1942,6 +2156,62 @@
     };
     if (background.length) backgroundRestoreTimer = setTimeout(startNext, 180);
     if (!getWorkspaceTerminals(activeWs() || {}).length) renderPaneArea();
+  }
+
+  // Splash stays only until the app is INTERACTIVE: the PTYs the user can
+  // see are spawned. Everything else — creating xterms for hidden tabs,
+  // chat prefetch/render warming, WebGL preload/attach — used to also gate
+  // the splash, which made startup hang for seconds on slow/loaded hosts
+  // (measured splash 2.5–8.5s past first output; the gate created every
+  // xterm, drove chat renders synchronously, and sync-compiled shaders).
+  // That work now happens after the splash lifts, gated by the activity
+  // yield in warmIdleSlice, and xterm/WebGL creation on a cold tab's first
+  // show is a one-off ~100ms. 3s cap so a wedged spawn can never strand
+  // the app on the splash.
+  // The WebGL addon script still preloads here (once, in parallel, NOT
+  // awaited): the first tab show then attaches without paying script load.
+  let _bootWebglLoad = null;
+  let _bootWebglLoaded = null; // null = pending, boolean once settled
+  function _kickBootWebglPreload() {
+    if (_bootWebglLoaded !== null || _bootWebglLoad || typeof _ensureRendererAddon !== 'function') return;
+    try { _bootWebglLoad = Promise.resolve(_ensureRendererAddon(_lowMem ? 'canvas' : 'webgl')); }
+    catch { _bootWebglLoad = Promise.resolve(false); }
+    _bootWebglLoad.then(ok => { _bootWebglLoaded = !!ok; }, () => { _bootWebglLoaded = false; });
+  }
+  function bootTabsReady() {
+    try {
+      _kickBootWebglPreload(); // parallel preload only; never awaited (see above)
+      if (!SETTINGS_ONLY && typeof _warmOnFirstInteraction === 'function') _warmOnFirstInteraction(); // schedule post-splash warm-up (activity-gated)
+      const ws = activeWs();
+      for (const wsp of workspaces) {
+        const isActive = ws && wsp.id === ws.id;
+        if (!isActive) continue;
+        for (const entry of getWorkspaceTerminals(wsp)) {
+          if (entry.dead) continue;
+          // Only what is on screen gates the splash. Hidden entries spawn
+          // in the background (restoreOrCreateInitial stagger) and create
+          // their xterm on first show.
+          if ((entry.pending || entry._restoringPty)
+            && (typeof isTermOnScreen !== 'function' || isTermOnScreen(wsp, entry.id) || entry.runCmd || entry.argv?.length)) return false;
+        }
+      }
+      return true;
+    } catch { return true; }
+  }
+  let _splashReleaseTimer = null;
+  let _splashReleasedAt = 0; // set when the splash lifts; gates the boot nav-save grace below
+  function releaseSplashWhenTabsReady(onRelease) {
+    const deadline = Date.now() + 3000; // interactive-ready gate only (see bootTabsReady); a wedged visible spawn must not strand the splash
+    const poll = () => {
+      if (bootTabsReady() || Date.now() >= deadline) {
+        _splashReleaseTimer = null;
+        _splashReleasedAt = Date.now();
+        onRelease();
+        return;
+      }
+      _splashReleaseTimer = setTimeout(poll, 50);
+    };
+    poll();
   }
 
   /* ═══════════════════════════════════════════════════════════════
@@ -1960,28 +2230,69 @@
   function findWs(id) { return workspaces.find(w => w.id === id); }
   function activeWs() { return findWs(activeWsId); }
 
+  function _collectTerms(node, out) {
+    if (!node) return;
+    if (node.type === 'group') {
+      for (let i = 0; i < node.terminals.length; i++) out.push(node.terminals[i]);
+    } else if (node.type === 'split') {
+      for (let i = 0; i < node.children.length; i++) _collectTerms(node.children[i], out);
+    }
+  }
+
   function getWorkspaceTerminals(wsp) {
     if (!wsp || !wsp.layout) return [];
+    if (wsp.layout.type === 'group') return wsp.layout.terminals.slice();
     const terms = [];
-    function recurse(node) {
-      if (!node) return;
-      if (node.type === 'group') {
-        terms.push(...node.terminals);
-      } else if (node.type === 'split') {
-        node.children.forEach(recurse);
-      }
-    }
-    recurse(wsp.layout);
+    _collectTerms(wsp.layout, terms);
     return terms;
   }
 
+  function _layoutHasTerm(node, term) {
+    if (!node) return false;
+    if (node.type === 'group') {
+      const ts = node.terminals;
+      for (let i = 0; i < ts.length; i++) {
+        const t = ts[i];
+        if (t === term) return true;
+        const bt = t._bottomTerms;
+        if (bt && bt.includes(term)) return true;
+      }
+      return false;
+    }
+    if (node.type === 'split') {
+      const ch = node.children;
+      for (let i = 0; i < ch.length; i++) if (_layoutHasTerm(ch[i], term)) return true;
+    }
+    return false;
+  }
+
   function findTermById(id) {
-    for (const ws of workspaces) {
-      const terms = getWorkspaceTerminals(ws);
-      const t = terms.find(x => x.id === id);
-      if (t) return { ws, term: t };
-      const child = terms.flatMap(x => x._bottomTerms || []).find(x => x.id === id);
-      if (child) return { ws, term: child };
+    const cache = findTermById._cache || (findTermById._cache = new Map());
+    const hit = cache.get(id);
+    if (hit && workspaces.includes(hit.ws) && hit.term.id === id && _layoutHasTerm(hit.ws.layout, hit.term)) return { ws: hit.ws, term: hit.term };
+    if (hit) cache.delete(id); // moved/closed/replaced: fall through to a full search
+    const active = activeWs();
+    for (let pass = 0; pass < 2; pass++) {
+      for (const ws of workspaces) {
+        if ((pass === 0) !== (ws === active)) continue; // active workspace first, then the rest in order
+        const terms = getWorkspaceTerminals(ws);
+        let term = null;
+        for (let i = 0; i < terms.length; i++) {
+          if (terms[i].id === id) { term = terms[i]; break; }
+        }
+        if (!term) for (let i = 0; i < terms.length; i++) {
+          const bt = terms[i]._bottomTerms;
+          if (!bt) continue;
+          for (let j = 0; j < bt.length; j++) {
+            if (bt[j].id === id) { term = bt[j]; break; }
+          }
+          if (term) break;
+        }
+        if (!term) continue;
+        if (cache.size > 512) cache.clear(); // closed ids linger until next looked up; bound the map
+        cache.set(id, { ws, term });
+        return { ws, term };
+      }
     }
     return null;
   }
@@ -2083,8 +2394,8 @@
   function applyCornerStyle() {
     document.body.classList.add('roundless'); // sharp base; the design rounds selected components
     // A full-window backdrop blur is redrawn every frame anything moves (on a 4-thread laptop: ~15 fps while a modal
-    // is open). Low-CPU machines get the plain dim. ponytail: core count only; measure frame time if it misjudges.
-    document.body.classList.toggle('low-cpu', (navigator.hardwareConcurrency || 8) <= 4);
+    // is open). Weak machines (see _detectLowPerf) get the plain dim.
+    document.body.classList.toggle('low-cpu', _lowPerf);
   }
 
   function applySidebarMode() {
@@ -2099,13 +2410,19 @@
 
   let _booting = !SETTINGS_ONLY;
   function applyAnimationsSetting() {
-    document.body.classList.toggle('ui-animations', animationsEnabled && !_booting);
+    // Weak machines never animate (the animations-off paths — instant sidebar
+    // fits, no modal scale/sidebar slide — are the same ones the setting
+    // already drives); the stored preference still applies on faster hosts.
+    document.body.classList.toggle('ui-animations', animationsEnabled && !_booting && !_lowPerf);
     const toggle = document.getElementById('set-animations');
     if (toggle) toggle.checked = animationsEnabled;
+    const lmToggle = document.getElementById('set-lowmem');
+    if (lmToggle) lmToggle.checked = _lowMem;
   }
 
   function applyTheme(name) {
     applyAnimationsSetting();
+    document.querySelectorAll('.theme-mode-btn').forEach(b => b.parentElement?.classList.add('is-theme-mode-seg'));
     const sourceTheme = THEMES[name];
     if (!sourceTheme) return;
     const dark = resolvedDarkScheme();
@@ -2155,7 +2472,7 @@
       for (const t of terms) {
         if (t.type !== 'browser') {
           t._bgTransparent = termHasBgImage(t);
-          if (t.term) t.term.options.theme = makeXtermTheme(theme, t._bgTransparent);
+          if (t.term) { t.term.options.theme = makeXtermTheme(theme, t._bgTransparent); t.term.options.allowTransparency = t._bgTransparent; }
         }
       }
     }
@@ -2292,7 +2609,7 @@
       const wantTransparent = termHasBgImage(entry);
       if (entry._bgTransparent !== wantTransparent) {
         entry._bgTransparent = wantTransparent;
-        if (entry.term) entry.term.options.theme = makeXtermTheme(currentTheme, wantTransparent);
+        if (entry.term) { entry.term.options.theme = makeXtermTheme(currentTheme, wantTransparent); entry.term.options.allowTransparency = wantTransparent; }
       }
     }
 
@@ -2642,14 +2959,156 @@
     return commit();
   }
 
-  let navigationSaveTimer;
-  function scheduleNavigationSave() {
-    clearTimeout(navigationSaveTimer);
-    navigationSaveTimer = setTimeout(saveState, 500);
+  // Lightweight state signature: scalar settings + ids/labels/lengths walked
+  // over the live workspaces/layouts/chats. Deliberately NOT a stringify of
+  // the serialized state (that is the ~150ms cost being skipped); long
+  // strings contribute length + head/tail and arrays over 24 entries
+  // contribute their first/last 12, so a miss normally just causes an extra
+  // write. STATE_KEY is part of the signature so a profile switch can never
+  // match the previous profile's signature.
+  function _sigValue(root) {
+    const seen = new Set();
+    const walk = (v, depth) => {
+      if (v == null) return '';
+      const t = typeof v;
+      if (t === 'string') return v.length <= 64 ? v : v.length + ':' + v.slice(0, 16) + '..' + v.slice(-16);
+      if (t === 'number' || t === 'boolean' || t === 'bigint') return String(v);
+      if (t !== 'object') return t;
+      if (seen.has(v)) return '<seen>';
+      if (depth <= 0) return Array.isArray(v) ? '[' + v.length + ']' : '{' + Object.keys(v).length + '}';
+      seen.add(v);
+      let out;
+      if (Array.isArray(v)) {
+        const parts = [];
+        const pushRange = (from, to) => { for (let i = from; i < to; i++) parts.push(walk(v[i], depth - 1)); };
+        if (v.length <= 24) pushRange(0, v.length);
+        else { pushRange(0, 12); parts.push('..' + v.length); pushRange(v.length - 12, v.length); }
+        out = '[' + v.length + ':' + parts.join(',') + ']';
+      } else {
+        out = '{' + Object.keys(v).sort().map(k => k + '=' + walk(v[k], depth - 1)).join(',') + '}';
+      }
+      seen.delete(v);
+      return out;
+    };
+    return walk(root, 4);
   }
 
+  function _sigTerm(t) {
+    return [t.id, t.label, t.color || '', t.tabGroupId || '', _sigValue(t.float || null),
+      t.type === 'browser' ? 'browser:' + (t.url || '') : (t.cwd || ''),
+      _sigValue(t.bgImage || null),
+      t.dead ? 1 : 0, t.agentManaged ? 1 : 0, t.keepOnExit ? 1 : 0, t.locked ? 1 : 0,
+      t.pinLabel ? 1 : 0, t.threadHistory ? 1 : 0,
+      t.toolProvider || '', t.shell || '', t.claudeSessionId || '', _sigValue(t.chat || null)].join('|');
+  }
+
+  function _sigLayout(node) {
+    if (!node) return '-';
+    if (node.type === 'split') {
+      return 'S' + node.id + node.direction + '[' + (node.sizes || []).join(',') + ']' + (node.size || '') +
+        '(' + (node.children || []).map(_sigLayout).join(',') + ')';
+    }
+    if (node.type === 'group') {
+      return 'G' + node.id + node.activeTermId + (node.size || '') + _sigValue(node.tabGroups || null) +
+        _sigValue(node._history || null) + '(' + (node.terminals || []).map(_sigTerm).join(',') + ')';
+    }
+    return '?' + node.type;
+  }
+
+  function _sigSettings() {
+    return [
+      currentThemeName,
+      (typeof currentTheme !== 'undefined' && currentTheme?.bg) || '',
+      currentColorScheme, currentFontSize, currentFontFamily, _sigValue(customFonts),
+      currentLineHeight, currentCursorStyle, currentCursorBlink, currentScrollback,
+      animationsEnabled ? 1 : 0, _lowMem ? 1 : 0, settingsCategory, pinnedCollapsed ? 1 : 0, sidebarMode,
+      showWsProcs ? 1 : 0, hideEmails ? 1 : 0,
+      _sigValue(typeof streamerSettings !== 'undefined' ? streamerSettings : null),
+      notifyOnCommandFinish, notificationSound, terminalLinkTarget, _sigValue(threadSettings),
+      backgroundMode, _sigValue(globalBackgroundImage), backgroundOpacity,
+      _sigValue(chatBackgroundImage), chatBackgroundOpacity,
+      searchEngine, customSearchUrl, defaultTerminalPath || '', defaultShell || '',
+      _sigValue(customShortcuts),
+    ].join('|');
+  }
+
+  function _stateSig() {
+    const sb = document.getElementById('sidebar');
+    const wsSig = workspaces.map(ws => [
+      ws.id, ws.label, ws.activeTermId || '', ws.color || '', _sigValue(ws.icon || null),
+      ws.folderId || '', ws.pinned ? 1 : 0, _sigValue(ws.bgImage || null),
+      ws.bgOpacity == null ? '' : ws.bgOpacity, _sigValue(ws.chat || null), ws.cwd || '',
+      _sigLayout(ws.layout),
+    ].join('\x1f')).join('\x1e');
+    const closedSig = closedThreads.map(t => Object.keys(t)
+      .filter(k => k !== '_files' && k !== '_flowHtml' && k !== '_open').sort()
+      .map(k => k + '=' + _sigValue(t[k])).join(',')).join('\x1e');
+    const folderSig = folders.map(f => [f.id, f.label, f.collapsed ? 1 : 0, f.color || '', f.pinned ? 1 : 0].join('\x1f')).join('\x1e');
+    const sideSig = sideOrder.map(e => e.type + ':' + e.id).join('\x1e');
+    return [STATE_KEY, 'main', _sigSettings(),
+      sb ? (sb.classList.contains('expanded') ? 1 : 0) + ':' + (sb.offsetWidth || '') : '',
+      activeWsId || '', closedSig, folderSig, sideSig, wsSig].join('\x1e');
+  }
+
+  // saveState serializing + writing synchronously measured ~150ms in the
+  // click profile, so it never writes on the caller's stack any more: every
+  // trigger coalesces through one 2s trailing timer (max wait 10s so a
+  // continuous stream of edits cannot starve the save). flushSaveState() is
+  // the immediate path for blur / hidden / beforeunload, and first checks
+  // the signature so an unchanged state writes nothing at all.
+  const _SAVE_COALESCE_MS = 2000;
+  const _SAVE_MAX_WAIT_MS = 10000;
+  const _BOOT_NAV_SAVE_GRACE_MS = 3000;
+  let saveTimer = null;
+  let _saveDueAt = 0;
+  let _saveResolvers = [];
+  let _lastSavedSig = null;
+
+  function scheduleSaveState(delay = _SAVE_COALESCE_MS) {
+    if (_profileSwitching) return Promise.resolve();
+    const now = Date.now();
+    if (!_saveDueAt) _saveDueAt = now + _SAVE_MAX_WAIT_MS;
+    const wait = Math.min(delay, Math.max(50, _saveDueAt - now));
+    return new Promise(resolve => {
+      _saveResolvers.push(resolve);
+      clearTimeout(saveTimer);
+      saveTimer = setTimeout(flushSaveState, wait);
+    });
+  }
+
+  function scheduleNavigationSave() {
+    // First clicks right after boot: a navigation save landing in the click
+    // handler's wake makes the first tab switch jank. Within the grace
+    // period after the splash lifts, hold the (already coalesced) save
+    // until the grace expires.
+    const graceEndsAt = _splashReleasedAt ? _splashReleasedAt + _BOOT_NAV_SAVE_GRACE_MS : 0;
+    const now = Date.now();
+    const delay = graceEndsAt && now < graceEndsAt ? Math.max(_SAVE_COALESCE_MS, graceEndsAt - now) : _SAVE_COALESCE_MS;
+    return scheduleSaveState(delay);
+  }
+
+  // Scheduled entry point for every saveState() caller. The returned promise
+  // resolves once the coalesced flush lands (or is skipped as unchanged) so
+  // callers that chain .then() — the profile switch — still wait for the
+  // write to reach disk before switching profiles.
   function saveState() {
-    clearTimeout(navigationSaveTimer);
+    return scheduleSaveState();
+  }
+
+  function flushSaveState() {
+    clearTimeout(saveTimer);
+    saveTimer = null;
+    _saveDueAt = 0;
+    const resolvers = _saveResolvers;
+    _saveResolvers = [];
+    let result;
+    try { result = _flushSaveStateNow(); } catch (err) { console.warn('[state] save failed:', err); }
+    const done = Promise.resolve(result).catch(() => { });
+    if (resolvers.length) done.then(() => resolvers.forEach(r => r()));
+    return done;
+  }
+
+  function _flushSaveStateNow() {
     // During an in-place profile switch the old profile's final state was
     // already persisted before teardown; suppress any mid-teardown save so the
     // half-torn-down (emptying) state never overwrites it.
@@ -2658,6 +3117,8 @@
     // workspaces/folders/sideOrder. Only merge the settings fields into the
     // shared state and ping the main window to re-apply them.
     if (SETTINGS_ONLY) {
+      const sig = STATE_KEY + '|settings|' + _sigSettings();
+      if (sig === _lastSavedSig) return Promise.resolve();
       const settings = {
         theme: currentThemeName,
         ...(typeof currentTheme !== 'undefined' && currentTheme?.bg ? { bootBg: currentTheme.bg } : {}),
@@ -2670,6 +3131,7 @@
         cursorBlink: currentCursorBlink,
         scrollback: currentScrollback,
         animationsEnabled,
+        lowMem: _lowMem,
         settingsCategory,
         pinnedCollapsed,
         sidebarMode,
@@ -2698,6 +3160,7 @@
         merged = Object.assign(JSON.parse(localStorage.getItem(STATE_KEY) || '{}'), settings);
       } catch { }
       return persistStateToStorage(merged, STATE_KEY).then(() => {
+        _lastSavedSig = sig;
         // The main window reads disk state on this event. Notify only after
         // image/state writes finish, or it can restore the old setting.
         window.electronAPI?.settingsChanged?.();
@@ -2705,6 +3168,8 @@
     }
 
     syncBrowserShortcuts();
+    const sig = _stateSig();
+    if (sig === _lastSavedSig) return Promise.resolve();
     const key = STATE_KEY;
     const state = {
       theme: currentThemeName,
@@ -2718,6 +3183,7 @@
       cursorBlink: currentCursorBlink,
       scrollback: currentScrollback,
       animationsEnabled,
+      lowMem: _lowMem,
       settingsCategory,
       pinnedCollapsed,
       sidebarMode,
@@ -2762,7 +3228,7 @@
         return o;
       }),
     };
-    return persistStateToStorage(state, key);
+    return persistStateToStorage(state, key).then(() => { _lastSavedSig = sig; });
   }
 
   let _bootDiskState;
@@ -2802,6 +3268,7 @@
       if (state.cursorBlink !== undefined) currentCursorBlink = state.cursorBlink;
       if (state.scrollback) currentScrollback = state.scrollback;
       animationsEnabled = state.animationsEnabled !== false;
+      _setLowMem(state.lowMem === true);
       applyAnimationsSetting();
       if (typeof state.settingsCategory === 'string') settingsCategory = state.settingsCategory;
       if (state.pinnedCollapsed !== undefined) pinnedCollapsed = !!state.pinnedCollapsed;
@@ -3200,12 +3667,13 @@
     chatBackgroundImage = ''; chatBackgroundOpacity = 0.85;
   }
 
-  function apiProfilesSwitch(p) {
+  async function apiProfilesSwitch(p) {
     applyProfileKey(p);
     _profileSwitching = true; // block any accidental saveState flush mid-transition
-    // Cover the old profile synchronously so it doesn't flash during the swap.
+    // Cover the old profile and let the splash paint before synchronous teardown blocks the main thread.
     const splash = document.getElementById('splash');
     splash?.classList.remove('hide');
+    await new Promise(r => requestAnimationFrame(() => setTimeout(r, 0)));
     teardownAllWorkspaces();
     return profilesApi().profilesSwitchInPlace(p.id).then(async ok => {
       try {
@@ -3223,10 +3691,11 @@
         // Always release the transition lock + hide the splash, even if the
         // target profile has no state or restore throws — never strand the app.
         _profileSwitching = false;
-        if (splash) splash.classList.add('hide');
+        if (splash) releaseSplashWhenTabsReady(() => splash.classList.add('hide'));
       }
     }).catch(() => {
       _profileSwitching = false;
+      _splashReleasedAt = Date.now();
       if (splash) splash.classList.add('hide');
     });
   }
@@ -3508,6 +3977,7 @@
 
   let workspacePaneRevision = 0;
   function switchWorkspacePane() {
+    _lastSwitchAt = performance.now(); // warm-up yields while the user is switching/typing
     const revision = ++workspacePaneRevision;
     const area = document.getElementById('pane-area');
     const wsp = activeWs();
@@ -3575,6 +4045,8 @@
         if (entry.pending && isTermOnScreen(wsp, entry.id)) restorePendingTerminal(entry);
       }
     }
+    // Re-show (cached container or not): re-attach WebGL for visible terminals.
+    _syncVisibleRenderers(wsp);
     syncThreadPanel(); // restore chat surfaces after their slots have been reattached
 
     // A freshly built container (or a cached one from a previous session) has no
@@ -3606,6 +4078,7 @@
         focusSlot(active);
         if (active.type !== 'browser') active.term?.focus();
       }
+      _syncVisibleRenderers(wsp); // layout settled + focus set: attach WebGL, blink only on focused
       updateFocusedGroup();
       syncBrowserSlots();
     }));
@@ -3748,6 +4221,33 @@
   // Below Chromium's ~16 context cap; keeps WebGL available to the active and
   // recently-active terminals without ever exhausting the pool (blank canvas).
   const _WEBGL_MAX = 8;
+  // Weak machines (integrated pre-UHD Intel iGPUs like the HD 520 in an
+  // i5-6300U, ≤4 threads, or ≤4GB RAM). Drives body.low-cpu
+  // (applyCornerStyle) and the animations gate — NOT the renderer: every
+  // machine keeps WebGL (see _syncWebgl); Canvas is only the fallback when
+  // WebGL is unavailable or its context is evicted/lost.
+  function _detectLowPerf() {
+    if ((navigator.hardwareConcurrency || 8) <= 4) return true;
+    if ((navigator.deviceMemory || 8) <= 4) return true;
+    try {
+      const gl = document.createElement('canvas').getContext('webgl');
+      if (!gl) return false;
+      const ext = gl.getExtension('WEBGL_debug_renderer_info');
+      const r = String(ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER) || '');
+      gl.getExtension('WEBGL_lose_context')?.loseContext();
+      return /hd graphics [2-6]\d{2,3}/i.test(r) || /swiftshader/i.test(r);
+    } catch { return false; }
+  }
+  let _lowPerf = _detectLowPerf();
+  // Low-memory mode (Settings toggle, default off): Canvas terminal renderer; main also
+  // reads the flag file at startup to disable GPU acceleration (restart-required).
+  let _lowMem = false;
+  try { _lowMem = localStorage.getItem('tv-lowmem') === '1'; } catch {}
+  function _setLowMem(on) {
+    _lowMem = !!on;
+    try { on ? localStorage.setItem('tv-lowmem', '1') : localStorage.removeItem('tv-lowmem'); } catch {}
+    window.electronAPI?.setLowMem?.(_lowMem);
+  }
   // (Measured: WebGL contexts are cheap once GPU tile rasterization is off
   // in main — the tile textures, not GL contexts, were the GPU memory.)
   // Keep an explicitly selected Courier font, but don't fall back to its thin,
@@ -3758,9 +4258,38 @@
       "'Cascadia Mono', 'Menlo', 'DejaVu Sans Mono', 'Liberation Mono', monospace");
   }
 
+  // The WebGL/Canvas renderer scripts are no longer <script> tags in index.html:
+  // their parse cost is only paid on the first terminal that needs a GPU/canvas
+  // renderer (the DOM renderer paints until then). Loads are deduped per addon;
+  // resolves false (never rejects) when the script or its global is missing, so
+  // callers fall back to the DOM renderer instead of retrying every sync.
+  const _rendererAddonLoads = {};
+  function _ensureRendererAddon(kind) {
+    const present = () => kind === 'webgl' ? typeof WebglAddon !== 'undefined' : typeof CanvasAddon !== 'undefined';
+    if (present()) return Promise.resolve(true);
+    if (!_rendererAddonLoads[kind]) {
+      _rendererAddonLoads[kind] = new Promise(resolve => {
+        const s = document.createElement('script');
+        s.src = `vendor/xterm/xterm-addon-${kind}.js`;
+        s.onload = () => resolve(present());
+        s.onerror = () => resolve(false);
+        document.head.append(s);
+      });
+    }
+    return _rendererAddonLoads[kind];
+  }
+
   function _useCanvas(entry) {
     const term = entry.term;
-    if (term._canvasAddon) return;
+    if (term._canvasAddon || entry._canvasFailed) return;
+    if (typeof CanvasAddon === 'undefined') {
+      _ensureRendererAddon('canvas').then(ok => {
+        if (!ok) { entry._canvasFailed = true; return; }
+        // Still wanted (no WebGL won the race, terminal not disposed meanwhile)?
+        if (entry.term === term && !term._webglAddon) _useCanvas(entry);
+      });
+      return;
+    }
     try {
       const addon = new CanvasAddon.CanvasAddon();
       term.loadAddon(addon);
@@ -3801,6 +4330,7 @@
   const _PARK_GRACE_MS = 8000;
   function _parkTermRenderers(entry) {
     const term = entry?.term;
+    _cancelWebglAttach(entry);
     entry._parkTimer = null;
     if (!term || entry.dead) return;
     // Shown again meanwhile (a show path that missed _syncWebgl): leave it.
@@ -3811,6 +4341,11 @@
     try { term._canvasAddon?.dispose(); } catch {}
     term._canvasAddon = null;
     entry._parked = true;
+  }
+  function _cancelWebglAttach(entry) {
+    if (entry._webglIdleId == null) return;
+    try { if (entry._webglIdleRaf) cancelAnimationFrame(entry._webglIdleId); else window.cancelIdleCallback?.(entry._webglIdleId); } catch { }
+    entry._webglIdleId = null; entry._webglIdleRaf = false; entry._webglQueued = false;
   }
   function _schedulePark(entry) {
     if (!entry?.term || entry._parked || entry._parkTimer) return;
@@ -3825,25 +4360,50 @@
     visible = visible && (!entry.threadHistory || entry._cliView);
     if (visible) { clearTimeout(entry._parkTimer); entry._parkTimer = null; entry._parked = false; }
     if (!visible || entry._webglUnavailable) {
-      if (!term._webglAddon && !entry._parked) _useCanvas(entry);
+      // No Canvas placeholder before WebGL: hidden terminals stay on the
+      // DOM renderer until shown, when _syncWebgl attaches WebGL directly.
+      _cancelWebglAttach(entry); // a deferred attach queued while shown is stale the moment it hides
       _schedulePark(entry);
       return;
     }
     if (term._webglAddon) { entry._webglLastUse = performance.now(); return; }
+    if (_lowMem) { _useCanvas(entry); return; } // low-memory mode: Canvas renderer (no GL contexts/textures)
     // Show paths (tab click, new tab, CLI view) pass defer: creating the GL
     // context + shaders blocks the click handler for ~60ms (measured), while
     // the DOM renderer paints the first frame fine. Attach in the next idle
     // slice instead; a switch away meanwhile just leaves it parked/DOM.
-    if (defer && !entry._webglQueued) {
+    if (defer) {
+      // Already queued: return. Falling through to the synchronous attach
+      // below made activateTerminal pay full shader compile (~370ms)
+      // whenever ensureTerminal/_openTermIfSlot re-synced after the slot
+      // flip had queued the attach moments earlier in the same handler.
+      if (entry._webglQueued) return;
       entry._webglQueued = true;
       const attach = () => {
-        entry._webglQueued = false;
+        entry._webglQueued = false; entry._webglIdleId = null;
         if (!entry.term || entry.dead || entry.threadHistory && !entry._cliView) return;
         if (!entry.el || entry.el.offsetParent === null || entry.el.style.display === 'none') return;
         _syncWebgl(entry, true);
       };
-      if (window.requestIdleCallback) requestIdleCallback(attach, { timeout: 600 });
-      else requestAnimationFrame(() => setTimeout(attach, 0));
+      // Keep the idle/rAF handle so hiding the terminal can cancel the
+      // callback outright instead of letting a queue of stale attaches
+      // (each a createProgram + handleResize burst) fire after splash.
+      if (window.requestIdleCallback) entry._webglIdleId = requestIdleCallback(attach, { timeout: 600 });
+      else { entry._webglIdleRaf = true; entry._webglIdleId = requestAnimationFrame(() => setTimeout(attach, 0)); }
+      return;
+    }
+    if (typeof WebglAddon === 'undefined') {
+      // Renderer script not fetched yet: load it async (DOM renderer paints
+      // meanwhile) and re-sync once it lands, instead of throwing into the
+      // WebGL-unavailable path below. Guarded so parallel syncs queue one load.
+      if (!entry._webglLoadQueued) {
+        entry._webglLoadQueued = true;
+        _ensureRendererAddon('webgl').then(ok => {
+          entry._webglLoadQueued = false;
+          if (!ok) { entry._webglUnavailable = true; if (entry.term === term) _useCanvas(entry); return; }
+          if (entry.term === term && !entry.dead) _syncWebgl(entry, true);
+        });
+      }
       return;
     }
     let live = 0, oldest = null, oldestT = Infinity;
@@ -3877,6 +4437,79 @@
       _releaseWebgl(entry);
       console.warn('[terminal] WebGL unavailable; using Canvas', e);
     }
+  }
+  // Re-attach WebGL for every terminal of a workspace being shown, and let
+  // only the focused terminal blink its cursor. Cached containers and parked
+  // terminals bypass _openTermIfSlot/buildNodeDom on re-show, so without this
+  // they would stay on the DOM renderer (or keep blinking in every split).
+  // Incremental: cache the last-synced visible set per workspace and only
+  // _syncWebgl entries whose visibility changed (newly shown attach, newly
+  // hidden park) instead of reading offsetParent for every terminal on every
+  // show path — that layout sweep cost ~110ms on the first tab click after
+  // boot. Visibility comes from layout state (isTermOnScreen), which the
+  // show paths have already updated before calling this: every transition
+  // to shown still ends here with a sync, and direct _syncWebgl calls on
+  // other show paths (buildNodeDom, addTerminal, setChatView) are unchanged.
+  // Still-visible entries only get their WebGL LRU timestamp touched (the
+  // _syncWebgl visible fast-path did the same), and the focused entry's
+  // cursorBlink is re-applied on every call so focus/setting changes land.
+  const _syncedRenderersByWs = new Map(); // wspId -> { visible: Map<termId,{entry,term}>, focused }
+  function _syncVisibleRenderers(wsp) {
+    if (!wsp) return;
+    const focusedId = typeof focusedSlotId === 'string' ? focusedSlotId : null;
+    const blinkOn = typeof currentCursorBlink === 'boolean' ? currentCursorBlink : true;
+    const setBlink = (entry, blink) => {
+      if (entry?.term && entry.term.options.cursorBlink !== blink) entry.term.options.cursorBlink = blink;
+    };
+    const prev = _syncedRenderersByWs.get(wsp.id) || { visible: new Map(), focused: null };
+    const canLogical = typeof isTermOnScreen === 'function';
+    // One layout walk for the visible set instead of isTermOnScreen()'s
+    // findGroupContainingTerm() per terminal (O(terms × layout) → O(layout)).
+    // Same rule as isTermOnScreen: active term of each group (unless
+    // maximized away), plus every floating terminal; only for the active ws.
+    let visibleIds = null;
+    if (canLogical && wsp.id === activeWsId) {
+      visibleIds = new Set();
+      const walk = n => {
+        if (!n) return;
+        if (n.type === 'split') { n.children.forEach(walk); return; }
+        if (n.type !== 'group') return;
+        if (!wsp._maximizedGroupId || wsp._maximizedGroupId === n.id) {
+          if (n.activeTermId) visibleIds.add(n.activeTermId);
+        }
+        for (const t of n.terminals || []) if (t.float) visibleIds.add(t.id);
+      };
+      walk(wsp.layout);
+    }
+    const next = new Map();
+    let focusedEntry = null;
+    for (const t of getWorkspaceTerminals(wsp)) {
+      if (!t || t.type === 'browser' || !t.term) continue;
+      if (focusedId && t.el && t.el.id === focusedId) focusedEntry = t;
+      const visible = visibleIds ? visibleIds.has(t.id)
+        : canLogical ? isTermOnScreen(wsp, t.id) : (!!t.el && t.el.style.display !== 'none');
+      if (visible) next.set(t.id, { entry: t, term: t.term });
+    }
+    // Newly hidden (or replaced): hide-sync so they park + stop blinking.
+    for (const [id, cached] of prev.visible) {
+      const now = next.get(id);
+      if (now && now.entry === cached.entry && now.term === cached.term) continue;
+      _syncWebgl(cached.entry, false, true);
+      setBlink(cached.entry, false);
+    }
+    if (prev.focused && prev.focused !== focusedEntry) setBlink(prev.focused, false);
+    // Newly shown (or replaced): attach WebGL (deferred) + blink only if focused.
+    for (const [id, now] of next) {
+      const cached = prev.visible.get(id);
+      if (cached && cached.entry === now.entry && cached.term === now.term) {
+        if (now.term._webglAddon) now.entry._webglLastUse = performance.now();
+        continue;
+      }
+      _syncWebgl(now.entry, true, true);
+      setBlink(now.entry, focusedEntry === now.entry ? blinkOn : false);
+    }
+    if (focusedEntry && next.has(focusedEntry.id)) setBlink(focusedEntry, blinkOn);
+    _syncedRenderersByWs.set(wsp.id, { visible: next, focused: focusedEntry });
   }
   // Minimizing/backgrounding the window hides every slot at once: schedule a
   // park for each terminal instead of holding their GPU textures indefinitely.
@@ -4205,25 +4838,25 @@
     };
     const meta = document.createElement('div'); meta.className = 'claude-image-meta';
     const label = document.createElement('span'); label.className = 'claude-image-title'; label.textContent = ref.label;
-    meta.innerHTML = '<i class="ph ph-circle-notch"></i>'; meta.append(label);
+    meta.innerHTML = '<i class="ph ph-circle-notch"></i>'; meta.append(label); meta.classList.add('has-meta-icon');
     claudeRefPop.replaceChildren(meta);
     claudeRefPop.hidden = false; place();
     let found = null;
     try { found = await loadClaudeRef(entry, ref, prompt); } catch (err) { console.error('[claude-ref]', err); }
     if (token !== claudeRefHoverToken) return;
     const info = document.createElement('span');
-    meta.replaceChildren(label, info);
+    meta.replaceChildren(label, info); meta.classList.remove('has-meta-icon'); claudeRefPop.classList.remove('cite-has-img', 'cite-has-pre');
     if (found?.src || found?.text != null) meta.append(Object.assign(document.createElement('span'), { className: 'claude-image-hint', textContent: claudeRefHint }));
     if (found?.src) {
       const img = document.createElement('img'); img.alt = ref.label; img.src = found.src;
       img.onload = () => { if (token === claudeRefHoverToken) { info.textContent = `${img.naturalWidth}×${img.naturalHeight}`; place(); } };
-      claudeRefPop.replaceChildren(img, meta);
+      claudeRefPop.replaceChildren(img, meta); claudeRefPop.classList.add('cite-has-img');
     } else if (found?.text != null) {
       info.textContent = `${lineBreaks(found.text) + 1} lines · ${found.text.length.toLocaleString()} chars`;
-      claudeRefPop.replaceChildren(claudeRefPre(found.text, 18), meta);
+      claudeRefPop.replaceChildren(claudeRefPre(found.text, 18), meta); claudeRefPop.classList.add('cite-has-pre');
     } else {
       label.textContent = found?.error || `${ref.label} wasn't found in this pane or Claude's history`;
-      meta.replaceChildren(Object.assign(document.createElement('i'), { className: 'ph ph-warning-circle' }), label);
+      meta.replaceChildren(Object.assign(document.createElement('i'), { className: 'ph ph-warning-circle' }), label); meta.classList.add('has-meta-icon');
     }
     place();
   }
@@ -4785,7 +5418,15 @@
   }
 
   function _openTermIfSlot(entry) {
-    if (entry._termOpened || !entry.term) return;
+    if (!entry.term) return;
+    // Already opened: ensureTerminal reaches here on every show, so re-sync
+    // the renderer (a parked terminal must re-attach WebGL when re-shown).
+    if (entry._termOpened) {
+      const shown = !!entry.el && entry.el.offsetParent !== null && entry.el.style.display !== 'none';
+      _syncWebgl(entry, shown, true);
+      if (shown) _flushLazyOutput(entry); // replay output buffered while hidden (ensureTerminal flushes too; no-op then)
+      return;
+    }
     const wrap = entry.el?.querySelector(':scope > .term-wrap');
     if (!wrap) return; // no slot yet (or a chat bottom panel, opened by its caller)
     entry.term.open(wrap);
@@ -4804,10 +5445,28 @@
       });
     });
   }
+  // Replay drains in slices: a busy hidden tab can hold 256KB, and writing it
+  // all synchronously reparsed the whole buffer inside the switch handler
+  // (measured 610ms longtask). Small buffers (the common prompt case) still
+  // land in one write; large ones drain 32KB per macrotask while live output
+  // buffers behind them (write paths check _flushing), preserving order.
   function _flushLazyOutput(entry) {
-    if (!entry._lazyBuf || !entry.term) return;
-    const buf = entry._lazyBuf; entry._lazyBuf = '';
-    entry.term.write(buf);
+    if (!entry._lazyBuf || !entry.term || entry._flushing) return;
+    if (entry._lazyBuf.length <= 32768) {
+      const buf = entry._lazyBuf; entry._lazyBuf = '';
+      entry.term.write(buf);
+      return;
+    }
+    entry._flushing = true;
+    const step = () => {
+      if (!entry.term || entry.dead) { entry._flushing = false; return; }
+      const slice = entry._lazyBuf.slice(0, 32768);
+      entry._lazyBuf = entry._lazyBuf.slice(32768);
+      entry.term.write(slice);
+      if (entry._lazyBuf) setTimeout(step, 0);
+      else entry._flushing = false;
+    };
+    step();
   }
   // The one lazy getter: create the xterm (and addons) on first use, open it
   // into its slot when it has one, and replay buffered PTY output. Safe to
@@ -4823,8 +5482,8 @@
       lineHeight: currentLineHeight,
       cursorBlink: currentCursorBlink,
       cursorStyle: currentCursorStyle,
-      scrollback: currentScrollback,
-      allowTransparency: true,
+      scrollback: _lowPerf ? Math.min(currentScrollback, 2000) : currentScrollback, // weak machines: cap the buffer (measured ~2.2MB heap per 1000 lines per terminal); setting still applies on stronger hosts
+      allowTransparency: entry._bgTransparent, // opaque unless a bg image shows through: alpha blending every cell costs frames on weak iGPUs
       allowProposedApi: true,
       macOptionIsMeta: true,
       drawBoldTextInBrightColors: true,
@@ -4850,7 +5509,7 @@
 
     term.onData(data => {
       if (entry.threadHistory && !entry._cliView) return; // a Chat tab's terminal is typed into only while it shows
-      if (wsReady) sendStdin(id, new TextEncoder().encode(data));
+      if (wsReady) sendStdin(id, _stdinEncoder.encode(data));
       if (/[\r\x03\x04]/.test(data)) {
         refreshWorkspaceProcsSoon();
       }
@@ -4963,6 +5622,7 @@
       if (r.at + r.length > boundary) continue;
       text = text.slice(0, r.at) + r.token + text.slice(r.at + r.length); boundary = r.at;
       _privateTokens.set(r.token, r.value);
+      if (_privateTokens.size > 500) _privateTokens.delete(_privateTokens.keys().next().value);
     }
     return text;
   }
@@ -5017,7 +5677,8 @@
       if (!copyBound && term.element) { term.element.addEventListener('copy', privateCopy, true); copyBound = true; }
     };
     bindPrivateCopy(); term.onRender(bindPrivateCopy); // This terminal may not be opened yet.
-    let decos = [], timer = false, waiting = false;
+    let decos = [], raf = 0, waiting = false, microQueued = false, scansThisFrame = 0, frameReset = false;
+    let cachedUsers, userTest = null, privateCells = EMAIL_RE;
     term._privateSelectionText = text => {
       const position = term.getSelectionPosition?.();
       if (position) {
@@ -5060,7 +5721,16 @@
     const typed = (y, x) => inputs.some(i => i.marker.line === y && x >= i.x && cellsText(y, 0, i.x) === i.prefix);
     const clear = () => { decos.forEach(d => d.marker.dispose()); decos = []; };
     const scan = () => {
-      timer = false;
+      raf = 0; microQueued = false; scansThisFrame++;
+      // Gate: no chunk ever carried private-looking data (writePtyData sets
+      // _maybePrivate), or both blurs are off (the body classes already show
+      // the decos' cells). Email blur alone (hideEmails, usernames shown)
+      // still scans. Clear privacy-pending: soon() may have added it.
+      if (term._maybePrivate === false || (threadSettings.usernames !== 'blur' && !hideEmails)) {
+        waiting = false;
+        term.element?.classList.remove('privacy-pending');
+        return;
+      }
       // A hidden tab (background tabs at startup) measures cells as 0px, and xterm never resizes a
       // decoration it created then: wait until the terminal renders with a real size.
       // Its first frame once shown paints rows before these decorations exist, so the screen stays
@@ -5075,11 +5745,18 @@
       const buf = term.buffer.active, top = buf.viewportY, bottom = top + term.rows;
       if (threadSettings.usernames === 'blur') {
         const learned = _termUsers.size;
-        for (let y = top; y < bottom; y++) learnTerminalUsernames(buf.getLine(y)?.translateToString(true));
+        for (let y = top; y < bottom; y++) {
+          const lt = buf.getLine(y)?.translateToString(true);
+          if (lt && (lt.includes('/') || lt.includes('\\'))) learnTerminalUsernames(lt);
+        }
         if (_termUsers.size !== learned) refreshTerminalTabLabels();
       }
       const usernames = threadSettings.usernames === 'blur' && terminalUsernamePattern();
-      const privateCells = usernames ? new RegExp(`${EMAIL_RE.source}|${usernames.source}`, 'gi') : EMAIL_RE;
+      if (usernames !== cachedUsers) { // rebuilt only when the learned set changes
+        cachedUsers = usernames;
+        privateCells = usernames ? new RegExp(`${EMAIL_RE.source}|${usernames.source}`, 'gi') : EMAIL_RE;
+        userTest = usernames ? new RegExp(usernames.source, 'i') : null;
+      }
       // Drop blurs that were trimmed, or whose cells now hold other text (redraws, reflow).
       // A revealed one is kept while stale: TUIs erase and rewrite lines, so the same address
       // usually comes back at the same cells, or a row or two away.
@@ -5098,11 +5775,11 @@
       for (let y = top; y < bottom; y++) {
         const line = buf.getLine(y);
         const text = line?.translateToString(true) || '';
-        if (!text.includes('@') && !usernames) continue;
+        if (!text.includes('@') && (!usernames || !userTest.test(text))) continue; // termRow below is the expensive part; no match is possible without '@' or a known username
         const row = termRow(line, y);
         for (const m of row.text.matchAll(privateCells)) {
           const x = row.pos[m.index].x - 1, w = row.pos[m.index + m[0].length - 1].x - x;
-          const username = !!(usernames && m[0].match(usernames));
+          const username = !!(userTest && userTest.test(m[0]));
           if (username && typed(y, x)) continue;
           const at = decos.find(d => d.marker.line === y && d.x === x);
           if (at?.text === m[0] && at.username === username) { at.stale = false; continue; }
@@ -5138,9 +5815,29 @@
         }
       }
     };
-    // A microtask, not a timeout: it runs after the write is parsed and before xterm's next
-    // animation-frame render, so an address is never painted unblurred.
-    const soon = () => { if (!timer) { timer = true; queueMicrotask(scan); } };
+    // The scan normally runs as a microtask right after the write is parsed,
+    // before xterm's animation-frame render paints it, so decorations are in
+    // place for the first paint and the screen never flashes. Only a handful
+    // of scans run per frame: past that (a flood landing within one frame)
+    // the scan coalesces to the next rAF instead, and the screen is masked
+    // until it lands so no frame paints private cells unblurred; scan lifts
+    // the mask the frame after it has drawn the blurs. A time-based budget
+    // is not enough: a TUI or shell redraw landing just before a keystroke
+    // echo exhausted it every letter, masking the screen (and, under
+    // visibility:hidden, dropping keyboard focus to <body> for good).
+    // Clean terminals (and privacy off) skip the mask.
+    const soon = () => {
+      if (raf || microQueued) return;
+      if (scansThisFrame < 4) {
+        microQueued = true; queueMicrotask(scan);
+        if (!frameReset) { frameReset = true; requestAnimationFrame(() => { scansThisFrame = 0; frameReset = false; }); }
+        return;
+      }
+      if (term._maybePrivate !== false && (hideEmails || threadSettings.usernames === 'blur')) {
+        term.element?.classList.add('privacy-pending');
+      }
+      raf = requestAnimationFrame(scan);
+    };
     term._refreshPrivacy = soon;
     term.onRender(() => { if (waiting) soon(); });
     term.onWriteParsed(soon);
@@ -5469,10 +6166,11 @@
 
     renderSidebar();
     saveState();
+    _syncBrowserFocusPoll(); // first browser tab: start the 100ms focus poll now (ticker syncs the rest)
     return entry;
   }
 
-  function getSlotDimensions(entry) {
+  function computeSlotDimensions(entry) {
     if (entry && entry.fit && typeof entry.fit.proposeDimensions === 'function') {
       try {
         const d = entry.fit.proposeDimensions();
@@ -5488,6 +6186,22 @@
     return { cols: 80, rows: 24 };
   }
 
+  // Boot/layout loops measure many slots back-to-back; interleaving each read
+  // with the creates that follow forces a fresh layout per terminal. Batch
+  // callers prefetch every entry's dimensions up front (one layout pass), then
+  // getSlotDimensions serves the prefetched values until the batch ends.
+  let _slotPrefetch = null;
+  function getSlotDimensions(entry) {
+    if (_slotPrefetch && entry && _slotPrefetch.has(entry)) return _slotPrefetch.get(entry);
+    return computeSlotDimensions(entry);
+  }
+  function prefetchSlotDimensions(entries) {
+    const prev = _slotPrefetch;
+    _slotPrefetch = new Map();
+    for (const e of entries) if (e && !_slotPrefetch.has(e)) _slotPrefetch.set(e, computeSlotDimensions(e));
+    return () => { _slotPrefetch = prev; };
+  }
+
   // The tab bar's chat button used to rely on :has() rules that re-styled the whole group (and every
   // transcript summary) whenever a slot's display changed. Mirror the active slot's state on the group
   // instead, so the style invalidation stays limited to the button.
@@ -5499,16 +6213,22 @@
     groupEl.classList.toggle('tg-cli-view', cli);
     groupEl.classList.toggle('tg-cli-no-agent', cli && !h);
     groupEl.classList.toggle('tg-agent-tab', !!activeTerm && !activeTerm.threadHistory && !!h);
+    const dockSide = groupEl.querySelector('.tg-dock-side');
+    groupEl.classList.toggle('tg-has-dock-side', !!dockSide && !dockSide.hidden);
+    const parEl = activeTerm?.el?.querySelector('.thr-parent');
+    groupEl.classList.toggle('tg-parent-shown', !!parEl && !parEl.hidden);
   }
 
   function activateTerminal(wsId, termId) {
     const wsp = findWs(wsId);
     if (!wsp) return;
+    _lastSwitchAt = performance.now(); // warm-up yields while the user is switching/typing
     const target = getWorkspaceTerminals(wsp).find(t => t.id === termId);
     if (target?._closePending) return;
     const hasBrowserOverlay = getWorkspaceTerminals(wsp).some(x => x.type === 'browser' && x.browserContainer);
     // Recently used tabs across the workspace (newest last): closing a floating tab goes back to the one used before it.
     const prev = wsp.activeTermId;
+    const groupPrevTermId = findGroupContainingTerm(wsp.layout, termId)?.activeTermId;
     if (prev && prev !== termId) wsp._recent = [...(wsp._recent || []).filter(id => id !== prev && id !== termId), prev].slice(-20);
     wsp.activeTermId = termId;
     // A floating tab is always shown: activating it leaves its group's tab bar as it is.
@@ -5538,10 +6258,12 @@
       if (group) {
         const groupEl = document.getElementById('group-' + group.id);
         if (groupEl) {
-          // Update tab active state
-          groupEl.querySelectorAll('.tg-tab').forEach(tab => {
-            tab.classList.toggle('active', tab.dataset.termid === termId);
-          });
+          // Update tab active state: only the old and new tabs can change.
+          const tabElFor = id => id ? groupEl.querySelector(`.tg-tab[data-termid="${id}"]`) : null;
+          const prevTabEl = tabElFor(groupPrevTermId);
+          if (prevTabEl && groupPrevTermId !== termId) prevTabEl.classList.remove('active');
+          const newTabEl = tabElFor(termId);
+          if (newTabEl) newTabEl.classList.add('active');
           activeGroupEl = groupEl;
           // Sync group color from active tab
           const activeTab = groupEl.querySelector('.tg-tab.active');
@@ -5550,8 +6272,12 @@
           } else {
             groupEl.style.removeProperty('--group-tab-color');
           }
-          // Toggle slot visibility + suspend/resume browser tabs
+          // Toggle slot visibility + suspend/resume browser tabs. Only the
+          // previously-active and newly-active slots change visibility, so
+          // only touch those two — walking every terminal in the group (slot
+          // lookup + _syncWebgl) made the click handler scale with tab count.
           group.terminals.forEach(t => {
+            if (t.id !== termId && t.id !== prev && t.id !== groupPrevTermId) return;
             const slot = !t.float && document.getElementById('slot-' + t.id);
             if (!slot) return;
             const isActive = t.id === termId;
@@ -5583,7 +6309,20 @@
       // syncThreadPanel repositions chat surfaces (and pairs side panels) itself; doing it here
       // as well walked every group twice on each tab click.
       const chatNeedsSync = t?.threadHistory && t.el && (curChat() !== t || thrPage.parentElement !== t.el);
-      if (!chatNeedsSync) syncChatPanels(wsp); // a thread's side chat panel shows (or goes) with this selection
+      // Non-thread targets only need the side chat hidden/shown with the flip:
+      // run it in the pre-paint rAF (coalesced — rapid switches sync once, for
+      // the latest selection) instead of walking every group synchronously in
+      // the click handler. rAF callbacks run before the next paint, so there
+      // is no visible frame with a stale chat panel.
+      if (!chatNeedsSync) {
+        if (!wsp._chatSyncQueued) {
+          wsp._chatSyncQueued = true;
+          requestAnimationFrame(() => {
+            wsp._chatSyncQueued = false;
+            if (activeWsId === wsId) syncChatPanels(wsp);
+          });
+        }
+      }
       if (chatNeedsSync) {
         _preferChat = t;
         syncThreadPanel();
@@ -5639,6 +6378,7 @@
       requestAnimationFrame(() => requestAnimationFrame(syncOverlay));
       setTimeout(syncOverlay, 100);
     }
+    _syncVisibleRenderers(wsp); // re-show: attach WebGL (other groups/floats too), blink only on focused
     scheduleIdleWarmup(); // MRU changed: warm the next likely tabs during idle
     scheduleNavigationSave();
   }
@@ -6231,7 +6971,11 @@
     if (!entry.term || entry.dead || findTermById(entry.id)?.term !== entry) return;
     const { cols, rows } = entry.term;
     if (cols > 0 && rows > 0) {
-      entry._resizedAt = Date.now(); // writePtyData holds the redraw that follows
+      // writePtyData holds the redraw that follows a REAL size change. The
+      // same grid is resent on every Enter resync, though: stamping it again
+      // held the command's echo behind a 24ms quiet window for no redraw.
+      if (entry._sentCols !== cols || entry._sentRows !== rows) entry._resizedAt = Date.now();
+      entry._sentCols = cols; entry._sentRows = rows;
       sendControl({ type: 'resize', id: entry.id, cols, rows });
     }
   }
@@ -6244,7 +6988,7 @@
     clearTimeout(entry._phoneTimer);
     entry._phoneTimer = setTimeout(() => fitTerm(entry, true), PHONE_HOLD_MS + 50);
   }
-  function fitTerm(entry, immediate = false) {
+  function fitTerm(entry, immediate = false, rectHint = null) {
     if (!entry || !entry.el || entry.type === 'browser' || !entry.term || !entry.fit) return;
     if (entry.dead || entry._draggingBottomTerminal) return;
     // A phone is showing it: it stays at the phone's size until the phone lets go (termRelease) or stops checking in.
@@ -6258,11 +7002,48 @@
     if (entry.el.style.display === 'none' || entry.el.offsetParent === null) return;
     // Guard against zero-size slots (flex not settled yet) — FitAddon would
     // measure 0x0 and resize the terminal to 1x1, corrupting the buffer.
-    const rect = entry.el.getBoundingClientRect();
-    if (rect.width < 20 || rect.height < 20) return;
+    // The slot observer passes its contentRect so this fit need not
+    // re-measure in the rAF; any settle delta self-corrects on the next
+    // ResizeObserver fire.
+    // Fast path with NO layout read: the ResizeObserver already reported
+    // this slot's exact size after layout (_slotSize, null while hidden or
+    // zero). If the last fit used that size and the grid/font still match,
+    // the answer cannot have changed — skip the getBoundingClientRect()
+    // below, which forces a sync layout on every switch-back after a
+    // display flip. A resize while hidden nulls _slotSize (zero rect), so
+    // the first show after it always takes the measuring path.
+    if (!rectHint) {
+      const fc0 = entry._fitCache, ss = entry._slotSize;
+      if (fc0 && ss && fc0.w === ss.w && fc0.h === ss.h && fc0.cols === entry.term.cols && fc0.rows === entry.term.rows
+        && fc0.fontSize === entry.term.options.fontSize && fc0.fontFamily === entry.term.options.fontFamily && fc0.lineHeight === entry.term.options.lineHeight) {
+        if (immediate) syncTerminalSize(entry);
+        return;
+      }
+    }
+    let sizeW = 0, sizeH = 0;
+    if (rectHint) {
+      if (rectHint.width < 20 || rectHint.height < 20) return;
+      sizeW = rectHint.width; sizeH = rectHint.height;
+    } else {
+      const rect = entry.el.getBoundingClientRect();
+      if (rect.width < 20 || rect.height < 20) return;
+      sizeW = rect.width; sizeH = rect.height;
+    }
+    // Same pixel size, grid and font metrics as the last fit: FitAddon would
+    // only recompute the identical cols/rows, so skip the measure entirely
+    // (switch/resize paths refit constantly). The font-metric fields guard
+    // zoom/settings changes, which must refit at the same pixel size. A
+    // pending resize timer is left alone — it syncs the (correct) grid.
+    const fc = entry._fitCache;
+    if (fc && fc.w === sizeW && fc.h === sizeH && fc.cols === entry.term.cols && fc.rows === entry.term.rows
+      && fc.fontSize === entry.term.options.fontSize && fc.fontFamily === entry.term.options.fontFamily && fc.lineHeight === entry.term.options.lineHeight) {
+      if (immediate) syncTerminalSize(entry);
+      return;
+    }
     try {
       // Frontend fits instantly for snappy visual feedback
       entry.fit.fit();
+      entry._fitCache = { w: sizeW, h: sizeH, cols: entry.term.cols, rows: entry.term.rows, fontSize: entry.term.options.fontSize, fontFamily: entry.term.options.fontFamily, lineHeight: entry.term.options.lineHeight };
       // Keep drag updates coalesced, but never capture a stale grid in a timer.
       if (entry._resizeTimeout) clearTimeout(entry._resizeTimeout);
       if (immediate) syncTerminalSize(entry);
@@ -6284,18 +7065,23 @@
       const id = slot.id.slice(5);
       const found = findTermById(id);
       if (!found || !found.term || found.term.type === 'browser' || found.term._draggingBottomTerminal) continue;
+      // Record the RO-reported size for fitTerm's no-layout-read fast path;
+      // a zero rect (hidden / collapsing) invalidates it.
+      found.term._slotSize = (en.contentRect.width >= 20 && en.contentRect.height >= 20)
+        ? { w: en.contentRect.width, h: en.contentRect.height } : null;
       if (found.term.el && (found.term.el.style.display === 'none' || found.term.el.offsetParent === null)) continue;
       // Skip zero-size transients (flex not yet settled)
       if (en.contentRect.width < 20 || en.contentRect.height < 20) continue;
-      // No size dedupe here: ResizeObserver only fires on real changes, and a
-      // cache updated only by this observer goes stale when a pane is fitted
-      // elsewhere (e.g. after a suppressed sash/window resize). Returning to
-      // the cached width then skipped the refit, leaving a narrow grid in a
-      // wide pane and TUIs cut off. FitAddon is a no-op when the grid matches.
+      // Pass the RO contentRect into fitTerm: redundant same-size fires are
+      // skipped there against a cache refreshed by every fit path and
+      // validated against the terminal's current cols/rows, so a pane
+      // fitted elsewhere (e.g. after a suppressed sash/window resize) can
+      // never be skipped with a stale-size grid.
+      const rect = { width: en.contentRect.width, height: en.contentRect.height };
       if (found.term._fitObserverRaf) cancelAnimationFrame(found.term._fitObserverRaf);
       found.term._fitObserverRaf = requestAnimationFrame(() => {
         found.term._fitObserverRaf = null;
-        fitTerm(found.term);
+        fitTerm(found.term, false, rect);
       });
     }
   });
@@ -6497,6 +7283,9 @@
       if (active.type !== 'browser') active.term?.focus();
     }
     updateFocusedGroup();
+    // Maximize hid the other groups and restore rebuilt this one: re-sync
+    // renderers so the shown pane re-attaches WebGL and hidden panes park.
+    _syncVisibleRenderers(wsp);
 
     // Fit terminals after layout settles — 0ms can fire before the
     // display/position changes above have actually been painted.
@@ -6563,14 +7352,31 @@
     else if (contentRight > cur + tabs.clientWidth) tabs.scrollTo({ left: contentRight - tabs.clientWidth, behavior });
   }
 
+  // Coalesced: this reads scrollWidth/clientWidth (sync layout) and fires
+  // from the tabs scroll listener per frame plus 8 call sites. One rAF pass
+  // per group per frame is enough — it runs before the next paint, so the
+  // overflow fade classes still land in the same frame as the switch.
   function updateTabBarOverflow(groupEl) {
+    if (!groupEl || groupEl._tabOverflowRaf) return;
+    groupEl._tabOverflowRaf = requestAnimationFrame(() => {
+      groupEl._tabOverflowRaf = null;
+      _updateTabBarOverflowNow(groupEl);
+    });
+  }
+  function _updateTabBarOverflowNow(groupEl) {
     const tabs = groupEl.querySelector('.term-group-tabs');
     const wrap = groupEl.querySelector('.term-group-tabs-wrap');
     if (!tabs || !wrap) return;
     const over = tabs.scrollWidth > tabs.clientWidth + 1;
+    const atStart = tabs.scrollLeft <= 2;
+    const atEnd = tabs.scrollLeft >= tabs.scrollWidth - tabs.clientWidth - 2;
+    // Window/split resizes re-check every group; only restyle on change.
+    const state = (over ? 4 : 0) + (atStart ? 2 : 0) + (atEnd ? 1 : 0);
+    if (groupEl._tabOverflowWrap === wrap && groupEl._tabOverflowState === state) return;
+    groupEl._tabOverflowWrap = wrap; groupEl._tabOverflowState = state;
     wrap.classList.toggle('overflow', over);
-    wrap.classList.toggle('at-start', tabs.scrollLeft <= 2);
-    wrap.classList.toggle('at-end', tabs.scrollLeft >= tabs.scrollWidth - tabs.clientWidth - 2);
+    wrap.classList.toggle('at-start', atStart);
+    wrap.classList.toggle('at-end', atEnd);
   }
 
   function renderPaneArea() {
@@ -7127,7 +7933,7 @@
         const item = document.createElement('div');
         item.className = 'tg-dropdown-item';
         item.innerHTML = `<span class="tg-dropdown-icon">${icon}</span><span>${label}</span>`;
-        item.addEventListener('click', (e) => { e.stopPropagation(); dropdown.classList.remove('open'); onClick(); });
+        item.addEventListener('click', (e) => { e.stopPropagation(); dropdown.classList.remove('open'); header.classList.remove('tg-menu-open'); onClick(); });
         return item;
       }
       dropdown.appendChild(makeDropdownItem('Browser tab', addBrowserBtn.innerHTML, () => addBrowserTab(wsp.id, node.id)));
@@ -7139,10 +7945,11 @@
       dropdownBtn.addEventListener('click', (e) => {
         e.stopPropagation();
         const wasOpen = dropdown.classList.contains('open');
-        document.querySelectorAll('.tg-dropdown.open').forEach(d => d.classList.remove('open'));
-        if (!wasOpen) dropdown.classList.add('open');
+        document.querySelectorAll('.tg-dropdown.open').forEach(d => { d.classList.remove('open'); d.closest('.term-group-header')?.classList.remove('tg-menu-open'); });
+        header.classList.remove('tg-menu-open');
+        if (!wasOpen) { dropdown.classList.add('open'); header.classList.add('tg-menu-open'); }
       });
-      document.addEventListener('click', () => dropdown.classList.remove('open'));
+      document.addEventListener('click', () => { dropdown.classList.remove('open'); header.classList.remove('tg-menu-open'); });
 
       dropdownWrap.appendChild(dropdownBtn);
       dropdownWrap.appendChild(dropdown);
@@ -8508,6 +9315,7 @@
       const labelHtml = wsIconHtml();
       btn.innerHTML = `<span class="ws-strip"></span>${labelHtml}<div class="ws-info"><span class="ws-name">${escHtml(wsp.label)}</span><div class="ws-procs"></div></div><span class="ws-meta">${wsp.pinned && !isInFolder ? '<span class="ws-pin-icon"><i class="ph ph-push-pin-simple"></i></span>' : ''}<span class="ws-count">${tabCount}</span></span>`;
       if (wsp.pinned) btn.classList.add('pinned');
+      btn.classList.toggle('ws-has-icon', labelHtml.includes('ws-icon'));
       // Tooltip: the name, then what's open in it (terminals, chats, browser tabs); running processes follow (renderWsProcs).
       btn.dataset.tip = wsp.label;
       {
@@ -8930,7 +9738,9 @@
       }
     } finally { _watching = false; }
   }
-  setInterval(() => { if (!SETTINGS_ONLY) watchThreadAgents(); }, 1500);
+  // Was its own 1500ms interval; on the shared 1s ticker the 1500ms throttle
+  // lands on ~2s ticks, the closest cadence without extra wakeups.
+  poll1s(() => watchThreadAgents(), { every: 1500, when: () => !SETTINGS_ONLY });
   // Claude Code's permission mode, read from its footer: "⏵⏵ auto mode on", "⏸ plan mode on", "⏸ manual mode on"
   // (asks first). The footer is the last mode line on the screen: it sits mid-screen while the conversation is
   // short, so the whole screen is read. null when no footer is showing (a dialog covers it).
@@ -9464,16 +10274,42 @@
   }
   function queuedMessageTextHtml(message) {
     let text = message.typed || '';
-    const links = [];
+    const links = [], head = [];
     for (const [i, file] of (message.files || []).entries()) {
       const attachment = !!file.path && !file.cite && !file.at && !file.thread;
-      const replacement = attachment ? `\u0000I${links.length}\u0000` : file.cite ? '“' + file.cite.replace(/\s+/g, ' ').slice(0, 80) + '”' : file.name;
+      if (file.cite && file.reply) {
+        const q = file.cite;
+        head.push(`<a href="#" class="thr-cite thr-cite-reply" title="${escHtml(q)}"><span class="thr-cite-reply-head"><i class="ph ph-reply" aria-hidden="true"></i>Reply</span>`
+          + `<span class="thr-cite-reply-text">${escHtml(q.replace(/\s+/g, ' '))}</span></a>`);
+        continue;
+      }
+      if (file.cite) {
+        const html = `<a href="#" class="thr-cite" title="${escHtml(file.cite)}"><i class="ph ph-quotes" aria-hidden="true"></i><span>${escHtml(file.cite.replace(/\s+/g, ' '))}</span></a>`;
+        if (file.mention && text.includes(file.mention)) {
+          const token = `\u0000I${links.length}\u0000`;
+          links.push(html);
+          text = text.split(file.mention).join(token);
+        } else head.push(html);
+        continue;
+      }
+      if (file.thread) {
+        const key = (file.path || '').split(/[\\/]/).slice(-2, -1)[0] || '';
+        const html = `<a href="#" class="thr-thread-mention" data-thread-key="${escHtml(key)}" title="Thread: ${escHtml(file.name || '')}"><i class="ph ph-chats-circle" aria-hidden="true"></i><span>${escHtml(file.name || '')}</span></a>`;
+        if (file.mention && text.includes(file.mention)) {
+          const token = `\u0000I${links.length}\u0000`;
+          links.push(html);
+          text = text.split(file.mention).join(token);
+        } else head.push(html);
+        continue;
+      }
+      const replacement = attachment ? `\u0000I${links.length}\u0000` : file.name;
       if (attachment) links.push(`<span class="thr-inline-ref">${chatImageLinkHtml(file, `data-queue-act="preview" data-file-i="${i}"`)}</span>`);
       if (file.mention && text.includes(file.mention)) text = text.split(file.mention).join(replacement);
       else if (attachment) text += (text ? ' ' : '') + replacement;
     }
-    if (!text) text = message.files?.map(f => f.name || f.cite).join(', ') || message.text || '';
-    return chipEdgesHtml(escHtml(text).replace(/\u0000I(\d+)\u0000/g, (_, i) => links[i] || ''));
+    if (!text && !head.length) text = message.files?.map(f => f.name || f.cite).join(', ') || message.text || '';
+    const body = escHtml(text).replace(/\u0000I(\d+)\u0000/g, (_, i) => links[i] || '');
+    return head.join('') + chipEdgesHtml(body);
   }
   // A chip at the very start or end of a message has no text beyond it for a drag to reach, so it could never be
   // selected: a zero-width space gives the selection somewhere to land. mdFromDom drops it from copies.
@@ -9573,7 +10409,7 @@
     const ask = agentQuestion(liveThreadAgent(ws));
     if (ask) return { ask, label: 'Waiting for your answer', wait: true, since: turn?.since || Date.now() };
     const starting = _chatStarting.get(ws.id);
-    if (turn && starting) return { label: starting.text, wait: starting.wait, since: turn.since };
+    if (turn && starting) return { label: turn.resume ? 'Continuing' : starting.text, wait: starting.wait, since: turn.since };
     const t = liveThreadAgent(ws), sdk = t?._sdk?.alive ? t._sdk : null;
     const codex = t && _tabAgent.get(t.id) === 'codex', status = ws._chatTurnState;
     const busy = sdk ? sdk.busy : !!t && (t._agentWorking || (codex && status?.status === 'working') || (!!turn && _tabAgent.get(t.id) !== 'claude' && Date.now() - (t._lastOut || 0) < 2000));
@@ -9590,7 +10426,7 @@
       if (snap && !snap.endAt) { snap.endAt = Date.now(); saveState(); }
     }
     if (!busy && !turn) return null;
-    return { label: 'Thinking', since: turn ? turn.since : (t._workSince || Date.now()) };
+    return { label: turn?.resume ? 'Continuing' : 'Thinking', since: turn ? turn.since : (t._workSince || Date.now()) };
   }
   // The user can't switch chat ⇄ terminal mid-turn (a question or lock waiting on them still can).
   function viewSwitchBlocked(tab) {
@@ -9925,6 +10761,7 @@
       // A redraw while typing an answer would wipe it: the tray keeps its field until the question changes.
       const typing = askEl.contains(document.activeElement) && document.activeElement.tagName === 'INPUT' && askEl._q === a?.question;
       askEl.hidden = !askHtml;
+      syncSidesBesideTray(surface);
       if (askEl._html !== askHtml && !typing) { askEl._html = askHtml; askEl._q = a?.question; askEl.innerHTML = askHtml; }
     }
     let el = flow.querySelector('.thr-working');
@@ -9967,16 +10804,16 @@
   function threadImagesHtml(paths) {
     return paths.length ? `<div class="thr-images">${[...new Set(paths)].map(path =>
       // A cached image renders at once; without a src the alt text flashes until hydrateThreadImage loads it.
-      `<div class="thr-img-wrap"><img class="thr-img" data-path="${escHtml(path)}"${_thrImgCache.has(path) ? ` src="${escHtml(_thrImgCache.get(path))}"` : ''} alt="Pasted image"></div>`).join('')}</div>` : '';
+      `<div class="thr-img-wrap${_thrImgCache.has(path) ? '' : ' thr-img-loading'}"><img class="thr-img" data-path="${escHtml(path)}"${_thrImgCache.has(path) ? ` src="${escHtml(_thrImgCache.get(path))}"` : ''} alt="Pasted image"></div>`).join('')}</div>` : '';
   }
   const resumePrompt = 'continue from where you left';
   const mergePrNumber = text => /^Please merge GitHub PR #(\d+) \(https:\/\/[^\s)]+\)\. If GitHub blocks the merge, tell me why\.(?: <terminalvibe_context [\s\S]*<\/terminalvibe_context>)?$/.exec(text)?.[1];
   const mergeStatusHtml = (number, at, pending = false, stopped = false) =>
     `<div class="thr-status-line thr-merge-status${pending ? ' thr-pending' : ''}" data-ts="${at}" role="status"><i class="ph ph-git-merge" aria-hidden="true"></i><span class="thr-status-title">${stopped ? 'Merge stopped for' : pending ? 'Requesting merge for' : 'Merge requested for'} PR #${number}</span></div>`;
-  const resumeStatusHtml = (at, pending = false) =>
+  const resumeStatusHtml = (at, pending = false, done = false) =>
     '<div class="thr-status-line thr-resumed' + (pending ? ' thr-pending' : '') + '" data-ts="' + at + '" role="status">'
     + '<i class="ph ph-play" aria-hidden="true"></i><span class="thr-status-title">'
-    + (pending ? 'Resuming thread…' : 'Thread resumed') + '</span></div>';
+    + (pending ? 'Continuing…' : done ? 'Continued' : 'Continuing') + '</span></div>';
   const pendingMessageHtml = (p, stopped = false) => {
     if (p.resume) return resumeStatusHtml(p.at, !stopped);
     const mergePr = mergePrNumber(p.text);
@@ -9984,6 +10821,13 @@
     const user = userTextHtml(p.text);
     const images = threadImagesHtml([...(p.imagePaths || []), ...user.paths]);
     return `<div class="thr-msg user${stopped ? '' : ' thr-pending'}" data-ts="${p.at}">${stopped ? '<span class="thr-pending-kind">Stopped</span>' : p.steer ? '<span class="thr-pending-kind">Steered</span>' : ''}${images}${user.html ? `<div class="thr-bubble"><div class="thr-msg-text">${user.html}</div></div>` : ''}</div>`;
+  };
+  // The header's date + time, shown on its tooltip instead of inline.
+  const segDateTime = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+  const clockDateTime = ts => {
+    if (!ts) return '';
+    const date = new Date(ts);
+    return Number.isNaN(date.getTime()) ? '' : segDateTime.format(date);
   };
   // A turn's agent header: harness, model, effort. usedModel stands in for "default" (the model the
   // transcript says it ran on), so a header reads the same whether it came from the picks or the transcript.
@@ -9999,10 +10843,10 @@
     const chip = () => `<span class="thr-handoff-agent"${agent?.color ? ` style="--agent-color:${agent.color}"` : ''}>${procIconHtml(agent?.bin || '', 'ph-robot')}<span class="thr-seg-name">${escHtml(name)}</span>${meta ? `<span class="thr-seg-meta">${escHtml(meta)}</span>` : ''}</span>`;
     // Logo only, named in its tooltip: an earlier agent when several handed off.
     const logo = () => `<span class="thr-handoff-logo" data-tip="${escHtml(meta ? `${name} · ${meta}` : name)}"${agent?.color ? ` style="--agent-color:${agent.color}"` : ''}>${procIconHtml(agent?.bin || '', 'ph-robot')}</span>`;
-    return { head, chip, logo, html: (cls = '') => `<div class="thr-seg${cls}" data-head="${escHtml(head)}"${agent?.color ? ` style="--agent-color:${agent.color}"` : ''}>${procIconHtml(agent?.bin || '', 'ph-robot')}<span class="thr-seg-name">${escHtml(name)}</span>${meta ? `<span class="thr-seg-meta">${escHtml(meta)}</span>` : ''}<span class="thr-seg-time">${clockTime(time)}</span></div>` };
+    return { head, chip, logo, html: (cls = '') => { const tip = clockDateTime(time); return `<div class="thr-seg${cls}" data-head="${escHtml(head)}"${tip ? ` data-tip="${escHtml(tip)}"` : ''}${agent?.color ? ` style="--agent-color:${agent.color}"` : ''}>${procIconHtml(agent?.bin || '', 'ph-robot')}<span class="thr-seg-name">${escHtml(name)}</span>${meta ? `<span class="thr-seg-meta">${escHtml(meta)}</span>` : ''}</div>`; } };
   };
-  // "from, from → to · time" in the agent header's place: earlier agents handed their history to a new session.
-  const handoffHtml = (from, to, time, cls = '') => `<div class="thr-seg thr-handoff${cls}" data-head="${escHtml(to.head)}" aria-label="Context handed off"><span class="thr-handoff-from">${from.length > 1 ? from.map(x => x.logo()).join('') : from[0].chip()}</span><i class="ph ph-arrow-right" aria-hidden="true"></i>${to.chip()}<span class="thr-seg-time">${clockTime(time)}</span></div>`;
+  // "from, from → to" in the agent header's place: earlier agents handed their history to a new session.
+  const handoffHtml = (from, to, time, cls = '') => { const tip = clockDateTime(time); return `<div class="thr-seg thr-handoff${cls}" data-head="${escHtml(to.head)}" aria-label="Context handed off"${tip ? ` data-tip="${escHtml(tip)}"` : ''}><span class="thr-handoff-from">${from.length > 1 ? from.map(x => x.logo()).join('') : from[0].chip()}</span><i class="ph ph-arrow-right" aria-hidden="true"></i>${to.chip()}</div>`; };
   // Sent messages not in the transcript yet, each with its agent header when that differs from the last one shown
   // (lastHead), so the header is there at once instead of when the transcript catches up.
   // ctx (contextLines): its lines from before each pending message go ahead of it, in time order.
@@ -10278,6 +11122,7 @@
         `<button type="button" class="cfp-start-btn" data-start="${act}"><i class="ph ${icon}" aria-hidden="true"></i><span>${label}</span></button>`).join('') + '</div></div>' });
     if (!page) return;
     page._tab.classList.add('cfp-start-tab'); // no tab in the strip: the page is what an empty panel shows
+    syncCfpTabsHidden(page.parentElement);
     page.querySelector('.cfp-start-btn')?.focus({ preventScroll: true });
     page.addEventListener('click', e => {
       const act = e.target.closest('[data-start]')?.dataset.start;
@@ -10683,7 +11528,7 @@
     if (e.target.closest('.thr-context-discard')) { const c = curChat(); if (c) settleBringBack(c, 'discarded'); }
   });
   let observeThreadPage = () => {};
-  let _curChat = null, _preferChat = null, _warmChatSlot = null, stopDictation = () => {}, syncDictationLabel = () => {}, syncDictationLock = () => {};
+  let _curChat = null, _preferChat = null, _warmChatSlot = null, stopDictation = () => {}, stopDictationAndRun = null, syncDictationLabel = () => {}, syncDictationLock = () => {};
   // Safety net (startup restores and starts tabs in an order that can miss the move): a Chat tab in view
   // that doesn't hold the page gets it. The common, consistent case is checked with cheap state only;
   // reading offsetParent on every chat twice a second forced a layout between switches and caused jank.
@@ -10701,6 +11546,21 @@
     if (shown && thrPage.parentElement !== shown.el && !(_curChat && thrPage.parentElement === _curChat.el && _curChat.el.style.display !== 'none' && _curChat.el.offsetParent)) { _preferChat = shown; syncThreadPanel(); }
   }, 500);
   const curChat = () => _curChat;
+  // Retained snapshots (full transcript DOM + its _lastSegments) for hidden chats are pure RAM
+  // retention: keep at most the 2 most recently shown hidden ones; older ones refetch on return.
+  function _evictChatSnapshots(ws) {
+    if (!ws) return;
+    const hidden = [];
+    for (const t of getWorkspaceTerminals(ws)) {
+      const el = t.el?.querySelector(':scope > .thr-snapshot');
+      if (!el) continue;
+      const shown = ws.id === activeWsId && !t._cliView && (t.el.style.display !== 'none' || t.el.classList.contains('chat-panel-on'));
+      if (shown) el._snapTouch = Date.now();
+      else hidden.push({ el, touch: el._snapTouch || 0 });
+    }
+    hidden.sort((a, b) => a.touch - b.touch);
+    while (hidden.length > 2) hidden.shift().el.remove();
+  }
   function syncThreadPanel(force) {
     let page = thrPage;
     if (!page) return;
@@ -10802,6 +11662,7 @@
       syncThreadComposer(sibling, snap);
       refreshThreadFlow(sibling, snap);
     }
+    _evictChatSnapshots(ws);
     _threadPoll = setInterval(() => {
       if (!page.isConnected || page.parentElement !== tab.el) { syncThreadPanel(); return; } // tab closed or moved
       if (_curChat === tab && !document.hidden && page.offsetParent) {
@@ -10854,6 +11715,7 @@
     document.querySelectorAll('#ts-list .ts-card').forEach(button => {
       const selected = button.dataset.tab === activeId && liveChat;
       button.classList.toggle('active', selected);
+      button.closest('.ts-thread')?.classList.toggle('ts-open-active', selected);
       if (button.getAttribute('aria-current') !== String(selected)) button.setAttribute('aria-current', String(selected));
     });
     const tabsById = new Map(tabs.map(tab => [tab.id, tab]));
@@ -11040,7 +11902,7 @@
     snap._snapshotOwner = owner;
     // Keep the pressed element in place until click. Moving the shared page on mousedown
     // removes the target before mouseup, so the browser drops the intended action.
-    snap.addEventListener('mousedown', e => { if (snap !== thrPage && e.button === 0) { e.preventDefault(); e.stopPropagation(); } }, true);
+    snap.addEventListener('mousedown', e => { if (snap !== thrPage && e.button === 0) { e.preventDefault(); e.stopPropagation(); const fl = snap.querySelector('.thr-flow'); if (fl) { fl._interacting = true; fl._interactingAt = Date.now(); } } }, true);
     snap.addEventListener('click', e => {
       if (snap === thrPage || e.button !== 0) return;
       e.preventDefault(); e.stopImmediatePropagation();
@@ -11222,6 +12084,33 @@
   // The other agent CLIs TerminalVibe knows start plain (their own default model and permissions);
   // their transcripts aren't read yet, so their chats show the messages sent, not a history.
   for (const h of THREAD_HARNESSES) CHAT_AGENTS[h.id] ||= { models: [], efforts: ['default'], access: [['default', 'Default', 'ph-shield']], argv: () => [] };
+  // Dynamic ACP providers (Settings > Providers: added from the ACP Registry or as a local ACP
+  // command) join the harnesses at runtime; their chats run as generic ACP sessions
+  // (electron/chat-sdk.js, resolved by electron/acp-registry.js). Full access auto-approves their
+  // permission requests (no start flag), so switching it restarts the session like Antigravity's.
+  const _acpModelRequests = new Map();
+  function registerAcpHarness(p) {
+    const id = String(p?.id || '');
+    if (!/^[\w.-]+$/.test(id) || harnessOf(id)) return null;
+    const h = { id, name: p.name || p.agentId || id, bin: id, acp: true, source: p.source, agentId: p.agentId || id };
+    THREAD_HARNESSES.push(h);
+    let models = [];
+    try { models = JSON.parse(localStorage.getItem(`tv-acp-models-${id}`)) || []; } catch {}
+    CHAT_AGENTS[id] = { models, efforts: ['default'], access: [['default', 'Ask first', 'ph-shield'], ['full', 'Full access', 'ph-shield-slash']], argv: () => [] };
+    return h;
+  }
+  function setGenericAcpModels(id, models) {
+    if (!CHAT_AGENTS[id] || !models?.length) return;
+    CHAT_AGENTS[id].models = models;
+    try { localStorage.setItem(`tv-acp-models-${id}`, JSON.stringify(models)); } catch {}
+  }
+  function loadGenericAcpModels(id, bin, force = false) {
+    if (!window.electronAPI?.chatSdkModels || _acpModelRequests.has(id) || (!force && CHAT_AGENTS[id]?.models?.length)) return;
+    const req = window.electronAPI.chatSdkModels(id, bin).then(models => {
+      setGenericAcpModels(id, models); syncThreadComposer(curChat()); refreshSettingsModelPickers?.();
+    }).catch(() => {}).finally(() => _acpModelRequests.delete(id));
+    _acpModelRequests.set(id, req);
+  }
   // An agent with no known models still gets one row: its own default.
   // OpenCode's catalog comes from a local server + provider probe: keep it like Codex's and Antigravity's,
   // so the picker shows the saved list at once and refreshes it when stale. One map per project folder, persisted across restarts.
@@ -11301,11 +12190,12 @@
     // Browser mode can't look at PATH: offer every agent and let the PTY report a missing one.
     _chatAgents ||= (api?.threadAgents ? api.threadAgents(THREAD_HARNESSES.map(h => h.bin)) : Promise.resolve({ found: Object.fromEntries(THREAD_HARNESSES.map(h => [h.bin, h.bin])) }))
       .catch(() => ({ found: {} }));
-    _chatAgents.then(r => { _chatAgentsFound = r?.found || {}; });
+    _chatAgents.then(r => { _chatAgentsFound = r?.found || {}; (r?.acpProviders || []).forEach(registerAcpHarness); });
     return _chatAgents;
   }
   if (!SETTINGS_ONLY) loadChatAgents().then(({ found }) => {
     if (found?.zcode) loadZcodeModels()?.then(() => syncThreadComposer(curChat()));
+    for (const h of THREAD_HARNESSES.filter(x => x.acp)) if (found?.[h.id]) loadGenericAcpModels(h.id, found[h.id]);
     // Soft background prime: only when an active chat actually uses OpenCode, after startup settles.
     setTimeout(() => {
       if (!found?.opencode || !window.electronAPI?.chatSdkModels) return;
@@ -11380,10 +12270,11 @@
   // headless stream-json mode, Codex through `codex app-server`. Messages, permission prompts, questions, stop and
   // permission changes go through them; the history is still read from their transcripts. Other agents (and
   // browser mode) still run in the tab's terminal, and the terminal view resumes the same session in the real CLI.
-  const sdkHarness = h => ['claude', 'codex', 'antigravity', 'opencode', 'zcode'].includes(h) && !!window.electronAPI?.chatSdkStart;
+  const sdkHarness = h => (['claude', 'codex', 'antigravity', 'opencode', 'zcode'].includes(h) || !!harnessOf(h)?.acp) && !!window.electronAPI?.chatSdkStart;
   // Agents that take model, effort and permissions on every turn (no restart): Codex and OpenCode, and
-  // Antigravity except for Full access, which is a start flag.
-  const sdkPerTurn = (h, from, to) => h === 'codex' || h === 'opencode' || (h === 'antigravity' && (from === 'full') === (to === 'full'));
+  // Antigravity except for Full access, which is a start flag (generic ACP agents: the same, Full
+  // access is their auto-approve mode, set when the session starts).
+  const sdkPerTurn = (h, from, to) => h === 'codex' || h === 'opencode' || ((h === 'antigravity' || harnessOf(h)?.acp) && (from === 'full') === (to === 'full'));
   // What a turn needs to know (Codex takes these on every turn; Claude Code takes the permission mode live).
   const sdkTurnOptions = o => ({ model: o.model, effort: o.effort, access: o.access,
     ...(o.harness === 'codex' && o.fast ? { serviceTier: CHAT_AGENTS.codex.models.find(m => m.id === o.model)?.fastTier } : {}) });
@@ -11435,6 +12326,7 @@
     else if (ev.type === 'tasks') { s.bgTasks = ev.tasks || []; syncThreadComposer(t); }
     else if (ev.type === 'mode') { if (t._chatCfg) t._chatCfg.access = ev.mode; setChatOpts(t, { access: ev.mode }); }
     else if (ev.type === 'models' && s.harness === 'antigravity') setAgyModels(ev.models);
+    else if (ev.type === 'models' && harnessOf(s.harness)?.acp) setGenericAcpModels(s.harness, ev.models);
     else if (ev.type === 'exit') {
       s.alive = s.busy = false; s.ask = null; t._agentWorking = false;
       _tabAgent.set(t.id, null);
@@ -11579,36 +12471,102 @@
     if (/\.(png|jpe?g|gif|webp|bmp)$/i.test(path)) openClaudeRefViewer(null, { kind: 'file', path, label: path.split(/[\\/]/).pop() }, '');
     else void openChatFileLink(curChat(), path, line, true);
   });
+  // Dragging a chat link out, like a browser link: the real destination (the anchor's href="#" is only a
+  // placeholder, so a native drag would carry "#") as uri-list + plain text, plus an <a> for rich editors.
+  // A web link drops into the composer as a link chip and into a terminal as its URL; a file link's plain
+  // text is its resolved path (its uri a file:// URL).
+  const chatLinkDragData = href => {
+    if ((/^[a-z][a-z0-9+.-]*:/i.test(href) && !/^[a-z]:/i.test(href) && !/^file:/i.test(href)) || href.startsWith('//')) return { uri: href, plain: href };
+    const { path, line } = chatLinkPath(href);
+    let s = path.replace(/\\/g, '/');
+    const unc = s.startsWith('//');
+    if (!unc && !s.startsWith('/')) s = '/' + s; // a drive path (C:/…) lands here too
+    const enc = s.split('/').map(seg => /^[a-zA-Z]:$/.test(seg) ? seg : encodeURIComponent(seg)).join('/');
+    return { uri: unc ? 'file:' + enc : 'file://' + enc, plain: path + (line ? ':' + line : '') };
+  };
+  onThreadPage('dragstart', e => {
+    const el = e.target.closest?.('.thr-link[data-href]') || e.target.closest?.('#sbr-thread-flow a[href^="http"]');
+    if (!el || !e.dataTransfer) return;
+    const sel = window.getSelection();
+    if (sel && !sel.isCollapsed && sel.rangeCount && sel.getRangeAt(0).intersectsNode(el)) return; // dragging the selected text, not the link
+    const href = el.dataset.href || el.getAttribute('href');
+    if (!href || href === '#') return;
+    const { uri, plain } = chatLinkDragData(href);
+    e.dataTransfer.setData('text/uri-list', uri);
+    e.dataTransfer.setData('text/plain', plain);
+    e.dataTransfer.setData('text/html', `<a href="${escHtml(uri)}">${escHtml(el.textContent.trim() || uri)}</a>`);
+    e.dataTransfer.effectAllowed = 'all';
+    try { const r = el.getBoundingClientRect(); if (r.width && e.dataTransfer.setDragImage) e.dataTransfer.setDragImage(el, e.clientX - r.left, e.clientY - r.top); } catch { }
+  });
   // A sent @path chip is drawn as typed; once on screen, check it exists. A missing path goes back to plain text,
   // and an existing one gets the right icon (a folder vs. an extensionless file like Makefile).
   const _pathKinds = new Map(); // absolute path -> Promise<'dir' | 'file' | null>
-  new MutationObserver(() => {
+  const pendingPathNodes = new Set();
+  let pathCheckRaf = 0;
+  const checkAtRef = a => {
+    if (a.dataset.checked) return;
+    a.dataset.checked = '1';
+    const abs = chatLinkPath(a.dataset.path).path;
+    if (!_pathKinds.has(abs)) _pathKinds.set(abs, window.electronAPI.pathKind(abs).catch(() => 'file')); // unknown: leave it a chip
+    _pathKinds.get(abs).then(kind => {
+      if (!a.isConnected) return;
+      if (!kind) { (a.closest('.thr-inline-ref') || a).replaceWith('@' + a.dataset.path); return; }
+      const name = a.lastElementChild?.textContent || '';
+      a.querySelector('i').className = `ph ${kind === 'dir' ? 'ph-folder ft-folder' : linkFileIcon(name.replace(/:\d+$/, ''))}`;
+    });
+  };
+  new MutationObserver(records => {
     if (!window.electronAPI?.pathKind) return;
-    for (const a of thrPage.querySelectorAll('.thr-msg a.thr-at-ref[data-path]:not([data-checked])')) {
-      a.dataset.checked = '1';
-      const abs = chatLinkPath(a.dataset.path).path;
-      if (!_pathKinds.has(abs)) _pathKinds.set(abs, window.electronAPI.pathKind(abs).catch(() => 'file')); // unknown: leave it a chip
-      _pathKinds.get(abs).then(kind => {
-        if (!a.isConnected) return;
-        if (!kind) { (a.closest('.thr-inline-ref') || a).replaceWith('@' + a.dataset.path); return; }
-        const name = a.lastElementChild?.textContent || '';
-        a.querySelector('i').className = `ph ${kind === 'dir' ? 'ph-folder ft-folder' : linkFileIcon(name.replace(/:\d+$/, ''))}`;
-      });
-    }
+    for (const record of records) for (const node of record.addedNodes) if (node.nodeType === 1) pendingPathNodes.add(node);
+    if (pendingPathNodes.size && !pathCheckRaf) pathCheckRaf = requestAnimationFrame(() => {
+      pathCheckRaf = 0;
+      for (const node of pendingPathNodes) {
+        if (!node.isConnected) continue;
+        if (node.matches('a.thr-at-ref[data-path]:not([data-checked])') && node.closest('.thr-msg')) checkAtRef(node);
+        else if (node.childElementCount > 0) {
+          for (const a of node.querySelectorAll('a.thr-at-ref[data-path]:not([data-checked])')) if (a.closest('.thr-msg')) checkAtRef(a);
+        }
+      }
+      pendingPathNodes.clear();
+    });
   }).observe(thrPage, { childList: true, subtree: true });
   // A linked file: shown read-only beside the chat when it reads as text (at its #L line), else in the file manager.
   // attachment: a file that can't be shown as text gets a tab saying why (with Show in folder) instead.
-  async function openChatFileLink(owner, path, line, attachment = false) {
+  async function openChatFileLink(owner, path, line, attachment = false, targetPage = null) {
+    if (!targetPage && window.electronAPI?.listDir) {
+      openChatFilesPanel(owner, null, { path, line, attachment });
+      return;
+    }
     let r = await window.electronAPI?.readAttachmentPreview?.(path).catch(() => null);
-    const panelOf = rows => openChatPanel(owner, { title: path.split(/[\\/]/).pop(), path, sub: path.split(/[\\/]/).slice(-2).join('/'), icon: linkFileIcon(path), rows });
-    // Excel: its sheets as grids, read from the file's XML. Word and slide files aren't previewed here (a text
-    // approximation was rejected): the tab says so and offers to open them in their own app.
-    const office = /\.(xlsx|docx?|odt|rtf|pptx?|odp)$/i.test(path); // .rtf reads as text, but its markup isn't the document
-    if (/\.xlsx$/i.test(path)) {
+    const panelOf = rows => {
+      if (targetPage) {
+        targetPage._cfpGen = (targetPage._cfpGen || 0) + 1;
+        targetPage.dataset.path = path;
+        const body = targetPage.querySelector('.cfp-body');
+        body.classList.remove('cfx-body');
+        body.innerHTML = `<div class="cfp-code">${rows}</div>`;
+        body.scrollTop = 0;
+        targetPage.classList.toggle('cfp-page-pdf', !!targetPage.querySelector('.cfp-pdf'));
+        targetPage.classList.toggle('cfp-page-sheet', !!targetPage.querySelector('.cfp-sheet'));
+        const officeEl = targetPage.querySelector('.cfp-office');
+        officeEl?.classList.toggle('cfp-office-sheet', !!officeEl.querySelector(':scope > .cfp-sheet'));
+        return targetPage;
+      }
+      return openChatPanel(owner, { title: path.split(/[\\/]/).pop(), path, sub: path.split(/[\\/]/).slice(-2).join('/'), icon: linkFileIcon(path), rows });
+    };
+    // Excel (.xlsx/.xlsm): its sheets as grids, read from the file's XML. Word and slide files aren't previewed
+    // here (a text approximation was rejected): the tab says so and offers to open them in their own app.
+    const office = /\.(xlsx|xlsm|xlsb|xls|ods|numbers|docx?|docm|odt|rtf|pages|pptx?|pptm|odp|key)$/i.test(path); // .rtf reads as text, but its markup isn't the document
+    if (/\.(xlsx|xlsm)$/i.test(path)) {
       const o = await window.electronAPI?.readOfficePreview?.(path).catch(() => null);
       if (o?.parts) { panelOf(`<div class="cfp-office">${officePreviewHtml(o)}</div>`); return; }
       r = o?.error ? o : null;
     } else if (office) r = { error: `.${path.split('.').pop().toLowerCase()} files can’t be previewed here`, external: true };
+    // CSV / TSV: render as the same edge-to-edge spreadsheet grid as Excel.
+    if (/\.(csv|tsv)$/i.test(path) && r?.text != null) {
+      panelOf(`<div class="cfp-office">${delimitedPreviewHtml(r.text, path)}</div>`);
+      return;
+    }
     // Not text: an image (sniffed by content) shows as itself in the tab.
     // Audio/video (by extension) plays in the tab with the native controls, a PDF in Chromium's viewer.
     const img = !office && r?.text == null && r?.error !== 'Not a file' ? await window.electronAPI?.readImageFile?.(path, { media: true }).catch(() => null) : null;
@@ -11623,7 +12581,8 @@
       panelOf(`<div class="cfp-image">${tag === 'image' ? `<img src="${src}" alt="${escHtml(path.split(/[\\/]/).pop())}">` : `<${tag} class="cfp-media" src="${src}" controls preload="metadata"></${tag}>`}</div>`);
       return;
     }
-    if (r?.text == null && !office && (!attachment || r?.error === 'Not a file')) { window.electronAPI?.showInFolder?.(path); return; }
+    if (img?.error === 'too-large') r = { error: 'File is too large to preview (20 MB limit)', external: /\.pdf$/i.test(path) };
+    if (r?.text == null && !office && r?.error === 'Not a file') { window.electronAPI?.showInFolder?.(path); return; }
     if (r?.text == null) {
       // A document that can't be shown here opens in its own app (documents only, see shell:open-document).
       const open = r?.external && window.electronAPI?.openDocument ? '<button type="button" class="cfp-empty-btn" data-act="open-external">Open in default app</button>' : '';
@@ -11632,7 +12591,7 @@
         + (open || reveal ? `<div class="cfp-empty-actions">${open}${reveal}</div>` : '') + '</div>');
       return;
     }
-    openChatFilePanel(owner, path, path.split(/[\\/]/).pop(), r.text, Number(line) || 0);
+    openChatFilePanel(owner, path, path.split(/[\\/]/).pop(), r.text, Number(line) || 0, targetPage);
   }
   // A .xlsx as one grid per sheet (A, B, … across, row numbers down).
   // ponytail: text only. No images or number formats; dates show as YYYY-MM-DD (HH:MM), not in the cell's own format.
@@ -11684,6 +12643,36 @@
       return `<section class="cfp-sheet"><div class="cfp-sheet-name">${escHtml(sheet.getAttribute('name') || 'Sheet')}</div>`
         + (used ? `<div class="cfp-table-scroll"><table><thead>${head}</thead><tbody>${body}</tbody></table></div>` : '<div class="cfp-sheet-empty">Empty sheet</div>') + '</section>';
     }).join('');
+  }
+  // CSV / TSV as the same spreadsheet grid as .xlsx (A, B, … across, row numbers down).
+  function delimitedPreviewHtml(text, path) {
+    const sep = /\.tsv$/i.test(path) ? '\t' : ',', MAX_ROWS = 2000, MAX_COLS = 100;
+    const colName = i => { let s = ''; for (i++; i; i = (i - 1) / 26 | 0) s = String.fromCharCode(65 + (i - 1) % 26) + s; return s; };
+    const rows = []; let row = [], cell = '', q = false;
+    for (let i = 0; i < text.length && rows.length < MAX_ROWS; i++) {
+      const ch = text[i];
+      if (q) { if (ch === '"' && text[i + 1] === '"') { cell += '"'; i++; } else if (ch === '"') q = false; else cell += ch; }
+      else if (ch === '"' && !cell) q = true;
+      else if (ch === sep) { if (row.length < MAX_COLS) row.push(cell); cell = ''; }
+      else if (ch === '\r' || ch === '\n') {
+        if (ch === '\r' && text[i + 1] === '\n') i++;
+        if (row.length < MAX_COLS) row.push(cell); cell = '';
+        if (row.some(c => c !== '')) rows.push(row);
+        row = [];
+      } else cell += ch;
+    }
+    if ((cell !== '' || row.length) && rows.length < MAX_ROWS) { if (row.length < MAX_COLS) row.push(cell); if (row.some(c => c !== '')) rows.push(row); }
+    const width = rows.reduce((w, r) => Math.max(w, r.length), 0), used = rows.length;
+    const grid = rows.map((r, idx) => ({ rowNo: idx + 1, cells: r }));
+    for (let n = grid.length + 1; used && grid.length < 60; n++) grid.push({ rowNo: n, cells: [] });
+    const head = `<tr><th></th>${Array.from({ length: width }, (_, i) => `<th>${colName(i)}</th>`).join('')}</tr>`;
+    const body = grid.map(r => `<tr><th>${r.rowNo}</th>${Array.from({ length: width }, (_, i) => {
+      const v = r.cells[i] || '', num = v !== '' && /^-?\d+(?:\.\d+)?$/.test(v.trim());
+      return `<td${num ? ' class="num"' : ''}>${escHtml(v)}</td>`;
+    }).join('')}</tr>`).join('');
+    const title = path.split(/[\\/]/).pop();
+    return `<section class="cfp-sheet"><div class="cfp-sheet-name">${escHtml(title)}</div>`
+      + (used ? `<div class="cfp-table-scroll"><table><thead>${head}</thead><tbody>${body}</tbody></table></div>` : '<div class="cfp-sheet-empty">Empty sheet</div>') + '</section>';
   }
   // Right-click in the chat: a link, an image, or a message (its text).
   onThreadPage('contextmenu', e => {
@@ -11910,6 +12899,12 @@
           + hide);
       sidesEl.hidden = !html;
       sidesEl.classList.toggle('collapsed', !procsTray && !bgTray && (collapsed || !sides.length));
+      sidesEl.classList.toggle('thr-sides-has-toggle', html.includes('thr-sides-toggle'));
+      if (!sidesEl._hotBound) {
+        sidesEl._hotBound = true;
+        sidesEl.addEventListener('pointerover', e => { if (e.target.closest?.('.thr-sides-label, .thr-sides-toggle')) sidesEl.classList.add('thr-sides-hot'); });
+        sidesEl.addEventListener('pointerout', e => { if (!e.relatedTarget?.closest?.('.thr-sides-label, .thr-sides-toggle')) sidesEl.classList.remove('thr-sides-hot'); });
+      }
       if (sidesEl._html !== html) { sidesEl._html = html; sidesEl.innerHTML = html; tickBgTimes(sidesEl); armSidesTuck(sidesEl); } // new content shows in full first
       // At the top: whose side chat (or subagent) this is, its name truncated, a click away.
       const parentEl = thrChip('parent');
@@ -11923,9 +12918,13 @@
           + `<span class="thr-parent-name">${escHtml(name)}</span></span>${useAsContext}`
           + (inSidePanel ? `<button type="button" class="thr-parent-icon" data-act="to-tab" aria-label="Open in tab" data-tip="Open in tab"><i class="ph ph-arrow-square-out" aria-hidden="true"></i></button>` : '') : ''; // closing is on its tab in the panel's strip
         // "Show beside the thread" lives in the chat's floating corner group (.tg-float), shown only for a side chat in a tab.
-        const dock = wsp && document.getElementById('group-' + findGroupContainingTerm(wsp.layout, ws.id)?.id)?.querySelector('.tg-dock-side');
-        if (dock) dock.hidden = !(parent && asTab);
+        const grpEl = wsp && document.getElementById('group-' + findGroupContainingTerm(wsp.layout, ws.id)?.id);
+        const dock = grpEl?.querySelector('.tg-dock-side');
+        if (dock) { dock.hidden = !(parent && asTab); grpEl.classList.toggle('tg-has-dock-side', !dock.hidden); }
         parentEl.hidden = !top;
+        parentEl.classList.toggle('thr-parent-has-icon', top.includes('thr-parent-icon'));
+        surface.classList.toggle('thr-parent-shown', !!top);
+        if (grpEl && (!surface.closest('.term-slot') || surface.closest('.term-slot').style.display === 'block')) grpEl.classList.toggle('tg-parent-shown', !!top);
         if (parentEl._html !== top) { parentEl._html = top; parentEl.innerHTML = top; }
       }
     }
@@ -12485,8 +13484,9 @@
   async function applyClaudeMode(tab, target) {
     const t = liveThreadAgent(tab);
     if (t?._sdk?.alive) { // structured: Claude Code switches at once, Codex / Antigravity from their next turn
-      // Antigravity's Full access is a start flag: the next message restarts it (its config keeps the old pick until then).
-      if (t._sdk.harness === 'antigravity' && (target === 'full') !== (t._chatCfg?.access === 'full')) return;
+      // Antigravity's Full access is a start flag (a generic ACP agent's is its start mode): the next
+      // message restarts it (its config keeps the old pick until then).
+      if ((t._sdk.harness === 'antigravity' || harnessOf(t._sdk.harness)?.acp) && (target === 'full') !== (t._chatCfg?.access === 'full')) return;
       window.electronAPI.chatSdkSetAccess(t.id, target);
       if (t._chatCfg) t._chatCfg.access = target;
       return;
@@ -12805,7 +13805,7 @@
         const options = latest ? { harness: latest.harness, model: latest.model || 'default', effort: latest.effort || 'default',
           access: current.harness === latest.harness ? current.access : 'default' } : current;
         if (!harnessOf(options.harness) || !CHAT_AGENTS[options.harness]) throw Error('This chat’s agent harness is unavailable.');
-        if (latest?.sessionId && !['claude', 'codex', 'antigravity', 'opencode', 'zcode'].includes(options.harness)) throw Error(`Session resume is not supported for ${harnessOf(options.harness).name} yet.`);
+        if (latest?.sessionId && !['claude', 'codex', 'antigravity', 'opencode', 'zcode'].includes(options.harness) && !harnessOf(options.harness)?.acp) throw Error(`Session resume is not supported for ${harnessOf(options.harness).name} yet.`);
         const started = await startChatAgent(tab, tab, null, null, { terminalOnly: true, resumeSegment: latest?.sessionId ? latest : null, options });
         if (!started) noteInTerminal(tab, `Could not start ${harnessOf(options.harness)?.name || 'the agent'} here. Check Settings › Providers, then switch views to try again.`);
         return started;
@@ -12857,7 +13857,8 @@
     const cancelled = () => launch.pending?.cancelled;
     const { found = {}, threadsDir } = await loadChatAgents();
     if (cancelled()) return false;
-    if (!found[h.bin]) { zoomBadge(`${h.name} is disabled or was not found (Settings > Providers)`); return false; }
+    // A dynamic ACP provider resolves (and prepares) its launch in the main process at start.
+    if (!found[h.bin] && !h.acp) { zoomBadge(`${h.name} is disabled or was not found (Settings > Providers)`); return false; }
     const segs = threadSegments(ws);
     const oldSeg = replace?._chatSeg;
     const lastUsed = [...segs].reverse().find(x => x.used);
@@ -12921,7 +13922,7 @@
         const sdkStart = bin => window.electronAPI.chatSdkStart(entry.id, { harness: o.harness, bin, cwd, access: o.access,
           argv: o.harness === 'claude' ? CHAT_AGENTS.claude.argv(o, sid, !!resumeSid, forkSid, threadsDir) : [],
           options: sdkTurnOptions(o), resume: o.harness !== 'claude' ? resumeSid : null, fork: o.harness === 'codex' ? forkSid : null });
-        let r = await sdkStart(found[h.bin]);
+        let r = await sdkStart(found[h.bin] || h.bin);
         // The agent was reinstalled somewhere else since the PATH lookup was cached: look again, once.
         if (!r?.ok && /\bENOENT\b/.test(r?.error)) {
           reloadChatAgents();
@@ -13164,7 +14165,7 @@
   }
   function cacheThreadImage(path, preview) {
     _thrImgCache.set(path, preview);
-    if (_thrImgCache.size > 30) _thrImgCache.delete(_thrImgCache.keys().next().value);
+    if (_thrImgCache.size > 12) _thrImgCache.delete(_thrImgCache.keys().next().value); // data URLs are MBs each; 30 entries could retain ~100MB of images
   }
   function chatImageReferenceHtml(file, tabIndex = 0) {
     const path = file.path || '', name = file.name || path.split(/[\\/]/).pop();
@@ -13721,13 +14722,15 @@
   // the language itself (segments split on pauses, transcribed in a worker). threadSettings.dictation
   // names the model; a missing one opens the #stt-models picker, which downloads it in the open (Vosk
   // into ~/.terminalvibe/models as tvmodel://, Whisper via transformers.js into the browser cache).
-  // Claude chats can use Claude Code's own /voice instead (threadSettings.claudeVoice, electron/claude-voice.js).
+  // Any chat can use Claude Code's own /voice instead (threadSettings.claudeVoice, electron/claude-voice.js).
   {
     const mic = thrChip('mic'), editor = threadPart(thrPage, 'input-links');
     let voskLib = null, loaded = null, run = null, idle = 0;
     if (mic && window.electronAPI?.sttModel) mic.hidden = false;
     if (!window.electronAPI?.sttModel) document.getElementById('set-thread-dictation-manage')?.closest('.settings-row')?.remove(); // dictation is desktop-only
     const setMic = state => {
+      const wasLive = mic.dataset.state === 'live';
+      if (state === 'live' && !wasLive && notificationSound) playNotifySound('dictation-ready.wav'); // recorder is listening
       mic.dataset.state = state;
       mic.setAttribute('aria-pressed', String(state === 'live'));
       mic.title = state === 'live' ? 'Stop dictation' : state === 'loading' ? 'Starting dictation…' : 'Dictate';
@@ -13840,22 +14843,33 @@
     // Composer wave while live: a scrolling history of the measured level (set in onaudioprocess), eased
     // per frame, taking the text area's place. Hidden in every other state.
     const micStrip = document.getElementById('sbr-thread-mic-strip');
-    let waveBars = [], waveHist = [], waveRaf = 0;
+    let waveBars = [], waveHist = [], waveRaf = 0, waveRo = null;
     function renderWave() {
       waveBars.forEach((bar, i) => {
         const v = waveHist[i] ?? 0;
         bar.style.height = `${Math.max(3, Math.min(32, 3 + v * 29))}px`;
       });
     }
-    function cancelWave() { cancelAnimationFrame(waveRaf); waveRaf = 0; }
+    function syncWaveBars() {
+      if (!micStrip || micStrip.hidden) return;
+      const count = Math.max(8, Math.floor((micStrip.clientWidth - 12) / 5));
+      if (count === waveBars.length) return;
+      while (waveBars.length < count) { const bar = document.createElement('i'); micStrip.append(bar); waveBars.push(bar); }
+      while (waveBars.length > count) waveBars.pop().remove();
+      if (waveHist.length > count) waveHist.splice(0, waveHist.length - count);
+      renderWave();
+    }
+    function cancelWave() { cancelAnimationFrame(waveRaf); waveRaf = 0; waveRo?.disconnect(); waveRo = null; }
     function startWave() {
       cancelWave();
       if (!micStrip) return;
       micStrip.hidden = false;
-      const count = Math.max(8, Math.floor((micStrip.clientWidth - 12) / 5));
-      micStrip.replaceChildren(...Array.from({ length: count }, () => document.createElement('i')));
-      waveBars = [...micStrip.children];
+      waveBars = [];
       waveHist = [];
+      micStrip.replaceChildren();
+      syncWaveBars();
+      waveRo = new ResizeObserver(syncWaveBars);
+      waveRo.observe(micStrip);
       const still = matchMedia('(prefers-reduced-motion: reduce)').matches; // no scrolling: a fixed shape that rises with the level
       let shown = 0;
       const tick = () => {
@@ -13887,9 +14901,11 @@
     ].map(([name, label, size]) => ({ name, label, size, title: name === WHISPER_MODEL ? WHISPER_ID : name })); // title: the model's exact name
     const DEF_MODEL = 'vosk-model-small-en-us-0.15';
     const CLAUDE_VOICE = { name: 'claude-voice', label: 'Claude Code voice' };
-    const inClaudeChat = () => !!window.electronAPI?.claudeVoiceStart && !!curChat() && chatOpts(curChat()).harness === 'claude';
-    const dictationChoices = () => inClaudeChat() ? [CLAUDE_VOICE, ...DICTATION_MODELS] : DICTATION_MODELS;
-    const currentModel = () => inClaudeChat() && threadSettings.claudeVoice ? CLAUDE_VOICE.name : threadSettings.dictation || DEF_MODEL;
+    // Claude Code's voice runs in its own hidden session, so any harness's chat can dictate with it
+    // while Claude Code is installed (unknown until the agent scan lands: offered meanwhile).
+    const claudeVoiceOn = () => !!window.electronAPI?.claudeVoiceStart && (!_chatAgentsFound || !!_chatAgentsFound.claude);
+    const dictationChoices = () => claudeVoiceOn() ? [CLAUDE_VOICE, ...DICTATION_MODELS] : DICTATION_MODELS;
+    const currentModel = () => claudeVoiceOn() && threadSettings.claudeVoice ? CLAUDE_VOICE.name : threadSettings.dictation || DEF_MODEL;
     const isReady = name => name === CLAUDE_VOICE.name || downloaded.has(name);
     const modelLabel = name => [CLAUDE_VOICE, ...DICTATION_MODELS].find(m => m.name === name)?.label || name;
     const sttDialog = document.getElementById('stt-models');
@@ -13940,7 +14956,7 @@
     function selectModel(name) {
       if (loaded && loaded.name !== name) dropModel();
       threadSettings = name === CLAUDE_VOICE.name ? { ...threadSettings, claudeVoice: true }
-        : { ...threadSettings, dictation: name, ...(inClaudeChat() ? { claudeVoice: false } : {}) }; // other agents' pick leaves Claude's alone
+        : { ...threadSettings, dictation: name, claudeVoice: false };
       saveState();
       syncDictationLabel();
     }
@@ -14037,6 +15053,7 @@
     // Claude Code asks once whether to trust the (empty) folder its hidden session runs in: the user answers it here.
     async function startClaudeVoice() {
       const bin = (await loadChatAgents()).found?.claude;
+      if (!bin) throw new Error('Claude Code voice needs Claude Code installed.');
       let r = await window.electronAPI.claudeVoiceStart(bin, false);
       if (r.trust) {
         const ok = await new Promise(resolve => showConfirm(`Claude Code asks if you trust ${r.dir}, the empty folder TerminalVibe runs its voice dictation in.`, () => resolve(true), () => resolve(false), { okLabel: 'Trust folder' }));
@@ -14147,15 +15164,25 @@
     const composerForm = thrPage.querySelector('#sbr-thread-composer');
     function setComposerTranscribing(on) {
       on = on && !!run && curChat() === run.tab;
+      // No-op guard: this runs on every chat switch (syncThreadPanel →
+      // syncDictationLock) even when nothing is dictating, and the body below
+      // costs a querySelectorAll over the composer bar plus a full
+      // syncSendBtn() pass (414ms self-time in the switch profile). When the
+      // applied state (on/off for the same dictating chat) is unchanged, the
+      // DOM already reflects it — skip entirely.
+      const stateKey = on ? '1' : '0', stateTab = run?.tab?.id || '';
+      if (composerForm && composerForm._transcribingKey === stateKey && composerForm._transcribingTab === stateTab) return;
+      if (composerForm) { composerForm._transcribingKey = stateKey; composerForm._transcribingTab = stateTab; }
       composerForm?.classList.toggle('transcribing', on);
       composerForm?.setAttribute('aria-busy', String(on));
       if (editor) editor.contentEditable = on ? 'false' : 'true';
       thrInput.disabled = on;
       composerForm?.querySelectorAll('.thr-composer-bar button').forEach(b => {
+        if (b === thrSend) return;
         if (on && !b.disabled) { b.disabled = true; b.dataset.wasEnabled = '1'; }
         else if (!on && b.dataset.wasEnabled) { b.disabled = false; delete b.dataset.wasEnabled; }
       });
-      syncSendBtn(); // Send's own rule: disabled while transcribing, then from the text that landed
+      syncSendBtn();
     }
     syncDictationLock = () => setComposerTranscribing(!!run?.stopping);
     // keepTail: wait for the last segment's transcription. Typing or sending stops at once, so nothing lands after.
@@ -14174,16 +15201,18 @@
       setComposerTranscribing(true);
       if (run.claude) {
         const r = run;
-        void window.electronAPI.claudeVoiceStop(true).then(res => {
+        run.timer = setTimeout(() => { if (run === r) finish(); }, 12000);
+        void window.electronAPI.claudeVoiceStop(true).catch(err => ({ error: err?.message || 'Dictation failed' })).then(res => {
           if (run !== r) return;
-          // Nothing said (the mic stayed quiet): end quietly. Claude Code returns no transcript then, which isn't a failure.
-          // ponytail: a level threshold; a loud room can pass it, and then the error shows as before.
-          const spoke = (r.peak || 0) >= 0.1;
-          if (res.text) { r.done = res.text; write(); }
-          else if (!spoke) { /* silence: no text, no error */ }
-          else if (res.error) zoomBadge.error('Dictation failed', { description: res.error });
-          else zoomBadge.error('No speech heard', { description: 'Claude Code heard no words. Check which microphone your system uses, and its volume.' });
-          finish();
+          try {
+            // Nothing said (the mic stayed quiet): end quietly. Claude Code returns no transcript then, which isn't a failure.
+            // ponytail: a level threshold; a loud room can pass it, and then the error shows as before.
+            const spoke = (r.peak || 0) >= 0.1;
+            if (res?.text) { r.done = res.text; write(); }
+            else if (!spoke) { /* silence: no text, no error */ }
+            else if (res?.error) zoomBadge.error('Dictation failed', { description: res.error });
+            else zoomBadge.error('No speech heard', { description: 'Claude Code heard no words. Check which microphone your system uses, and its volume.' });
+          } finally { finish(); }
         });
         return;
       }
@@ -14196,17 +15225,24 @@
       run.timer = setTimeout(finish, 30000); // safety net only: a long dictation can leave seconds of backlog
     }
     stopDictation = stop;
+    stopDictationAndRun = cb => {
+      if (!run) return false;
+      run.onFinish = cb;
+      if (!run.stopping) stop(true);
+      return true;
+    };
     window.electronAPI?.onClaudeVoiceEnded?.(() => { if (run?.claude) stop(); }); // it stops itself after a minute of silence
     function finish() {
       if (!run) return;
       cancelWave();
       clearTimeout(run.timer);
-      const sameChat = curChat() === run.tab;
+      const sameChat = curChat() === run.tab, onFinish = run.onFinish;
       run.rec?.remove();
       run = null;
       setComposerTranscribing(false);
       if (sameChat) thrInput.focus({ preventScroll: true });
       idle = setTimeout(() => { dropModel(); dropWhisper(); }, 5 * 60000); // unused for 5 minutes: give their memory back
+      if (onFinish) onFinish();
     }
     if (mic) {
       mic.addEventListener('mousedown', e => e.preventDefault()); // keep the caret in the draft
@@ -14227,9 +15263,9 @@
       editor?.addEventListener('keydown', e => {
         if (!run || ['Shift', 'Control', 'Alt', 'Meta'].includes(e.key)) return;
         if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); stop(); return; }
+        if (e.key === 'Enter' && !e.shiftKey) return; // Enter submits via stopDictationAndRun (keeps & sends transcript)
         stop(false);
       }, true);
-      thrPage.querySelector('#sbr-thread-composer')?.addEventListener('submit', () => stop(false), true);
       // While live the text area is hidden, so Escape arrives at the document instead of the editor.
       document.addEventListener('keydown', e => { if (run && !run.stopping && e.key === 'Escape') { e.preventDefault(); stop(); } }, true);
     }
@@ -14247,7 +15283,7 @@
   };
   let _complete = null; // { kind, start, end, query, items, index }
   const chatCompleteHarness = ws => chatWorking(ws) && liveThreadAgent(ws) ? _tabAgent.get(ws.id) : chatOpts(ws).harness;
-  const chatHasSkills = harness => ['codex', 'claude', 'opencode', 'antigravity', 'zcode'].includes(harness);
+  const chatHasSkills = harness => !!harness;
   const SKILL_SOURCES = {
     personal: ['ph-user', 'Personal'], app: ['ph-squares-four', 'App'], system: ['ph-gear', 'System'],
     project: ['ph-folder', 'Project'], account: ['ph-cloud', 'Account'],
@@ -14500,42 +15536,107 @@
   }
   // A file shown read-only beside the chat, inside its tab (openChatPanel): line numbers, wrapped lines,
   // highlighted by its type (a Markdown file's YAML front matter as YAML).
-  function openChatFilePanel(owner, file, title, text, line = 0) {
-    // ponytail: no colors past 300 KB (highlighting a big file blocks the window); plain text there.
-    const hl = (code, lang) => text.length < 300000 && window.hljs?.getLanguage(lang) ? hljs.highlight(code, { language: lang, ignoreIllegals: true }).value : escHtml(code);
-    const ext = (file.match(/\.(\w+)$/)?.[1] || '').toLowerCase(), lang = ext === 'md' ? 'markdown' : ext;
+  function openChatFilePanel(owner, file, title, text, line = 0, targetPage = null) {
+    // Large files (>= 300 KB) highlight lazily per visible 80-line chunk so opening and scrolling stay smooth.
+    const ext = (file.match(/\.(\w+)$/)?.[1] || '').toLowerCase();
+    const lang = { md: 'markdown', mjs: 'javascript', cjs: 'javascript', jsx: 'javascript', mts: 'typescript', cts: 'typescript', tsx: 'typescript' }[ext] || ext;
+    const hl = (code, l) => window.hljs?.getLanguage(l) ? hljs.highlight(code, { language: l, ignoreIllegals: true }).value : escHtml(code);
     const front = lang === 'markdown' ? text.match(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/)?.[0] || '' : '';
     const row = (index, html) => `<div class="cfp-row"><span class="cfp-ln">${index + 1}</span><span class="cfp-text">${html}</span></div>`;
+    // One row per line: a token spanning lines is closed at each line's end and reopened on the next.
+    const splitHl = html => {
+      let open = [];
+      return html.split('\n').map(l => {
+        const pre = open.join('');
+        for (const [tag] of l.matchAll(/<span[^>]*>|<\/span>/g)) tag[1] === '/' ? open.pop() : open.push(tag);
+        return pre + l + '</span>'.repeat(open.length);
+      });
+    };
     const plain = text.length >= 300000;
     const lines = (plain ? text : (front ? hl(front, 'yaml') : '') + hl(text.slice(front.length), lang)).split('\n');
-    // One row per line: a token spanning lines is closed at each line's end and reopened on the next.
-    let open = [];
-    const rows = plain ? null : lines.map((line, i) => {
-      const pre = open.join('');
-      for (const [tag] of line.matchAll(/<span[^>]*>|<\/span>/g)) tag[1] === '/' ? open.pop() : open.push(tag);
-      return row(i, pre + line + '</span>'.repeat(open.length));
-    });
-    const renderRows = (from, to) => (rows ? rows.slice(from, to)
-      : lines.slice(from, to).map((line, i) => row(from + i, escHtml(line)))).join('');
+    const rows = plain ? null : splitHl(lines.join('\n')).map((l, i) => row(i, l));
+    const CHUNK = 80;
+    const renderRows = (from, to) => {
+      let out = '';
+      for (let start = from; start < to; start += CHUNK) {
+        const end = Math.min(to, start + CHUNK);
+        const body = (rows ? rows.slice(start, end)
+          : lines.slice(start, end).map((l, i) => row(start + i, escHtml(l)))).join('');
+        const attrs = plain ? ` data-from="${start}" data-to="${end}"` : '';
+        out += `<div class="cfp-chunk"${attrs} style="contain-intrinsic-size:auto ${(end - start) * 20}px">${body}</div>`;
+      }
+      return out;
+    };
     const maxLn = lines.length;
     const linked = line > 0 && line <= maxLn;
     // Mount only the linked region before opening the split. Scroll anchoring keeps it in place as earlier rows arrive.
     const initialRows = 200, batchSize = 600;
     let first = maxLn > 1000 && linked ? Math.max(0, line - 1 - initialRows / 2) : 0;
     let last = maxLn > 1000 ? Math.min(maxLn, first + initialRows) : maxLn;
-    const page = openChatPanel(owner, { title, path: file, sub: file.split(/[\\/]/).slice(-2).join('/'), icon: linkFileIcon(file),
-      rows: renderRows(first, last), line: linked ? line - first : 0, maxLn });
-    // Highlight.js is lazy: if it lands after this plain render (and the panel
-    // is still open), swap the same-key page for the highlighted one.
-    if (!window.hljs && !plain) ensureHljs().then(() => { if (window.hljs && page?.isConnected) openChatFilePanel(owner, file, title, text, line); });
-    if (!page || (first === 0 && last === maxLn)) return;
+    let page;
+    if (targetPage) {
+      page = targetPage;
+      page.dataset.path = file;
+      page.style.setProperty('--cfp-digits', Math.max(3, String(maxLn).length));
+      page.classList.remove('cfp-page-pdf', 'cfp-page-sheet');
+      const bodyEl = page.querySelector('.cfp-body');
+      bodyEl.classList.remove('cfx-body');
+      bodyEl.innerHTML = `<div class="cfp-code">${renderRows(first, last)}</div>`;
+      const targetRow = linked && bodyEl.querySelectorAll('.cfp-row')[line - first - 1];
+      if (targetRow) {
+        targetRow.classList.add('cfp-target');
+        const tr = targetRow.getBoundingClientRect(), br = bodyEl.getBoundingClientRect();
+        bodyEl.scrollTop += tr.top - br.top - (bodyEl.clientHeight - tr.height) / 2;
+      } else bodyEl.scrollTop = 0;
+    } else {
+      page = openChatPanel(owner, { title, path: file, sub: file.split(/[\\/]/).slice(-2).join('/'), icon: linkFileIcon(file),
+        rows: renderRows(first, last), line: linked ? line - first : 0, maxLn });
+    }
+    if (!page) return;
+    const gen = (page._cfpGen = (page._cfpGen || 0) + 1);
+    const alive = () => page.isConnected && page._cfpGen === gen;
     const code = page.querySelector('.cfp-code');
+    let chunkObs = null;
+    const observePending = () => {
+      if (!chunkObs || !alive()) return;
+      for (const el of code.querySelectorAll('.cfp-chunk[data-from]')) {
+        if (!el._cfpObs) { el._cfpObs = true; chunkObs.observe(el); }
+      }
+    };
+    if (plain) {
+      const startLazyHl = () => {
+        if (!alive() || !window.hljs?.getLanguage(lang)) return;
+        const bodyEl = page.querySelector('.cfp-body');
+        chunkObs = new IntersectionObserver(entries => {
+          if (!alive()) { chunkObs.disconnect(); return; }
+          for (const entry of entries) {
+            if (!entry.isIntersecting) continue;
+            const el = entry.target, s = +el.dataset.from, e = +el.dataset.to;
+            if (!Number.isFinite(s) || !Number.isFinite(e)) continue;
+            delete el.dataset.from; delete el.dataset.to;
+            chunkObs.unobserve(el);
+            const hlLines = splitHl(hljs.highlight(lines.slice(s, e).join('\n'), { language: lang, ignoreIllegals: true }).value);
+            const texts = el.querySelectorAll('.cfp-text');
+            for (let k = 0; k < texts.length && k < hlLines.length; k++) texts[k].innerHTML = hlLines[k];
+          }
+        }, { root: bodyEl, rootMargin: '400px 0px' });
+        observePending();
+      };
+      if (window.hljs) startLazyHl();
+      else ensureHljs().then(startLazyHl);
+    } else if (!window.hljs) {
+      // Highlight.js is lazy: if it lands after this plain render (and the panel
+      // is still open), swap the same-key page for the highlighted one.
+      ensureHljs().then(() => { if (window.hljs && alive()) openChatFilePanel(owner, file, title, text, line, targetPage); });
+    }
+    if (first === 0 && last === maxLn) return;
     const fill = () => {
-      if (!page.isConnected) return; // closed or replaced while loading
+      if (!alive()) { chunkObs?.disconnect(); return; } // closed or navigated away while loading
       const before = Math.max(0, first - batchSize), after = Math.min(maxLn, last + batchSize);
       if (before < first) code.insertAdjacentHTML('afterbegin', renderRows(before, first));
       if (last < after) code.insertAdjacentHTML('beforeend', renderRows(last, after));
       first = before; last = after;
+      observePending();
       if (first > 0 || last < maxLn) requestIdleCallback(fill, { timeout: 50 });
     };
     requestAnimationFrame(() => requestIdleCallback(fill, { timeout: 50 }));
@@ -14712,6 +15813,11 @@
   // The panel on the right of a chat's tab (like a side chat panel: same width, same sash). Files and diffs open as
   // tabs in it; opening one already there refreshes it in place. → the tab's page (head + body).
   const CFP_MAX_TABS = 12; // shortcut: the oldest inactive tab closes past this; make it a setting if anyone asks
+  // Mirrors "the tab strip has no real tab" (only the New tab page) for the CSS, which used to hide the
+  // strip via a :has descendant rule.
+  function syncCfpTabsHidden(panel) {
+    if (panel) panel.classList.toggle('cfp-no-tabs', !panel.querySelector('.cfp-tabs > .cfp-tab:not(.cfp-start-tab)'));
+  }
   function openChatPanel(owner, { key, title, path = '', sub = '', icon = 'ph-file-text', rows, line = 0, diff = false, maxLn = 0, html = '' }) {
     // Files and diffs always open in the right panel of the thread that hosts it, also when its side chat asked:
     // a panel inside the side chat would be a second strip the merged one can't close or hide.
@@ -14727,12 +15833,34 @@
     page.setAttribute('role', 'tabpanel');
     page.setAttribute('aria-label', title);
     // A diff's icon and title are already its tab's: its head keeps only the +/- counts.
-    page.innerHTML = `<div class="cfp-head">${diff ? '' : `<i class="ph ${icon}" aria-hidden="true"></i><span class="cfp-title">${escHtml(title)}</span>`}`
-      + `<span class="cfp-path"${path ? ` title="${escHtml(title)}"` : ''}>${escHtml(sub)}</span>`
-      + (path && window.electronAPI?.showInFolder ? '<button type="button" class="cfp-icon" data-act="reveal" aria-label="Show in folder" data-tip="Show in folder"><i class="ph ph-folder-open" aria-hidden="true"></i></button>' : '')
-      + '</div>' // closing is on the tab (and Esc closes the panel)
+    // A file's icon and title are already its tab's too: its head is a slim breadcrumb strip + Copy path / Show in folder.
+    let headHtml;
+    if (!diff && path) {
+      const sep = path.includes('\\') && !path.includes('/') ? '\\' : '/';
+      const dirPath = path.replace(/[\\/][^\\/]+$/, '');
+      const crumbs = (sub || title).split(/[\\/]/).filter(Boolean);
+      const crumbHtml = crumbs.map((s, idx) =>
+        (idx ? '<i class="ph ph-caret-right cfp-crumb-sep" aria-hidden="true"></i>' : '')
+        + (idx === crumbs.length - 1
+          ? `<span class="cfp-crumb-leaf">${escHtml(s)}</span>`
+          : `<button type="button" class="cfp-crumb-btn" data-crumb-dir="${escHtml(dirPath || sep)}">${escHtml(s)}</button>`)
+      ).join('');
+      headHtml = `<div class="cfp-head cfp-head-crumb"><span class="cfp-crumbs" title="${escHtml(path)}">${crumbHtml}</span>`
+        + '<button type="button" class="cfp-icon" data-act="copy-path" aria-label="Copy path" data-tip="Copy path"><i class="ph ph-copy" aria-hidden="true"></i></button>'
+        + (window.electronAPI?.showInFolder ? '<button type="button" class="cfp-icon" data-act="reveal" aria-label="Show in folder" data-tip="Show in folder"><i class="ph ph-folder-open" aria-hidden="true"></i></button>' : '')
+        + '</div>';
+    } else {
+      headHtml = `<div class="cfp-head">${diff ? '' : `<i class="ph ${icon}" aria-hidden="true"></i><span class="cfp-title">${escHtml(title)}</span>`}`
+        + `<span class="cfp-path"${path ? ` title="${escHtml(title)}"` : ''}>${escHtml(sub)}</span>`
+        + '</div>';
+    }
+    page.innerHTML = headHtml // closing is on the tab (and Esc closes the panel)
       + `<div class="cfp-body" tabindex="0" aria-label="${escHtml(title)} (read-only)"><div class="cfp-code">${rows}</div></div>`;
     if (html) page.innerHTML = html; // a page of its own kind (a browser page brings its toolbar and body)
+    page.classList.toggle('cfp-page-pdf', !!page.querySelector('.cfp-pdf'));
+    page.classList.toggle('cfp-page-sheet', !!page.querySelector('.cfp-sheet'));
+    const officeEl = page.querySelector('.cfp-office');
+    officeEl?.classList.toggle('cfp-office-sheet', !!officeEl.querySelector(':scope > .cfp-sheet'));
     const tab = document.createElement('div');
     tab.className = 'cfp-tab';
     tab.setAttribute('role', 'tab');
@@ -14743,6 +15871,7 @@
     const old = [...panel.querySelectorAll(':scope > .cfp-page')].find(p => p.dataset.key === key);
     if (old) { old._tab.replaceWith(tab); old.replaceWith(page); } // same file or diff: fresh content, same place
     else { panel.querySelector('.cfp-tabs').append(tab); panel.append(page); }
+    syncCfpTabsHidden(panel);
     const pages = [...panel.querySelectorAll(':scope > .cfp-page')];
     if (pages.length > CFP_MAX_TABS) closeChatPanelTab(owner, pages.find(p => p !== page));
     activateChatPanelTab(page);
@@ -14761,28 +15890,184 @@
     }
     return page;
   }
-  // Files: the chat's folder as a tree in its right panel. Folders load when opened; a file opens as a read-only tab.
-  // Git status letters (M/A/D/U) sit on the right of changed files.
-  function openChatFilesPanel(owner) {
-    const root = chatCwd(owner);
+  // Files: tree-based folder explorer + in-place file viewer in one Files tab, with clickable breadcrumbs,
+  // toggleable quick filter, New file/folder, hover @ mention, indent guides, dimmed noise dirs, and keyboard nav.
+  const CFX_DIM_DIRS = new Set(['node_modules', 'dist', 'release', 'build', '.git', '.next', '.nuxt', '.cache', 'out', 'coverage', '__pycache__', 'target', '.venv', 'venv']);
+  function openChatFilesPanel(owner, initialDir = null, openFile = null) {
+    owner = chatRightPanelHost(owner) || owner;
+    const root = (chatCwd(owner) || '').replace(/[\\/]+$/, '') || '/';
     if (!root || !window.electronAPI?.listDir) return;
-    const name = root.split(/[\\/]/).filter(Boolean).pop() || root;
-    const page = openChatPanel(owner, { key: 'files', title: 'Files', icon: 'ph-folder ft-folder', sub: root,
-      html: `<div class="cfp-head cfx-head"><span class="cfp-title">${escHtml(name)}</span><span class="cfp-path" title="${escHtml(root)}"><bdi>${escHtml(root)}</bdi></span>`
-        + '<button type="button" class="cfp-icon" data-fx="collapse" aria-label="Collapse folders" data-tip="Collapse folders"><i class="ph ph-arrows-in-line-vertical" aria-hidden="true"></i></button>'
-        + '<button type="button" class="cfp-icon" data-fx="refresh" aria-label="Refresh" data-tip="Refresh"><i class="ph ph-arrow-clockwise" aria-hidden="true"></i></button></div>'
+    const existing = owner._filePanel?.isConnected && owner._filePanel.querySelector(':scope > .cfp-page[data-key="files"]');
+    if (existing?._cfxNav) {
+      activateChatPanelTab(existing);
+      owner._rightHidden = false;
+      const wsp = wsOf(owner);
+      if (wsp && owner._panelGuest) { owner._panelGuest = null; activateTerminal(wsp.id, owner.id); }
+      else if (wsp) syncChatPanels(wsp);
+      if (openFile?.path) void existing._cfxNav.showFile(openFile.path, openFile.line || 0, openFile.attachment ?? true);
+      else void existing._cfxNav.showTree(initialDir);
+      return;
+    }
+    const sep = root.includes('\\') && !root.includes('/') ? '\\' : '/';
+    const norm = p => String(p || '').replace(/[\\/]+$/, '') || sep;
+    const rootNorm = norm(root);
+    const rootName = rootNorm.split(/[\\/]/).filter(Boolean).pop() || rootNorm;
+    const relOf = p => {
+      const n = norm(p);
+      return n.startsWith(rootNorm + sep) || n.startsWith(rootNorm + '/') ? n.slice(rootNorm.length + 1) : n;
+    };
+    const mentionInChat = filePath => {
+      const rel = relOf(filePath);
+      if (!rel || !thrInput) return;
+      const cur = thrInput.value, needSpace = cur && !/\s$/.test(cur);
+      thrInput.value = `${cur}${needSpace ? ' ' : ''}@${rel} `;
+      thrInput.selectionStart = thrInput.selectionEnd = thrInput.value.length;
+      if (curChat()) { curChat()._draft = thrInput.value; if (curChat().chat) curChat().chat.draft = thrInput.value; }
+      autosizeThreadInput(); syncSendBtn(); thrInput.focus({ preventScroll: true });
+    };
+    const page = openChatPanel(owner, { key: 'files', title: 'Files', icon: 'ph-folder ft-folder', sub: rootNorm,
+      html: '<div class="cfp-head cfp-head-crumb cfx-head"></div>'
+        + '<div class="cfx-search-bar" hidden><label class="cfx-search-box"><i class="ph ph-magnifying-glass" aria-hidden="true"></i>'
+        + '<input type="text" class="cfx-search-input" placeholder="Filter files…" aria-label="Filter files" autocomplete="off" spellcheck="false">'
+        + '<button type="button" class="cfx-search-x" aria-label="Clear filter" hidden><i class="ph ph-x" aria-hidden="true"></i></button></label></div>'
         + '<div class="cfp-body cfx-body" tabindex="0" role="tree" aria-label="Files"></div>' });
     if (!page) return;
-    const body = page.querySelector('.cfx-body');
-    let status = {};
-    const rowHtml = (e, depth) => `<div class="cfx-item" role="treeitem"${e.dir ? ' aria-expanded="false"' : ''} data-path="${escHtml(e.path)}" style="--d:${depth}" title="${escHtml(e.path)}">`
-      + `<i class="ph ${e.dir ? 'ph-caret-right' : ''} cfx-caret" aria-hidden="true"></i><i class="ph ${e.dir ? 'ph-folder ft-folder' : linkFileIcon(e.name)}" aria-hidden="true"></i>`
-      + `<span class="cfx-name">${escHtml(e.name)}</span>${status[e.path] ? `<span class="cfx-git" data-git="${status[e.path]}">${status[e.path]}</span>` : ''}</div>`;
-    const load = async (dir, after, depth) => {
+    const head = page.querySelector('.cfx-head'), body = page.querySelector('.cfp-body');
+    const searchBar = page.querySelector('.cfx-search-bar'), searchInput = page.querySelector('.cfx-search-input'), searchClear = page.querySelector('.cfx-search-x');
+    const treeEl = document.createElement('div');
+    treeEl.className = 'cfx-tree';
+    let curFile = null, status = {}, dirStatus = {}, treeLoaded = false, treeScroll = 0, searchOpen = false, allFilesCache = null;
+    const computeDirStatus = map => {
+      const out = {};
+      for (const [fp, st] of Object.entries(map || {})) {
+        let d = norm(fp).replace(/[\\/][^\\/]+$/, '');
+        while (d && d.length >= rootNorm.length && d !== rootNorm) {
+          if (!out[d] || st === 'M') out[d] = st;
+          const next = d.replace(/[\\/][^\\/]+$/, '');
+          if (next === d) break;
+          d = next;
+        }
+      }
+      return out;
+    };
+    const promptCreate = (targetDir, isDir) => {
+      if (!window.electronAPI?.createPath) return;
+      const baseDir = norm(targetDir || rootNorm);
+      showPrompt(isDir ? 'New folder' : 'New file', '', { labelIcon: isDir ? 'ph-folder-simple-plus' : 'ph-plus', placeholder: isDir ? 'folder-name' : 'file.js' }, async name => {
+        name = (name || '').trim();
+        if (!name) return;
+        const created = await window.electronAPI.createPath(baseDir, name, isDir);
+        if (!created) { zoomBadge(`Could not create ${name}`); return; }
+        allFilesCache = null;
+        await refreshTree();
+        if (isDir) await revealInTree(created);
+        else void showFile(created);
+      });
+    };
+    const selectedDir = () => {
+      const sel = treeEl.querySelector('.cfx-item.sel');
+      if (!sel) return rootNorm;
+      return sel.hasAttribute('aria-expanded') ? sel.dataset.path : norm(sel.dataset.path).replace(/[\\/][^\\/]+$/, '') || rootNorm;
+    };
+    const toggleSearch = (open = !searchOpen) => {
+      if (curFile) return;
+      searchOpen = !!open;
+      searchBar.hidden = !searchOpen;
+      head.querySelector('[data-fx="search"]')?.setAttribute('aria-pressed', String(searchOpen));
+      if (searchOpen) {
+        searchInput.focus(); searchInput.select();
+        if (!allFilesCache && window.electronAPI?.chatFiles) {
+          void window.electronAPI.chatFiles(rootNorm).then(list => { allFilesCache = Array.isArray(list) ? list : []; if (searchOpen && searchInput.value.trim()) renderSearch(); }).catch(() => {});
+        }
+      } else {
+        searchInput.value = ''; searchClear.hidden = true;
+        if (!curFile && body.firstElementChild !== treeEl) { body.replaceChildren(treeEl); body.scrollTop = treeScroll; }
+      }
+    };
+    const renderSearch = () => {
+      const q = searchInput.value.trim().toLowerCase();
+      searchClear.hidden = !q;
+      if (!q) { body.replaceChildren(treeEl); body.scrollTop = treeScroll; return; }
+      const list = (allFilesCache || []).filter(f => !f.dir && f.rel.toLowerCase().includes(q)).slice(0, 80);
+      if (!list.length) {
+        body.innerHTML = '<div class="cfp-empty"><i class="ph ph-magnifying-glass" aria-hidden="true"></i><span>No matching files</span></div>';
+        return;
+      }
+      body.innerHTML = `<div class="cfx-group">${list.map(f => {
+        const full = rootNorm + sep + f.rel.replace(/\//g, sep);
+        const name = f.rel.split('/').pop(), dir = f.rel.includes('/') ? f.rel.slice(0, f.rel.lastIndexOf('/')) : '';
+        const st = status[full];
+        return `<div class="cfx-item" role="treeitem" data-path="${escHtml(full)}" style="--d:0" title="${escHtml(full)}">`
+          + `<i class="ph ${linkFileIcon(name)}" aria-hidden="true"></i>`
+          + `<span class="cfx-name">${escHtml(name)}${dir ? `<span class="cfx-rel">${escHtml(dir)}</span>` : ''}</span>`
+          + '<button type="button" class="cfx-at" data-at-path="' + escHtml(full) + '" aria-label="Mention in chat" data-tip="Mention in chat">@</button>'
+          + (st ? `<span class="cfx-git" data-git="${st}">${st}</span>` : '') + '</div>';
+      }).join('')}</div>`;
+    };
+    const syncHead = () => {
+      const target = curFile || rootNorm;
+      if (curFile) {
+        searchBar.hidden = true;
+        const underRoot = curFile === rootNorm || curFile.startsWith(rootNorm + sep) || curFile.startsWith(rootNorm + '/');
+        const segs = [];
+        if (underRoot) {
+          segs.push({ name: rootName, path: rootNorm });
+          const rel = curFile.slice(rootNorm.length).replace(/^[\\/]+/, '');
+          let acc = rootNorm;
+          for (const part of rel ? rel.split(/[\\/]/) : []) {
+            acc = acc === sep ? sep + part : acc + sep + part;
+            segs.push({ name: part, path: acc });
+          }
+        } else {
+          const parts = curFile.split(/[\\/]/).filter(Boolean);
+          let acc = '';
+          for (const part of parts) {
+            acc = acc ? acc + sep + part : (curFile.startsWith('/') ? '/' + part : part);
+            segs.push({ name: part, path: acc });
+          }
+        }
+        const crumbHtml = segs.map((s, idx) =>
+          (idx ? '<i class="ph ph-caret-right cfp-crumb-sep" aria-hidden="true"></i>' : '')
+          + (idx === segs.length - 1
+            ? `<span class="cfp-crumb-leaf">${escHtml(s.name)}</span>`
+            : `<button type="button" class="cfp-crumb-btn" data-fx="crumb" data-path="${escHtml(s.path)}">${escHtml(s.name)}</button>`)
+        ).join('');
+        head.innerHTML = `<span class="cfp-crumbs" title="${escHtml(curFile)}">${crumbHtml}</span>`
+          + '<button type="button" class="cfp-icon" data-act="copy-path" aria-label="Copy path" data-tip="Copy path"><i class="ph ph-copy" aria-hidden="true"></i></button>'
+          + (window.electronAPI?.showInFolder ? '<button type="button" class="cfp-icon" data-act="reveal" aria-label="Show in folder" data-tip="Show in folder"><i class="ph ph-folder-open" aria-hidden="true"></i></button>' : '');
+      } else {
+        searchBar.hidden = !searchOpen;
+        head.innerHTML = `<span class="cfp-crumbs" title="${escHtml(rootNorm)}"><span class="cfp-crumb-leaf">${escHtml(rootName)}</span></span>`
+          + `<button type="button" class="cfp-icon" data-fx="search" aria-pressed="${searchOpen}" aria-label="Filter files" data-tip="Filter files (Ctrl+F)"><i class="ph ph-magnifying-glass" aria-hidden="true"></i></button>`
+          + (window.electronAPI?.createPath ? '<button type="button" class="cfp-icon" data-fx="new-file" aria-label="New file" data-tip="New file"><i class="ph ph-plus" aria-hidden="true"></i></button>'
+            + '<button type="button" class="cfp-icon" data-fx="new-folder" aria-label="New folder" data-tip="New folder"><i class="ph ph-folder-simple-plus" aria-hidden="true"></i></button>' : '')
+          + '<button type="button" class="cfp-icon" data-fx="collapse" aria-label="Collapse folders" data-tip="Collapse folders"><i class="ph ph-arrows-in-line-vertical" aria-hidden="true"></i></button>'
+          + '<button type="button" class="cfp-icon" data-fx="refresh" aria-label="Refresh" data-tip="Refresh"><i class="ph ph-arrow-clockwise" aria-hidden="true"></i></button>';
+      }
+      const tab = page._tab;
+      if (tab) {
+        const label = curFile ? curFile.split(/[\\/]/).pop() : 'Files';
+        const iconCls = curFile ? linkFileIcon(curFile) : 'ph-folder ft-folder';
+        tab.title = target;
+        tab.querySelector(':scope > i').className = `ph ${iconCls}`;
+        tab.querySelector('.cfp-tab-name').textContent = label;
+        page.setAttribute('aria-label', label);
+      }
+    };
+    const rowHtml = (e, depth) => {
+      const st = e.dir ? dirStatus[norm(e.path)] : status[e.path];
+      const dim = e.dir && CFX_DIM_DIRS.has(e.name) ? ' cfx-dim' : '';
+      return `<div class="cfx-item${dim}" role="treeitem"${e.dir ? ' aria-expanded="false"' : ''}${depth > 0 ? ' data-guide="1"' : ''} data-path="${escHtml(e.path)}" style="--d:${depth}" title="${escHtml(e.path)}">`
+        + `<i class="ph ${e.dir ? 'ph-caret-right' : ''} cfx-caret" aria-hidden="true"></i><i class="ph ${e.dir ? 'ph-folder ft-folder' : linkFileIcon(e.name)}" aria-hidden="true"></i>`
+        + `<span class="cfx-name">${escHtml(e.name)}</span>`
+        + (e.dir ? '' : `<button type="button" class="cfx-at" data-at-path="${escHtml(e.path)}" aria-label="Mention in chat" data-tip="Mention in chat">@</button>`)
+        + (st ? `<span class="cfx-git" data-git="${st}">${st}</span>` : '') + '</div>';
+    };
+    const loadDir = async (dir, after, depth) => {
       const list = await window.electronAPI.listDir(dir).catch(() => null);
-      if (!list) { if (!after) body.innerHTML = '<div class="cfp-empty"><i class="ph ph-warning-circle" aria-hidden="true"></i><span>Couldn’t read this folder</span></div>'; return; }
+      if (!list) { if (!after) treeEl.innerHTML = '<div class="cfp-empty"><i class="ph ph-warning-circle" aria-hidden="true"></i><span>Couldn’t read this folder</span></div>'; return; }
       const html = `<div class="cfx-group">${list.map(e => rowHtml(e, depth)).join('')}</div>`;
-      after ? after.insertAdjacentHTML('afterend', html) : (body.innerHTML = html);
+      after ? after.insertAdjacentHTML('afterend', html) : (treeEl.innerHTML = html);
     };
     const toggle = async item => {
       const open = item.getAttribute('aria-expanded') === 'true';
@@ -14790,37 +16075,145 @@
       item.querySelector('.cfx-caret').className = `ph ${open ? 'ph-caret-right' : 'ph-caret-down'} cfx-caret`;
       item.querySelector('.cfx-caret + i').className = `ph ${open ? 'ph-folder' : 'ph-folder-open'} ft-folder`;
       if (open) item.nextElementSibling?.classList.contains('cfx-group') && item.nextElementSibling.remove();
-      else await load(item.dataset.path, item, +item.style.getPropertyValue('--d') + 1);
+      else await loadDir(item.dataset.path, item, +item.style.getPropertyValue('--d') + 1);
     };
-    const refresh = async () => {
-      const opened = [...body.querySelectorAll('.cfx-item[aria-expanded="true"]')].map(i => i.dataset.path);
-      status = await window.electronAPI.gitStatus?.(root).catch(() => ({})) || {};
-      await load(root, null, 0);
-      for (const p of opened) { const it = [...body.querySelectorAll('.cfx-item')].find(i => i.dataset.path === p); if (it) await toggle(it); }
+    const refreshTree = async () => {
+      const opened = [...treeEl.querySelectorAll('.cfx-item[aria-expanded="true"]')].map(i => i.dataset.path);
+      status = await window.electronAPI.gitStatus?.(rootNorm).catch(() => ({})) || {};
+      dirStatus = computeDirStatus(status);
+      allFilesCache = null;
+      await loadDir(rootNorm, null, 0);
+      treeLoaded = true;
+      for (const p of opened) { const it = [...treeEl.querySelectorAll('.cfx-item')].find(i => i.dataset.path === p); if (it) await toggle(it); }
+      if (searchOpen && searchInput.value.trim() && window.electronAPI?.chatFiles) {
+        allFilesCache = await window.electronAPI.chatFiles(rootNorm).catch(() => []) || [];
+        renderSearch();
+      }
     };
-    page.querySelector('.cfx-head').addEventListener('click', e => {
-      const act = e.target.closest('[data-fx]')?.dataset.fx;
-      if (act === 'refresh') void refresh();
-      else if (act === 'collapse') body.querySelectorAll('.cfx-item[aria-expanded="true"]').forEach(i => { if (i.isConnected) void toggle(i); });
+    const revealInTree = async dirPath => {
+      const target = norm(dirPath);
+      if (!target || target === rootNorm || !(target.startsWith(rootNorm + sep) || target.startsWith(rootNorm + '/'))) return;
+      const parts = target.slice(rootNorm.length).replace(/^[\\/]+/, '').split(/[\\/]/).filter(Boolean);
+      let acc = rootNorm, lastEl = null;
+      for (const part of parts) {
+        acc = acc === sep ? sep + part : acc + sep + part;
+        const el = [...treeEl.querySelectorAll('.cfx-item[aria-expanded]')].find(i => norm(i.dataset.path) === acc);
+        if (!el) break;
+        if (el.getAttribute('aria-expanded') !== 'true') await toggle(el);
+        lastEl = el;
+      }
+      if (lastEl) {
+        treeEl.querySelector('.cfx-item.sel')?.classList.remove('sel');
+        lastEl.classList.add('sel');
+        lastEl.scrollIntoView({ block: 'nearest' });
+      }
+    };
+    const showTree = async (focusDir = null) => {
+      page._cfpGen = (page._cfpGen || 0) + 1;
+      curFile = null;
+      page.dataset.path = rootNorm;
+      page.classList.remove('cfp-page-pdf', 'cfp-page-sheet');
+      body.classList.add('cfx-body');
+      if (searchOpen && searchInput.value.trim()) renderSearch();
+      else body.replaceChildren(treeEl);
+      syncHead();
+      if (!treeLoaded) await refreshTree();
+      if (focusDir && norm(focusDir) !== rootNorm) {
+        if (searchOpen) toggleSearch(false);
+        await revealInTree(focusDir);
+      } else if (!searchOpen) body.scrollTop = treeScroll;
+    };
+    const showFile = async (filePath, line = 0, attachment = true) => {
+      if (!curFile && !searchOpen) treeScroll = body.scrollTop;
+      curFile = filePath;
+      syncHead();
+      await openChatFileLink(owner, filePath, line, attachment, page);
+    };
+    page._cfxNav = { showTree, showFile };
+    searchInput.addEventListener('input', renderSearch);
+    searchInput.addEventListener('keydown', e => {
+      if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); toggleSearch(false); body.focus({ preventScroll: true }); }
+      else if (e.key === 'ArrowDown') { e.preventDefault(); const first = body.querySelector('.cfx-item'); if (first) { body.querySelector('.cfx-item.sel')?.classList.remove('sel'); first.classList.add('sel'); body.focus(); } }
+      else if (e.key === 'Enter') { const first = body.querySelector('.cfx-item'); if (first) { e.preventDefault(); void showFile(first.dataset.path); } }
+    });
+    searchClear.addEventListener('click', () => { searchInput.value = ''; searchClear.hidden = true; renderSearch(); searchInput.focus(); });
+    head.addEventListener('click', e => {
+      const btn = e.target.closest('[data-fx]');
+      if (!btn) return;
+      const fx = btn.dataset.fx;
+      if (fx === 'crumb') void showTree(btn.dataset.path);
+      else if (fx === 'search') toggleSearch();
+      else if (fx === 'new-file') promptCreate(selectedDir(), false);
+      else if (fx === 'new-folder') promptCreate(selectedDir(), true);
+      else if (fx === 'refresh') void refreshTree();
+      else if (fx === 'collapse') treeEl.querySelectorAll('.cfx-item[aria-expanded="true"]').forEach(i => { if (i.isConnected) void toggle(i); });
     });
     body.addEventListener('click', e => {
+      if (curFile) return;
+      const atBtn = e.target.closest('.cfx-at[data-at-path]');
+      if (atBtn) { e.stopPropagation(); mentionInChat(atBtn.dataset.atPath); return; }
       const item = e.target.closest('.cfx-item');
       if (!item) return;
       body.querySelector('.cfx-item.sel')?.classList.remove('sel');
       item.classList.add('sel');
       if (item.hasAttribute('aria-expanded')) void toggle(item);
-      else void openChatFileLink(owner, item.dataset.path, 0, true);
+      else void showFile(item.dataset.path);
+    });
+    body.addEventListener('keydown', e => {
+      if (e.target.closest('input, textarea')) return;
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f' && !curFile) { e.preventDefault(); toggleSearch(true); return; }
+      if (e.key === 'Backspace' && curFile) { e.preventDefault(); void showTree(); return; }
+      if (curFile) return;
+      const items = [...body.querySelectorAll('.cfx-item')];
+      if (!items.length) return;
+      const cur = body.querySelector('.cfx-item.sel'), idx = items.indexOf(cur);
+      const pick = el => { if (!el) return; cur?.classList.remove('sel'); el.classList.add('sel'); el.scrollIntoView({ block: 'nearest' }); };
+      if (e.key === 'ArrowDown') { e.preventDefault(); pick(items[Math.min(items.length - 1, idx + 1)]); }
+      else if (e.key === 'ArrowUp') { e.preventDefault(); pick(items[Math.max(0, idx <= 0 ? 0 : idx - 1)]); }
+      else if (e.key === 'ArrowRight' && cur?.hasAttribute('aria-expanded')) {
+        e.preventDefault();
+        if (cur.getAttribute('aria-expanded') !== 'true') void toggle(cur);
+        else pick(items[idx + 1]);
+      } else if (e.key === 'ArrowLeft' && cur) {
+        e.preventDefault();
+        if (cur.getAttribute('aria-expanded') === 'true') void toggle(cur);
+        else {
+          const grp = cur.parentElement;
+          if (grp?.classList.contains('cfx-group') && grp.previousElementSibling?.classList.contains('cfx-item')) pick(grp.previousElementSibling);
+        }
+      } else if (e.key === 'Enter' && cur) {
+        e.preventDefault();
+        if (cur.hasAttribute('aria-expanded')) void toggle(cur);
+        else void showFile(cur.dataset.path);
+      } else if (e.key === 'F2' && cur && window.electronAPI?.renamePath) {
+        e.preventDefault();
+        const p = cur.dataset.path, base = p.split(/[\\/]/).pop();
+        showPrompt('Rename', base, { labelIcon: 'ph-pencil-simple' }, async name => {
+          name = (name || '').trim();
+          if (name && name !== base) await window.electronAPI.renamePath(p, name);
+          void refreshTree();
+        });
+      } else if (e.key === 'Delete' && cur && window.electronAPI?.trashPath) {
+        e.preventDefault();
+        const p = cur.dataset.path, base = p.split(/[\\/]/).pop();
+        showConfirm(`Move “${base}” to the trash?`, async () => { await window.electronAPI.trashPath(p); void refreshTree(); }, null, { okLabel: 'Move to trash', danger: true });
+      }
     });
     body.addEventListener('contextmenu', e => {
+      if (curFile) return;
       const item = e.target.closest('.cfx-item');
       if (!item) return;
       e.preventDefault();
       body.querySelector('.cfx-item.sel')?.classList.remove('sel');
       item.classList.add('sel');
-      showCtxMenu(e, 'files-item', { path: item.dataset.path, dir: item.hasAttribute('aria-expanded'), root,
-        open: () => item.click(), refresh });
+      const isDir = item.hasAttribute('aria-expanded');
+      showCtxMenu(e, 'files-item', { path: item.dataset.path, dir: isDir, root: rootNorm,
+        open: () => item.click(), refresh: refreshTree, mention: !isDir ? () => mentionInChat(item.dataset.path) : null,
+        newFile: isDir ? () => promptCreate(item.dataset.path, false) : null,
+        newFolder: isDir ? () => promptCreate(item.dataset.path, true) : null });
     });
-    void refresh();
+    if (openFile?.path) void showFile(openFile.path, openFile.line || 0, openFile.attachment ?? true);
+    else void showTree(initialDir);
   }
   // A web page in the chat's right panel, a tab in its strip beside side chats and files (desktop: a <webview>).
   // Its bar: back, forward, reload, the address, and "Open as tab" to move it to a full browser tab.
@@ -14830,7 +16223,7 @@
     const page = openChatPanel(owner, { key: 'web:' + Date.now(), title: url ? host(url) : 'New page', icon: 'ph-globe',
       html: `<div class="cfp-head cfp-web-bar">${btn('back', 'ph-caret-left', 'Back')}${btn('forward', 'ph-caret-right', 'Forward')}${btn('reload', 'ph-arrow-clockwise', 'Reload')}`
         + `<input class="cfp-web-url" type="text" spellcheck="false" autocomplete="off" aria-label="Address">`
-        + `${btn('pick', 'ph-square-dashed-mouse-pointer', 'Pick an element')}${btn('tab', 'ph-arrow-square-out', 'Open as tab')}${btn('more', 'ph-dots-three-vertical', 'More')}</div>`
+        + `${btn('pick', 'ph-square-dashed-mouse-pointer', 'Pick an element')}${btn('float', 'ph-picture-in-picture', 'Float')}${btn('tab', 'ph-arrow-square-out', 'Open as tab')}${btn('more', 'ph-dots-three-vertical', 'More')}</div>`
         + '<div class="cfp-body cfp-web-body"></div>' });
     if (!page) return;
     page.classList.add('cfp-web');
@@ -14908,7 +16301,8 @@
           ctxEl._owner = b;
         }
       } catch {} // the webview API throws before its page is attached
-      if (act === 'tab') { const ws = wsOf(owner); if (ws) { addBrowserTab(ws.id, null, wv.getURL?.() || input.value); closeChatPanelTab(owner, page); } }
+      if (act === 'float') floatChatBrowser(page);
+      else if (act === 'tab') { const ws = wsOf(owner); if (ws) { addBrowserTab(ws.id, null, wv.getURL?.() || input.value); closeChatPanelTab(owner, page); } }
     });
     return page;
   }
@@ -14923,9 +16317,12 @@
   function moveChatBrowserPage(page, into, strip) {
     const wv = page.querySelector('.cfp-webview');
     let url = ''; try { url = wv.getURL(); } catch {}
+    const fromPanel = page.parentElement;
     page.remove();
     if (url && url !== 'about:blank') wv.src = url;
     if (strip) strip.append(page._tab); else page._tab.remove(); // floating, the tab is kept aside for docking
+    syncCfpTabsHidden(fromPanel);
+    if (strip) syncCfpTabsHidden(strip.closest('.chat-file-panel'));
     into.append(page);
   }
   function floatChatBrowser(page) {
@@ -14979,6 +16376,7 @@
     win.remove();
     const start = panel.querySelector(':scope > .cfp-page[data-key="start"]');
     if (start) { start._tab.remove(); start.remove(); } // the New tab page has done its job
+    syncCfpTabsHidden(panel);
     activateChatPanelTab(page);
     owner._rightHidden = false; // as openChatPanel: the right panel shows this page now
     const ws = wsOf(owner);
@@ -15086,6 +16484,7 @@
     panel._owner = owner;
     panel.setAttribute('aria-label', 'Files and diffs');
     panel.innerHTML = '<div class="cfp-tabs" role="tablist" aria-label="Open files and diffs"></div>';
+    syncCfpTabsHidden(panel);
     const sash = chatPanelSash();
     sash.setAttribute('aria-label', 'Resize panel');
     panel.prepend(sash);
@@ -15110,8 +16509,20 @@
       panel.querySelector(':scope > .cfp-page:not([hidden]) .cfp-body')?.focus({ preventScroll: true });
     });
     panel.addEventListener('click', e => {
+      const crumbDir = e.target.closest('.cfp-crumb-btn[data-crumb-dir]')?.dataset.crumbDir;
+      if (crumbDir) { openChatFilesPanel(owner, crumbDir); return; }
       const act = e.target.closest('.cfp-icon, .cfp-empty-btn')?.dataset.act, tab = e.target.closest('.cfp-tab');
       if (act === 'hide') toggleChatRightPanel(owner);
+      else if (act === 'copy-path') {
+        const btn = e.target.closest('.cfp-icon'), p = e.target.closest('.cfp-page')?.dataset.path;
+        if (p) {
+          navigator.clipboard?.writeText(p).catch(() => {});
+          if (btn) {
+            btn.innerHTML = '<i class="ph ph-check" aria-hidden="true"></i>'; btn.classList.add('copied');
+            setTimeout(() => { if (btn.isConnected) { btn.innerHTML = '<i class="ph ph-copy" aria-hidden="true"></i>'; btn.classList.remove('copied'); } }, 1500);
+          }
+        }
+      }
       else if (act === 'reveal') window.electronAPI.showInFolder(e.target.closest('.cfp-page').dataset.path);
       else if (act === 'open-external') window.electronAPI.openDocument(e.target.closest('.cfp-page').dataset.path);
       else if (tab?.dataset.side && e.target.closest('.cfp-tab-x')) closeSideChatTab(owner, tab.dataset.side);
@@ -15224,6 +16635,7 @@
     }
     const i = all.indexOf(page);
     page._tab.remove(); page.remove();
+    syncCfpTabsHidden(panel);
     if (!page.hidden) activateChatPanelTab(all[i + 1] || all[i - 1]);
     refreshChatPanelStrips(owner);
   }
@@ -15335,7 +16747,14 @@
   // Caught before the pane's own Ctrl+wheel, which would resize the terminal under the chat. ──
   let _chatZoom = 1;
   try { _chatZoom = Math.max(0.7, Math.min(1.6, +localStorage.getItem('tv-chat-zoom') || 1)); } catch {}
-  document.documentElement.style.setProperty('--thr-zoom', String(_chatZoom));
+  // At 100% the CSS zoom rule stays off entirely (html.chat-zoomed gates it):
+  // a zoom factor on every chat message forces layout/paint work for nothing.
+  const applyChatZoom = () => {
+    const r = document.documentElement;
+    if (_chatZoom === 1) { r.classList.remove('chat-zoomed'); r.style.removeProperty('--thr-zoom'); }
+    else { r.classList.add('chat-zoomed'); r.style.setProperty('--thr-zoom', String(_chatZoom)); }
+  };
+  applyChatZoom();
   document.addEventListener('wheel', e => {
     if (!e.ctrlKey || !e.deltaY) return;
     const page = e.target.closest?.('#sbr-thread, .thr-snapshot');
@@ -15345,7 +16764,7 @@
     if (next === _chatZoom) return;
     const flow = page.querySelector('.thr-flow'), atBottom = flow && flow.scrollHeight - flow.scrollTop - flow.clientHeight <= 1;
     _chatZoom = next;
-    document.documentElement.style.setProperty('--thr-zoom', String(_chatZoom));
+    applyChatZoom();
     try { localStorage.setItem('tv-chat-zoom', String(_chatZoom)); } catch {}
     if (atBottom) flow.scrollTop = flow.scrollHeight; // keep the latest message in view
     zoomBadge(`Chat ${Math.round(_chatZoom * 100)}%`, { id: 'zoom', duration: 800 });
@@ -15739,12 +17158,17 @@
     scrollEndBtn.hidden = contentVisible;
   }
   let scrollEndFrame = 0;
+  let promptNavDirty = false;
   const scheduleScrollEnd = () => {
-    if (!scrollEndFrame) scrollEndFrame = requestAnimationFrame(() => { scrollEndFrame = 0; syncScrollEnd(); syncCheckpointVisibility(); });
+    if (!scrollEndFrame) scrollEndFrame = requestAnimationFrame(() => {
+      scrollEndFrame = 0;
+      if (promptNavDirty) { promptNavDirty = false; renderPromptNav(); }
+      syncScrollEnd(); syncCheckpointVisibility();
+    });
   };
-  const historyChanges = new MutationObserver(() => {
+  const historyChanges = new MutationObserver(records => {
+    if (records.some(r => r.type === 'childList' && r.target === observedFlow)) promptNavDirty = true;
     scheduleScrollEnd();
-    renderPromptNav();
   });
   const historySize = new ResizeObserver(scheduleScrollEnd);
   let observedFlow;
@@ -16022,7 +17446,8 @@
   window.addEventListener('blur', () => { _chatCtrl = _chatAlt = false; syncSendBtn(); });
   // Enter steers an active turn; Ctrl+Enter queues for the next turn, and holding Ctrl shows the queue icon.
   function syncSendBtn() {
-    const c = curChat(), typed = !!(thrInput.value.trim() || _chatFiles.length);
+    const dictating = !!thrSend.closest('.thr-composer')?.matches('.recording, .transcribing');
+    const c = curChat(), typed = !!(thrInput.value.trim() || _chatFiles.length || dictating);
     const editing = !!c?._editingQueued;
     syncQueuedEditUI(c);
     // A pending question with a free-text choice: typed text answers it (like a send), it doesn't steer a running turn.
@@ -16032,9 +17457,7 @@
     const queue = !scheduling && !editing && typed && ((working && (_chatCtrl || _chatStarting.has(c.id))) || (!working && _chatCtrl && !!c?.chat?.queuedMessages?.length)), stop = !editing && working && !typed && !queue;
     thrSend.classList.toggle('stop', stop);
     const resume = !editing && !working && !typed && !!c?.chat?.interruptedAt && !c._resuming && !_chatSending.has(c.id);
-    // Dictating (live or transcribing its last segment): Send waits for the text; Stop still works.
-    const dictating = !stop && !!thrSend.closest('.thr-composer')?.matches('.recording, .transcribing');
-    thrSend.disabled = (!!c?._elsewhere && !stop) || (!stop && !typed && !resume) || dictating;
+    thrSend.disabled = (!!c?._elsewhere && !stop) || (!stop && !typed && !resume);
     const scheduled = !editing && !typed && !working && !resume && c?.chat?.queuedMessages?.some(message => message.sendAt);
     const label = scheduling ? 'Schedule message' : scheduled ? 'Message scheduled' : editing ? 'Save queued message' : queue ? 'Queue message' : stop ? 'Stop' : working ? 'Steer' : resume ? 'Continue' : 'Send';
     const sameTab = thrSend._tab === c;
@@ -16090,12 +17513,22 @@
     _flowSig = '';
     refreshThreadFlow(c); syncThreadComposer(c);
   }
+  let _autosizeQueued = false;
   function autosizeThreadInput() {
     // The rich composer sizes itself in CSS, including when temporarily read-only.
     if (threadPart(thrPage, 'input-links')) { syncChatInputLinks(); return; }
-    thrInput.style.height = 'auto';
-    thrInput.style.height = Math.min(thrInput.scrollHeight, 240) + 'px';
-    syncChatInputLinks();
+    // Coalesce to one layout pass per frame: the body writes height:auto
+    // then reads scrollHeight (forced sync layout), and it fires per
+    // keystroke and on every chat switch. rAF runs before the next paint,
+    // so the composer still sizes correctly in the frame it changes.
+    if (_autosizeQueued) return;
+    _autosizeQueued = true;
+    requestAnimationFrame(() => {
+      _autosizeQueued = false;
+      thrInput.style.height = 'auto';
+      thrInput.style.height = Math.min(thrInput.scrollHeight, 240) + 'px';
+      syncChatInputLinks();
+    });
   }
   // The unsent text is saved with the chat, so a thread with only a draft shows (and survives a restart).
   let _draftSave = 0;
@@ -16106,7 +17539,7 @@
     if (!c._editingQueued) c.chat.draft = thrInput.value;
     c._draft = thrInput.value;
     // The sidebar rebuilds every thread card (reading agents' terminal screens): only once typing pauses.
-    clearTimeout(_draftSave); _draftSave = setTimeout(() => { saveState(); renderThreadsSidebar(); }, 400);
+    clearTimeout(_draftSave); _draftSave = setTimeout(() => { saveState(); renderThreadsSidebar(); }, 1000); // full-state serialize + sidebar sig rebuild: 400ms fired on every typing pause
   });
   // Up/Down at the edge of the input walk back through this chat's earlier prompts (like a shell's history).
   let _histI = -1, _histDraft = '', _histDraftFiles = [], _histText = '', _histChat = null;
@@ -16190,12 +17623,29 @@
   thrInput?.addEventListener('keydown', e => {
     if (e.key !== 'Enter' || e.shiftKey || e.isComposing) return;
     e.preventDefault(); e.stopPropagation();
-    if (e.altKey) { if (!chatWorking(curChat())?.ask?.options.some(o => o.input)) openChatSchedule(curChat()); return; } // a question's answer isn't scheduled
+    if (e.altKey) {
+      if (thrSend.closest('.thr-composer')?.matches('.recording, .transcribing') && stopDictationAndRun) {
+        const tab = curChat();
+        stopDictationAndRun(() => { if (curChat() === tab && (thrInput.value.trim() || _chatFiles.length) && !chatWorking(tab)?.ask?.options.some(o => o.input)) openChatSchedule(tab); });
+        return;
+      }
+      if (!chatWorking(curChat())?.ask?.options.some(o => o.input)) openChatSchedule(curChat()); return;
+    } // a question's answer isn't scheduled
     _chatCtrl = e.ctrlKey; syncSendBtn(); thrInput.form.requestSubmit();
   });
   thrPage.querySelector('#sbr-thread-composer')?.addEventListener('submit', async e => {
     e.preventDefault();
     if (curChat()?._elsewhere && !thrSend.classList.contains('stop')) { zoomBadge('This thread is working in another app'); return; }
+    // Clicking Send / Steer / Queue / Schedule while dictating stops the mic, waits for the final transcript,
+    // and then runs the chosen action once the full text lands in the draft.
+    if (thrSend.closest('.thr-composer')?.matches('.recording, .transcribing') && stopDictationAndRun) {
+      const tab = curChat(), mode = thrSend.dataset.mode, ctrl = _chatCtrl;
+      if (stopDictationAndRun(() => {
+        if (curChat() !== tab || (!thrInput.value.trim() && !_chatFiles.length)) return;
+        if (mode === 'Schedule message') { openChatSchedule(tab); return; }
+        _chatCtrl = ctrl; syncSendBtn(); thrInput.form.requestSubmit();
+      })) return;
+    }
     if (thrSend.dataset.mode === 'Schedule message') { openChatSchedule(curChat()); return; }
     if (thrSend.dataset.mode === 'Continue' && !thrInput.value.trim() && !_chatFiles.length) { void continueInterruptedChat(curChat()); return; }
     if (e.submitter === thrSend && thrSend.classList.contains('stop')) { if (curChat()) stopChatTurn(curChat()); return; }
@@ -16444,7 +17894,7 @@
       for (const stopped of ws.chat.stopped || []) stopped.nextAt ??= pending.at;
       _pendingMsgs.set(ws.id, [...pendingMessages(ws), pending]);
       const newTurn = !steer || !_turns.has(ws.id);
-      if (newTurn) { _turns.set(ws.id, { since: Date.now(), awaitingPrompt: true }); if (ws.chat.lastFailed) { delete ws.chat.lastFailed; syncTabAgentIcon(ws); } }
+      if (newTurn) { _turns.set(ws.id, { since: Date.now(), awaitingPrompt: true, ...(pending.resume ? { resume: true, resumeAt: pending.at } : null) }); if (ws.chat.lastFailed) { delete ws.chat.lastFailed; syncTabAgentIcon(ws); } }
       if (curChat() === ws) {
         const atBottom = !!ws._scrollState?.bottom || flow.scrollHeight - flow.scrollTop - flow.clientHeight <= 2;
         flow.querySelector('.thr-empty')?.remove();
@@ -16683,14 +18133,19 @@
     if (completedAt >= first.after && completedAt > (ws._queueCompletionAt || 0) && ws.chat.queuedMessages?.find(message => !message.sendAt) === first && !ws.chat.queuePaused && !ws._editingQueued && findTermById(ws.id)) await sendQueuedMessage(ws, first.id, false, completedAt);
   }
   setInterval(() => {
-    updateScheduleCountdowns(document);
     const open = curChat();
+    // data-countdown-at is only created for scheduled queued messages (see renderChatQueue);
+    // quotaResume/scheduleDialog gates are kept per spec so a pending resume/open dialog
+    // also keeps the (cheap, gated) scan alive. Skip the full-document scan when idle.
+    let hasCountdown = !!scheduleDialog?.open || !!open?.chat?.quotaResume || !!open?.chat?.queuedMessages?.some(m => m.sendAt);
     if (open?.chat && threadQuotaEvent(open.chat)) renderQuotaResume(open);
     for (const ws of workspaces) for (const tab of getWorkspaceTerminals(ws)) {
+      if (tab.chat?.quotaResume || tab.chat?.queuedMessages?.some(m => m.sendAt)) hasCountdown = true;
       if (!tab.threadHistory) continue;
       if (tab.chat?.quotaResume) void drainQuotaResume(tab);
       else if (tab.chat?.queuedMessages?.length) drainChatQueue(tab);
     }
+    if (!document.hidden && hasCountdown) updateScheduleCountdowns(document); // cosmetic labels only; queue draining above runs while hidden
   }, 1000);
 
   // ── Threads sidebar: open and closed chats across workspaces ──
@@ -16802,13 +18257,29 @@
     const segs = threadSegments(w), last = segs[segs.length - 1], h = harnessOf(last?.harness);
     const cwd = chatCwd(w);
     void refreshChatGitBranch(cwd);
-    // "Claude Haiku · Low": a session's model and effort (the agent's name when it ran its default).
-    const modelLabel = seg => [seg?.model && seg.model !== 'default' ? modelName({ harness: seg.harness, model: seg.model }, false) : harnessOf(seg?.harness)?.name || '',
-      seg?.effort && seg.effort !== 'default' ? EFFORT_NAMES[seg.effort] || seg.effort : ''].filter(Boolean).join(' · ');
+    // "Opus · Low": a session's short model name (without provider prefixes) and effort.
+    const shortModel = seg => {
+      if (!seg?.model || seg.model === 'default') return harnessOf(seg?.harness)?.name || '';
+      let name = modelName({ harness: seg.harness, model: seg.model }, true, w);
+      name = name.replace(/\s+·\s+[^·]+$/, '');
+      const slash = name.lastIndexOf('/');
+      if (slash >= 0 && slash < name.length - 1) name = name.slice(slash + 1).trim();
+      return name || harnessOf(seg?.harness)?.name || '';
+    };
+    const modelLabel = seg => {
+      const name = shortModel(seg);
+      const effort = seg?.effort && seg.effort !== 'default' ? EFFORT_NAMES[seg.effort] || seg.effort : '';
+      return name && effort ? `${name} ·\u00A0${effort}` : name || effort;
+    };
     const used = [...new Set([...segs.filter(x => x.used).map(x => x.harness), ...(!w._closed && _tabAgent.get(w.id) ? [_tabAgent.get(w.id)] : [])])];
     const hs = (used.length ? used : last ? [last.harness] : []).map(harnessOf).filter(Boolean);
     // One per agent the thread used, with its latest session's model (the card shows the same agents).
-    const models = hs.map(x => ({ h: x, text: modelLabel(segs.findLast(sg => sg.harness === x.id)) || x.name }));
+    const models = hs.map(x => {
+      const seg = segs.findLast(sg => sg.harness === x.id);
+      const name = shortModel(seg) || x.name;
+      const effort = seg?.effort && seg.effort !== 'default' ? EFFORT_NAMES[seg.effort] || seg.effort : '';
+      return { h: x, name, effort, text: effort ? `${name} · ${effort}` : name };
+    });
     const draft = threadDraft(w);
     return { w, ws: wsOf(w) || findWs(w.workspaceId), h, hs, cwd, project: chatProject(w), folder: chatFolderName(cwd), branch: w.chat?.branch || _gitBranch.get(cwd) || '',
       draft: !!(w._closed && draft), unsent: !!w.chat.draft?.trim(), title: w.chat.title || draft.split('\n')[0].slice(0, 80) || w.label, updated: w.chat.updatedAt || last?.since || w.chat.createdAt || 0, work: chatWorking(w),
@@ -16816,25 +18287,72 @@
   }
   function renderThreadsSidebar() {
     if (!tsOpen) return;
+    const tipDateTime = renderThreadsSidebar._dt || (renderThreadsSidebar._dt = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' }));
+    // One flattened scan + lookup maps per render; finders below used to re-flatten per thread/row (O(N²)).
+    const allTabs = allChatTabs();
+    const tabById = new Map(), tabByKey = new Map(), sidesByParent = new Map();
+    for (const t of allTabs) {
+      tabById.set(t.id, t);
+      const k = threadKey(t);
+      if (!tabByKey.has(k)) tabByKey.set(k, t);
+      const parentId = t.chat?.side?.parentId;
+      if (parentId && (threadHasMessages(t) || _chatStarting.has(t.id))) {
+        if (!sidesByParent.has(parentId)) sidesByParent.set(parentId, []);
+        sidesByParent.get(parentId).push(t);
+      }
+    }
+    for (const bucket of sidesByParent.values()) bucket.sort((a, b) => (a.chat.createdAt || 0) - (b.chat.createdAt || 0));
     const q = tsSearch.value.trim().toLowerCase();
     const matches = x => (!q || `${x.title} ${x.folder} ${x.branch} ${x.openIn?.label || ''}`.toLowerCase().includes(q))
       && (tsProject == null || tsProjectKey(x) === tsProject);
-    const all = chatThreads().map(threadInfo).filter(matches).sort((a, b) => b.updated - a.updated);
+    const all = allTabs.filter(t => !t.chat?.side && !t.chat?.subagent && (threadHasMessages(t) || threadDraft(t))).map(threadInfo).filter(matches).sort((a, b) => b.updated - a.updated);
     // T3 Code's sidebar logic: one-line rows ([agent] title [pin] · time, the time giving way to a Settle /
     // Un-settle action on hover); shelves Pinned · Working · the active list · Settled (10, then 25 more per click).
     // Settling is the user's "done": new activity after it brings the thread back to the active list.
     const settled = x => !x.work && threadSettledAt(x.w.chat, x.updated) > 0;
     const clocks = new Map();
+    // Cheap signature of everything the row HTML depends on (ids, status,
+    // updated, draft, titles, pin/settle state, shelf state, project icons).
+    // When unchanged, the previously built DOM is identical except for the
+    // ticking clocks (refreshed in place below), so skip building the
+    // per-row HTML strings entirely. Elapsed/ago text is excluded on purpose.
+    const threadSig = [q, tsProject == null ? '\x00all' : 'P' + tsProject, tsLayout.value,
+      [...tsCollapsed.entries()].map(([k, v]) => k + '=' + v).join(','),
+      [...tsSettledShown.entries()].map(([k, v]) => k + '=' + v).join(','),
+      (threadSettings.shelvesHidden || []).join(','),
+      (typeof _projIcons !== 'undefined' ? [..._projIcons.entries()].map(([k, v]) => k + '=' + (v.value || '')).join(',') : ''),
+      window.PROC_ICON_PATHS ? 1 : 0].join('\x1f') + '\x1f' + all.map(x => {
+      const end = x.work ? (x.work.wait ? 'Waiting' : fmtSecs(Math.max(0, Math.round((Date.now() - x.work.since) / 1000)))) : ago(x.updated);
+      clocks.set(x.w.id, { time: ago(x.updated), status: x.work ? (x.work.wait ? end : `Working ${end}`) : '' });
+      return [x.w.id, x.draft ? 1 : 0, x.unsent ? 1 : 0, x.title, x.folder, x.branch, x.cwd, x.project || '',
+        x.work ? (x.work.wait ? 2 : 1) : 0, x.updated,
+        x.w.chat?.pinned ? 1 : 0, x.w.chat?.kidsOpen ? 1 : 0, x.w.chat?.unseenCompletion ? 1 : 0, x.w._titling ? 1 : 0,
+        threadSettledAt(x.w.chat, x.updated),
+        (!x.draft && !x.work) ? threadQuotaError(x.w.chat) : '',
+        x.w.chat?.forkOf || '', x.w.chat?.forkOf ? (tabByKey.get(x.w.chat.forkOf)?.chat?.title || '') : '',
+        x.hs.map(h => h.id + '|' + (h.name || '') + '|' + (h.color || '') + '|' + (h.bin || '')).join(','),
+        x.models.map(m => m.h.id + ':' + m.text).join(','),
+        x.openIn?.label || '',
+        x.draft ? '' : (sidesByParent.get(threadKey(x.w)) || []).map(s => [s.id, s.chat?.title || s.label || '', sideChatState(s), harnessOf(chatOpts(s).harness)?.bin || '', s._idleAt || s.chat?.updatedAt || s.chat?.createdAt || 0].join('|')).join(',')
+      ].join('\x1f');
+    }).join('\x1e');
+    const sigHit = tsList._sig === threadSig && tsList._html != null;
+    if (sigHit && tsList.querySelector('.ts-rename')) return; // an inline rename is open: don't touch the DOM under it
     const row = (x, shelf) => {
       const quota = !x.draft && !x.work && threadQuotaError(x.w.chat);
       const quotaStatus = quota ? '<span class="ts-status quota"><i class="ph ph-warning-circle" aria-hidden="true"></i>Quota</span>' : '';
-      const tipRows = [...(quota ? [{ icon: 'ph-warning-circle', text: quota }] : []), { icon: 'ph-folder', text: x.cwd || 'No project' }, ...(x.openIn ? [{ icon: 'ph-squares-four', text: x.openIn.label }] : []),
-        ...(x.branch ? [{ icon: 'ph-git-branch', text: x.branch }] : []), ...x.models.map(m => ({ proc: m.h.bin, text: m.text })),
-        ...(x.w.chat.forkOf ? [{ icon: 'ph-git-fork', text: `Forked from ${findThreadByKey(x.w.chat.forkOf)?.chat?.title || 'a deleted thread'}` }] : [])];
-      const parent = x.w.chat.forkOf && findThreadByKey(x.w.chat.forkOf);
+      const metaRows = [
+        ...(quota ? [{ icon: 'ph-warning-circle', text: quota }] : []),
+        ...(x.updated ? [{ icon: 'ph-clock', text: tipDateTime.format(x.updated) }] : []),
+        { icon: 'ph-folder', text: x.cwd || 'No project', mono: !!x.cwd },
+        ...(x.openIn ? [{ icon: 'ph-squares-four', text: x.openIn.label }] : []),
+        ...(x.branch ? [{ icon: 'ph-git-branch', text: x.branch, mono: true }] : []),
+        ...(x.w.chat.forkOf ? [{ icon: 'ph-git-fork', text: `Forked from ${tabByKey.get(x.w.chat.forkOf)?.chat?.title || 'a deleted thread'}` }] : []),
+      ];
+      const agentRows = x.models.map(m => ({ proc: m.h.bin, text: m.name, right: m.effort, agent: true }));
+      const tipRows = agentRows.length ? [...metaRows, { sep: true }, ...agentRows] : metaRows;
+      const parent = x.w.chat.forkOf && tabByKey.get(x.w.chat.forkOf);
       const forkBtn = parent ? `<button type="button" class="ts-pin ts-fork" data-act="parent" aria-label="Open parent thread" data-tip="Open parent: ${escHtml(parent.chat?.title || parent.label || 'thread')}"><i class="ph ph-git-fork" aria-hidden="true"></i></button>` : '';
-      const end = x.work ? (x.work.wait ? 'Waiting' : fmtSecs(Math.max(0, Math.round((Date.now() - x.work.since) / 1000)))) : ago(x.updated);
-      clocks.set(x.w.id, { time: ago(x.updated), status: x.work ? (x.work.wait ? end : `Working ${end}`) : '' });
       const action = shelf === 'project' || x.draft || x.work ? ''
         : shelf === 'settled' ? '<button type="button" class="ts-act" data-act="unsettle" aria-label="Un-settle thread"><i class="ph ph-arrow-u-up-left" aria-hidden="true"></i><span class="ts-act-label">Un-settle</span></button>'
         : '<button type="button" class="ts-act" data-act="settle" aria-label="Settle thread"><i class="ph ph-check" aria-hidden="true"></i><span class="ts-act-label">Settle</span></button>';
@@ -16853,12 +18371,12 @@
         const status = x.work ? '<span class="ts-status working"><i class="ph ph-circle-notch ts-spin" aria-hidden="true"></i></span>' : '';
         // Its side chats show inside the card only after its count button opens them (remembered per thread).
         // The open state isn't in the markup (syncThreadKids sets it), so a toggle changes the DOM in place and animates.
-        const sides = x.draft ? [] : sideChatsOf(x.w);
+        const sides = x.draft ? [] : (sidesByParent.get(threadKey(x.w)) || []);
         const kidsBtn = sides.length ? '<button type="button" class="ts-kids-btn" data-act="kids" aria-expanded="false" aria-label="Show side chats" data-what="side chats" data-tip="Side chats">'
           + '<i class="ph ph-chat-circle-dots" aria-hidden="true"></i></button>' : '';
         return (sides.length ? '<div class="ts-thread">' : '') + `<div role="button" tabindex="0" class="ts-card${x.draft ? ' draft' : ''}${unsent}${x.work ? ' working' : ''}" draggable="${!x.draft}" data-tab="${x.w.id}"`
           + ` aria-label="${escHtml(x.title)}${statusLabel}" data-tip="${escHtml(x.draft ? 'Draft' : x.title)}" data-tip-rows="${escHtml(JSON.stringify(tipRows))}">`
-          + `<span class="ts-row">${heading}${pin}${quotaStatus}<span class="ts-end">${done}${x.draft || x.work ? '' : '<span class="ts-time"></span>'}${action}</span>${status}</span>`
+          + `<span class="ts-row">${heading}${pin}${quotaStatus}<span class="ts-end${action ? ' ts-end-act' : ''}">${done}${x.draft || x.work ? '' : '<span class="ts-time"></span>'}${action}</span>${status}</span>`
           + (shelf === 'project' ? '' : title)
           + (x.draft ? '' : `<span class="ts-row ts-meta">${x.branch ? `<span class="ts-branch"><i class="ph ph-git-branch" aria-hidden="true"></i><span>${escHtml(x.branch)}</span></span>` : '<span></span>'}`
             + (x.hs.length || forkBtn || kidsBtn ? `<span class="ts-agents">${forkBtn}${x.hs.map(h => `<span class="ts-agent" title="${escHtml(h.name)}"${h.color ? ` style="color:${h.color}"` : ''}>${procIconHtml(h.bin, 'ph-robot')}</span>`).join('')}${kidsBtn}</span>` : '') + '</span>')
@@ -16870,7 +18388,7 @@
       return `<div role="button" tabindex="0" class="ts-card slim${unsent}" draggable="true" data-tab="${x.w.id}"`
         + ` aria-label="${escHtml(x.title)}${statusLabel}" data-tip="${escHtml(x.draft ? 'Draft' : x.title)}" data-tip-rows="${escHtml(JSON.stringify(tipRows))}">`
         + `<span class="ts-lead">${lead}</span>${draftIcon}${title}${pin}${quotaStatus}`
-        + `<span class="ts-end">${done}<span class="ts-time"></span>${action}</span></div>`;
+        + `<span class="ts-end${action ? ' ts-end-act' : ''}">${done}<span class="ts-time"></span>${action}</span></div>`;
     };
     const section = (id, label, count, body, folded = false) => {
       if (!count) return '';
@@ -16911,32 +18429,64 @@
         return section(id, label, list.length, () => list.map(x => row(x, 'project')).join(''));
       }).join('');
     };
-    const html = all.length
+    const html = sigHit ? tsList._html : (all.length
       ? (tsLayout.value === 'project' ? byProject() : shelves(all)
         || '<div class="ts-empty">All sections are hidden. Right-click here to choose which ones show.</div>')
-      : `<div class="ts-empty">${q ? 'No threads match' : tsProject != null ? `No threads in ${escHtml(tsProject === '' ? 'No project' : chatFolderName(tsProject))}` : 'No threads yet. Open a Chat tab in a workspace and send a message.'}</div>`;
+      : `<div class="ts-empty">${q ? 'No threads match' : tsProject != null ? `No threads in ${escHtml(tsProject === '' ? 'No project' : chatFolderName(tsProject))}` : 'No threads yet. Open a Chat tab in a workspace and send a message.'}</div>`);
     if (tsList.querySelector('.ts-rename')) return; // an inline rename is open: don't rebuild under it
-    if (tsList._html !== html) { tsList._html = html; tsList.innerHTML = html; } // rebuild only on change (keeps hover and focus)
+    const rebuilt = tsList._html !== html;
+    if (rebuilt) { tsList._html = html; tsList.innerHTML = html; } // rebuild only on change (keeps hover and focus)
+    tsList._sig = threadSig;
     // Set in the same task as a rebuild, so fresh cards start in place; only a toggle on live DOM transitions.
-    tsList.querySelectorAll('.ts-thread').forEach(el => {
-      const open = !!findChatThread(el.querySelector('.ts-card')?.dataset.tab)?.chat?.kidsOpen, btn = el.querySelector('.ts-kids-btn');
+    // A sigHit leaves kidsOpen unchanged (it's in threadSig now), so its open state is already applied;
+    // a kidsOpen-only toggle changes the sig but not the HTML, so the loop must still run for it (!sigHit).
+    if (rebuilt || !sigHit) tsList.querySelectorAll('.ts-thread').forEach(el => {
+      const open = !!tabById.get(el.querySelector('.ts-card')?.dataset.tab)?.chat?.kidsOpen, btn = el.querySelector('.ts-kids-btn');
       el.classList.toggle('open', open);
       el.querySelector('.ts-kids').inert = !open;
       if (btn) { btn.setAttribute('aria-expanded', open); btn.setAttribute('aria-label', `${open ? 'Hide' : 'Show'} ${btn.dataset.what}`); }
     });
-    // Countdown ticks must preserve cards, tooltip anchors, focus, and spinner animations.
-    tsList.querySelectorAll('.ts-card').forEach(card => {
-      const clock = clocks.get(card.dataset.tab);
-      if (!clock) return;
-      const time = card.querySelector('.ts-time');
-      if (time && time.textContent !== clock.time) time.textContent = clock.time;
-      const status = card.querySelector('.ts-status.working');
-      if (status) {
-        const text = status.lastChild;
-        if (text?.nodeType === Node.TEXT_NODE) { if (text.nodeValue !== clock.status) text.nodeValue = clock.status; }
-        else status.append(document.createTextNode(clock.status));
-      }
-    });
+    // Skip the in-place clock/worker scans when nothing ticked; a rebuild always repopulates fresh DOM.
+    const workerTimes = new Map();
+    for (const bucket of sidesByParent.values()) for (const w of bucket)
+      workerTimes.set(w.id, sideChatState(w) === 'idle' ? ago(w._idleAt || w.chat.updatedAt || w.chat.createdAt) : '');
+    let clocksChanged = rebuilt, workersChanged = rebuilt;
+    if (!rebuilt) {
+      const prevClocks = tsList._lastClocks;
+      if (!prevClocks || prevClocks.size !== clocks.size) clocksChanged = true;
+      else for (const [id, clock] of clocks) if (prevClocks.get(id) !== clock.time + '|' + clock.status) { clocksChanged = true; break; }
+      const prevWorkers = tsList._lastWorkerTimes;
+      if (!prevWorkers || prevWorkers.size !== workerTimes.size) workersChanged = true;
+      else for (const [id, txt] of workerTimes) if (prevWorkers.get(id) !== txt) { workersChanged = true; break; }
+    }
+    if (clocksChanged) {
+      // Countdown ticks must preserve cards, tooltip anchors, focus, and spinner animations.
+      tsList.querySelectorAll('.ts-card').forEach(card => {
+        const clock = clocks.get(card.dataset.tab);
+        if (!clock) return;
+        const time = card.querySelector('.ts-time');
+        if (time && time.textContent !== clock.time) time.textContent = clock.time;
+        const status = card.querySelector('.ts-status.working');
+        if (status) {
+          const text = status.lastChild;
+          if (text?.nodeType === Node.TEXT_NODE) { if (text.nodeValue !== clock.status) text.nodeValue = clock.status; }
+          else status.append(document.createTextNode(clock.status));
+        }
+      });
+      const nextClocks = new Map();
+      for (const [id, clock] of clocks) nextClocks.set(id, clock.time + '|' + clock.status);
+      tsList._lastClocks = nextClocks;
+    }
+    if (workersChanged) {
+      // Side-chat row times tick in place too, so a signature hit stays current.
+      tsList.querySelectorAll('.ts-worker').forEach(el => {
+        const wt = el.querySelector('.ts-worker-time');
+        if (!wt || !workerTimes.has(el.dataset.worker)) return;
+        const txt = workerTimes.get(el.dataset.worker);
+        if (wt.textContent !== txt) wt.textContent = txt;
+      });
+      tsList._lastWorkerTimes = workerTimes;
+    }
     syncThreadSelection();
   }
   tsList.addEventListener('click', e => {
@@ -17060,6 +18610,8 @@
     e.preventDefault();
     showCtxMenu(e, 'thread-shelves');
   });
+  tsList.addEventListener('pointerover', e => { const c = e.target.closest?.('.ts-card'); if (c) c.closest('.ts-thread')?.classList.add('ts-open-hover'); });
+  tsList.addEventListener('pointerout', e => { const c = e.target.closest?.('.ts-card'); if (c && !c.contains(e.relatedTarget)) c.closest('.ts-thread')?.classList.remove('ts-open-hover'); });
   tsSearch.addEventListener('input', renderThreadsSidebar);
   tsLayout.addEventListener('change', () => {
     try { localStorage.setItem('tv-threads-layout', tsLayout.value); } catch {}
@@ -17096,6 +18648,7 @@
       const nav = document.getElementById('sidebar');
       if (swap) tsHome.append(nav); else tsHome.prepend(nav);
       window.__resplitSidebar?.(); // set once the workspaces split exists; at startup it's built in this order anyway
+      syncSwappedGutter();
     }
     // PRs / issues / usage / agent updates: the threads sidebar's footer, or beside Settings when threads sit on the left.
     const footBtns = document.querySelector('.sb-foot-btns');
@@ -17162,7 +18715,20 @@
     tsPlace.value = e.newValue || 'right';
     placeThreads(tsPlace.value);
   });
-  setInterval(() => { if (!document.hidden) renderThreadsSidebar(); }, 1000); // working timers and statuses; selection updates on activation
+  // Working timers need the 1s tick. Idle cards only change when a thread starts/finishes
+  // working or an age crosses a minute boundary, so other ticks skip the rebuild entirely.
+  // chatWorking still runs for every tab on idle ticks (some() only short-circuits into a
+  // render, which then re-checks every tab), keeping its turn bookkeeping on the old cadence.
+  let _tsTickWasWorking = false, _tsTickMinute = -1;
+  // Hidden/closed panel skipped by the ticker's `when`; the working/minute
+  // check below is the unchanged-signature skip for idle ticks.
+  poll1s(() => {
+    const minute = Math.floor(Date.now() / 60000);
+    const working = allChatTabs().some(t => chatWorking(t));
+    if (working || _tsTickWasWorking || minute !== _tsTickMinute) renderThreadsSidebar();
+    _tsTickWasWorking = working;
+    _tsTickMinute = minute;
+  }, { when: () => tsOpen }); // working timers and statuses; selection updates on activation
 
   // ── Syntax highlighting (shell, JSON) for tool calls and code blocks: escaped spans, colors from the terminal theme ──
   const tk = (cls, t) => `<span class="tk-${cls}">${escHtml(t)}</span>`;
@@ -17178,7 +18744,7 @@
     const lang = tag.toLowerCase().split(/[\s{]/)[0];
     try {
       if (window.hljs && lang && hljs.getLanguage(lang)) html = hljs.highlight(code, { language: lang, ignoreIllegals: true }).value;
-      else if (window.hljs && !lang && code.length < 20000) { const r = hljs.highlightAuto(code, HL_AUTO); if (r.relevance >= 3) html = r.value; }
+      else if (window.hljs && !lang && code.length < 4000) { const r = hljs.highlightAuto(code, HL_AUTO); if (r.relevance >= 3) html = r.value; } // auto-detect runs 10 grammars per block: only small untagged blocks are worth it; larger ones stay plain
     } catch {}
     if (_hlFenceCache.size > 300) _hlFenceCache.clear(); // ponytail: wholesale clear, LRU if long chats thrash it
     _hlFenceCache.set(key, html);
@@ -17208,12 +18774,20 @@
     try { _hlFenceCache.clear(); } catch {}
     try { _mdLiteCache.clear(); } catch {}
     // Already drawn code gets its colors in place: a step opened later or an OpenUI block isn't part of the flow's render below.
-    if (window.hljs) for (const code of document.querySelectorAll('.thr-code[data-lang] > code.hljs')) code.innerHTML = hlFence(code.textContent, code.parentElement.dataset.lang);
+    // Visible surfaces only: re-highlighting every code block in every hidden
+    // snapshot (and force-refreshing them) cost ~1s on first fence paint.
+    // Hidden snapshots just lose their signature and re-render when shown.
+    if (window.hljs) for (const code of document.querySelectorAll('.thr-code[data-lang] > code.hljs')) {
+      const snap = code.closest('.thr-snapshot');
+      if (snap && snap.offsetParent === null) continue;
+      code.innerHTML = hlFence(code.textContent, code.parentElement.dataset.lang);
+    }
     // The messages are the same, so without dropping the signatures renderThreadFlow would skip this redraw.
     _flowSig = '';
     for (const flow of document.querySelectorAll('.thr-snapshot .thr-flow')) {
       delete flow.dataset.signature;
-      if (flow._ownerTab) refreshThreadFlow(flow._ownerTab, flow.closest('.thr-snapshot'));
+      const snap = flow.closest('.thr-snapshot');
+      if (flow._ownerTab && snap && snap.offsetParent !== null) refreshThreadFlow(flow._ownerTab, snap);
     }
     const cw = curChat?.();
     if (cw) refreshThreadFlow(cw);
@@ -17307,23 +18881,43 @@
     return out + escHtml(text.slice(last));
   }
   // A file link's type icon, from its extension.
-  const FILE_ICONS = { js: 'js', mjs: 'js', cjs: 'js', jsx: 'jsx', ts: 'ts', mts: 'ts', cts: 'ts', tsx: 'tsx', html: 'html', htm: 'html', css: 'css', scss: 'css',
-    py: 'py', rs: 'rs', c: 'c', h: 'c', cpp: 'cpp', cc: 'cpp', hpp: 'cpp', md: 'md', csv: 'csv', sql: 'sql', svg: 'svg', vue: 'vue', pdf: 'pdf', txt: 'txt', xlsx: 'csv', xls: 'csv', docx: 'txt', doc: 'txt',
-    ini: 'ini', toml: 'ini', yml: 'ini', yaml: 'ini', png: 'png', jpg: 'jpg', jpeg: 'jpg', gif: 'image', webp: 'image', bmp: 'image', zip: 'archive', gz: 'archive', tar: 'archive' };
-  // Its color group (an ft-* class, colored in workspace.css); any other file gets ft-other.
+  const FILE_ICONS = {
+    js: 'js', mjs: 'js', cjs: 'js', jsx: 'jsx', ts: 'ts', mts: 'ts', cts: 'ts', tsx: 'tsx',
+    html: 'html', htm: 'html', xml: 'xml', css: 'css', scss: 'css', sass: 'css', less: 'css',
+    md: 'md', mdx: 'md', rst: 'md', json: 'json', jsonc: 'json', json5: 'json',
+    yml: 'yml', yaml: 'yml', env: 'env', ini: 'env', toml: 'env', conf: 'env', cfg: 'env',
+    py: 'py', rs: 'rs', go: 'go', c: 'c', h: 'c', cpp: 'cpp', cc: 'cpp', hpp: 'cpp', cs: 'cs',
+    java: 'java', kt: 'java', kts: 'java', scala: 'java', rb: 'rb', php: 'php',
+    sh: 'sh', bash: 'sh', zsh: 'sh', fish: 'sh', ps1: 'sh', bat: 'sh', cmd: 'sh',
+    vue: 'vue', svelte: 'svelte', csv: 'csv', tsv: 'csv',
+    sql: 'sql', db: 'sql', sqlite: 'sql', sqlite3: 'sql', parquet: 'sql',
+    svg: 'svg', pdf: 'pdf', txt: 'txt', log: 'txt',
+    xlsx: 'xls', xls: 'xls', xlsm: 'xls', xlsb: 'xls', ods: 'xls', numbers: 'xls',
+    docx: 'doc', doc: 'doc', docm: 'doc', odt: 'doc', rtf: 'doc', pages: 'doc',
+    ppt: 'ppt', pptx: 'ppt', pptm: 'ppt', odp: 'ppt', key: 'ppt',
+    mp3: 'audio', wav: 'audio', ogg: 'audio', oga: 'audio', opus: 'audio', flac: 'audio', m4a: 'audio', aac: 'audio',
+    mp4: 'video', m4v: 'video', mov: 'video', webm: 'video', mkv: 'video', avi: 'video', ogv: 'video',
+    png: 'png', jpg: 'jpg', jpeg: 'jpg', gif: 'image', webp: 'image', bmp: 'image', avif: 'image', ico: 'image',
+    zip: 'archive', gz: 'archive', tar: 'archive', tgz: 'archive', rar: 'archive', '7z': 'archive', xz: 'archive', bz2: 'archive',
+  };
+  // Its color group (an ft-* class, colored in workspace-late.css); any other file gets ft-other.
   const FILE_COLORS = Object.fromEntries(Object.entries({
     js: 'js mjs cjs', ts: 'ts mts cts', react: 'jsx tsx', html: 'html htm xml', css: 'css scss sass less', py: 'py', rs: 'rs',
     c: 'c h cpp cc hpp cs', go: 'go', jvm: 'java kt kts scala', rb: 'rb', php: 'php', shell: 'sh bash zsh fish ps1 bat cmd',
     json: 'json jsonc json5', config: 'yml yaml toml ini env conf lock cfg npmrc nvmrc eslintrc prettierrc babelrc editorconfig dockerignore',
-    git: 'gitignore gitattributes gitmodules gitkeep', md: 'md mdx txt rst', data: 'csv tsv sql db sqlite',
-    vue: 'vue', svelte: 'svelte', pdf: 'pdf', svg: 'svg', image: 'png jpg jpeg gif webp bmp ico', archive: 'zip gz tar rar 7z',
+    git: 'gitignore gitattributes gitmodules gitkeep', md: 'md mdx txt rst log',
+    xls: 'xls xlsx xlsm xlsb ods numbers', csv: 'csv tsv', doc: 'doc docx docm odt rtf pages', ppt: 'ppt pptx pptm odp key',
+    data: 'sql db sqlite sqlite3 parquet',
+    vue: 'vue', svelte: 'svelte', pdf: 'pdf', svg: 'svg', image: 'png jpg jpeg gif webp bmp ico avif heic',
+    media: 'mp3 wav ogg flac m4a aac mp4 mov webm mkv avi ogv m4v',
+    archive: 'zip gz tar tgz rar 7z xz bz2',
   }).flatMap(([group, exts]) => exts.split(' ').map(ext => [ext, group])));
   const linkFileIcon = href => {
     const path = href.replace(/#.*$/, '').replace(/:\d+(:\d+)?$/, '');
     if (/[\\/]$/.test(path)) return 'ph-folder ft-folder';
     const base = path.split(/[\\/]/).pop().toLowerCase();
     const ext = (base.match(/\.(\w+)$/) || [])[1];
-    const icon = /^json[c5]?$/.test(ext) ? 'ph-brackets-curly' : FILE_ICONS[ext] ? 'ph-file-' + FILE_ICONS[ext] : ext ? 'ph-file-code' : 'ph-file';
+    const icon = /^\.env(\.|$)/.test(base) ? 'ph-file-env' : FILE_ICONS[ext] ? 'ph-file-' + FILE_ICONS[ext] : ext ? 'ph-file-code' : 'ph-file';
     const group = FILE_COLORS[ext]
       || (/^\.env(\.|$)|(?:^|[.-])lock$/.test(base) ? 'config'
         : /^dockerfile(\.|$)/.test(base) ? 'ts'
@@ -17612,8 +19206,8 @@
     loadKatex().then(k => {
       for (const el of els) {
         const display = el.classList.contains('thr-math-display'), key = (display ? 'D' : 'I') + el.dataset.tex;
-        if (!_mathHtml.has(key)) _mathHtml.set(key, k.renderToString(el.dataset.tex, { displayMode: display, throwOnError: false }));
-        el.innerHTML = _mathHtml.get(key);
+        if (!_mathHtml.has(key)) { _mathHtml.set(key, k.renderToString(el.dataset.tex, { displayMode: display, throwOnError: false })); if (_mathHtml.size > 200) _mathHtml.delete(_mathHtml.keys().next().value); }
+        el.innerHTML = _mathHtml.get(key); el.classList.add('thr-math-done');
       }
     }).catch(() => {}); // stays as raw TeX
   }
@@ -17627,7 +19221,7 @@
   // and for a picture (preview: its html) the picture / code toggle.
   function codeBlockHtml(code, tag = '', preview = '') {
     const label = tag.split(/[\s{]/)[0];
-    return `<div class="thr-code-wrap${preview ? ' thr-svg-wrap' : ''}"${preview ? ' data-view="preview"' : ''}>${preview}<pre class="thr-code" data-lang="${escHtml(tag)}" data-label="${escHtml(label.toLowerCase())}"><code class="hljs">${hlFence(code.replace(/\n$/, ''), tag)}</code></pre>`
+    return `<div class="thr-code-wrap${preview ? ' thr-svg-wrap' : ''}${SHELL_FENCE.test(label) && code.trim() ? ' thr-code-has-run' : ''}"${preview ? ' data-view="preview"' : ''}>${preview}<pre class="thr-code" data-lang="${escHtml(tag)}" data-label="${escHtml(label.toLowerCase())}"><code class="hljs">${hlFence(code.replace(/\n$/, ''), tag)}</code></pre>`
       + '<button type="button" class="thr-code-copy" title="Copy code" aria-label="Copy code"><i class="ph ph-copy" aria-hidden="true"></i></button>'
       + (SHELL_FENCE.test(label) && code.trim() ? '<button type="button" class="thr-code-run" title="Run in terminal" aria-label="Run in terminal"><i class="ph ph-play" aria-hidden="true"></i></button>' : '')
       + (preview ? '<button type="button" class="thr-svg-toggle" title="Show code" aria-label="Show code"><i class="ph ph-code" aria-hidden="true"></i></button>' : '') + '</div>';
@@ -17635,6 +19229,17 @@
   // Escape first, then the markdown agents use: fences (highlighted by their language tag), `code`, **bold**,
   // *italic*, ~~strike~~, links, headings, lists, > quotes, tables and --- rules.
   const _mdLiteCache = new Map();
+  // Tool-output length for renderThreadFlow's signature: JSON.stringify per
+  // tool item per poll was a steady-state tax on long chats. Output objects
+  // are replaced wholesale on refetch, so identity-keyed caching is exact.
+  const _outLenCache = new WeakMap();
+  function _toolOutputLen(o) {
+    if (typeof o === 'string') return o.length;
+    if (!o || typeof o !== 'object') return 0;
+    let v = _outLenCache.get(o);
+    if (v == null) { v = JSON.stringify(o).length; _outLenCache.set(o, v); }
+    return v;
+  }
   // Raw HTML in replies: these tags render; any other (<script>, <form>, <your-name>) stays text, as does JSX (lowercase only).
   const MD_HTML_BLOCK = 'address|article|aside|blockquote|caption|center|col|colgroup|dd|details|div|dl|dt|figcaption|figure|footer|h[1-6]|header|hr|li|main|nav|ol|p|section|summary|table|tbody|td|tfoot|th|thead|tr|ul';
   const MD_HTML_INLINE = 'a|abbr|b|big|br|cite|code|del|dfn|em|font|i|img|ins|kbd|mark|q|rp|rt|ruby|s|samp|small|span|strike|strong|sub|sup|time|tt|u|var|wbr';
@@ -17748,7 +19353,7 @@
       return [kind, imageHtml(escHtml((el.getAttribute('src') || '').trim()), alt, attrs) || alt];
     }
     const href = name === 'a' && (el.getAttribute('href') || '').trim();
-    if (href && href[0] !== '#') return [kind, `<a href="#" class="thr-link${attrs.includes(' data-md-btn') ? ' oui-btn' : ''}" draggable="false" data-href="${escHtml(href)}"${el.title ? '' : ` title="${escHtml(href)}"`}${attrs}>${linkIconHtml(escHtml(href))}`];
+    if (href && href[0] !== '#') return [kind, `<a href="#" class="thr-link${attrs.includes(' data-md-btn') ? ' oui-btn' : ''}" draggable="true" data-href="${escHtml(href)}"${el.title ? '' : ` title="${escHtml(href)}"`}${attrs}>${linkIconHtml(escHtml(href))}`];
     const level = name.match(/^h([1-6])$/)?.[1];
     const cls = level ? `thr-h thr-h${Math.min(level, 3)}` : { ul: 'thr-list', ol: 'thr-list', table: 'thr-table', blockquote: 'thr-quote', hr: 'thr-hr' }[name];
     return [kind, `<${tag}${cls ? ` class="${cls}"` : ''}${level ? ` aria-level="${level}"` : ''}${attrs} data-md>`];
@@ -17797,7 +19402,7 @@
       if (/^https?:\/\//i.test(raw) || /^data:image\/(png|jpe?g|gif|webp);base64,/i.test(raw))
         return `<span class="thr-rimg-wrap"><img class="thr-rimg" src="${href}" alt="${alt}"${attrs} loading="lazy" decoding="async" referrerpolicy="no-referrer" onerror="this.classList.add('failed')"><span class="thr-rimg-alt">${alt || 'image'}</span></span>`;
       if (/^[a-z]+:/i.test(raw) || !/\.(png|jpe?g|gif|webp|bmp)$/i.test(raw.replace(/[?#].*$/, ''))) return '';
-      return `<span class="thr-img-wrap thr-md-img"><img class="thr-img" data-path="${escHtml(chatLinkPath(raw).path)}" alt="${alt}"${attrs}></span>`;
+      return `<span class="thr-img-wrap thr-md-img thr-img-loading"><img class="thr-img" data-path="${escHtml(chatLinkPath(raw).path)}" alt="${alt}"${attrs}></span>`;
     };
     const mathHtml = i => {
       const { display } = maths[i], tex = rawTags(maths[i].tex), tag = display ? 'div' : 'span';
@@ -17822,7 +19427,7 @@
           if (destination !== undefined) href = destinations[Number(destination)];
           if (bare) { href = label = bare; }
           const tip = /^https?:/i.test(href) ? href : href.split(/[\\/]/).filter(Boolean).at(-1) || href;
-          const link = label ? `<a href="#" class="thr-link" draggable="false" data-href="${href}" title="${tip}">${linkLeadHtml(linkIconHtml(href), label)}</a>` : '';
+          const link = label ? `<a href="#" class="thr-link" draggable="true" data-href="${href}" title="${tip}">${linkLeadHtml(linkIconHtml(href), label)}</a>` : '';
           // ![alt](https://…) and ![alt](data:image/…) are shown inline, never fetched until the markdown says so; a failed load falls back to the alt text.
           const img = !bare && (bang || !/^[a-z]+:/i.test(href)) && imageHtml(href, label.replace(/\u0000[A-Z]\d+[\u0000\u0001]/g, ''));
           if (!img) return link || href;
@@ -17988,7 +19593,7 @@
     if (!/image|^read$|read_?file|view|screenshot/i.test(x.name || '')) return '';
     const m = `${x.summary || ''}\n${x.detail || ''}`.match(/(?:^|["'\s])((?:[A-Za-z]:)?[^\s"'<>]*\.(?:png|jpe?g|gif|webp|bmp))(?=$|["'\s,}])/im);
     if (!m) return '';
-    return `<div class="thr-tool-image" data-path="${escHtml(m[1])}"><span class="thr-img-wrap thr-md-img"><img class="thr-img" data-path="${escHtml(chatLinkPath(m[1]).path)}" alt="">`
+    return `<div class="thr-tool-image" data-path="${escHtml(m[1])}"><span class="thr-img-wrap thr-md-img thr-img-loading"><img class="thr-img" data-path="${escHtml(chatLinkPath(m[1]).path)}" alt="">`
       + '<span class="thr-img-actions"><button type="button" data-act="copy" title="Copy image" aria-label="Copy image"><i class="ph ph-copy" aria-hidden="true"></i></button></span></span></div>';
   };
   const threadClock = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' });
@@ -18208,6 +19813,14 @@
     return Math.max(0, ...windows.filter(w => w.used >= 100 && Number.isFinite(w.resetsAt) && w.resetsAt > at).map(w => w.resetsAt));
   }
 
+  // Mirrors "an ask/quota tray sits under the collapsed sides bubble" for the CSS (the old sibling selector
+  // here forced a whole-flow recalc on every tray show/hide).
+  function syncSidesBesideTray(surface) {
+    const sides = surface && threadPart(surface, 'sides');
+    if (!sides) return;
+    const ask = threadPart(surface, 'ask'), quota = surface.querySelector('.thr-quota-resume');
+    sides.classList.toggle('thr-sides-beside-tray', !!(ask && !ask.hidden || quota && !quota.hidden));
+  }
   function renderQuotaResume(tab, surface = thrPage) {
     const box = surface?.querySelector('.thr-quota-resume');
     if (!box) return;
@@ -18217,6 +19830,7 @@
     const resetsAt = quota && (scheduled?.sendAt || quotaResetTime(quota, _usageLimits?.[quota.harness || harness]?.windows));
     // Once the quota has reset there is nothing to wait for: the composer sends normally.
     box.hidden = !quota || chatWorking(tab) || (!scheduled && resetsAt > 0 && resetsAt <= Date.now());
+    syncSidesBesideTray(surface);
     if (box.hidden) return;
     const title = box.querySelector('.thr-quota-title'), heading = scheduled ? 'Resume scheduled' : 'Quota reached';
     if (title.textContent !== heading) title.textContent = heading;
@@ -18271,6 +19885,7 @@
     button.title = 'Opens Claude sign-in in a terminal tab';
     button.addEventListener('click', () => startProviderLogin(harnessOf('claude')));
     container.append(button);
+    container.classList.add('thr-chat-error-signin');
   }
   function renderChatErrors(tab, flow) {
     flow.querySelectorAll('.thr-chat-error').forEach(el => el.remove());
@@ -18331,13 +19946,13 @@
   function syncUsageRing(ws, surface = thrPage) {
     const el = threadPart(surface, 'ctx');
     if (!el) return;
-    const h = harnessOf(chatOpts(ws).harness), u = h && _usageLimits?.[h.id];
+    const opts = chatOpts(ws), h = harnessOf(opts.harness), u = h && _usageLimits?.[h.id];
     if (window.electronAPI?.usageLimits && h && usageProviderIds.includes(h.id) && Date.now() - _usageRingAskAt > 60000) {
       _usageRingAskAt = Date.now();
       void refreshUsageLimits();
     }
     const windows = (u?.windows || []).filter(w => Number.isFinite(w.used));
-    setUsageMeter(el, 'meterPlan', windows.length ? { name: h.name, bin: h.bin, plan: u.plan || '', windows } : null);
+    setUsageMeter(el, 'meterPlan', windows.length ? { name: h.name, bin: h.bin, plan: u.plan || '', model: opts.model || '', windows } : null);
   }
   // Markdown images and SVG previews open full screen in the image viewer (zoom, pan, rotate), like attached images.
   onThreadPage('click', e => {
@@ -18364,9 +19979,19 @@
     el.hidden = !ctx && !plan;
     if (el.hidden) { if (_skillPop?.anchor === el) _skillPop.close(); return; }
     const pct = v => Math.min(100, Math.max(0, Math.round(v)));
-    // The plan row shows the shortest window (the session limit); per-model quotas without a length show the fullest one.
-    const cp = ctx && pct(ctx.max ? ctx.used / ctx.max * 100 : 0), top = plan?.windows.reduce((a, b) => (
-      a.mins && b.mins ? (b.mins < a.mins ? b : a) : a.mins ? a : b.mins ? b : b.used > a.used ? b : a));
+    // The plan row shows the picked model's shortest window (session limit); per-model quotas without a length show the fullest one.
+    const planPool = (() => {
+      if (!plan?.windows?.length) return [];
+      const m = String(plan.model || '').toLowerCase();
+      if (plan.windows.some(w => w.group)) {
+        const want = /claude|gpt|codex|\bo[134]\b/.test(m) ? '3p' : 'gemini';
+        const matched = plan.windows.filter(w => w.group === want);
+        if (matched.length) return matched;
+      }
+      return plan.windows;
+    })();
+    const cp = ctx && pct(ctx.max ? ctx.used / ctx.max * 100 : 0), top = planPool.length ? planPool.reduce((a, b) => (
+      a.mins && b.mins ? (b.mins < a.mins ? b : a) : a.mins ? a : b.mins ? b : b.used > a.used ? b : a)) : null;
     el.style.setProperty('--ctx-cells', ctx ? meterCells(cp, 8) : 0);
     el.style.setProperty('--plan-cells', top ? meterCells(usagePercent(top.used), 8) : 0);
     el.classList.toggle('no-ctx', !ctx);
@@ -18409,7 +20034,7 @@
   // its even-pace mark and reset time. One column when only one side is known.
   function usageCardHtml(ctx, cp, plan) {
     const N = 24, cells = (kinds, extra = '') => `<div class="uc-cells">${kinds.map(k => `<i${k ? ` class="${k}"` : ''}></i>`).join('')}${extra}</div>`;
-    const row = (k, v, cls = '') => `<div class="uc-row${cls}"><span>${k}</span><span class="uc-num">${v}</span></div>`;
+    const row = (k, v, cls = '') => { const mono = v.includes('uc-mono'); return `<div class="uc-row${cls}${mono ? ' uc-row-mono' : ''}"><span>${k}</span><span class="uc-num${mono ? ' uc-num-mono' : ''}">${v}</span></div>`; };
     let left = '';
     if (ctx && !ctx.max) left = `<section class="uc-col"><div class="uc-head"><span class="uc-title">Context window</span></div>${cells(Array(N).fill(''))}<div class="uc-rows">Counted at the agent's next reply</div></section>`;
     else if (ctx) {
@@ -18527,7 +20152,7 @@
     }
     const meta = threadMeta(tab);
     entry = { at: now, meta, preview: null, full: null, fullDone: false, fullRes: null, rev: null };
-    if (_threadPrefetch.size >= 8) _threadPrefetch.delete(_threadPrefetch.keys().next().value);
+    if (_threadPrefetch.size >= 4) _threadPrefetch.delete(_threadPrefetch.keys().next().value); // each entry retains a full history's segments; 8 was up to 8 transcripts in RAM
     _threadPrefetch.set(key, entry);
     if (api.threadHistoryPreview && !tab.chat?.side && !pendingMessages(tab).length && !chatWorking(tab)) {
       entry.preview = api.threadHistoryPreview(meta).catch(() => null);
@@ -18547,19 +20172,47 @@
   // Canvas/WebGL is attached while hidden) and prefetching/pre-rendering chat
   // histories into snapshots, so syncThreadPanel's existing snapshot adoption
   // finds them ready. Showing a tab meanwhile always wins: every step re-checks.
-  const _WARM_MAX_TERMS = 12, _WARM_MAX_PREFETCH = 8, _WARM_MAX_RENDERS = 4;
-  let _warmQueued = false, _warmQueue = [];
+  const _WARM_MAX_TERMS = 12, _WARM_MAX_PREFETCH = 4, _WARM_MAX_RENDERS = 4;
+  let _warmQueued = false, _warmQueue = [], _warmChatPending = 0, _bootChatWarmFor = null;
+  let _lastSwitchAt = 0; // performance.now() of the last switch or user activity (warm-up yields to it)
+  // Warm-up must also yield to typing/clicking, not just tab switches: a
+  // slice resuming 2.5s after a switch still landed on top of the next
+  // switch/keystrokes. Any key/pointer activity resets the quiet window.
+  for (const ev of ['keydown', 'pointerdown']) {
+    window.addEventListener(ev, () => { _lastSwitchAt = performance.now(); }, { capture: true, passive: true });
+  }
+  // Hidden-tab warm-up waits for the first interaction — except the boot
+  // splash, which counts as one (_warmChatReady from bootTabsReady): chat
+  // prefetch/render then happens under the splash instead of landing on the
+  // first click. Xterm warming in bootTabsReady itself is unchanged.
+  // The show path (ensureTerminal / syncThreadPanel on tab switch) is always
+  // correct without warm-up. Tab/workspace activation calls scheduleIdleWarmup
+  // too, and the capture listeners below fire first for pointer/keyboard.
+  let _warmInteracted = false;
+  function _warmOnFirstInteraction() {
+    if (_warmInteracted) return;
+    _warmInteracted = true;
+    window.removeEventListener('pointerdown', _warmOnFirstInteraction, true);
+    window.removeEventListener('keydown', _warmOnFirstInteraction, true);
+    scheduleIdleWarmup();
+  }
+  window.addEventListener('pointerdown', _warmOnFirstInteraction, { capture: true, passive: true });
+  window.addEventListener('keydown', _warmOnFirstInteraction, { capture: true, passive: true });
   function scheduleIdleWarmup() {
-    if (_warmQueued || SETTINGS_ONLY) return;
+    if (_warmQueued || SETTINGS_ONLY || !_warmInteracted) return;
     _warmQueued = true;
     const run = deadline => { _warmQueued = false; warmIdleSlice(deadline); };
-    if (window.requestIdleCallback) window.requestIdleCallback(run, { timeout: 3000 });
+    if (window.requestIdleCallback) window.requestIdleCallback(run); // no timeout: warm-up is best-effort and must never force its way onto a busy main thread
     else setTimeout(() => run(null), 600);
   }
   function warmOrder() {
     const out = [], seen = new Set();
     const push = t => { if (t && !seen.has(t.id)) { seen.add(t.id); out.push(t); } };
-    const orderedWs = [...workspaces].sort((a, b) => (b.id === activeWsId ? 1 : 0) - (a.id === activeWsId ? 1 : 0));
+    // MRU (active) workspace only: warming every workspace's hidden tabs
+    // multiplied boot CPU/RAM for tabs the user may never open. Switching
+    // workspace re-queues via scheduleIdleWarmup on activate.
+    const activeWsEntry = workspaces.find(w => w.id === activeWsId);
+    const orderedWs = activeWsEntry ? [activeWsEntry] : workspaces.slice(0, 1);
     for (const ws of orderedWs) {
       const terms = getWorkspaceTerminals(ws);
       const byId = id => terms.find(t => t.id === id);
@@ -18579,15 +20232,28 @@
         terms++; const e = t; q.push({ run: () => warmTerminal(e) });
       }
       if (t.threadHistory && t.chat && threadSegments(t).length) {
-        if (prefetches < _WARM_MAX_PREFETCH) { prefetches++; const e = t; q.push({ run: () => prefetchThread(e, true) }); }
+        if (prefetches < _WARM_MAX_PREFETCH) { prefetches++; const e = t; q.push({ chat: true, run: () => prefetchThread(e, true) }); }
         if (renders < _WARM_MAX_RENDERS && t.el?.isConnected && curChat() !== t && !t._cliView) {
-          renders++; const e = t; q.push({ render: true, run: () => { void warmChatRender(e); } });
+          renders++; const e = t; q.push({ chat: true, render: true, run: () => warmChatRender(e) });
         }
       }
     }
     return q;
   }
   function warmIdleSlice(deadline) {
+    // A tab/workspace switch owns the main thread for the next few seconds
+    // (first paint, WebGL attach, typed echo). Warm-up slices landing in
+    // that window were the post-splash lag: single chat renders and
+    // ensureTerminal calls blocking the switch and the first keystrokes.
+    // Yield and re-queue; the next slice runs once the user settles.
+    if (performance.now() - _lastSwitchAt < 4000
+      || (_splashReleasedAt && Date.now() - _splashReleasedAt < 4000)) {
+      // Also yield right after the splash lifts: the first seconds are when
+      // the user switches tabs and types, and warm slices landing there
+      // (1000ms+ chat renders) were the remaining post-splash lag.
+      setTimeout(() => scheduleIdleWarmup(), 600);
+      return;
+    }
     if (!_warmQueue.length) _warmQueue = _buildWarmQueue();
     let ran = 0, didRender = false;
     while (_warmQueue.length) {
@@ -18596,10 +20262,27 @@
       if (ran && task.render && didRender) break;
       if (ran > 6 && !deadline) break;
       _warmQueue.shift(); ran++;
-      try { task.run(); } catch { }
+      try {
+        const r = task.run();
+        if (task.render && r?.then) { _warmChatPending++; r.then(() => { _warmChatPending--; }, () => { _warmChatPending--; }); }
+      } catch { }
       if (task.render) didRender = true;
     }
     if (_warmQueue.length) scheduleIdleWarmup();
+  }
+  // Boot-splash gate (called from bootTabsReady): the splash counts as the
+  // NOTE: no longer called from bootTabsReady — the splash is now
+  // interactive-ready only (see there). Kept for the splash's original
+  // semantics if a future gate needs chat warmth; warm-up itself runs
+  // post-splash via _warmOnFirstInteraction + activity-gated idle slices.
+  function _warmChatReady() {
+    if (SETTINGS_ONLY) return true;
+    _warmOnFirstInteraction(); // idempotent; sets _warmInteracted + schedules idle warm-up
+    if (_bootChatWarmFor !== activeWsId) { _bootChatWarmFor = activeWsId; warmIdleSlice({ timeRemaining: () => 50 }); }
+    else if (_warmQueue.length) warmIdleSlice({ timeRemaining: () => 50 });
+    if (_warmQueue.some(t => t.chat) || _warmChatPending) return false;
+    for (const p of _threadPrefetch.values()) if (!p.fullDone) return false;
+    return true;
   }
   function warmTerminal(entry) {
     if (!entry || entry.term || entry.type === 'browser' || entry.dead) return;
@@ -18757,6 +20440,11 @@
   }
 
   function renderThreadFlow(ws, surface, flow, segs, hist, note, preview = false) {
+    // A pointer interaction with the transcript (pressing a tool-group summary) must not have
+    // its target replaced mid-click by a streaming rebuild: that loses the click (the dropdown
+    // never opens) and resets fade scrollers. Defer to interaction end (bindThreadFlowClicks).
+    if (flow._interacting && (!flow._interactingAt || Date.now() - flow._interactingAt < 2000)) { flow._renderDeferred = true; return; }
+    flow._interacting = false;
     const t = ws.chat, replacingPreview = flow._showingHistoryPreview && !preview;
     flow._showingHistoryPreview = preview;
     if (!preview && segs[segs.length - 1]?.harness === 'codex' && hist[hist.length - 1]?.turnState) ws._chatTurnState = hist[hist.length - 1].turnState;
@@ -18848,7 +20536,7 @@
     }).join(',')
       // Tool outputs grow while they stream: their count and total size catch that without
       // stringifying every output on each refresh (that made switching to long chats lag).
-      + '|' + hist.map(h => { let n = 0, len = 0, subs = ''; for (const m of h.items) if (m.role === 'tool') { n++; len += typeof m.output === 'string' ? m.output.length : (m.output ? JSON.stringify(m.output).length : 0); if (m.agent) subs += m.agent.status[0] + (m.agent.last?.steps || 0); if (m.bg) subs += 'b' + m.bg.status[0] + (m.bg.size || 0); } return n + ':' + len + subs; }).join(',')
+      + '|' + hist.map(h => { let n = 0, len = 0, subs = ''; for (const m of h.items) if (m.role === 'tool') { n++; len += _toolOutputLen(m.output); if (m.agent) subs += m.agent.status[0] + (m.agent.last?.steps || 0); if (m.bg) subs += 'b' + m.bg.status[0] + (m.bg.size || 0); } return n + ':' + len + subs; }).join(',')
       + (liveThreadAgent(ws) ? '|alive' : '');
     // The sent message shows until the transcript has it (or 60s pass).
     const pending = pendingMessages(ws);
@@ -18882,12 +20570,13 @@
       return !(got || (Date.now() - pend.at > 60000 && !(pend.steer && working)));
     });
     if (remaining.length) _pendingMsgs.set(ws.id, remaining); else _pendingMsgs.delete(ws.id);
-    ws._lastUserTs = Math.max(ws._lastUserTs || 0, ...hist.flatMap(h => h.items).filter(m => m.role === 'user').map(m => Date.parse(m.ts) || 0));
     const awaitingTurnPrompt = !!_turns.get(ws.id)?.awaitingPrompt || remaining.some(p => !p.steer);
     const ctx = contextLines(ws);
     const sigP = sig + '|r' + [...resumed].join(',') + '|p' + remaining.length + (working ? '|w' : '') + (awaitingTurnPrompt ? '|awaiting-prompt' : '') + '|c' + ctx.key + (flow._fullHistory ? '|all' : '');
     flow._lastPollLocalKey = `${segs.length}|${remaining.length}|${working ? 1 : 0}|${awaitingTurnPrompt ? 1 : 0}|${liveThreadAgent(ws) ? 1 : 0}|${ctx.key}|${t?.resumes?.length || 0}|${t?.stopped?.length || 0}`;
     if (sigP === (surface === thrPage ? _flowSig : flow.dataset.signature)) return;
+    // Below the unchanged-return: same hist ⇒ same max, already computed. Loop, not flatMap+spread (arg-limit risk on long chats).
+    { let mx = ws._lastUserTs || 0; for (const h of hist) for (const m of h.items) if (m.role === 'user') { const t = Date.parse(m.ts) || 0; if (t > mx) mx = t; } ws._lastUserTs = mx; }
     if (surface === thrPage) _flowSig = sigP; else flow.dataset.signature = sigP;
     const atBottom = !!ws._scrollState?.bottom || flow.scrollHeight - flow.scrollTop - flow.clientHeight <= 2;
     const scrollTop = flow.scrollTop;
@@ -18903,8 +20592,18 @@
     ws._handoffNext = !!segs.at(-1)?.handoff && !hist[segs.length - 1]?.items.length;
     const open = new Set([...flow.querySelectorAll('[data-key].open, details[data-key][open]')].map(el => el.dataset.key));
     const folded = new Set([...flow.querySelectorAll('.thr-turn-live:not([open])')].map(el => el.dataset.key));
-    const mountedTools = new Set(Array.from(flow.querySelectorAll('.thr-tools:has(> .thr-tool-list)'), el => el.dataset.key));
+    const mountedTools = new Set();
+    for (const el of flow.querySelectorAll('.thr-tools')) {
+      for (let c = el.firstElementChild; c; c = c.nextElementSibling) {
+        if (c.classList.contains('thr-tool-list')) { mountedTools.add(el.dataset.key); break; }
+      }
+    }
     const outputScroll = new Map([...flow.querySelectorAll('details[open] > .thr-tool-output')].map(el => [el.parentElement.dataset.key, { top: el.scrollTop, left: el.scrollLeft }]));
+    // Fade scrollers (tool list / turn steps) reset to scrollTop 0 on rebuild, which brings the
+    // bottom fade back and jumps the list to the top mid-read. Save/restore like tool outputs.
+    const listKey = el => { const k = el.closest('[data-key]')?.dataset.key; return k ? k + '|' + (el.classList.contains('thr-tool-list') ? 'tools' : el.classList.contains('thr-turn-steps') ? 'steps' : 'turnscroll') : null; };
+    const listScroll = new Map();
+    for (const el of flow.querySelectorAll('.thr-tool-list, .thr-turn-steps, .thr-turn-scroll')) { const k = listKey(el); if (k) listScroll.set(k, el.scrollTop); }
     if (!segs.length || note) {
       flow._historyChunks = undefined;
       flow._imageObserver?.disconnect();
@@ -18937,6 +20636,7 @@
       forkNote = `<div class="thr-note thr-fork-note"><i class="ph ph-git-fork" aria-hidden="true"></i>Forked from ${escHtml(from?.chat?.title || from?.label || 'a deleted thread')}</div>`;
     }
     const texts = new Map(); // data-key -> raw message text, for the copy buttons
+    const activeResumeAt = _turns.get(ws.id)?.resume ? (_turns.get(ws.id).resumeAt || 0) : 0; // this turn's resumed status reads "Continuing" until it finishes, then "Continued"
     const lazy = new Map(); // data-key -> body of a collapsed turn, thought, tool call or diff, built when it opens
     const lazyMeta = new Map(); // data-key -> citation lookup hints for collapsed turns
     const lazyBody = (key, html) => { lazy.set(key, html); return ''; };
@@ -18969,7 +20669,8 @@
     // At the end of the chat while any run: what, for how long, and (opened) each one's command and latest output.
     const bgNowHtml = () => {
       if (ws._sdk?.alive && ws._sdk.bgTasks?.length) return ''; // the composer's background-tasks bubble shows them (one control per job)
-      const running = hist.flatMap(h => h.items).filter(m => m.bg && bgState(m.bg) === 'running');
+      const running = [];
+      for (const h of hist) for (const m of h.items) if (m.bg && bgState(m.bg) === 'running') running.push(m);
       if (!running.length) return '';
       const one = running.length === 1 ? running[0].bg : null;
       const since = Math.min(...running.map(m => Date.parse(m.bg.startedAt || m.ts) || Date.now()));
@@ -18982,6 +20683,26 @@
           + (bg.tail?.trim() ? `<pre class="thr-tool-output thr-bg-out" tabindex="0" role="region" aria-label="Latest output">${escHtml(bg.tail.trimEnd())}</pre>` : '<div class="thr-bg-empty">No output yet</div>')
           + '</div>').join('')}</div></details>`;
     };
+    // Windowing pre-pass: over THREAD_WINDOW_TURNS turns only the last 120
+    // reach the DOM (see below), but every turn's HTML (mdLite, highlight,
+    // userTextHtml) was still being built. Count turns cheaply first; the
+    // build below then skips windowed-out turns entirely, leaving an empty
+    // placeholder chunk per skipped turn so chunk indices/counts — and the
+    // existing _windowStart/_hiddenHead logic — are unchanged. Expansion
+    // (showFullThreadHistory) and find set _fullHistory, which disables
+    // skipping and rebuilds everything.
+    const THREAD_WINDOW_TURNS = 300;
+    let _turnTotal = 0;
+    for (let i = 0; i < segs.length; i++) {
+      const res = hist[i];
+      if (!res?.items?.length) continue;
+      for (const m of res.items) if (m.role === 'user' || (m.role === 'event' && !m.inTurn)) _turnTotal++;
+    }
+    let _skipUntilTurn = 0, _turnIdx = 0, _builtChunkStart = -1;
+    if (!flow._fullHistory && !(surface === thrPage && thrFind.q) && _turnTotal > THREAD_WINDOW_TURNS) {
+      if (flow._seenFor !== ws.id) flow._windowStartTurn = undefined;
+      _skipUntilTurn = Math.min(flow._windowStartTurn ??= (_turnTotal - 120), _turnTotal - 1);
+    }
     segs.forEach((seg, i) => {
       if (forkNote && !seg.frozen) { html += forkNote; forkNote = ''; lastHead = ''; }
       const h = harnessOf(seg.harness), name = h?.name || seg.harness, res = hist[i] || { items: [] };
@@ -19024,7 +20745,7 @@
       };
       const msgHtml = (m, key, showActions = true, extra = '') => {
         if (m.role === 'event') return bgEventHtml(m);
-        if (m.role === 'user' && (m.resume || resumed.has(m.ts))) return resumeStatusHtml(Date.parse(m.ts) || 0);
+        if (m.role === 'user' && (m.resume || resumed.has(m.ts))) { const ts = Date.parse(m.ts) || 0; return resumeStatusHtml(ts, false, !(activeResumeAt && ts >= activeResumeAt - 5000)); }
         const mergePr = m.role === 'user' && mergePrNumber(m.text);
         if (mergePr) return mergeStatusHtml(mergePr, Date.parse(m.ts) || 0, false, m.stopped);
         const quotaError = m.role === 'assistant' && isChatQuotaError(m.text);
@@ -19139,7 +20860,7 @@
         // Undo only for a turn with git snapshots (exact reverse patch) that hasn't been undone yet.
         const undo = range && window.electronAPI?.gitUndoTurn && !ws.chat?.undone?.includes(range.from + '..' + range.to)
           ? '<button type="button" class="thr-diff-btn thr-undo-btn"><i class="ph ph-arrow-u-up-left" aria-hidden="true"></i>Undo</button>' : '';
-        return `<div class="thr-changes" data-diff-key="${escHtml(ws.id + '|' + key)}"><details class="thr-changes-list" data-key="${key}"><summary class="thr-changes-head">`
+        return `<div class="thr-changes${undo ? ' thr-changes-undo' : ''}" data-diff-key="${escHtml(ws.id + '|' + key)}"><details class="thr-changes-list" data-key="${key}"><summary class="thr-changes-head">`
           + `<i class="ph ph-caret-right thr-changes-caret" aria-hidden="true"></i><span class="thr-changes-count">${all.length} changed file${all.length > 1 ? 's' : ''}</span>`
           + `<span class="thr-add">+${sum('add')}</span><span class="thr-del">-${sum('del')}</span></summary>`
           + all.map((f, n) => `<details class="thr-change" data-key="${key}:${n}"><summary><i class="ph ${linkFileIcon(f.path)}" aria-hidden="true"></i>`
@@ -19162,6 +20883,9 @@
       for (let u = firstPrompt; u >= 0 && u < list.length;) {
         let e = u + 1;
         while (e < list.length && !startsTurn(list[e].m)) e++;
+        if (_turnIdx < _skipUntilTurn) { chunks.push(''); _turnIdx++; u = e; continue; } // windowed out: no HTML build (see pre-pass)
+        if (_turnIdx === _skipUntilTurn && _skipUntilTurn > 0 && _builtChunkStart < 0) _builtChunkStart = chunks.length + (html ? 1 : 0);
+        _turnIdx++;
         // A mid-turn event gets no line: its call's row in the steps shows how it ended, and the reply says what it means.
         const prompt = list[u], rest = list.slice(u + 1, e).filter(x => x.m.role !== 'event');
         const live = working && !awaitingTurnPrompt && i === segs.length - 1 && e === list.length;
@@ -19184,7 +20908,7 @@
         if (live) { // a turn still running: its steps stay together, as tight as a folded turn's
           // Where "Worked for" lands when it ends. Open until the user folds it; its own key,
           // so the finished turn still starts folded. syncWorking puts "Thinking" inside and the timer beside "Working".
-          html += `<details class="thr-turn thr-turn-live" data-key="live:${i}:${prompt.j}"><summary><span class="thr-shimmer">Working</span><span class="thr-working-time"></span>`
+          html += `<details class="thr-turn thr-turn-live" data-key="live:${i}:${prompt.j}"><summary><span class="thr-shimmer">${prompt.m.resume || resumed.has(prompt.m.ts) ? 'Continuing' : 'Working'}</span><span class="thr-working-time"></span>`
             + `<i class="ph ph-caret-right thr-turn-caret" aria-hidden="true"></i></summary><div class="thr-turn-scroll"><div class="thr-turn-steps">${stepsHtml(steps, i + ':' + prompt.j)}</div></div></details>`;
         }
         else if (steps.length) {
@@ -19224,11 +20948,12 @@
     // A very long chat renders only its latest turns until the reader scrolls near the top (or searches / jumps
     // back): a chat tab switch lays out every rendered row, so 600+ rows cost ~250ms per switch. The window's start
     // stays put as turns arrive, so a new message adds one chunk instead of shifting (and re-rendering) them all.
-    if (flow._seenFor !== ws.id) { flow._fullHistory = false; flow._windowStart = undefined; }
+    if (flow._seenFor !== ws.id) { flow._fullHistory = false; flow._windowStart = undefined; flow._windowStartTurn = undefined; }
     if (surface === thrPage && thrFind.q) flow._fullHistory = true; // an open find searches the whole chat
     // ponytail: over 300 chunks only the last 120 render, and the rest comes in at once; page it if one expand gets slow.
     let start = 0;
-    if (!flow._fullHistory && chunks.length > 300) start = Math.min(flow._windowStart ??= chunks.length - 120, chunks.length - 1);
+    if (_skipUntilTurn > 0 && _builtChunkStart >= 0) start = Math.min(_builtChunkStart, chunks.length - 1); // placeholders already blank the head
+    else if (!flow._fullHistory && chunks.length > 300) start = Math.min(flow._windowStart ??= chunks.length - 120, chunks.length - 1);
     flow._hiddenHead = start;
     if (start && !flow._windowScroll) {
       flow._windowScroll = true;
@@ -19266,7 +20991,12 @@
     syncWorking(ws, surface);
     if (surface !== thrPage) disableSnapshotHistoryFocus(flow);
     if (surface === thrPage && thrFind.q) thrFindRun(true);
-    for (const el of newOutputs) {
+    if (listScroll.size) for (const el of flow.querySelectorAll('.thr-tool-list, .thr-turn-steps, .thr-turn-scroll')) {
+      const k = listKey(el);
+      const saved = k && listScroll.get(k);
+      if (saved != null) el.scrollTop = saved;
+    }
+    if (outputScroll.size) for (const el of newOutputs) {
       const saved = outputScroll.get(el.parentElement.dataset.key);
       if (saved) { el.scrollTop = saved.top; el.scrollLeft = saved.left; }
     }
@@ -19335,7 +21065,7 @@
     }
     const flow = element.closest('.thr-flow'); // the chat may have moved into or out of a snapshot
     if (!flow) return;
-    if (element.matches('img')) element.src = src;
+    if (element.matches('img')) { element.src = src; element.closest('.thr-img-wrap')?.classList.remove('thr-img-loading'); }
     const size = _thrImgSize.get(p);
     if (size) flow.querySelectorAll('.thr-img-size').forEach(el => { if (pathKey(el.dataset.sizePath) === key) el.textContent = fmtBytes(size).replace(' ', ''); });
     flow.querySelectorAll('.thr-img-link[data-path]').forEach(link => {
@@ -19345,7 +21075,10 @@
   }
   function observeThreadImages(flow) {
     flow._imageObserver?.disconnect();
-    const pending = flow.querySelectorAll('img[data-deferred-preview], .thr-img-link[data-path]:not([data-preview-tried]):has(.thr-inline-image-icon > .ph-image)');
+    const pending = [];
+    for (const el of flow.querySelectorAll('img[data-deferred-preview], .thr-img-link[data-path]:not([data-preview-tried])')) {
+      if (el.tagName === 'IMG' || el.querySelector('.thr-inline-image-icon > .ph-image')) pending.push(el);
+    }
     if (!pending.length) return;
     flow._imageObserver ||= new IntersectionObserver(entries => {
       for (const { target, isIntersecting } of entries) {
@@ -19354,7 +21087,7 @@
         if (target.matches('img[data-deferred-preview]')) {
           target.removeAttribute('data-deferred-preview');
         } else {
-          if (!target.matches('.thr-img-link:not([data-preview-tried]):has(.thr-inline-image-icon > .ph-image)')) continue;
+          if (!target.matches('.thr-img-link:not([data-preview-tried])') || !target.querySelector('.thr-inline-image-icon > .ph-image')) continue;
           target.setAttribute('data-preview-tried', '');
         }
         void hydrateThreadImage(target);
@@ -19542,6 +21275,32 @@
   function bindThreadFlowClicks(flow) {
     if (flow._delegatedClicks) return;
     flow._delegatedClicks = true;
+    // Track pointer interaction so streaming rebuilds defer instead of replacing the
+    // pressed element mid-click (see renderThreadFlow). Snapshot surfaces set the flag
+    // from their own mousedown router; the window-level pointerup clears it either way.
+    const endInteract = () => {
+      if (!flow._interacting) return;
+      flow._interacting = false;
+      if (flow._renderDeferred) {
+        flow._renderDeferred = false;
+        const ws = flow._ownerTab;
+        if (ws) refreshThreadFlow(ws, flow.closest('.sbr-page') || thrPage);
+      }
+    };
+    flow.addEventListener('pointerdown', () => { flow._interacting = true; flow._interactingAt = Date.now(); }, { capture: true });
+    flow.addEventListener('pointerup', endInteract, { capture: true });
+    flow.addEventListener('pointercancel', endInteract, { capture: true });
+    window.addEventListener('pointerup', endInteract, { capture: true });
+    window.addEventListener('pointercancel', endInteract, { capture: true });
+    window.addEventListener('blur', endInteract);
+    // Capture the turn scroller's reading position before a summary toggle changes heights:
+    // Chromium's scroll anchoring fails on shrink in the column-reverse scroller (it clamps
+    // scrollTop instead of compensating), jumping the reading position on close. The toggle
+    // handler below re-applies the pre-click distance-from-bottom after fill.
+    flow.addEventListener('click', e => {
+      const sc = e.target.closest?.('.thr-turn-scroll');
+      if (sc) flow._fadeAnchor = { sc, top: sc.scrollTop, h: sc.scrollHeight, at: Date.now() };
+    }, { capture: true });
     flow.addEventListener('click', async e => {
       const target = e.target;
       const copyBtn = target.closest?.('.thr-copy');
@@ -19646,6 +21405,14 @@
     if (e.target.open && e.target.matches?.('details[data-key]')) fillLazyDetails(e.target);
     // Folding a work dropdown (turn steps, tool group, changed files, sub-agents) folds the ones nested in it too.
     else if (!e.target.open && e.target.matches?.('.thr-turn, .thr-tools, .thr-changes-list, .thr-subs')) e.target.querySelectorAll('details[open]').forEach(d => { d.open = false; });
+    // Restore the pre-click distance-from-bottom in the column-reverse turn scroller (see the
+    // click capture in bindThreadFlowClicks): anchoring already compensates on grow, so equality
+    // is a no-op there; on shrink it clamps instead, and this puts the reading position back.
+    const flowEl = e.target.closest?.('.thr-flow'), anchor = flowEl?._fadeAnchor;
+    if (anchor && Date.now() - anchor.at < 1000) {
+      flowEl._fadeAnchor = null;
+      if (anchor.top < 0) { const desired = anchor.top - (anchor.sc.scrollHeight - anchor.h); if (anchor.sc.scrollTop !== desired) anchor.sc.scrollTop = desired; }
+    }
   }, true);
   // ── OpenUI blocks in agent replies (openui.js). A rendered block is cached per chat by its source and moved into the
   // re-rendered host, so a streaming update or a chat switch keeps what the user entered. A button that talks to the
@@ -19699,15 +21466,31 @@
     }
     host.replaceChildren(el);
   }
-  // A submitted OpenUI form in the user's message: label / answer rows (textContent: the values are user input).
+  // A submitted OpenUI form in the user's message: stacked label over quiet pills (choices) or a text block (free text).
   function fillOpenuiAnswer(el) {
     const rows = window.OpenUIView?.answer(el.dataset.src || '');
     if (!rows?.length) { el.remove(); return; }
-    el.replaceChildren(...rows.flatMap(([label, value]) => {
-      const k = document.createElement('span'), v = document.createElement('span');
-      k.className = 'thr-oui-answer-label'; k.textContent = label;
-      v.className = 'thr-oui-answer-value'; v.textContent = value;
-      return [k, v];
+    el.replaceChildren(...rows.map(([label, raw]) => {
+      const grp = document.createElement('div'); grp.className = 'thr-oui-answer-group';
+      const k = document.createElement('span'); k.className = 'thr-oui-answer-label'; k.textContent = label;
+      grp.append(k);
+      const text = String(raw ?? '').trim();
+      const parts = !text.includes('\n') ? text.split(', ').map(s => s.trim()).filter(Boolean) : [];
+      const isPills = parts.length > 1
+        ? parts.every(p => p.length <= 48)
+        : (parts.length === 1 && parts[0].length <= 48);
+      if (isPills) {
+        const pills = document.createElement('div'); pills.className = 'thr-oui-answer-pills';
+        for (const p of parts) {
+          const pill = document.createElement('span'); pill.className = 'thr-oui-answer-pill'; pill.textContent = p;
+          pills.append(pill);
+        }
+        grp.append(pills);
+      } else {
+        const v = document.createElement('div'); v.className = 'thr-oui-answer-text'; v.textContent = text;
+        grp.append(v);
+      }
+      return grp;
     }));
   }
   // A form whose turn has passed (a user message follows it) is answered: the user moved on without its button, or
@@ -20339,17 +22122,20 @@
     return '<i class="ws-mini ph ph-squares-four" aria-hidden="true"></i>';
   }
 
-  function procIconHtml(name, fallback = 'ph-terminal-window') {
+  function procIconHtml(name, fallback = 'ph-terminal-window', mono = false) {
     const key = String(name).toLowerCase().replace(/[\d.]+$/, '');
     const img = window.PROC_ICON_IMAGES?.[key];
     // One-color logos are masks filled with currentColor, so they follow the theme / tint like the SVG paths.
-    if (img) return window.PROC_ICON_MONO?.includes(key)
-      ? `<span class="ws-proc-icon ws-proc-mono" style="--proc-icon:url(${img})" aria-hidden="true"></span>`
+    if (img) return (mono || window.PROC_ICON_MONO?.includes(key))
+      ? `<span class="ws-proc-icon ws-proc-mono" style="--proc-icon:url('${img}')" aria-hidden="true"></span>`
       : `<img class="ws-proc-icon" src="${img}" alt="" aria-hidden="true">`;
     const slug = window.PROC_ICON_ALIAS?.[key];
     const d = slug && window.PROC_ICON_PATHS?.[slug];
-    return d ? `<svg class="ws-proc-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="${d}"/></svg>`
-             : `<i class="ws-proc-icon ph ${fallback}"></i>`;
+    if (d) return `<svg class="ws-proc-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="${d}"/></svg>`;
+    // Dynamic ACP providers use their registry id as bin: draw the registry's currentColor logo.
+    const acp = window.ACP_ICON_SVG?.[String(name).toLowerCase()];
+    return acp ? `<span class="ws-proc-icon ws-proc-svg" aria-hidden="true">${acp}</span>`
+               : `<i class="ws-proc-icon ph ${fallback}"></i>`;
   }
 
   function renderWsProcs(procsEl, processes) {
@@ -20362,10 +22148,12 @@
     workspaceButton.dataset.tip = workspaceButton.querySelector('.ws-name')?.textContent || 'Workspace';
     if (!processes?.length) {
       procsEl.replaceChildren();
+      workspaceButton.classList.remove('ws-has-procs');
       delete workspaceButton.dataset.tipProcesses;
       return;
     }
     workspaceButton.dataset.tipProcesses = sig;
+    workspaceButton.classList.add('ws-has-procs');
     // Same process in several panes → one chip with a count, not duplicates.
     const groups = [];
     for (const process of processes) {
@@ -20414,7 +22202,7 @@
     const terms = getWorkspaceTerminals(wsp).filter(t => t._sdk?.alive || isLiveTerminal(t));
     const signature = () => getWorkspaceTerminals(wsp).filter(t => t._sdk?.alive || isLiveTerminal(t))
       .map(t => `${t.id}:${t._sdk?.alive ? t._sdk.harness : 'pty'}`).sort().join(',');
-    const termIds = signature();
+    const termIds = terms.map(t => `${t.id}:${t._sdk?.alive ? t._sdk.harness : 'pty'}`).sort().join(',');
     const cached = _wsProcsCache.get(wsp.id);
     if (cached && cached.termIds === termIds && Date.now() - cached.ts < _WS_PROCS_TTL) {
       renderWsProcs(procsEl, cached.processes, wsp.id);
@@ -20462,6 +22250,7 @@
   // Shown as a bubble on the composer's edge (next to the side-chats bubble) that opens a dropdown; see
   // procsHtml in syncThreadComposer. Only the open chat is polled.
   let _bgProcsBusy = false;
+  let _bgProcsLastAt = 0, _bgProcsWorking = true; // idle polls re-check every 5s; a turn in any polled chat keeps the 1s cadence
   const _chatProcs = new Map(); // chat id → { sig, procs }
   // Polls the open chat plus any chat with processes still running, so a stop is seen even while you're elsewhere.
   // The open chat's conversation running in another app (a second TerminalVibe, a terminal's --resume) would collide
@@ -20478,11 +22267,17 @@
     if (!window.electronAPI?.chatBgProcs || _bgProcsBusy) return;
     const chats = new Set([curChat(), ...[..._chatProcs.keys()].map(findChatThread)].filter(t => t?.chat));
     if (!chats.size) return;
+    const now = Date.now();
+    if (!_bgProcsWorking && now - _bgProcsLastAt < 5000) return; // idle: the 1s pollers re-call us; re-check every 5s
+    _bgProcsLastAt = now;
     _bgProcsBusy = true;
+    let working = false;
     try {
       for (const chat of chats) {
         let procs;
-        try { procs = await window.electronAPI.chatBgProcs(chat.id, !!chatWorking(chat)) || []; } catch { continue; }
+        const chatIsWorking = !!chatWorking(chat);
+        working = working || chatIsWorking;
+        try { procs = await window.electronAPI.chatBgProcs(chat.id, chatIsWorking) || []; } catch { continue; }
         if (chat === curChat() && window.electronAPI.chatBusyElsewhere) await refreshChatElsewhere(chat);
         logProcEvents(chat, procs);
         const sig = JSON.stringify(procs.map(p => [p.pid, p.command, p.urls]));
@@ -20490,6 +22285,7 @@
         if (procs.length) _chatProcs.set(chat.id, { sig, procs }); else _chatProcs.delete(chat.id);
         if (curChat() === chat) syncThreadComposer(chat);
       }
+      _bgProcsWorking = working;
     } finally { _bgProcsBusy = false; }
   }
   // The history keeps an audit of the chat's servers: a "started" line when one appears, "stopped" when it goes.
@@ -20528,7 +22324,7 @@
     if (!ws._procsOpen) return { bubble, tray: '' };
     const rows = procs.map((p, i) => {
       const cmd = escHtml(p.command || 'Process');
-      const urls = (p.urls || []).map(u => `<button type="button" class="thr-link${NON_LOCAL_IP_RE.test(u) ? ' streamer-secret' : ''}" data-href="${escHtml(u)}" title="${escHtml(u)}">${escHtml(u)}</button>`).join('');
+      const urls = (p.urls || []).map(u => `<button type="button" class="thr-link${NON_LOCAL_IP_RE.test(u) ? ' streamer-secret' : ''}" draggable="true" data-href="${escHtml(u)}" title="${escHtml(u)}">${escHtml(u)}</button>`).join('');
       return `<div class="thr-side-row thr-proc-row" style="--i:${i}"><div class="thr-side-chip thr-proc-chip" style="--i:${i}"><i class="ph ph-terminal" aria-hidden="true"></i><span title="${cmd}">${cmd}</span>${urls}</div>`
         + `<button type="button" class="thr-side-del thr-procs-stop" data-pid="${p.pid}" aria-label="Stop process" data-tip="Stop"><i class="ph ph-stop-circle" aria-hidden="true"></i></button></div>`;
     }).join('');
@@ -20560,8 +22356,9 @@
   }
   // Times are filled in place, never part of the markup: a changing string would rebuild the tray on every composer
   // sync, recreating its buttons (hover and tooltips blink).
-  function tickBgTimes(root = document) { for (const el of root.querySelectorAll('.thr-bg-time[data-since]')) el.textContent = bgElapsed(Number(el.dataset.since)); }
-  setInterval(tickBgTimes, 1000);
+  function tickBgTimes(root = document) { for (const el of root.querySelectorAll('.thr-bg-time[data-since]')) { const txt = bgElapsed(Number(el.dataset.since)); if (el.textContent !== txt) el.textContent = txt; } }
+  // Skipped entirely while no background-task clock is on screen (the common case).
+  poll1s(() => tickBgTimes(), { when: () => document.querySelector('.thr-bg-time[data-since]') !== null });
 
   /* ═══════════════════════════════════════════════════════════════
    C O*NTEXT MENU
@@ -20686,6 +22483,12 @@
       // Files tab row: data = { path, dir, root, open, refresh }.
       const api = window.electronAPI, p = data.path, copy = text => navigator.clipboard.writeText(text).catch(() => {});
       item(`<i class="ph ${data.dir ? 'ph-folder-open' : 'ph-file-text'}"></i>`, data.dir ? 'Expand / collapse' : 'Open', '', data.open);
+      if (data.mention) item('<i class="ph ph-at"></i>', 'Mention in chat', '', data.mention);
+      if (data.newFile && api?.createPath) {
+        sep();
+        item('<i class="ph ph-plus"></i>', 'New file', '', data.newFile);
+        item('<i class="ph ph-folder-simple-plus"></i>', 'New folder', '', data.newFolder);
+      }
       if (api?.openInVSCode) item('<img class="ctx-logo" src="icons/vscode.svg" alt="">', 'Open in VS Code', '', () => api.openInVSCode(p));
       if (api?.showInFolder) item('<i class="ph ph-folder-open"></i>', 'Show in folder', '', () => api.showInFolder(p));
       sep();
@@ -20961,6 +22764,10 @@
       item('<i class="ph ph-trash"></i>', 'Delete side chat', '', () => confirmDeleteThread(t, undefined, 'side chat'), true);
     } else if (type === 'chat-file-tab') {
       const { owner, page } = data, pages = [...page.parentElement.querySelectorAll(':scope > .cfp-page')], i = pages.indexOf(page), path = page.dataset.path;
+      if (page.classList.contains('cfp-web')) {
+        item('<i class="ph ph-picture-in-picture"></i>', 'Float', '', () => floatChatBrowser(page));
+        sep();
+      }
       item('<i class="ph ph-x"></i>', 'Close tab', 'Ctrl+W', () => closeChatPanelTab(owner, page));
       const others = item('<i class="ph ph-x-circle"></i>', 'Close other tabs', '', () => pages.filter(p => p !== page).forEach(p => closeChatPanelTab(owner, p)));
       const right = item('<i class="ph ph-arrow-line-right"></i>', 'Close tabs to the right', '', () => pages.slice(i + 1).forEach(p => closeChatPanelTab(owner, p)));
@@ -21855,7 +23662,7 @@
   // Codex) response that ended; skip it if you're looking at that tab, else
   // play the TerminalVibe chime and show a desktop notification. ──
   const _notifyAudio = new Map();
-  function playNotifySound(file = 'notify.wav') {
+  function playNotifySound(file = 'end-response.wav') {
     try {
       let audio = _notifyAudio.get(file);
       if (!audio) {
@@ -21867,7 +23674,7 @@
     } catch { }
   }
   function notifyAgentQuestion() {
-    if (notificationSound) playNotifySound('question.wav');
+    if (notificationSound) playNotifySound('question.wav'); // ask / approval prompt
   }
   // "Seen" = the user is in that tab (it's the workspace's active one), not merely visible in another split.
   const isTermEntered = (ws, termId) => ws.activeTermId === termId && isTermOnScreen(ws, termId);
@@ -21966,10 +23773,12 @@
   function confirmProfileSwitch(p) {
     // No-op when re-selecting the already-active profile
     if (_activeProfile && p.id === _activeProfile.id) return;
-    // Await the disk write: config:writeState is routed by _activeProfileId,
-    // so switching before the commit resolves lands the old profile's state in
-    // the NEW profile's file (all profiles end up showing the default content).
-    const doSwitch = () => saveState().then(() => apiProfilesSwitch(p));
+    // Show the splash immediately on switch and flush state right away (no coalesce delay)
+    // so config:writeState lands on the old profile before _activeProfileId changes.
+    const doSwitch = () => {
+      document.getElementById('splash')?.classList.remove('hide');
+      return flushSaveState().then(() => apiProfilesSwitch(p));
+    };
     gatherRunningProcesses().then(running => {
       if (running.length === 0) { doSwitch(); return; }
       showDangerConfirm('Switch profile?', runningMsg(running, 'Switching profiles will terminate them.'), 'Switch', doSwitch);
@@ -23812,7 +25621,29 @@
     loadChatAgents().then(r => render(r?.found || {}));
   }
 
+  // On-demand CSS sheets split out of workspace-late.css (settings-only and
+  // task-manager-only rules): injected once, right after the late link so
+  // they keep their original cascade position (before lucide/tailwind).
+  function ensureDeferredSheet(href, id) {
+    let link = document.getElementById(id);
+    if (!link) {
+      link = document.createElement('link');
+      link.rel = 'stylesheet';
+      link.href = href;
+      link.id = id;
+      const anchor = document.querySelector('link[href="workspace-late.css"]');
+      if (anchor) anchor.after(link);
+      else document.head.appendChild(link);
+    }
+    if (link.sheet) return Promise.resolve();
+    return new Promise(resolve => {
+      link.addEventListener('load', resolve, { once: true });
+      link.addEventListener('error', resolve, { once: true });
+    });
+  }
+
   function openSettings(cat) {
+    ensureDeferredSheet('workspace-settings.css', 'tv-css-settings');
     // Populate theme select
     const themeSelect = document.getElementById('set-theme');
     themeSelect.innerHTML = '';
@@ -23866,6 +25697,16 @@
       applyAnimationsSetting();
       saveState();
     };
+
+    const lowMemToggle = document.getElementById('set-lowmem');
+    if (lowMemToggle) {
+      lowMemToggle.checked = _lowMem;
+      lowMemToggle.onchange = e => {
+        _setLowMem(e.target.checked);
+        saveState();
+        if (typeof zoomBadge === 'function') zoomBadge('Low-memory mode applies after restart', { duration: 4000 });
+      };
+    }
 
     // Workspace process details
     const wsProcsToggle = document.getElementById('set-wsprocs');
@@ -24354,6 +26195,12 @@
   const PROVIDERS_CACHE_KEY = 'tv-providers-cache';
   let _prov = null, _provSelected = null, _provLoading = false, _provConfigLoaded = false, _provPendingEnable = {};
   let _provUsageLoading = false, _provUsageSeq = 0, _provNeedsFreshUsage = false, _provAccounts = {}, _provPlans = {};
+  // The Add provider dialog's ACP Registry search (T3 Code-style): query, results, busy/error text.
+  let _provAcpQuery = '', _provAcpResults = null, _provAcpSearching = false, _provAcpError = '', _provAcpBusyId = null, _provAcpSearchTimer = null, _provLocalError = '';
+  // Built-in harnesses that already exist in the ACP Registry: they list once, under the registry,
+  // and the hardcoded entry is not offered again here (the built-in driver underneath is unchanged).
+  const BUILTIN_ACP_EQUIV = { claude: 'claude-acp', codex: 'codex-acp', antigravity: 'antigravity-acp', opencode: 'opencode', 'cursor-agent': 'cursor', copilot: 'github-copilot-cli', amp: 'amp-acp', qwen: 'qwen-code' };
+  let _provAddSel = null; // { kind: 'builtin' | 'registry' | 'local', id } — the split-detail selection
   const _provEmailShown = new Set();
   function readProvidersCache() {
     try {
@@ -24396,6 +26243,11 @@
   const provOn = h => _prov.config[h.id]?.enabled ?? !!_prov.agents[h.bin]?.path;
   function provState(h) {
     const a = _prov.agents[h.bin] || {}, c = _prov.config[h.id] || {};
+    if (h.acp && a.state && a.state !== 'ready') {
+      if (!provOn(h)) return { icon: 'ph-minus-circle', tone: 'dim', text: 'Disabled' };
+      const text = { unprepared: 'Not prepared', missing_runner: `No ${a.runner || 'runner'} found`, unsupported: 'Unsupported on this platform', not_found: 'Not in the ACP Registry', unavailable: 'Registry unavailable', unknown: 'Not installed' }[a.state] || a.state;
+      return { icon: 'ph-warning-circle', tone: 'error', text };
+    }
     if (!a.path) return { icon: 'ph-warning-circle', tone: 'error', text: c.bin ? 'Binary not found' : 'Not installed' };
     if (!provOn(h)) return { icon: 'ph-minus-circle', tone: 'dim', text: 'Disabled' };
     return { icon: 'ph-check-circle', tone: 'success', text: 'Ready' };
@@ -24438,6 +26290,7 @@
       _provPendingEnable = {};
       _provConfigLoaded = true;
       _prov = { ...status, config: nextConfig, at: Date.now() };
+      for (const [id, c] of Object.entries(status.config || {})) if (c?.source) registerAcpHarness({ id, name: c.name, source: c.source, agentId: c.agentId || id });
       writeProvidersCache(_prov);
       if (pendingEntries.length) void saveProviders(false);
       if (forceUsage && usageSeq === _provUsageSeq) {
@@ -24479,6 +26332,7 @@
   function drawProviders() {
     const panel = document.getElementById('providers-panel');
     panel.innerHTML = `<div class="prov-list" role="list"></div><div class="prov-editor"><div class="prov-ed-status"></div><div class="prov-form"></div></div>`;
+    panel.classList.add('prov-has-list');
     drawProvidersHead(); drawProviderList(); drawProviderStatus(); drawProviderForm();
   }
   function drawProviderList() {
@@ -24492,29 +26346,329 @@
         + `<span class="prov-row-text"><span class="prov-row-name">${escHtml(h.name)}${a.version ? `<code>${escHtml(a.version)}</code>` : ''}</span>`
         + `<span class="prov-row-sub"><i class="ph ${st.icon} prov-${st.tone}" aria-hidden="true"></i>${st.text}</span></span>`
         + provSwitch(h, on) + '</div>';
-    }).join('') + (off.length ? '<button type="button" class="prov-new" data-act="new-provider"><i class="ph ph-plus" aria-hidden="true"></i>New provider</button>' : '');
+    }).join('') + '<button type="button" class="prov-new" data-act="new-provider"><i class="ph ph-plus" aria-hidden="true"></i>New provider</button>';
     if (document.getElementById('prov-add-dialog').open) drawProviderAddDialog();
   }
-  function drawProviderAddDialog() {
-    const dlg = document.getElementById('prov-add-dialog'), off = provHarnesses().filter(h => !provOn(h));
-    if (!off.length) { dlg.close(); return; }
-    dlg.querySelector('.prov-add-list').innerHTML = off.map(h => {
-      const st = provState(h);
-      return `<li class="prov-add-row"><span class="prov-logo" style="--prov-color:${h.color || 'var(--fg)'}">${procIconHtml(h.bin, 'ph-robot')}</span>`
-        + `<span class="prov-add-text"><strong>${escHtml(h.name)}</strong><span><i class="ph ${st.icon} prov-${st.tone}" aria-hidden="true"></i>${st.text}</span></span>`
-        + `<button type="button" data-id="${h.id}" aria-label="Activate ${escHtml(h.name)}">Activate</button></li>`;
-    }).join('');
+  // The dialog's visible rows in order: built-ins without a registry equivalent (filtered by the
+  // search text too), the registry results, and the local-command row. The detail pane follows the
+  // selection (_provAddSel); arrows move it, Enter acts on it.
+  function provAddRows() {
+    const q = _provAcpQuery.trim().toLowerCase();
+    const match = s => !q || String(s || '').toLowerCase().includes(q);
+    const builtins = provHarnesses().filter(h => !provOn(h) && !h.acp && !BUILTIN_ACP_EQUIV[h.id] && (match(h.name) || match(h.id)))
+      .map(h => ({ kind: 'builtin', id: h.id, h }));
+    const registry = (_provAcpResults || []).map(a => ({ kind: 'registry', id: a.id, a }));
+    return [...builtins, ...registry, { kind: 'local', id: 'local' }];
   }
-  document.getElementById('prov-add-dialog')?.addEventListener('click', e => {
-    const btn = e.target.closest('.prov-add-row button[data-id]');
-    if (!btn || !_prov) return;
-    provCfg(btn.dataset.id).enabled = true;
-    _provSelected = btn.dataset.id;
+  function ensureProvAddSelection(rows) {
+    if (_provAddSel && rows.some(r => r.kind === _provAddSel.kind && r.id === _provAddSel.id)) return;
+    const firstAddable = rows.find(r => r.kind === 'registry' && !harnessOf(r.id));
+    // While the first registry search is in flight, wait for it instead of flashing the local form.
+    const first = firstAddable || rows.find(r => r.kind !== 'local') || (_provAcpSearching ? null : rows[0]);
+    _provAddSel = first ? { kind: first.kind, id: first.id } : null;
+  }
+  // A registry agent's logo: their SVGs are monochrome currentColor glyphs, so they are inlined
+  // to inherit --fg — as <img> they would render black on dark. The official logos ship bundled
+  // (acp-icons.js, scripts/build-acp-icons.js); only a newer registry agent fetches via the main
+  // process, patching its rows in place over the robot glyph.
+  const _provAddIconCache = new Map(), _provAddIconsLoading = new Set();
+  function loadProvAddIcon(a) {
+    if (!a?.icon || _provAddIconCache.has(a.id) || _provAddIconsLoading.has(a.id)) return;
+    _provAddIconsLoading.add(a.id);
+    const done = text => {
+      _provAddIconsLoading.delete(a.id);
+      if (!text) return;
+      try {
+        const svg = new DOMParser().parseFromString(text, 'image/svg+xml').querySelector('svg');
+        if (!svg) return;
+        svg.querySelectorAll('script, foreignObject, style').forEach(el => el.remove());
+        svg.querySelectorAll('a').forEach(el => el.replaceWith(...el.childNodes));
+        svg.querySelectorAll('*').forEach(el => { for (const attr of [...el.attributes]) if (attr.name.startsWith('on')) el.removeAttribute(attr.name); });
+        svg.removeAttribute('width'); svg.removeAttribute('height');
+        const html = new XMLSerializer().serializeToString(svg);
+        _provAddIconCache.set(a.id, html);
+        (window.ACP_ICON_SVG ||= {})[a.id] ||= html; // so procIconHtml (rail, tabs, provider rows) finds it too
+        document.querySelectorAll(`#prov-add-dialog [data-icon-for="${CSS.escape(a.id)}"]`).forEach(el => { el.innerHTML = html; });
+      } catch {}
+    };
+    if (window.electronAPI?.acpRegistryIcon) window.electronAPI.acpRegistryIcon(a.icon).then(done).catch(() => done(null));
+    else fetch(a.icon).then(r => r.ok ? r.text() : null).then(done).catch(() => done(null));
+  }
+  function provAddIconHtml(a) {
+    if (window.PROC_ICON_IMAGES?.[a.id] || window.PROC_ICON_PATHS?.[window.PROC_ICON_ALIAS?.[a.id]]) return procIconHtml(a.id, 'ph-robot', true);
+    const bundled = window.ACP_ICON_SVG?.[a.id]; // official registry logos, bundled in acp-icons.js: instant
+    if (bundled) return `<span class="prov-add-reg">${bundled}</span>`;
+    const cached = _provAddIconCache.get(a.id);
+    if (!cached) loadProvAddIcon(a);
+    return `<span class="prov-add-reg" data-icon-for="${escHtml(a.id)}">${cached || '<i class="ph ph-robot" aria-hidden="true"></i>'}</span>`;
+  }
+  // The one action sits at the detail pane's bottom, for whatever the pane shows; the footer's
+  // keycap Add mirrors it for the palette keys.
+  function drawProvAddAction() {
+    const btn = document.getElementById('prov-add-action');
+    const footAdd = document.querySelector('#prov-add-dialog [data-prov-foot="add"]');
+    btn.removeAttribute('data-acp-add'); btn.removeAttribute('data-builtin-add'); btn.removeAttribute('data-local-add');
+    btn.disabled = true; btn.textContent = 'Add';
+    if (_provAddSel?.kind === 'local') {
+      btn.disabled = false; btn.textContent = 'Add local provider'; btn.dataset.localAdd = '';
+    } else if (_provAddSel?.kind === 'builtin') {
+      const h = harnessOf(_provAddSel.id);
+      if (h) { btn.disabled = false; btn.textContent = `Activate ${h.name}`; btn.dataset.builtinAdd = h.id; }
+    } else if (_provAddSel?.kind === 'registry') {
+      const a = (_provAcpResults || []).find(x => x.id === _provAddSel.id);
+      if (a) {
+        const known = harnessOf(a.id), busy = _provAcpBusyId === a.id;
+        btn.textContent = known ? (known.acp ? 'Added' : 'Built-in') : (busy ? 'Adding…' : `Add ${a.name}`);
+        btn.disabled = !!known || busy;
+        if (!known) btn.dataset.acpAdd = a.id;
+      }
+    }
+    if (footAdd) footAdd.disabled = btn.disabled;
+  }
+  function drawProvAddDetail() {
+    const dlg = document.getElementById('prov-add-dialog');
+    const pane = dlg.querySelector('.prov-add-detail'), local = dlg.querySelector('.prov-add-local');
+    const isLocal = _provAddSel?.kind === 'local';
+    local.hidden = !isLocal;
+    pane.hidden = isLocal;
+    drawProvAddAction();
+    if (isLocal || !_provAddSel) return;
+    const meta = rows => rows.filter(([, v]) => v).map(([k, v]) =>
+      `<div class="prov-add-d-meta"><span>${k}</span><span class="prov-add-d-value">${escHtml(v)}</span></div>`).join('');
+    if (_provAddSel.kind === 'builtin') {
+      const h = harnessOf(_provAddSel.id), st = provState(h);
+      pane.innerHTML = `<span class="prov-add-d-icon" style="--prov-color:var(--fg)">${procIconHtml(h.bin, 'ph-robot', true)}</span>`
+        + `<span class="prov-add-d-name">${escHtml(h.name)}</span>`
+        + `<p class="prov-add-d-desc"><i class="ph ${st.icon} prov-${st.tone}" aria-hidden="true"></i>${escHtml(st.text)} — a TerminalVibe built-in provider.</p>`
+        + meta([['ID', h.id], ['Binary', h.bin], ['Source', 'TerminalVibe built-in']]);
+      return;
+    }
+    const a = (_provAcpResults || []).find(x => x.id === _provAddSel.id) || harnessOf(_provAddSel.id);
+    if (!a) return;
+    const known = harnessOf(a.id);
+    const dists = (a.distributions || []).join(' · ');
+    const note = known ? (known.acp ? 'Already added — manage it in Settings › Providers below.'
+        : 'Already a TerminalVibe provider — manage it in Settings › Providers.')
+      : (a.distributions || []).includes('binary')
+        ? 'Downloads the binary for this platform and prepares it before the first chat.'
+        : 'Runs through its package runner, which downloads it on the first chat.';
+    pane.innerHTML = `<span class="prov-add-d-icon" style="--prov-color:var(--fg)">${provAddIconHtml(a)}</span>`
+      + `<span class="prov-add-d-name">${escHtml(a.name)}</span>`
+      + `<p class="prov-add-d-desc">${escHtml(a.description || a.id)}</p>`
+      + meta([['ID', a.id], ['Version', a.version ? `v${a.version}` : ''], ['Distributions', dists], ['Source', 'ACP Registry']])
+      + `<p class="prov-add-d-note">${escHtml(note)}</p>`;
+  }
+  function activateBuiltinProvider(id) {
+    provCfg(id).enabled = true;
+    _provSelected = id;
     writeProvidersCache(_prov);
     drawProviderList(); drawProviderStatus(); drawProviderForm();
-    document.querySelector('#prov-add-dialog .prov-add-row button')?.focus();
     if (_provConfigLoaded) void saveProviders(false);
-    else _provPendingEnable[btn.dataset.id] = true;
+    else _provPendingEnable[id] = true;
+  }
+  function activateProvAddSelection() {
+    if (!_provAddSel) return;
+    if (_provAddSel.kind === 'builtin') activateBuiltinProvider(_provAddSel.id);
+    else if (_provAddSel.kind === 'local') void addLocalAcpProvider();
+    else if (_provAddSel.kind === 'registry') {
+      const a = (_provAcpResults || []).find(x => x.id === _provAddSel.id);
+      if (a && !harnessOf(a.id)) void addAcpRegistryAgent(a);
+    }
+  }
+  function drawProviderAddDialog() {
+    const dlg = document.getElementById('prov-add-dialog');
+    if (!dlg || !_prov) return;
+    const rows = provAddRows();
+    ensureProvAddSelection(rows);
+    const sel = r => _provAddSel && r.kind === _provAddSel.kind && r.id === _provAddSel.id;
+    const builtins = rows.filter(r => r.kind === 'builtin');
+    dlg.querySelector('[data-sec="builtins"]')?.toggleAttribute('hidden', !builtins.length);
+    const builtinsEl = dlg.querySelector('.prov-add-builtins');
+    builtinsEl.hidden = !builtins.length;
+    builtinsEl.innerHTML = builtins.map(({ h }) =>
+      `<li class="prov-add-row${sel({ kind: 'builtin', id: h.id }) ? ' sel' : ''}" data-kind="builtin" data-row-id="${h.id}" tabindex="-1">`
+      + `<span class="prov-logo" style="--prov-color:var(--fg)">${procIconHtml(h.bin, 'ph-robot', true)}</span>`
+      + `<span class="prov-add-text"><strong>${escHtml(h.name)}</strong></span>`
+      + `<span class="prov-add-id">${escHtml(h.id)}</span></li>`).join('');
+    const statusEl = dlg.querySelector('.prov-add-status');
+    statusEl.textContent = _provAcpError || (_provAcpSearching ? 'Searching the ACP Registry…' : '');
+    statusEl.classList.toggle('prov-error', !!_provAcpError);
+    const registry = rows.filter(r => r.kind === 'registry');
+    // The whole registry comes back; rows render a page at a time, more as the list scrolls
+    // (a keyboard selection past the rendered rows grows the page to reach it).
+    const selAt = _provAddSel?.kind === 'registry' ? registry.findIndex(r => r.id === _provAddSel.id) : -1;
+    if (selAt >= _provAcpShown) _provAcpShown = Math.ceil((selAt + 1) / PROV_ACP_PAGE) * PROV_ACP_PAGE;
+    const acpEl = dlg.querySelector('.prov-add-acp');
+    acpEl.innerHTML = registry.slice(0, _provAcpShown).map(({ a }) => provAcpRowHtml(a, sel)).join('')
+      + (registry.length > _provAcpShown ? '<li class="prov-add-more" aria-hidden="true"></li>' : '')
+      || (_provAcpResults ? '<li class="prov-add-empty">No agents match your search.</li>' : '');
+    observeProvAcpMore(acpEl);
+    dlg.querySelector('.prov-add-localrow').innerHTML =
+      `<li class="prov-add-row${sel({ kind: 'local', id: 'local' }) ? ' sel' : ''}" data-kind="local" data-row-id="local" tabindex="-1">`
+      + `<span class="prov-logo" style="--prov-color:var(--fg)"><i class="ph ph-terminal-window" aria-hidden="true"></i></span>`
+      + `<span class="prov-add-text"><strong>Local ACP command</strong></span>`
+      + `<span class="prov-add-id">local</span></li>`;
+    const localErr = dlg.querySelector('.prov-add-local-error');
+    localErr.textContent = _provLocalError; localErr.hidden = !_provLocalError;
+    drawProvAddDetail();
+    dlg.querySelector('.prov-add-row.sel')?.scrollIntoView({ block: 'nearest' });
+  }
+  const PROV_ACP_PAGE = 30;
+  let _provAcpShown = PROV_ACP_PAGE, _provAcpMoreObs = null;
+  function provAcpRowHtml(a, sel) {
+    const busy = _provAcpBusyId === a.id;
+    return `<li class="prov-add-row${sel({ kind: 'registry', id: a.id }) ? ' sel' : ''}" data-kind="registry" data-row-id="${escHtml(a.id)}" tabindex="-1">`
+      + `<span class="prov-logo" style="--prov-color:var(--fg)">${busy ? '<span class="prov-add-busy-icon" aria-hidden="true"></span>' : provAddIconHtml(a)}</span>`
+      + `<span class="prov-add-text"><strong>${escHtml(a.name)}</strong></span>`
+      + `<span class="prov-add-id">${busy ? 'Preparing…' : escHtml(a.id)}</span></li>`;
+  }
+  // Appends the next page in place when the end-of-list sentinel scrolls into view (no full
+  // redraw, so the scroll position and the detail pane stay put).
+  function observeProvAcpMore(acpEl) {
+    const more = acpEl.querySelector('.prov-add-more');
+    _provAcpMoreObs?.disconnect();
+    if (!more) return;
+    _provAcpMoreObs ||= new IntersectionObserver(entries => {
+      if (!entries.some(e => e.isIntersecting)) return;
+      const list = document.querySelector('#prov-add-dialog .prov-add-acp');
+      const registry = provAddRows().filter(r => r.kind === 'registry');
+      const sel = r => _provAddSel && r.kind === _provAddSel.kind && r.id === _provAddSel.id;
+      const from = _provAcpShown;
+      _provAcpShown += PROV_ACP_PAGE;
+      list.querySelector('.prov-add-more')?.insertAdjacentHTML('beforebegin', registry.slice(from, _provAcpShown).map(({ a }) => provAcpRowHtml(a, sel)).join(''));
+      if (registry.length <= _provAcpShown) list.querySelector('.prov-add-more')?.remove();
+      observeProvAcpMore(list);
+    }, { root: document.querySelector('#prov-add-dialog .prov-add-listcol'), rootMargin: '0px 0px 200px 0px' });
+    _provAcpMoreObs.observe(more);
+  }
+  async function runAcpSearch(query) {
+    _provAcpQuery = query;
+    const api = window.electronAPI;
+    if (!api?.acpRegistrySearch) { _provAcpSearching = false; _provAcpResults = null; _provAcpError = 'The ACP Registry needs the desktop app.'; drawProviderAddDialog(); return; }
+    _provAcpSearching = true; _provAcpError = ''; drawProviderAddDialog();
+    try {
+      const res = await api.acpRegistrySearch(query);
+      if (_provAcpQuery !== query) return; // a newer query owns the list now
+      _provAcpResults = res;
+      _provAcpShown = PROV_ACP_PAGE;
+    } catch (e) {
+      if (_provAcpQuery !== query) return;
+      _provAcpResults = null; _provAcpError = `Could not read the ACP Registry: ${e.message}`;
+    }
+    _provAcpSearching = false;
+    _provAddSel = null; // the detail pane follows the best match of the new search
+    drawProviderAddDialog();
+  }
+  // Add a registry agent: save its provider, then prepare (install) its distribution. An unsupported
+  // platform drops the config again; a failed download keeps the provider (its page can re-prepare).
+  async function addAcpRegistryAgent(a) {
+    const api = window.electronAPI, dlg = document.getElementById('prov-add-dialog');
+    _provAcpBusyId = a.id; _provAcpError = ''; drawProviderAddDialog();
+    const cfg = { enabled: true, source: 'acp-registry', agentId: a.id, name: a.name, distribution: 'auto' };
+    Object.assign(provCfg(a.id), cfg);
+    let prepared = null, prepareError = '';
+    try {
+      await api.providersSave(_prov.config);
+      prepared = await api.acpRegistryPrepare({ ...cfg });
+    } catch (e) { prepareError = e.message; }
+    _provAcpBusyId = null;
+    if (prepared?.status === 'unsupported' || prepared?.status === 'not_found') {
+      delete _prov.config[a.id];
+      await api.providersSave(_prov.config).catch(() => {});
+      _provAcpError = prepared.status === 'not_found' ? `${a.name} is no longer in the ACP Registry.` : `${a.name} has no distribution for this platform.`;
+      drawProviderAddDialog(); return;
+    }
+    registerAcpHarness({ id: a.id, name: a.name, source: 'acp-registry', agentId: a.id });
+    _provSelected = a.id;
+    writeProvidersCache(_prov);
+    if (prepared?.error || prepareError) {
+      _provAcpError = `${a.name}: ${prepared?.error || prepareError}`;
+      drawProviderList(); drawProviderStatus(); drawProviderForm(); drawProviderAddDialog(); return;
+    }
+    dlg.close();
+    await saveProviders(true);
+    drawProviderForm();
+    const path = _prov.agents[a.id]?.path;
+    if (path) loadGenericAcpModels(a.id, path, true);
+  }
+  async function addLocalAcpProvider() {
+    const dlg = document.getElementById('prov-add-dialog');
+    const cmd = dlg.querySelector('#prov-local-cmd')?.value.trim() || '';
+    const base = cmd.split(/[\\/]/).pop().replace(/\.(exe|cmd|bat)$/i, '');
+    const name = dlg.querySelector('#prov-local-name')?.value.trim() || base;
+    if (!cmd) { _provLocalError = 'Enter the command path or name.'; drawProviderAddDialog(); dlg.querySelector('#prov-local-cmd')?.focus(); return; }
+    const slug = s => s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+    let id = slug(name) || slug(base) || 'local-acp';
+    const free = id;
+    for (let n = 2; harnessOf(id) || _prov.config[id]; n++) id = `${free}-${n}`;
+    Object.assign(provCfg(id), { enabled: true, source: 'local', name, bin: cmd, args: (dlg.querySelector('#prov-local-args')?.value || '').split(/\s+/).filter(Boolean) });
+    _provLocalError = '';
+    registerAcpHarness({ id, name, source: 'local', agentId: id });
+    _provSelected = id;
+    writeProvidersCache(_prov);
+    dlg.close();
+    drawProviderList(); drawProviderStatus(); drawProviderForm();
+    if (_provConfigLoaded) void saveProviders(true);
+    else _provPendingEnable[id] = true;
+  }
+  document.getElementById('prov-add-close')?.addEventListener('click', () => {
+    const dlg = document.getElementById('prov-add-dialog');
+    if (dlg?.open) dlg.close();
+  });
+  document.getElementById('prov-add-dialog')?.addEventListener('click', e => {
+    if (!_prov) return;
+    if (e.target.closest('#prov-add-close')) { e.currentTarget.close(); return; }
+    const foot = e.target.closest('button[data-prov-foot]')?.dataset.provFoot;
+    if (foot === 'close') { e.currentTarget.close(); return; }
+    if (foot === 'add') { activateProvAddSelection(); return; }
+    const acpBtn = e.target.closest('button[data-acp-add]');
+    if (acpBtn) {
+      const a = (_provAcpResults || []).find(x => x.id === acpBtn.dataset.acpAdd);
+      if (a) void addAcpRegistryAgent(a);
+      return;
+    }
+    const builtinBtn = e.target.closest('button[data-builtin-add]');
+    if (builtinBtn) { activateBuiltinProvider(builtinBtn.dataset.builtinAdd); return; }
+    if (e.target.closest('button[data-local-add]')) { void addLocalAcpProvider(); return; }
+    const row = e.target.closest('.prov-add-row[data-kind]');
+    if (row) {
+      _provAddSel = { kind: row.dataset.kind, id: row.dataset.rowId };
+      drawProviderAddDialog();
+      if (_provAddSel.kind === 'local') document.getElementById('prov-local-cmd')?.focus();
+      else document.getElementById('prov-acp-search')?.focus(); // the palette keys keep working after a click
+    }
+  });
+  document.getElementById('prov-add-dialog')?.addEventListener('dblclick', e => {
+    if (e.target.closest('.prov-add-row[data-kind]')) activateProvAddSelection();
+  });
+  // Palette keys: ↑/↓ move the selection, ↵ adds/activates it (the search field keeps focus).
+  document.getElementById('prov-add-dialog')?.addEventListener('keydown', e => {
+    // Escape closes this dialog only; keep Settings open underneath (native cancel still closes it).
+    if (e.key === 'Escape') { e.stopPropagation(); return; }
+    if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp' && e.key !== 'Enter') return;
+    if (e.target.id?.startsWith('prov-local-')) {
+      if (e.key === 'Enter') { e.preventDefault(); void addLocalAcpProvider(); }
+      return;
+    }
+    if (e.key === 'Enter' && e.target.closest('button')) return; // the focused button's own click runs
+    e.preventDefault();
+    if (e.key === 'Enter') { activateProvAddSelection(); return; }
+    const rows = provAddRows().filter(r => !(r.kind === 'registry' && !_provAcpResults));
+    const i = rows.findIndex(r => r.kind === _provAddSel?.kind && r.id === _provAddSel?.id);
+    const next = rows[(i + (e.key === 'ArrowDown' ? 1 : -1) + rows.length) % rows.length];
+    if (next) { _provAddSel = { kind: next.kind, id: next.id }; drawProviderAddDialog(); }
+  });
+  document.getElementById('prov-add-dialog')?.addEventListener('input', e => {
+    if (e.target.id === 'prov-local-cmd' && _provLocalError) {
+      _provLocalError = '';
+      const err = document.querySelector('#prov-add-dialog .prov-add-local-error');
+      if (err) { err.textContent = ''; err.hidden = true; }
+      return;
+    }
+    if (e.target.id !== 'prov-acp-search') return;
+    clearTimeout(_provAcpSearchTimer);
+    const q = e.target.value;
+    _provAcpSearchTimer = setTimeout(() => void runAcpSearch(q), 250);
   });
   function drawProviderStatus() {
     const h = harnessOf(_provSelected), a = _prov.agents[h.bin] || {}, st = provState(h), acct = _provAccounts[h.id], plan = acct ? _provPlans[h.id] : '', email = typeof acct === 'string' ? acct : '', shown = _provEmailShown.has(h.id);
@@ -24529,18 +26683,35 @@
       + row('Account', email ? `<button type="button" class="prov-email" data-act="email" data-id="${h.id}" aria-pressed="${shown}"${hideEmails ? ` title="Click to ${shown ? 'hide' : 'reveal'} email"` : ''}>${escHtml(email)}</button>${planBadge}`
         : acct === true ? `<i class="ph ph-check-circle prov-success" aria-hidden="true"></i>Signed in${planBadge}`
         : checking ? '<i class="ph ph-circle-notch prov-spin prov-dim" aria-hidden="true"></i><span class="prov-dim">Checking…</span>'
-        : a.path && provOn(h) && PROV_LOGIN[h.id] ? `<button type="button" class="prov-add" data-act="login" title="Opens the CLI's own sign-in in a new terminal tab"><i class="ph ph-sign-in" aria-hidden="true"></i>Sign in</button>` : '');
+        : a.path && provOn(h) && (PROV_LOGIN[h.id] || h.acp) ? `<button type="button" class="prov-add" data-act="login" title="Opens the CLI's own sign-in in a new terminal tab"><i class="ph ph-sign-in" aria-hidden="true"></i>Sign in</button>` : '');
   }
   // Each CLI's own sign-in, run in a terminal tab (they're interactive: a browser link, a pasted code).
   const PROV_LOGIN = { claude: ['auth', 'login'], codex: ['login'], antigravity: [], opencode: ['auth', 'login'], 'cursor-agent': ['login'] };
-  function startProviderLogin(h) {
+  async function startProviderLogin(h) {
     _provNeedsFreshUsage = true;
-    const bin = _prov?.agents[h.bin]?.path || _chatAgentsFound?.[h.bin] || h.bin;
+    let args = PROV_LOGIN[h.id];
+    let bin = _prov?.agents[h.bin]?.path || _chatAgentsFound?.[h.bin] || h.bin;
+    // ACP providers are dynamic (registry or local): detect their sign-in command from the CLI's own help.
+    if (!args && h.acp) {
+      const btn = document.querySelector('#providers-panel [data-act="login"]');
+      if (btn) { btn.disabled = true; btn.innerHTML = '<i class="ph ph-circle-notch prov-spin" aria-hidden="true"></i>Checking…'; }
+      const c = provCfg(h.id);
+      let res = null;
+      try { res = await window.electronAPI?.acpRegistryLogin?.({ ...c, source: h.source || c.source, agentId: h.agentId || c.agentId || h.id }); }
+      catch { }
+      if (btn?.isConnected) { btn.disabled = false; btn.innerHTML = '<i class="ph ph-sign-in" aria-hidden="true"></i>Sign in'; }
+      if (!res?.file || !Array.isArray(res.args)) {
+        zoomBadge.error(`No sign-in command found for ${h.name}`, { description: 'Add the provider API key under Environment instead.' });
+        return;
+      }
+      bin = res.file; args = res.args;
+    }
+    if (!Array.isArray(args)) return;
     const quoted = shellQuote(bin);
     // PowerShell uses the call operator to run a quoted executable path.
     const exe = quoted !== bin && (window.electronAPI?.platform || terminalBackendPlatform) === 'win32' ? `& ${quoted}` : quoted;
     if (settingsOverlay.classList.contains('open')) closeSettings();
-    addTerminal(activeWsId, null, { label: `${h.name} sign-in`, cmd: [exe, ...PROV_LOGIN[h.id]].join(' ') });
+    addTerminal(activeWsId, null, { label: `${h.name} sign-in`, cmd: [exe, ...args.map(a => shellQuote(a))].join(' ') });
   }
   const PROV_ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
   // One launch argument: an input and its remove button.
@@ -24555,7 +26726,7 @@
     + `<input type="${secret ? 'password' : 'text'}" class="prov-input" data-f="envv-${i}" value="${escHtml(v)}" placeholder="value" spellcheck="false" autocomplete="off" aria-label="Variable value ${i + 1}">`
     + `<button type="button" class="prov-icon-btn prov-secret" data-act="env-secret" aria-pressed="${secret}" aria-label="Sensitive value" title="${secret ? 'Sensitive: hidden. Click to show' : 'Mark as sensitive'}"><i class="ph ${secret ? 'ph-lock-simple' : 'ph-lock-simple-open'}" aria-hidden="true"></i></button></div>`;
   function drawProviderForm(focus) {
-    const h = harnessOf(_provSelected), c = _prov.config[h.id] || {}, cfgEnv = PROVIDER_CONFIG_ENV[h.id];
+    const h = harnessOf(_provSelected), c = _prov.config[h.id] || {}, cfgEnv = PROVIDER_CONFIG_ENV[h.id], a = _prov.agents[h.bin] || {};
     // A row: label and description on the left, the control on the right (stacks when narrow).
     const field = (key, label, desc, control) => `<div class="prov-field"><div class="prov-field-text">`
       + `<label class="prov-label" for="prov-${key}">${label}</label><p class="prov-desc">${desc}</p></div><div class="prov-control">${control}</div></div>`;
@@ -24567,9 +26738,20 @@
     const input = (key, value, placeholder) => `<input type="text" id="prov-${key}" class="prov-input" data-f="${key}" value="${escHtml(value || '')}" placeholder="${escHtml(placeholder)}" spellcheck="false" autocomplete="off">`;
     const secret = new Set(c.secret || []);
     const formEl = document.querySelector('#providers-panel .prov-form');
+    // A registry agent installs on demand: Prepare downloads its binary (or checks its runner here).
+    const prepareHtml = h.acp && h.source === 'acp-registry' ? `<div class="prov-field"><div class="prov-field-text">`
+      + `<span class="prov-label">ACP Registry</span><p class="prov-desc">${escHtml([a.version && `v${a.version}`, a.distribution, a.state].filter(Boolean).join(' · ') || 'Registry agent')}</p></div>`
+      + `<div class="prov-control"><button type="button" class="prov-add" data-act="acp-prepare"${_provAcpBusyId === h.id ? ' disabled' : ''}><i class="ph ${_provAcpBusyId === h.id ? 'ph-circle-notch prov-spin' : 'ph-download-simple'}" aria-hidden="true"></i>${_provAcpBusyId === h.id ? 'Preparing…' : 'Prepare'}</button></div></div>`
+      + `<div class="prov-field"><div class="prov-field-text"><span class="prov-label">Distribution</span><p class="prov-desc">How the agent is installed and run.</p></div>`
+      + `<div class="prov-control prov-dist">${['auto', 'binary', 'npx', 'uvx'].map(v => `<button type="button" class="prov-add prov-dist-btn" data-act="dist" data-v="${v}" aria-pressed="${(c.distribution || 'auto') === v}">${v[0].toUpperCase() + v.slice(1)}</button>`).join('')}</div></div>` : '';
+    const binField = h.source === 'local'
+      ? field('bin', 'Command', 'The ACP command to run: a path or a name on PATH. The launch arguments below are passed literally, with no shell expansion.', input('bin', c.bin, ''))
+      : h.acp
+        ? field('bin', 'Executable override', 'Leave empty to use the ACP Registry distribution.', input('bin', c.bin, h.agentId))
+        : field('bin', 'Binary path', 'A command name or full path. Empty: found on PATH.', input('bin', c.bin, h.bin));
     formEl.innerHTML =
       '<div class="prov-sec-title">Runtime</div>'
-      + field('bin', 'Binary path', 'A command name or full path. Empty: found on PATH.', input('bin', c.bin, h.bin))
+      + prepareHtml + binField
       + (cfgEnv ? field('config', `${cfgEnv[0]} path`, 'Leave empty for the default. Agents you start in a terminal use it too.', input('config', c.configDir, cfgEnv[1])) : '')
       + listField('Launch arguments', 'One literal argument per row, in launch order.', 'arg-add', 'Add argument',
         (c.args || []).map((v, i) => provArgHtml(i, v)).join(''))
@@ -24606,13 +26788,21 @@
     try {
       const status = await window.electronAPI.providersStatus(THREAD_HARNESSES.map(h => h.bin));
       _prov.agents = status.agents; _prov.at = Date.now();
+      for (const [id, cc] of Object.entries(status.config || {})) if (cc?.source) registerAcpHarness({ id, name: cc.name, source: cc.source, agentId: cc.agentId || id });
       writeProvidersCache(_prov);
       drawProvidersHead(); drawProviderList(); drawProviderStatus();
+      const sel = harnessOf(_provSelected);
+      if (sel?.acp && _prov.agents[sel.id]?.path) loadGenericAcpModels(sel.id, _prov.agents[sel.id].path);
     } catch {}
   }
   {
     const panel = document.getElementById('providers-panel');
     document.getElementById('providers-refresh')?.addEventListener('click', () => renderProvidersSettings(true));
+    window.electronAPI?.onAcpPrepareProgress?.(p => {
+      if (p.agentId !== _provAcpBusyId) return;
+      const btn = panel.querySelector('[data-act="acp-prepare"]');
+      if (btn?.lastChild) btn.lastChild.textContent = p.stage === 'downloading' ? 'Downloading…' : p.stage === 'extracting' ? 'Extracting…' : 'Installing…';
+    });
     panel?.addEventListener('change', e => {
       if (e.target.dataset.act === 'enable') {
         const where = e.target.closest('.prov-list') ? '.prov-list' : '.prov-ed-status';
@@ -24650,8 +26840,36 @@
         const shown = !_provEmailShown.delete(btn.dataset.id);
         if (shown) _provEmailShown.add(btn.dataset.id);
         btn.setAttribute('aria-pressed', shown); btn.title = `Click to ${shown ? 'hide' : 'reveal'} email`;
-      } else if (act === 'new-provider') { drawProviderAddDialog(); document.getElementById('prov-add-dialog').showModal(); }
-      else if (act === 'login') startProviderLogin(harnessOf(_provSelected));
+      } else if (act === 'new-provider') {
+        // Each open starts fresh, like the app's other list palettes (search focused, first match picked).
+        clearTimeout(_provAcpSearchTimer);
+        _provAcpQuery = ''; _provAcpResults = null; _provAcpSearching = true; _provAcpError = ''; _provLocalError = ''; _provAddSel = null;
+        const dlg = document.getElementById('prov-add-dialog');
+        ['prov-acp-search', 'prov-local-cmd', 'prov-local-args', 'prov-local-name'].forEach(id => { const el = document.getElementById(id); if (el) el.value = ''; });
+        drawProviderAddDialog(); dlg.showModal();
+        document.getElementById('prov-acp-search')?.focus();
+        void runAcpSearch('');
+      } else if (act === 'acp-prepare') {
+        const hh = harnessOf(_provSelected);
+        if (!hh?.acp) return;
+        void (async () => {
+          _provAcpBusyId = hh.id; drawProviderForm();
+          let res = null, errText = '';
+          try { res = await window.electronAPI.acpRegistryPrepare({ ...provCfg(hh.id), agentId: hh.agentId }); }
+          catch (e) { errText = e.message; }
+          _provAcpBusyId = null;
+          document.getElementById('providers-status').textContent = errText || res?.error || (res?.status && res.status !== 'ready' ? `Prepare: ${res.status}` : '');
+          await saveProviders(true);
+          drawProviderForm();
+          const p = _prov.agents[hh.id]?.path;
+          if (p) loadGenericAcpModels(hh.id, p, true);
+        })();
+      } else if (act === 'dist') {
+        c.distribution = btn.dataset.v;
+        drawProviderForm();
+        void saveProviders(false);
+      }
+      else if (act === 'login') void startProviderLogin(harnessOf(_provSelected));
       else if (act === 'arg-add') { readProviderForm(); c.args.push(''); drawProviderForm('arg-' + (c.args.length - 1)); }
       else if (act === 'env-add') {
         // A new variable has no name yet, so it lives only in the form until one is typed.
@@ -24759,6 +26977,7 @@
       if (state.cursorBlink !== undefined) currentCursorBlink = state.cursorBlink;
       if (state.scrollback) currentScrollback = state.scrollback;
       animationsEnabled = state.animationsEnabled !== false;
+      _setLowMem(state.lowMem === true);
       applyAnimationsSetting();
       if (typeof state.settingsCategory === 'string') settingsCategory = state.settingsCategory;
       if (state.pinnedCollapsed !== undefined) pinnedCollapsed = !!state.pinnedCollapsed;
@@ -25088,6 +27307,7 @@
     await restoreSettingsOnly();
     applyTheme(currentThemeName);
     document.body.classList.add('settings-only');
+    await ensureDeferredSheet('workspace-settings.css', 'tv-css-settings');
     openSettings();
     document.getElementById('splash')?.classList.add('hide');
   }
@@ -25421,6 +27641,7 @@
       }, () => input.focus(), { okLabel: 'End process', danger: true });
     };
     const open = () => {
+      ensureDeferredSheet('workspace-tasks.css', 'tv-css-tasks');
       overlay.style.display = '';
       button.setAttribute('aria-expanded', 'true');
       input.value = ''; overlay.querySelector('.tm-note').textContent = '';
@@ -25522,6 +27743,8 @@
       agentUpdatesButton.setAttribute('aria-busy', String(checking || !!updating));
       icon.className = checking || updating ? 'ph ph-arrows-clockwise' : 'ph ph-arrow-circle-up';
       updateAll.hidden = updates.filter(row => !row.managed).length < 2;
+      agentUpdatesDialog.classList.toggle('au-has-action', !updateAll.hidden);
+      updateAll.parentElement.classList.toggle('au-foot-show', !updateAll.hidden);
       updateAll.disabled = checking || !!updating;
       updateAll.previousElementSibling.textContent = `${updates.length} updates`;
       statusText.textContent = updating ? '' : checking ? 'Checking for updates…' : notice
@@ -26436,7 +28659,14 @@
     sb.classList.remove('expanded', 'hover-expanded');
     sidebarSplit.setSizes(sbSizes(0));
   }
+  // Mirrors "the swapped gutter sits before a collapsed/overlay sidebar (or the sidebar is hidden)".
+  function syncSwappedGutter() {
+    const sb = document.getElementById('sidebar');
+    document.body.classList.toggle('sb-gutter-off', document.body.classList.contains('sidebars-swapped')
+      && (document.body.classList.contains('sb-hidden') || !sb?.classList.contains('expanded') || !!sb?.classList.contains('hover-overlay')));
+  }
   function sbFit() {
+    syncSwappedGutter();
     document.getElementById('sidebar').inert = document.body.classList.contains('sb-hidden');
     // Mid-animation (the gutter toggles instantly) a fit here costs every TUI an extra redraw; releaseTermFits fits once at the end.
     if (_sbAnimTimer) return;
@@ -26468,11 +28698,13 @@
     // Overlay expand: floats above the content (no layout shift, Brave-like)
     sbEl.style.setProperty('--sb-overlay-w', (savedSidebarWidth || 220) + 'px');
     sbEl.classList.add('expanded', 'hover-expanded', 'hover-overlay');
+    syncSwappedGutter();
   });
   sbEl.addEventListener('mouseleave', () => {
     if (sidebarMode !== 'hover' || hoverPinned) return;
     if (!sbEl.classList.contains('hover-expanded')) return;
     sbEl.classList.remove('expanded', 'hover-expanded', 'hover-overlay');
+    syncSwappedGutter();
   });
 
   applySidebarMode();
@@ -26591,6 +28823,15 @@
   function nextTab() { stepTab(1); }
   // Ctrl+Tab / Ctrl+PageDown and back: through the pane's visible tabs. A side chat shown in its thread's tab has no
   // tab of its own (syncChatPanels): it's skipped, and counts as its thread's tab when it has focus.
+  //
+  // Rapid presses coalesce: measured live, hammering Ctrl+PageUp queued a full
+  // activateTerminal (sync + style recalc) per press — key-to-paint hit 3.3s
+  // while the handler worked through intermediate tabs nobody saw. Steps now
+  // accumulate against a virtual target and flush once per frame, so a burst
+  // pays for exactly one flip, to the latest requested tab. State (active id,
+  // MRU, history) is only mutated by the single flush.
+  let _tabStepVirtualId = null;
+  let _tabStepQueued = false;
   function stepTab(dir) {
     const wsp = activeWs();
     if (!wsp) return;
@@ -26600,8 +28841,22 @@
     if (!group) return;
     const tabs = group.terminals.filter(t => !chatPanelHost(t, group));
     if (tabs.length <= 1) return;
-    const idx = tabs.indexOf(chatPanelHost(active, group) || active);
-    activateTerminal(wsp.id, tabs[(idx + dir + tabs.length) % tabs.length].id);
+    const virtual = _tabStepVirtualId ? tabs.find(t => t.id === _tabStepVirtualId) : null;
+    const from = virtual || chatPanelHost(active, group) || active;
+    const idx = tabs.indexOf(from);
+    if (idx === -1) return;
+    _tabStepVirtualId = tabs[(idx + dir + tabs.length) % tabs.length].id;
+    if (_tabStepQueued) return;
+    _tabStepQueued = true;
+    const wsId = wsp.id;
+    const baseId = active.id;
+    requestAnimationFrame(() => {
+      _tabStepQueued = false;
+      const targetId = _tabStepVirtualId;
+      _tabStepVirtualId = null;
+      // A click/other activation meanwhile wins over the queued steps.
+      if (targetId && activeWsId === wsId && activeTerminal()?.id === baseId) activateTerminal(wsId, targetId);
+    });
   }
 
   // Block middle-click paste on tabs (prevents xterm.js from seeing it)
@@ -26781,11 +29036,17 @@
         await profileGate();
       }
       const api = configApi();
-      const [, diskState] = await Promise.all([
-        loadCustomThemes(),
-        api?.configReadState ? api.configReadState().catch(() => null) : Promise.resolve(null),
-      ]);
+      // Deferred: custom themes merge into THEMES in the background; first
+      // paint uses built-ins only, so boot doesn't wait on this IPC. If the
+      // restored theme is custom, it is applied below once customs land.
+      const customThemesPromise = loadCustomThemes().catch(() => {});
+      const diskState = api?.configReadState ? await api.configReadState().catch(() => null) : null;
       _bootDiskState = diskState;
+      // A custom saved theme must be in THEMES before restoreState picks it up,
+      // or boot paints the default theme and applyTheme re-renders everything
+      // (sidebar + pane area + xterm themes) a second time when customs land.
+      // The IPC is a local file read, so awaiting it here costs ~nothing.
+      if (diskState?.theme && !BUILTIN_THEME_KEYS.has(diskState.theme)) await customThemesPromise;
       restored = await restoreState();
       // Start loading the active chat's preview + full history immediately in parallel with layout/theme/xterm boot.
       if (restored && !SETTINGS_ONLY && window.electronAPI?.threadHistory) {
@@ -26805,6 +29066,18 @@
       applySidebarMode();
       applyTheme(currentThemeName); // Also renders the sidebar and workspace pane.
       paneRendered = true;
+      // Customs landed after first paint: if the restored theme was custom
+      // (restoreState only sets it once THEMES has it), apply it now that
+      // THEMES does — unless the user already switched themes meanwhile.
+      const bootThemeName = currentThemeName;
+      const deferredThemeName = diskState?.theme;
+      if (deferredThemeName && deferredThemeName !== bootThemeName) {
+        customThemesPromise.then(() => {
+          requestAnimationFrame(() => {
+            if (currentThemeName === bootThemeName && THEMES[deferredThemeName]) applyTheme(deferredThemeName);
+          });
+        });
+      }
       applyWsProcsSetting();
       applyStreamerSettings();
     } catch (bootErr) {
@@ -26849,8 +29122,7 @@
         _booting = false;
         requestAnimationFrame(() => applyAnimationsSetting());
       };
-      requestAnimationFrame(finishBoot);
-      setTimeout(finishBoot, 60);
+      requestAnimationFrame(() => releaseSplashWhenTabsReady(finishBoot));
     }
 
     // Settings live in a separate Electron window; re-apply on any change
@@ -26922,18 +29194,32 @@
       }
     });
 
-    // Auto-save every 30 seconds
-    setInterval(saveState, 30000);
+    // Auto-save every 5 minutes (was 30s — saveState serializes all
+    // workspaces). Hidden/blur saves below cover the gaps the longer
+    // interval opens; explicit saves on edits are unchanged.
+    setInterval(() => scheduleSaveState(), 5 * 60 * 1000);
+    document.addEventListener('visibilitychange', () => { if (document.hidden) flushSaveState(); });
+    window.addEventListener('blur', flushSaveState);
 
-    // Keep the workspace buttons' running-process lists up to date
-    setInterval(() => { if (!document.hidden) refreshAllWorkspaceProcs(); }, 1000);
-    scheduleIdleWarmup(); // create hidden xterms / pre-render chats during idle, MRU first
-    setInterval(() => { if (!document.hidden) refreshAgentProcCards(); }, 1000);
+    // Keep the workspace buttons' running-process lists up to date. The
+    // signature is the live-terminal set bucketed to the 3s backend TTL in
+    // updateWorkspaceProcs: unchanged within a bucket the poll is skipped,
+    // and a process starting/stopping in the same terminal is still seen
+    // when the bucket rolls (Enter/Ctrl+C still force an immediate re-check).
+    poll1s(() => refreshAllWorkspaceProcs(), {
+      when: () => showWsProcs,
+      sig: () => workspaces.flatMap(ws => getWorkspaceTerminals(ws).filter(t => t._sdk?.alive || isLiveTerminal(t)).map(t => `${t.id}:${t._sdk?.alive ? t._sdk.harness : 'pty'}`)).sort().join(',') + '@' + Math.floor(Date.now() / _WS_PROCS_TTL),
+    });
+    scheduleIdleWarmup(); // after first interaction: hidden xterms / pre-render chats during idle, MRU workspace only
+    // Agent proc cards: only when a chat is open or known procs are still
+    // running; the poll's own per-chat signature + idle throttle still apply.
+    poll1s(() => refreshAgentProcCards(), { when: () => !!window.electronAPI?.chatBgProcs && (!!_chatProcs.size || !!curChat()?.chat) });
 
-    // Save on close (browser)
+    // Save on close (browser): flushed synchronously here so a pending
+    // coalesced save is never lost on quit.
     window.addEventListener('beforeunload', (e) => {
       if (_profileSwitching) return;
-      saveState();
+      flushSaveState();
       if (!isDesktop()) {
         const hasLiveTerms = workspaces.some(ws => getWorkspaceTerminals(ws).some(t => !t.dead));
         if (hasLiveTerms) { e.preventDefault(); e.returnValue = ''; }
@@ -26942,26 +29228,16 @@
 
     // Save on window close (Electron)
     if (isDesktop() && window.electronAPI) {
-      window.addEventListener('beforeunload', () => { if (_profileSwitching) return; saveState(); });
+      window.addEventListener('beforeunload', () => { if (_profileSwitching) return; flushSaveState(); });
     }
 
     // Robust Cross-Origin & Local Asset Iframe Focus Tracker. Also watches the
     // <webview> tag: its guest holds focus while clicking a browser tab, so
     // the slot must be highlighted even though the host DOM sees no mousedown.
-    let _lastActiveIframe = null;
-    setInterval(() => {
-      if (document.hidden) return;
-      const ae = document.activeElement;
-      if (ae && (ae.tagName === 'IFRAME' || ae.tagName === 'WEBVIEW')) {
-        if (ae !== _lastActiveIframe) {
-          _lastActiveIframe = ae;
-          const bc = ae.closest('.browser-slot');
-          if (bc) bc.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
-        }
-      } else {
-        _lastActiveIframe = null;
-      }
-    }, 100);
+    // The 100ms poll (_syncBrowserFocusPoll, top of file) runs only while a
+    // browser tab exists; start/stop is synced here, on the 1s ticker, and
+    // in addBrowserTab.
+    _syncBrowserFocusPoll();
 
     // Keep blur for instant reaction and Electron native child webviews
     window.addEventListener('blur', () => {
