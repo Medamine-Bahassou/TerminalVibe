@@ -166,7 +166,30 @@ contextBridge.exposeInMainWorld('electronAPI', {
   gitCheckout: (cwd, branch) => ipcRenderer.invoke('git:checkout', cwd, branch),
   attachSessionContext: (id, sessionId) => ipcRenderer.invoke('terminal:session-context', id, sessionId),
   attachWorkspaceContext: (id, context) => ipcRenderer.invoke('terminal:workspace-context', id, context),
-  terminalAck: (id, n) => ipcRenderer.send('terminal:ack', { id, n }),
+  // Coalesce acks: during a flood the renderer acks every batched chunk main sends
+  // (~200/s/pty), and each was its own IPC send. Totals per pane are summed and flushed
+  // within 4ms (or at 32K chars), which cannot move main's flow accounting materially
+  // (its pause/resume hysteresis is 100K/50K chars) — sent/ack sums are unchanged.
+  // A reload may drop a pending flush; main's 5s stall timer already recovers lost acks.
+  terminalAck: (() => {
+    const pending = new Map(); // id -> chars not yet acked to main
+    let timer = null;
+    const flush = () => {
+      clearTimeout(timer); timer = null;
+      if (!pending.size) return;
+      for (const [id, n] of pending) { try { ipcRenderer.send('terminal:ack', { id, n }); } catch {} }
+      pending.clear();
+    };
+    try { window.addEventListener('pagehide', flush); } catch {}
+    return (id, n) => {
+      n = Number(n);
+      if (!Number.isFinite(n) || n <= 0) return;
+      const total = (pending.get(id) || 0) + n;
+      pending.set(id, total);
+      if (total >= 32768) flush();
+      else if (!timer) timer = setTimeout(flush, 4);
+    };
+  })(),
   onTerminalData: (cb) => {
     const l = (_e, d) => cb(d);
     ipcRenderer.on('terminal:data', l);
@@ -181,6 +204,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   chatSdkSetAccess: (key, access) => ipcRenderer.invoke('chat-sdk:set-access', key, access),
   chatSdkStop: (key) => ipcRenderer.invoke('chat-sdk:stop', key),
   chatSdkModels: (harness, bin, cwd) => ipcRenderer.invoke('chat-sdk:models', harness, bin, cwd),
+  chatSdkModelEfforts: (harness, model) => ipcRenderer.invoke('chat-sdk:model-efforts', harness, model),
   chatSdkSkills: (harness, key, bin, cwd) => ipcRenderer.invoke('chat-sdk:skills', harness, key, bin, cwd),
   onChatSdkEvent: (cb) => {
     const l = (_e, d) => cb(d);

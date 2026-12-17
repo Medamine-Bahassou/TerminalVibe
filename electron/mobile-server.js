@@ -29,10 +29,12 @@ function loadConfig(configDir) {
   const file = path.join(configDir, 'mobile.json');
   let cfg = {};
   try { cfg = JSON.parse(fs.readFileSync(file, 'utf8')); } catch {}
+  if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) cfg = {}; // a hand-edited "null"/"5" must not throw below
   if (typeof cfg.token !== 'string' || cfg.token.length < 16) {
     cfg = { port: DEFAULT_PORT, enabled: true, ...cfg, token: crypto.randomBytes(12).toString('hex') };
-    fs.writeFileSync(file, JSON.stringify(cfg, null, 2), { mode: 0o600 });
+    try { fs.writeFileSync(file, JSON.stringify(cfg, null, 2), { mode: 0o600 }); } catch {} // unwritable dir: pair in-memory this run
   }
+  if (!Number.isInteger(cfg.port) || cfg.port < 1 || cfg.port > 65535) cfg.port = DEFAULT_PORT;
   return { port: DEFAULT_PORT, enabled: true, ...cfg, file };
 }
 
@@ -56,10 +58,11 @@ function start({ getWindow, configDir }) {
   const readBody = req => new Promise((resolve, reject) => {
     let size = 0; const chunks = [];
     req.on('data', c => { size += c.length; if (size > MAX_BODY) { reject(Object.assign(new Error('Too large'), { status: 413 })); req.destroy(); } else chunks.push(c); });
-    req.on('end', () => { try { resolve(chunks.length ? JSON.parse(Buffer.concat(chunks)) : {}); } catch { reject(Object.assign(new Error('Bad JSON'), { status: 400 })); } });
+    req.on('end', () => { try { const v = chunks.length ? JSON.parse(Buffer.concat(chunks)) : {}; resolve(v && typeof v === 'object' ? v : {}); } catch { reject(Object.assign(new Error('Bad JSON'), { status: 400 })); } });
     req.on('error', reject);
   });
   const json = (req, res, status, data) => {
+    if (res.writableEnded || res.destroyed) return; // client already gone (or answered): writing again throws
     const body = JSON.stringify(data ?? null);
     // Polling clients send the last ETag back: unchanged history costs a 304, not the whole transcript.
     const etag = '"' + crypto.createHash('sha1').update(body).digest('base64url') + '"';
@@ -69,6 +72,9 @@ function start({ getWindow, configDir }) {
   };
 
   const server = http.createServer(async (req, res) => {
+    // A phone vanishing mid-request must not surface as an unhandled 'error' EventEmitter throw.
+    req.on('error', () => {});
+    res.on('error', () => {});
     // The mobile app's web build (expo start --web) calls from another origin. Any origin is fine: the bearer
     // token, not a cookie, is what grants access.
     res.setHeader('Access-Control-Allow-Origin', '*');
@@ -77,9 +83,9 @@ function start({ getWindow, configDir }) {
       res.writeHead(204, { 'Access-Control-Allow-Methods': 'GET, POST', 'Access-Control-Allow-Headers': 'Authorization, Content-Type, If-None-Match', 'Access-Control-Max-Age': '86400' });
       return res.end();
     }
-    const url = new URL(req.url, 'http://x');
-    const parts = url.pathname.split('/').filter(Boolean).map(decodeURIComponent); // ['api', 'threads', id, action]
     try {
+      const url = new URL(req.url, 'http://x');
+      const parts = url.pathname.split('/').filter(Boolean).map(decodeURIComponent); // ['api', 'threads', id, action]; malformed % escapes throw here, inside the try
       if (parts[0] === 'term' && req.method === 'GET') {
         const rel = parts.slice(1).join('/');
         if (!rel) {
@@ -182,7 +188,7 @@ function start({ getWindow, configDir }) {
       }
       json(req, res, 404, { error: 'Not found' });
     } catch (err) {
-      json(req, res, err.status || 500, { error: String(err?.message || err) });
+      try { json(req, res, err.status || 500, { error: String(err?.message || err) }); } catch {}
     }
   });
   server.on('error', err => console.error('[mobile] server:', err.message));
@@ -195,7 +201,7 @@ function start({ getWindow, configDir }) {
     let saved = {};
     try { saved = JSON.parse(fs.readFileSync(cfg.file, 'utf8')); } catch {}
     cfg.token = crypto.randomBytes(12).toString('hex');
-    fs.writeFileSync(cfg.file, JSON.stringify({ ...saved, token: cfg.token }, null, 2), { mode: 0o600 });
+    try { fs.writeFileSync(cfg.file, JSON.stringify({ ...saved, token: cfg.token }, null, 2), { mode: 0o600 }); } catch {}
     tokenBuf = Buffer.from(cfg.token);
     return server.pairing();
   };

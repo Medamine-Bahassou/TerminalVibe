@@ -8,8 +8,13 @@ function translator(asks = new Map()) {
   const models = new Map(); // sessionID -> "provider/model" of its current step
   const shells = new Map(); // background shell id -> the file its output streams to
   const part = p => [{ type: 'message.part.updated', properties: { sessionID: p.sessionID, part: p } }];
-  const text = content => (content || []).filter(c => c.type === 'text').map(c => c.text).join('\n');
-  return ({ type, data: d = {} }) => {
+  const text = content => (Array.isArray(content) ? content : []).filter(c => c?.type === 'text').map(c => c.text).join('\n');
+  return event => {
+    // A null/scalar/typeless SSE payload must not throw here: the consumer would tear the stream down.
+    if (!event || typeof event !== 'object') return [];
+    const { type, data: rawData } = event;
+    const d = rawData && typeof rawData === 'object' ? rawData : {};
+    if (typeof type !== 'string') return [];
     const sessionID = d.sessionID;
     const idle = { type: 'session.idle', properties: { sessionID } };
     if (type === 'session.text.ended' || type === 'session.reasoning.ended') {
@@ -59,7 +64,7 @@ function translator(asks = new Map()) {
     }
     if (type === 'permission.replied') return [{ type, properties: d }];
     if (type === 'form.created') {
-      const form = d.form || {}, fields = (form.fields || []).filter(f => !f.hidden);
+      const form = d.form || {}, fields = (Array.isArray(form.fields) ? form.fields : []).filter(f => f && !f.hidden);
       asks.set(form.id, { sessionID: form.sessionID, fields });
       return [{ type: 'question.asked', properties: { id: form.id, sessionID: form.sessionID, questions: fields.map(f => ({
         question: f.description || f.title || form.title, header: f.title || '', multiple: f.type === 'multiselect',
@@ -161,13 +166,23 @@ function createClient({ baseUrl, headers }) {
       contextLimit: async ({ sessionID }) => (await api('GET', `/api/experimental/session/${encodeURIComponent(sessionID)}/context/usage`))?.data?.window?.limit || 0,
     },
     permission: {
-      reply: async ({ requestID, reply, message }) => api('POST', `${at(asks.get(requestID)?.sessionID)}/permission/${requestID}/reply`,
-        { body: { decision: reply, ...(message ? { message } : {}) } }),
+      reply: async ({ requestID, reply, message }) => {
+        const sid = asks.get(requestID)?.sessionID;
+        try { return await api('POST', `${at(sid)}/permission/${requestID}/reply`, { body: { decision: reply, ...(message ? { message } : {}) } }); }
+        finally { asks.delete(requestID); }
+      },
     },
     question: {
-      reply: async ({ requestID, answers }) => api('POST', `${at(asks.get(requestID)?.sessionID)}/form/${requestID}/reply`,
-        { body: { answer: formAnswer(asks.get(requestID)?.fields || [], answers) } }),
-      reject: async ({ requestID }) => api('DELETE', `${at(asks.get(requestID)?.sessionID)}/form/${requestID}`),
+      reply: async ({ requestID, answers }) => {
+        const entry = asks.get(requestID);
+        try { return await api('POST', `${at(entry?.sessionID)}/form/${requestID}/reply`, { body: { answer: formAnswer(entry?.fields || [], answers) } }); }
+        finally { asks.delete(requestID); }
+      },
+      reject: async ({ requestID }) => {
+        const sid = asks.get(requestID)?.sessionID;
+        try { return await api('DELETE', `${at(sid)}/form/${requestID}`); }
+        finally { asks.delete(requestID); }
+      },
     },
     event: {
       async subscribe({ directory }, { signal } = {}) {
@@ -178,13 +193,18 @@ function createClient({ baseUrl, headers }) {
           const decoder = new TextDecoder();
           let buffer = '';
           for await (const chunk of res.body) {
-            const lines = (buffer + decoder.decode(chunk, { stream: true })).split('\n');
-            buffer = lines.pop();
-            for (const line of lines) {
+            buffer += decoder.decode(chunk, { stream: true });
+            // Cursor scan + one remainder slice per chunk (a split() rescans the retained
+            // partial line on every chunk; a long line arriving in small chunks is O(n^2)).
+            let start = 0;
+            for (let i; (i = buffer.indexOf('\n', start)) >= 0;) {
+              const line = buffer.slice(start, i); start = i + 1;
               if (!line.startsWith('data:')) continue;
               let event; try { event = JSON.parse(line.slice(5)); } catch { continue; }
               yield* translate(event);
             }
+            if (start) buffer = buffer.slice(start);
+            if (buffer.length > 16 * 1024 * 1024) buffer = buffer.slice(-16 * 1024 * 1024); // a server streaming without newlines must not grow this without bound
           }
         })() };
       },

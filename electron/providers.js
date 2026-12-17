@@ -63,6 +63,7 @@ function save(raw) {
   fs.writeFileSync(FILE, JSON.stringify(next, null, 2));
   cfg = next;
   versionCache.clear(); // a changed binary must re-probe (declared below; save() only runs after load)
+  versionInFlight.clear();
   applyConfigDirs();
   return cfg;
 }
@@ -114,11 +115,17 @@ function acpStatus(id, env) {
 const versionCache = new Map(); // bin -> { at, version }
 const VERSION_TTL = 120 * 1000;
 
+const versionInFlight = new Map(); // bin -> probe promise: concurrent status calls share one spawn
 // An agent binary's `--version` ("2.4.2"), or null.
 const agentVersion = (bin, env) => {
   const hit = versionCache.get(bin);
   if (hit && Date.now() - hit.at < VERSION_TTL) return Promise.resolve(hit.version);
-  return probeAgentVersion(bin, env).then(version => { versionCache.set(bin, { at: Date.now(), version }); return version; });
+  const pending = versionInFlight.get(bin);
+  if (pending) return pending;
+  const probe = probeAgentVersion(bin, env).then(version => { versionCache.set(bin, { at: Date.now(), version }); return version; })
+    .finally(() => { if (versionInFlight.get(bin) === probe) versionInFlight.delete(bin); });
+  versionInFlight.set(bin, probe);
+  return probe;
 };
 const probeAgentVersion = (bin, env) => new Promise(resolve => {
   // resolveLaunch() is the identity off Windows (and for anything but a .cmd/.bat shim), so requiring

@@ -44,6 +44,25 @@ function readSkillDescription(filePath) {
   return '';
 }
 
+// list() runs on every skills-API call and re-read every SKILL.md head each time. Cache the
+// parsed description by (path, mtime, size) — the caller's probe stat supplies the stamp.
+const descriptionCache = new Map(); // file -> { mtimeMs, size, description }
+function cachedSkillDescription(file, stamp = null) {
+  if (!file) return '';
+  let mtimeMs, size;
+  if (stamp) { mtimeMs = stamp.mtimeMs; size = stamp.size; }
+  else {
+    try { const st = fs.statSync(file); mtimeMs = st.mtimeMs; size = st.size; }
+    catch { return readSkillDescription(file); }
+  }
+  const hit = descriptionCache.get(file);
+  if (hit && hit.mtimeMs === mtimeMs && hit.size === size) return hit.description;
+  const description = readSkillDescription(file);
+  if (descriptionCache.size >= 256) descriptionCache.delete(descriptionCache.keys().next().value);
+  descriptionCache.set(file, { mtimeMs, size, description });
+  return description;
+}
+
 // Move the whole skill outside discovery when disabled; a renamed folder under
 // skills/ would still be discovered by agents scanning for SKILL.md.
 function createSkillManager({ home = os.homedir(), source = path.join(__dirname, '..', 'skills', NAME), env = process.env } = {}) {
@@ -75,17 +94,21 @@ function createSkillManager({ home = os.homedir(), source = path.join(__dirname,
   function exists(file) {
     try { fs.lstatSync(file); return true; } catch (error) { if (error.code === 'ENOENT') return false; throw error; }
   }
-  function skillFileOf(entryPath) {
+  // The skill's markdown file plus its stat stamp (for the description cache) in one probe:
+  // stat the entry, and for a folder stat SKILL.md directly instead of stat + lstat.
+  function skillProbe(entryPath) {
     try {
       const st = fs.statSync(entryPath);
       if (st.isDirectory()) {
         const md = path.join(entryPath, 'SKILL.md');
-        return exists(md) ? md : '';
+        try { const mst = fs.statSync(md); return { file: md, mtimeMs: mst.mtimeMs, size: mst.size }; }
+        catch { try { fs.lstatSync(md); return { file: md }; } catch { return { file: '' }; } } // a dangling SKILL.md symlink still counts, as exists() did
       }
-      if (st.isFile() && /\.md$/i.test(entryPath)) return entryPath;
+      if (st.isFile() && /\.md$/i.test(entryPath)) return { file: entryPath, mtimeMs: st.mtimeMs, size: st.size };
     } catch {}
-    return '';
+    return { file: '' };
   }
+  function skillFileOf(entryPath) { return skillProbe(entryPath).file; }
   function readDirSafe(dir) {
     try { return fs.readdirSync(dir); } catch { return []; }
   }
@@ -102,7 +125,7 @@ function createSkillManager({ home = os.homedir(), source = path.join(__dirname,
     const rows = details();
     const activeSkillFile = rows.map(r => skillFileOf(r.path)).find(Boolean)
       || (exists(path.join(source, 'SKILL.md')) ? path.join(source, 'SKILL.md') : '');
-    const description = (activeSkillFile && readSkillDescription(activeSkillFile))
+    const description = (activeSkillFile && cachedSkillDescription(activeSkillFile))
       || 'Open and arrange splits, inspect terminal output, and drive embedded browser panes.';
     return {
       id: 'all',
@@ -123,16 +146,21 @@ function createSkillManager({ home = os.homedir(), source = path.join(__dirname,
     const byName = new Map();
     for (const root of allRoots()) {
       const disabledRoot = path.join(home, '.terminalvibe', 'disabled-skills', root.id);
-      const names = new Set([...readDirSafe(root.root), ...readDirSafe(disabledRoot)]);
+      // Membership in the readdir sets IS the active/inactive answer: two fewer lstats
+      // per entry per root than exists()-ing paths we just listed.
+      const activeNames = new Set(readDirSafe(root.root));
+      const inactiveNames = new Set(readDirSafe(disabledRoot));
+      const names = [...activeNames, ...[...inactiveNames].filter(n => !activeNames.has(n))];
       for (const entry of names) {
         if (!entry || entry === NAME || entry.startsWith('.') || !SKILL_NAME_RE.test(entry)) continue;
         const activePath = path.join(root.root, entry);
         const inactivePath = path.join(disabledRoot, entry);
-        const active = exists(activePath);
-        const inactive = exists(inactivePath);
+        const active = activeNames.has(entry);
+        const inactive = inactiveNames.has(entry);
         if (!active && !inactive) continue;
         const probePath = active ? activePath : inactivePath;
-        const mdFile = skillFileOf(probePath);
+        const probe = skillProbe(probePath);
+        const mdFile = probe.file;
         if (!mdFile) continue; // ignore non-skill files/folders
         const rec = byName.get(entry) || {
           id: `skill:${entry}`,
@@ -150,7 +178,7 @@ function createSkillManager({ home = os.homedir(), source = path.join(__dirname,
         if (!rec.sources.includes(root.label)) rec.sources.push(root.label);
         rec.paths.push(active ? activePath : inactivePath);
         if (!rec.skillFile || active) rec.skillFile = mdFile;
-        if (!rec.description) rec.description = readSkillDescription(mdFile);
+        if (!rec.description) rec.description = cachedSkillDescription(mdFile, probe.mtimeMs !== undefined ? probe : null);
         rec.totalCount++;
         if (active) rec.activeCount++;
         if (active && inactive) rec.conflict = true;

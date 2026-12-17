@@ -24,13 +24,18 @@ function ask(bin, args, env, lines, pick, onLine, timeoutMs = 15000, opts = {}) 
     p.stdin.on('error', () => {});
     p.stdout.on('data', d => {
       buf += d;
-      for (let i; (i = buf.indexOf('\n')) >= 0;) {
-        const line = buf.slice(0, i); buf = buf.slice(i + 1);
+      let start = 0;
+      for (let i; (i = buf.indexOf('\n', start)) >= 0;) {
+        const line = buf.slice(start, i); start = i + 1;
         let j; try { j = JSON.parse(line); } catch { continue; }
-        onLine?.(j, p);
-        const v = pick(j);
-        if (v !== undefined) finish(v);
+        // A bare `null`/scalar line (or a pick/onLine that chokes on an odd shape) must not
+        // throw out of this data handler and crash the app: skip the line instead.
+        if (!j || typeof j !== 'object') continue;
+        try { onLine?.(j, p); } catch {}
+        let v; try { v = pick(j); } catch { continue; }
+        if (v !== undefined) { finish(v); break; }
       }
+      if (start) buf = buf.slice(start);
     });
     for (const l of lines) p.stdin.write(JSON.stringify(l) + '\n');
   });

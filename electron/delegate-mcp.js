@@ -391,12 +391,15 @@ if (require.main === module) {
     fs.promises.stat(f).then(s => { if (s.isFile() && Date.now() - s.mtimeMs > 30 * 86400000) return fs.promises.unlink(f); }).catch(() => {});
   })).catch(() => {});
   let buf = '';
+  process.stdout.on('error', () => {}); // parent gone mid-send (racing quit()): EPIPE must not kill this process
   process.stdin.setEncoding('utf8').on('data', chunk => {
     buf += chunk;
     let nl;
     while ((nl = buf.indexOf('\n')) >= 0) {
       const line = buf.slice(0, nl).trim(); buf = buf.slice(nl + 1);
-      if (line) { let msg; try { msg = JSON.parse(line); } catch { continue; } handle(msg).catch(err => msg.id !== undefined && send({ id: msg.id, error: { code: -32603, message: err.message } })); }
+      if (line) { let msg; try { msg = JSON.parse(line); } catch { continue; } // a bare `null` line: handle() would throw destructuring it and the catch would throw again on msg.id
+        if (!msg || typeof msg !== 'object') continue;
+        handle(msg).catch(err => msg.id !== undefined && send({ id: msg.id, error: { code: -32603, message: err.message } })); }
     }
   });
   // The agent went away: its subagents go too.

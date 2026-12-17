@@ -3,7 +3,7 @@
      (its theme, font, scrollback, Unicode 11 widths, WebGL with a Canvas fallback, xterm's own touch scrolling), fed
      by the desktop's live PTY stream. The server fills in window.TV_OPTS (the desktop's terminal settings). The app
      sends {tvTermMsg:{snapshot|text|reset, cols, rows}}; the page posts back {tvTerm:1, type:'ready'|'input'|'resized'|'focusState', ...}. -->
-<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <link rel="stylesheet" href="vendor/xterm/xterm.css">
 <style>
 html, body { margin:0; padding:0; background:#0b0b0e; height:100%; overflow:hidden; color-scheme:dark; }
@@ -65,10 +65,10 @@ term.onData(d => post({ type: 'input', text: d }));
 
 // Only a tap opens the keyboard. Android sends mouse events after a scroll too, and xterm focuses (opening the
 // keyboard) on mousedown: those are dropped when the touch moved. A tap still reaches xterm as a click.
-let startY = 0, moved = false, touchAt = 0, asked = false;
+let startX = 0, startY = 0, moved = false, touchAt = 0, asked = false;
 const listen = { capture: true, passive: true };
-box.addEventListener('touchstart', e => { startY = e.touches[0].clientY; moved = false; touchAt = performance.now(); }, listen);
-box.addEventListener('touchmove', e => { if (Math.abs(e.touches[0].clientY - startY) > 6) moved = true; }, listen);
+box.addEventListener('touchstart', e => { startX = e.touches[0].clientX; startY = e.touches[0].clientY; moved = false; touchAt = performance.now(); }, listen);
+box.addEventListener('touchmove', e => { if (Math.abs(e.touches[0].clientY - startY) > 6 || Math.abs(e.touches[0].clientX - startX) > 6) moved = true; }, listen);
 box.addEventListener('touchend', () => { touchAt = performance.now(); }, listen);
 const fromScroll = () => moved && performance.now() - touchAt < 800;
 for (const type of ['mousedown', 'mouseup', 'click']) box.addEventListener(type, e => {

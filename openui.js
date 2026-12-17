@@ -6,8 +6,20 @@
   const O = window.OpenUI;
   let parser;
   const parse = src => { try { return (parser ||= O.createParser(O.library.toJSONSchema(), O.library.root)).parse(String(src)); } catch { return null; } };
-  // A fence holds UI when it parses to a root component.
-  const isProgram = src => !!parse(src)?.root;
+  // A fence holds UI when it parses to a root component. Memoized: the chat
+  // re-checks every closed fence on each transcript rebuild (streaming polls,
+  // chat switches), and parsing the same source again is pure cost.
+  const _progCache = new Map();
+  const isProgram = src => {
+    const key = String(src);
+    let hit = _progCache.get(key);
+    if (hit === undefined) {
+      hit = !!parse(key)?.root;
+      if (_progCache.size >= 50) _progCache.clear();
+      _progCache.set(key, hit);
+    }
+    return hit;
+  };
 
   const h = (tag, cls, text) => { const el = document.createElement(tag); if (cls) el.className = cls; if (text != null) el.textContent = text; return el; };
   const icon = name => { const i = h('i', `ph ${name}`); i.setAttribute('aria-hidden', 'true'); return i; };
@@ -15,10 +27,33 @@
   const str = v => v == null ? '' : typeof v === 'object' ? JSON.stringify(v) : String(v);
   const md = (ctx, cls, text) => { const d = h('div', cls); if (ctx.opts.markdown) d.innerHTML = ctx.opts.markdown(str(text)); else d.textContent = str(text); return d; };
   const kids = (list, ctx) => (Array.isArray(list) ? list : [list]).filter(isEl).map(n => build(n, ctx));
+  // A failed component/block is shown, not blank: a short message plus the raw source, collapsed.
+  const shortErr = e => { const m = (e && e.message) || String(e || ''); return m.length > 200 ? `${m.slice(0, 197)}…` : m; };
+  function errorBox(detail, raw) {
+    const el = h('div', 'openui-error');
+    el.setAttribute('role', 'alert');
+    const msg = detail ? shortErr(detail) : '';
+    const head = h('div', 'openui-error-head');
+    head.append(icon('ph-warning-circle'), h('span', 'openui-error-title', 'Component failed to render'));
+    el.append(head);
+    if (msg) el.append(h('div', 'openui-error-msg', msg));
+    const src = raw == null ? '' : String(raw);
+    if (src) {
+      const det = h('details', 'openui-error-source');
+      det.append(h('summary', '', 'Show source'), h('pre', 'openui-error-pre', src));
+      el.append(det);
+    }
+    return el;
+  }
   function build(node, ctx) {
     const make = C[node.typeName];
     try { return make ? make(node.props || {}, ctx) : document.createTextNode(''); }
-    catch (e) { console.warn('[openui]', node.typeName, e); return document.createTextNode(''); } // one bad component, not a blank block
+    catch (e) {
+      console.warn('[openui]', node.typeName, e);
+      let snippet = '';
+      try { snippet = `${node.typeName} ${JSON.stringify(node.props || {}).slice(0, 300)}`; } catch { snippet = String(node.typeName); }
+      return errorBox(e, snippet); // one bad component, not a blank block
+    }
   }
 
   const safeUrl = u => /^(https?:|data:(image|video|audio)\/)/i.test(u) ? u : '';
@@ -93,8 +128,8 @@
       const img = fadeIn(h('img', 'oui-image oui-zoomable')), u = str(p.src);
       img.alt = str(p.alt); img.referrerPolicy = 'no-referrer'; img.loading = 'lazy'; img.decoding = 'async';
       if (safeUrl(u)) img.src = u;
-      else if (u && isLocal(u)) ctx.opts.loadImage?.(u.replace(/^file:\/\//i, '')).then(s => { if (s) img.src = s; });
-      else if (!u && p.alt) ctx.opts.searchImage?.(str(p.alt)).then(s => { if (safeUrl(s || '')) img.src = s; });
+      else if (u && isLocal(u)) Promise.resolve(ctx.opts.loadImage?.(u.replace(/^file:\/\//i, ''))).then(s => { if (s) img.src = s; else img.replaceWith(brokenImage(img.alt)); }).catch(() => img.replaceWith(brokenImage(img.alt)));
+      else if (!u && p.alt) Promise.resolve(ctx.opts.searchImage?.(str(p.alt))).then(s => { if (safeUrl(s || '')) img.src = s; else img.replaceWith(brokenImage(img.alt)); }).catch(() => img.replaceWith(brokenImage(img.alt)));
       // Click to open it full screen (with every picture of the block); inside a clickable card or option the click is
       // the card's, so there it only joins the viewer's set.
       img.classList.add('oui-viewable');
@@ -113,7 +148,7 @@
         const tile = h('button', 'oui-gallery-tile'), img = fadeIn(h('img'));
         tile.type = 'button'; tile.title = x.label; tile.setAttribute('aria-label', x.label || `Image ${i + 1}`);
         if (safeUrl(x.src)) img.src = x.src;
-        else ctx.opts.loadImage?.(x.src.replace(/^file:\/\//i, '')).then(s => { if (s) img.src = x.src = s; else img.dispatchEvent(new Event('error')); });
+        else ctx.opts.loadImage?.(x.src.replace(/^file:\/\//i, '')).then(s => { if (s) img.src = x.src = s; else img.dispatchEvent(new Event('error')); }).catch(() => img.dispatchEvent(new Event('error')));
         img.alt = x.label; img.referrerPolicy = 'no-referrer'; img.loading = 'lazy'; img.decoding = 'async';
         img.addEventListener('error', () => { failed.add(x); tile.remove(); count(); el.hidden = failed.size === list.length; });
         tile.append(img);
@@ -223,7 +258,7 @@
       save.onclick = () => {
         if (ctx.block.locked || !changed().length) return;
         ctx.view.setFieldValue(name, 'EditableTable', name, rows.map(r => ({ id: r.id, ...Object.fromEntries(cols.map((c, k) => [str(c.key || k), r.values[k]])) })), false);
-        void ctx.view.triggerAction('Save changes', name);
+        try { ctx.view.triggerAction('Save changes', name)?.catch?.(() => {}); } catch { }
       };
       const bar = h('div', 'oui-etable-bar');
       bar.append(count, reset, save);
@@ -270,7 +305,8 @@
     },
     FormControl(p, ctx) {
       const el = h('div', 'oui-field'), lab = h('label', 'oui-label', p.label), err = h('span', 'oui-error');
-      err.hidden = true;
+      const errId = `oui-error-${++uid}`, hintId = `oui-hint-${++uid}`;
+      err.id = errId; err.setAttribute('role', 'alert'); err.hidden = true;
       const slot = { label: str(p.label), error: e => {
         err.textContent = e || ''; err.hidden = !e; el.classList.toggle('invalid', !!e);
         el.querySelectorAll('input, textarea, select').forEach(c => c.setAttribute('aria-invalid', String(!!e))); // red edge: the shared input rule
@@ -279,7 +315,10 @@
       // A single text control gets the label's click; groups label themselves.
       if (control.matches?.('input, textarea, select')) { control.id = `oui-${++uid}`; lab.htmlFor = control.id; }
       el.append(lab, control);
-      if (p.hint) el.append(h('span', 'oui-hint', p.hint));
+      let hint = null;
+      if (p.hint) { hint = h('span', 'oui-hint', p.hint); hint.id = hintId; el.append(hint); }
+      if (control && typeof control === 'object' && control.setAttribute)
+        control.setAttribute('aria-describedby', hint ? `${hintId} ${errId}` : errId);
       el.append(err);
       return el;
     },
@@ -444,8 +483,14 @@
       el.append(...(p.items || []).filter(isEl).map((n, i) => {
         const x = n.props, li = h('li'), row = h(x.action ? 'button' : 'div', 'oui-list-row'), body = h('div', 'oui-list-body');
         if (x.action) { row.type = 'button'; row.addEventListener('click', () => act(ctx, x.title, x.action)); }
-        if (p.variant === 'image' && x.image?.src) {
-          const img = h('img', 'oui-list-img oui-viewable'); img.src = safeUrl(str(x.image.src)); img.alt = str(x.image.alt); img.referrerPolicy = 'no-referrer';
+        if (p.variant === 'image' && x.image && (x.image.src || x.image.alt)) {
+          const img = h('img', 'oui-list-img oui-viewable'), u = str(x.image.src);
+          img.alt = str(x.image.alt); img.referrerPolicy = 'no-referrer';
+          if (safeUrl(u)) img.src = u;
+          else if (u && isLocal(u)) Promise.resolve(ctx.opts.loadImage?.(u.replace(/^file:\/\//i, ''))).then(s => { if (s) img.src = s; else img.replaceWith(brokenImage(img.alt)); }).catch(() => img.replaceWith(brokenImage(img.alt)));
+          else if (!u && x.image.alt) Promise.resolve(ctx.opts.searchImage?.(str(x.image.alt))).then(s => { if (safeUrl(s || '')) img.src = s; else img.replaceWith(brokenImage(img.alt)); }).catch(() => img.replaceWith(brokenImage(img.alt)));
+          else Promise.resolve().then(() => img.replaceWith(brokenImage(img.alt))).catch(() => {});
+          img.addEventListener('error', () => { if (img.getAttribute('src')) img.replaceWith(brokenImage(img.alt)); });
           if (!x.action) { img.classList.add('oui-zoomable'); img.addEventListener('click', () => { if (img.naturalWidth) viewImage(ctx, img); }); }
           row.append(img);
         }
@@ -492,7 +537,7 @@
             fadeIn(img, () => thumb.classList.remove('loading'));
             img.addEventListener('error', empty);
             img.addEventListener('click', () => openShown(ctx, el, 'img.oui-item-img', img));
-            src.then(u => { if (safeUrl(u || '')) img.src = u; else empty(); });
+            src.then(u => { if (safeUrl(u || '')) img.src = u; else empty(); }).catch(() => empty());
             thumb.append(img);
           }
           row.append(thumb);
@@ -525,12 +570,28 @@
       bar.role = 'tablist';
       const tabs = (p.items || []).filter(isEl).map(n => {
         const b = h('button', 'oui-tab', n.props.trigger), pane = h('div', 'oui-tabpane');
+        const tabId = `oui-tab-${++uid}`, paneId = `oui-tabpane-${++uid}`;
+        b.id = tabId; b.setAttribute('aria-controls', paneId);
+        pane.id = paneId; pane.setAttribute('aria-labelledby', tabId);
         b.type = 'button'; b.role = 'tab'; pane.role = 'tabpanel';
         pane.append(...kids(n.props.content, ctx));
         return { b, pane };
       });
-      const pick = i => tabs.forEach((t, k) => { t.b.setAttribute('aria-selected', String(k === i)); t.b.tabIndex = k === i ? 0 : -1; t.pane.hidden = k !== i; });
+      let selected = 0;
+      const pick = i => { selected = i; tabs.forEach((t, k) => { t.b.setAttribute('aria-selected', String(k === i)); t.b.tabIndex = k === i ? 0 : -1; t.pane.hidden = k !== i; }); };
       tabs.forEach((t, i) => { t.b.onclick = () => pick(i); });
+      bar.addEventListener('keydown', e => {
+        if (!tabs.length) return;
+        const cur = tabs.findIndex(t => t.b === e.target);
+        const from = cur >= 0 ? cur : selected;
+        let next;
+        if (e.key === 'ArrowRight') next = (from + 1) % tabs.length;
+        else if (e.key === 'ArrowLeft') next = (from - 1 + tabs.length) % tabs.length;
+        else if (e.key === 'Home') next = 0;
+        else if (e.key === 'End') next = tabs.length - 1;
+        else return;
+        e.preventDefault(); pick(next); tabs[next].b.focus();
+      });
       bar.append(...tabs.map(t => t.b));
       el.append(bar, ...tabs.map(t => t.pane));
       pick(0);
@@ -757,7 +818,7 @@
       const bad = ctx.form.fields.filter(f => !f.check());
       if (bad.length) { b.el.querySelector('.oui-field.invalid :is(input, textarea, select, button)')?.focus(); return; }
     }
-    void b.view.triggerAction(str(label), ctx.formName, action);
+    try { b.view.triggerAction(str(label), ctx.formName, action)?.catch?.(() => {}); } catch { }
   }
   function onAction(b, ev) {
     if (ev.type === 'open_url') { if (safeUrl(str(ev.params?.url))) b.opts.openUrl?.(str(ev.params.url)); return; }
@@ -787,14 +848,19 @@
 
   // One ```openui block: its own runtime (store, actions) and element.
   function mount(src, opts = {}) {
-    const el = h('div', 'oui-block'), b = { el, opts, forms: new Map(), locked: false, view: null };
+    const el = h('div', 'oui-block'), b = { el, opts, forms: new Map(), locked: false, view: null, src: String(src) };
     blocks.set(el, b);
-    const rt = O.createRendererRuntime({ library: O.library, callbacks: () => ({ onAction: ev => onAction(b, ev), onError: () => {} }) });
-    rt.mount();
-    const { view, tree } = rt.render(String(src), false);
-    rt.commit();
-    b.view = view;
-    if (tree.root) el.append(build(tree.root, { view, opts, block: b, formName: undefined, form: null }));
+    // A runtime/render throw on one block must not abort the caller's whole
+    // chat-flow render: show the error (and the source) instead of a blank block.
+    try {
+      const rt = O.createRendererRuntime({ library: O.library, callbacks: () => ({ onAction: ev => onAction(b, ev), onError: err => console.warn('[openui]', err) }) });
+      rt.mount();
+      const { view, tree } = rt.render(b.src, false);
+      rt.commit();
+      b.view = view;
+      if (tree.root) el.append(build(tree.root, { view, opts, block: b, formName: undefined, form: null }));
+      else el.append(errorBox(new Error('No root component in program'), b.src));
+    } catch (e) { console.warn('[openui]', e); el.append(errorBox(e, b.src)); }
     return el;
   }
 
@@ -901,7 +967,11 @@
       : type === 'stackbar' ? 28 : type === 'radar' ? 300 : type === 'radial' ? 240 : isPie && p.semi ? 170
       : Math.max(120, Math.min(480, Number(p.height) || 220));
     let width = 0;
-    const fmt = (v, compact) => v == null ? '–' : new Intl.NumberFormat(undefined, compact ? { notation: 'compact', maximumFractionDigits: 1 } : { maximumFractionDigits: 2 }).format(v);
+    // One formatter per mode for the chart's lifetime: constructing an
+    // Intl.NumberFormat per tick/bg label (draws run on every resize) costs
+    // more than the formatting itself.
+    const fmtCache = {};
+    const fmt = (v, compact) => v == null ? '–' : (fmtCache[compact] ||= new Intl.NumberFormat(undefined, compact ? { notation: 'compact', maximumFractionDigits: 1 } : { maximumFractionDigits: 2 })).format(v);
     function drawTable() {
       const t = h('table', 'thr-table'), head = h('tr');
       const cell = (tag, text, num) => { const td = h(tag, '', text); if (num) td.style.textAlign = 'right'; return td; };
@@ -1273,7 +1343,14 @@
       plot.prepend(svg);
     }
     plot.style.height = `${height}px`;
-    new ResizeObserver(() => { if (plot.clientWidth !== width) draw(); }).observe(plot);
+    // Skip while detached: blocks are cached by the app and re-attached on
+    // later renders, so the observer must survive detachment (it just must
+    // not redraw a detached chart at width 0 and lose its real size).
+    const chartRo = new ResizeObserver(() => {
+      if (!plot.isConnected) return;
+      if (plot.clientWidth !== width) draw();
+    });
+    chartRo.observe(plot);
     return el;
   }
 

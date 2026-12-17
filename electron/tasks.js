@@ -227,7 +227,19 @@ function readCpuTotals() {
 function readMemUsage() {
   if (process.platform === 'linux') {
     try {
-      const text = fs.readFileSync('/proc/meminfo', 'utf8');
+      // MemTotal/MemAvailable are the first lines: read one 512-byte block (about a third of
+      // the ~1.5KB file) instead of the whole file on every poll; fall back to a full read.
+      const fd = fs.openSync('/proc/meminfo', 'r');
+      let text;
+      try {
+        const buf = Buffer.alloc(512);
+        const n = fs.readSync(fd, buf, 0, buf.length, 0);
+        text = buf.toString('utf8', 0, n);
+        if (!/^MemAvailable:/m.test(text)) {
+          const rest = Buffer.alloc(4096); let off = n, m;
+          while ((m = fs.readSync(fd, rest, 0, rest.length, off)) > 0) { text += rest.toString('utf8', 0, m); off += m; if (off > 65536) break; }
+        }
+      } finally { fs.closeSync(fd); }
       const kb = k => { const m = new RegExp(`^${k}:\\s+(\\d+)`, 'm').exec(text); return m ? +m[1] * 1024 : null; };
       const total = kb('MemTotal'), avail = kb('MemAvailable');
       if (total && avail != null) return { memUsed: Math.max(0, total - avail), memTotal: total };
