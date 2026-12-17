@@ -1227,12 +1227,26 @@ ipcMain.handle('config:writeImages', (_e, images) => {
   const keep = new Set(referenced);
   try {
     const diskState = readConfigFile(currentStatePath());
-    const collectRefs = (obj) => {
-      if (!obj || typeof obj !== 'object') return;
-      if (typeof obj.image === 'string' && Object.keys(obj).length === 1) { keep.add(obj.image); return; }
-      for (const v of Object.values(obj)) collectRefs(v);
+    const keepRef = (ref) => {
+      if (ref && typeof ref === 'object' && typeof ref.image === 'string') keep.add(ref.image);
     };
-    if (diskState) collectRefs(diskState);
+    const walkLayout = (node) => {
+      if (!node || typeof node !== 'object') return;
+      if (Array.isArray(node.terminals)) for (const t of node.terminals) if (t) keepRef(t.bgImage);
+      if (Array.isArray(node.children)) for (const c of node.children) walkLayout(c);
+    };
+    if (diskState && typeof diskState === 'object') {
+      keepRef(diskState.globalBackgroundImage);
+      keepRef(diskState.chatBackgroundImage);
+      if (Array.isArray(diskState.workspaces)) {
+        for (const ws of diskState.workspaces) {
+          if (!ws) continue;
+          keepRef(ws.icon);
+          keepRef(ws.bgImage);
+          if (ws.layout) walkLayout(ws.layout);
+        }
+      }
+    }
   } catch {}
   try {
     for (const f of fs.readdirSync(CONFIG_IMAGES_DIR)) {
@@ -1621,6 +1635,7 @@ async function turnDiffLimited(cwd, from, to) {
 ipcMain.handle('git:turn-diff', async (_e, cwd, from, to) => {
   const isTree = s => typeof s === 'string' && /^[0-9a-f]{40,64}$/.test(s);
   if (!isTree(from) || !isTree(to)) return null;
+  if (from === to) return [];
   const file = turnDiffPath(`${path.resolve(String(cwd))}\0${from}..${to}`);
   await migrateTurnDiffs();
   try { return JSON.parse(await fs.promises.readFile(file, 'utf8')); } catch {}
@@ -1652,10 +1667,19 @@ ipcMain.handle('git:undo-turn', async (_e, cwd, from, to, paths) => {
     return a.ok ? { ok: true } : { error: a.error };
   } finally { fs.promises.rm(hostPatch, { force: true }).catch(() => {}); }
 });
+const turnDiffRootCache = new Map(); // cwd -> { root, at }
 async function turnDiff(cwd, from, to) {
-  const r = await runGit(cwd, ['rev-parse', '--show-toplevel']);
-  if (!r.ok) return null;
-  const root = gitHostPath(cwd, r.out.trimEnd());
+  let root;
+  const cached = turnDiffRootCache.get(cwd);
+  if (cached && Date.now() - cached.at < 60000) {
+    root = cached.root;
+  } else {
+    const r = await runGit(cwd, ['rev-parse', '--show-toplevel']);
+    if (!r.ok) return null;
+    root = gitHostPath(cwd, r.out.trimEnd());
+    if (turnDiffRootCache.size > 128) turnDiffRootCache.clear();
+    turnDiffRootCache.set(cwd, { root, at: Date.now() });
+  }
   // Line-ending-only changes (CRLF/LF flips from Windows tools) are noise, not edits.
   const d = await runGit(cwd, ['diff', '--no-color', '--no-ext-diff', '--no-renames', '--ignore-cr-at-eol', from, to]);
   if (!d.ok) return null;
