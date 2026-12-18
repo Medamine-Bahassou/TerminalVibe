@@ -15,6 +15,7 @@
  */
 const { spawn } = require('child_process');
 const fs = require('fs');
+const http = require('http');
 const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
@@ -318,10 +319,232 @@ async function listModelsText(harness) {
 const SKILL = 'terminalvibe-orchestration';
 const skillDir = () => [process.env.TERMINALVIBE_SKILL_DIR, path.join(__dirname, '..', 'skills', SKILL), path.join(__dirname, '..', '..', 'skills', SKILL)]
   .find(dir => dir && fs.existsSync(path.join(dir, 'SKILL.md')));
-const INSTRUCTIONS = 'You are running inside TerminalVibe. When asked to open, arrange or inspect panes, splits, terminal tabs, '
-  + 'agents in tabs or embedded browser tabs, or whenever you need a secret (API key, token, password) from the user, '
-  + 'call orchestration_guide first. Never ask the user to paste plaintext secrets into chat: request them through '
-  + 'TerminalVibe so you receive only the environment variable name. For a subagent, use delegate_task instead.';
+const INSTRUCTIONS = 'Inside TerminalVibe: for embedded browser control (chat right panel), call browser_navigate, browser_read, browser_act, and browser_screenshot directly (batch with steps[], inline read:true, finish:true at end). '
+  + 'For panes, splits, tabs or secrets (never ask for plaintext secrets), call orchestration_guide first. For subagents, use delegate_task.';
+
+// ── Persistent loopback RPC client for direct browser control (zero Node cold-start) ──
+const browserAgent = new http.Agent({ keepAlive: true, maxSockets: 4 });
+let cachedControl = null; // { file, url, token, pid }
+const pidAlive = pid => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
+function ancestorPids(pid = process.ppid) {
+  const pids = new Set();
+  for (let i = 0; pid > 1 && i < 64 && !pids.has(pid); i++) {
+    pids.add(pid);
+    try {
+      pid = process.platform === 'linux'
+        ? Number(fs.readFileSync(`/proc/${pid}/stat`, 'utf8').split(') ').pop().split(' ')[1])
+        : 0;
+    } catch { break; }
+  }
+  return pids;
+}
+function readControlFile(file) {
+  try {
+    const d = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
+    const url = new URL(d.url);
+    if (url.protocol !== 'http:' || url.hostname !== '127.0.0.1' || url.pathname !== '/rpc' || typeof d.token !== 'string') return null;
+    if (Number.isInteger(d.pid) && !pidAlive(d.pid)) return null;
+    return { file, url, token: d.token, pid: d.pid };
+  } catch { return null; }
+}
+function resolveControl(force = false) {
+  if (!force && cachedControl && (!cachedControl.pid || pidAlive(cachedControl.pid))) return cachedControl;
+  cachedControl = null;
+  const dir = path.join(os.homedir(), '.terminalvibe', 'control');
+  const live = [];
+  if (fs.existsSync(dir)) {
+    for (const name of fs.readdirSync(dir)) {
+      if (!/^instance-\d+\.json$/.test(name)) continue;
+      const entry = readControlFile(path.join(dir, name));
+      if (entry) live.push(entry);
+    }
+  }
+  const ancestors = ancestorPids();
+  const own = live.filter(e => ancestors.has(e.pid));
+  if (own.length === 1) return (cachedControl = own[0]);
+  const envFile = process.env.TERMINALVIBE_CONTROL_FILE;
+  if (envFile) {
+    const fromEnv = readControlFile(envFile);
+    if (fromEnv) return (cachedControl = fromEnv);
+  }
+  if (live.length === 1) return (cachedControl = live[0]);
+  throw new Error(live.length > 1 ? 'Multiple live TerminalVibe instances found and none hosts this process.' : 'No live TerminalVibe instance found.');
+}
+function browserRpcOnce(ctrl, method, params, timeoutMs) {
+  const body = JSON.stringify({ method, params });
+  return new Promise((resolve, reject) => {
+    const req = http.request(ctrl.url, {
+      method: 'POST', agent: browserAgent,
+      headers: { Authorization: `Bearer ${ctrl.token}`, 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) },
+    }, res => {
+      let out = '';
+      res.setEncoding('utf8');
+      res.on('data', c => { out += c; });
+      res.on('end', () => {
+        try {
+          const reply = JSON.parse(out);
+          if (reply.error || res.statusCode !== 200) reject(new Error(reply.error || `HTTP ${res.statusCode}`));
+          else resolve(reply.result);
+        } catch (err) { reject(err); }
+      });
+    });
+    req.setTimeout(timeoutMs, () => req.destroy(new Error('Browser request timed out')));
+    req.on('error', reject);
+    req.end(body);
+  });
+}
+async function callBrowserRpc(method, rawArgs = {}) {
+  const params = rawArgs && typeof rawArgs === 'object' ? { ...rawArgs } : {};
+  if (params.paneId === undefined && process.env.TERMINALVIBE_PANE_ID) params.paneId = process.env.TERMINALVIBE_PANE_ID;
+  if (!params.paneId) throw new Error('paneId is required (TERMINALVIBE_PANE_ID is not set)');
+  if (method === 'read') params.browser = true;
+  const longOp = (method === 'act' && (Array.isArray(params.steps) || params.action === 'waitFor' || params.action === 'drag' || params.action === 'type'))
+    || (method === 'navigate' && !!(params.wait || params.read));
+  const timeoutMs = longOp ? 95000 : 20000;
+  try {
+    return await browserRpcOnce(resolveControl(false), method, params, timeoutMs);
+  } catch (err) {
+    if (err && (err.code === 'ECONNREFUSED' || err.code === 'ECONNRESET')) {
+      return await browserRpcOnce(resolveControl(true), method, params, timeoutMs);
+    }
+    throw err;
+  }
+}
+
+const TARGET_SCHEMA = {
+  type: 'object',
+  description: 'Element target (pierces open shadow DOM): ref ("c0"/"l2" from browser_read), CSS selector, ARIA role (+ optional name/text/label), visible text, label, or {x,y}. Optional nth (0-based match), exact (boolean), and offset ({x,y} px from center).',
+  properties: {
+    ref: { type: 'string' }, selector: { type: 'string' }, role: { type: 'string' }, name: { type: 'string' },
+    text: { type: 'string' }, label: { type: 'string' },
+    nth: { type: 'integer' }, exact: { type: 'boolean' },
+    offset: { type: 'object', properties: { x: { type: 'number' }, y: { type: 'number' } }, required: ['x', 'y'] },
+    x: { type: 'number' }, y: { type: 'number' },
+  },
+};
+const READ_OPTS_SCHEMA = {
+  type: ['boolean', 'object'],
+  description: 'Pass true (maxChars 4000) or {selector,maxChars,offset,full,noText,noRects,shadow,viewportOnly,maxLinks,maxControls} to include a page snapshot in the same call (use selector to scope to a subtree for maximum speed).',
+};
+const RECT_SCHEMA = {
+  type: 'object',
+  description: 'Optional CSS pixel clip region {x, y, width, height} to capture only part of the page.',
+  properties: { x: { type: 'number' }, y: { type: 'number' }, width: { type: 'number' }, height: { type: 'number' } },
+  required: ['x', 'y', 'width', 'height'],
+};
+const SCREENSHOT_OPTS_SCHEMA = {
+  type: ['boolean', 'object'],
+  description: 'Pass true or {format:"jpeg"|"png",quality:10-100,maxWidth:100-2560,rect:{x,y,width,height}} to capture a screenshot inline (runs in parallel with read when both are passed).',
+};
+const MODIFIERS_SCHEMA = {
+  type: 'array', items: { type: 'string' }, maxItems: 8,
+  description: 'Optional modifier keys: ctrl, shift, alt, meta, mod (cmd on macOS, ctrl elsewhere).',
+};
+const STEP_SCHEMA = {
+  type: 'object',
+  properties: {
+    action: { type: 'string', enum: ['click', 'dblclick', 'type', 'paste', 'select', 'check', 'scroll', 'wheel', 'hover', 'move', 'mouseDown', 'mouseUp', 'press', 'keyDown', 'keyUp', 'back', 'forward', 'reload', 'wait', 'waitFor', 'comment', 'drag', 'release'] },
+    target: TARGET_SCHEMA,
+    button: { type: 'string', enum: ['left', 'right', 'middle'], description: 'Mouse button for click/dblclick/mouseDown/mouseUp/drag (default left).' },
+    clickCount: { type: 'integer', description: 'Click count 1–3 (e.g. 2=double-click, 3=triple-click).' },
+    modifiers: MODIFIERS_SCHEMA,
+    to: { ...TARGET_SCHEMA, description: 'Drag end target (when not using points[]).' },
+    points: { type: 'array', items: TARGET_SCHEMA, minItems: 2, maxItems: 200, description: 'Drag polyline/freehand path (2–200 targets or {x,y} points).' },
+    segments: { type: 'integer', description: 'drag/move/hover: intermediate steps (1–200).' },
+    durationMs: { type: 'number', description: 'drag/move/hover: total duration in ms (0–5000; drag with points[] defaults to 24ms/leg capped at 400ms so corners are delivered without coalescing).' },
+    html5: { type: 'boolean', description: 'drag: force or disable HTML5 drag-and-drop DataTransfer events (auto-enabled on [draggable="true"]).' },
+    text: { type: 'string' }, clear: { type: 'boolean' }, submit: { type: 'boolean' },
+    delayMs: { type: 'number', description: 'type: per-character keystroke delay in ms (0–200, default 0 = instant insertText).' },
+    value: { description: 'select: option value string (or array for multi-select).' },
+    label: { description: 'select: option label string (or array for multi-select).' },
+    index: { description: 'select: 0-based option index integer (or array for multi-select).' },
+    checked: { type: 'boolean', description: 'check: desired state (default true).' },
+    key: { type: 'string', description: 'press/keyDown/keyUp: key or chord (e.g. "Enter", "a", " ", "Space", "Ctrl+Shift+z", "Mod+a", "Ctrl++", "ArrowLeft", "F2").' },
+    repeat: { type: 'integer', description: 'press: repeat count 1–50.' },
+    holdMs: { type: 'number', description: 'press: hold duration before release (0–5000ms).' },
+    dy: { type: 'number' }, dx: { type: 'number' }, smooth: { type: 'boolean' },
+    ticks: { type: 'integer', description: 'wheel: number of wheel ticks (1–40, default 1; use ticks on single-step wheel to avoid colliding with batch steps[]).' },
+    steps: { type: 'integer', description: 'wheel (inside steps[] batch): alias for ticks (1–40, default 1).' },
+    ms: { type: 'integer' }, gone: { type: 'boolean' }, enabled: { type: 'boolean' },
+    urlContains: { type: 'string', description: 'waitFor: substring that document.location.href must contain.' },
+    timeoutMs: { type: 'number' },
+    wait: { type: ['boolean', 'string'], description: 'back/forward/reload: wait for load (default true).' },
+    optional: { type: 'boolean', description: 'If true, skip without aborting when the target is not found.' },
+    shape: { type: 'string', enum: ['box', 'circle', 'none'] }, id: { type: 'string' }, ttl: { type: 'number' },
+    awaitAnimation: { type: 'boolean' },
+  },
+  required: ['action'],
+};
+const BROWSER_TOOLS = [
+  {
+    name: 'browser_navigate',
+    description: 'Open or navigate the embedded browser (in a chat pane, opens/uses the merged right-panel browser), or trigger back/forward/reload/stop. Pass wait:true to wait for dom-ready (or "load") and read:true to get the page snapshot in one call.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        paneId: { type: 'string', description: 'Optional; defaults to the current chat pane.' },
+        url: { type: 'string', description: 'Absolute http(s) URL (required unless action is set).' },
+        action: { type: 'string', enum: ['back', 'forward', 'reload', 'stop'], description: 'History/reload navigation instead of a new URL.' },
+        wait: { type: ['boolean', 'string'], description: 'true/"dom" waits for dom-ready; "load" waits for did-finish-load.' },
+        timeoutMs: { type: 'number' },
+        read: READ_OPTS_SCHEMA,
+        screenshot: SCREENSHOT_OPTS_SCHEMA,
+      },
+    },
+    annotations: { title: 'Navigate browser', readOnlyHint: false, destructiveHint: false, openWorldHint: true },
+  },
+  {
+    name: 'browser_read',
+    description: 'Read a compact live snapshot (viewport, scroll, focused element, text, links, controls & canvases with refs, [x,y,w,h] rects, states, and <select> options; pierces open shadow DOM). Pass noText:true, noRects:true, or viewportOnly:true for minimal payloads.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        paneId: { type: 'string', description: 'Optional; defaults to the current chat pane.' },
+        selector: { type: 'string', description: 'Optional CSS selector to scope the snapshot to a single subtree (much faster on large pages).' },
+        maxChars: { type: 'integer' }, offset: { type: 'integer' }, full: { type: 'boolean' },
+        noText: { type: 'boolean' }, noRects: { type: 'boolean' }, shadow: { type: 'boolean' },
+        viewportOnly: { type: 'boolean' },
+        maxLinks: { type: 'integer' }, maxControls: { type: 'integer' },
+      },
+    },
+    annotations: { title: 'Read browser page', readOnlyHint: true, destructiveHint: false, openWorldHint: true },
+  },
+  {
+    name: 'browser_act',
+    description: 'Drive the embedded browser with real trusted Chromium mouse & keyboard input (isTrusted:true, CSS :hover, setPointerCapture, zoom-accurate, open shadow DOM) and a live Skydive cursor. Run one action or batch 1–100 via steps[]. Mouse: click (left/right/middle, clickCount 1–3, modifiers), dblclick, hover, move, mouseDown, mouseUp, drag (target→to or points[] polyline, HTML5 DnD auto on draggable), wheel (dx/dy/modifiers for canvas pan & Ctrl+wheel zoom), scroll. Keyboard: type (target optional — types at caret when focused; delayMs for per-key), paste (trusted clipboard paste without clobbering user clipboard), press (keys & chords like Ctrl+Shift+z/Mod+a, repeat, holdMs), keyDown, keyUp, release. Forms & flow: select, check, back, forward, reload, wait, waitFor (gone/enabled/urlContains), comment. Pass finish:true on the final step to release held keys/buttons and hide the cursor.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        paneId: { type: 'string', description: 'Optional; defaults to the current chat pane.' },
+        ...STEP_SCHEMA.properties,
+        steps: { type: 'array', items: STEP_SCHEMA, maxItems: 100, description: 'Batch 1–100 sequential actions in one fast RPC.' },
+        paceMs: { type: 'number', description: 'Optional delay (0–2000ms) between batched steps.' },
+        read: READ_OPTS_SCHEMA,
+        screenshot: SCREENSHOT_OPTS_SCHEMA,
+        readOnError: { type: 'boolean' },
+        verbose: { type: 'boolean', description: 'Batches omit repeated paneId/via/unchanged url/title per step by default; pass true to include them.' },
+        finish: { type: 'boolean', description: 'Pass true on the last call to release held inputs, clear comments, and fade the cursor.' },
+      },
+    },
+    annotations: { title: 'Control browser page', readOnlyHint: false, destructiveHint: false, openWorldHint: true },
+  },
+  {
+    name: 'browser_screenshot',
+    description: 'Capture a screenshot image of the embedded browser page (great for inspecting canvases, diagrams, icons, and layouts). Returns an image block plus CSS viewport metadata.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        paneId: { type: 'string', description: 'Optional; defaults to the current chat pane.' },
+        format: { type: 'string', enum: ['jpeg', 'png'], description: 'Image format (default jpeg).' },
+        quality: { type: 'integer', description: 'JPEG quality 10–100 (default 65).' },
+        maxWidth: { type: 'integer', description: 'Max image width in px 100–2560 (default 1024).' },
+        rect: RECT_SCHEMA,
+      },
+    },
+    annotations: { title: 'Screenshot browser page', readOnlyHint: true, destructiveHint: false, openWorldHint: true },
+  },
+];
+const BROWSER_TOOL_MAP = { browser_navigate: 'navigate', browser_read: 'read', browser_act: 'act', browser_screenshot: 'screenshot' };
 const GUIDE = {
   name: 'orchestration_guide',
   description: 'How to control TerminalVibe: open agents, terminals or browser tabs in existing or new splits, navigate browser panes, '
@@ -363,7 +586,23 @@ async function handle(msg) {
   if (method === 'tools/list') {
     const readOnly = currentAccess() === 'read-only';
     return send({ id, result: { tools: [{ ...TOOL, annotations: { title: 'Run a subagent', readOnlyHint: readOnly, destructiveHint: !readOnly, openWorldHint: true } }, MODELS_TOOL,
-      ...(skillDir() ? [GUIDE] : []), OPENUI_TOOL] } });
+      ...BROWSER_TOOLS, ...(skillDir() ? [GUIDE] : []), OPENUI_TOOL] } });
+  }
+  if (method === 'tools/call' && BROWSER_TOOL_MAP[params?.name]) {
+    try {
+      const res = await callBrowserRpc(BROWSER_TOOL_MAP[params.name], params.arguments || {});
+      if (params.name === 'browser_screenshot' && res && typeof res.data === 'string' && typeof res.mimeType === 'string') {
+        const { data, mimeType, ...meta } = res;
+        return send({ id, result: { content: [{ type: 'image', data, mimeType }, { type: 'text', text: JSON.stringify(meta) }], isError: false } });
+      }
+      if ((params.name === 'browser_act' || params.name === 'browser_navigate') && res?.screenshot && typeof res.screenshot.data === 'string' && typeof res.screenshot.mimeType === 'string') {
+        const { data, mimeType, ...shotMeta } = res.screenshot;
+        return send({ id, result: { content: [{ type: 'image', data, mimeType }, { type: 'text', text: JSON.stringify({ ...res, screenshot: shotMeta }) }], isError: false } });
+      }
+      return send({ id, result: { content: [{ type: 'text', text: JSON.stringify(res) }], isError: false } });
+    } catch (err) {
+      return send({ id, result: { content: [{ type: 'text', text: err.message }], isError: true } });
+    }
   }
   if (method === 'tools/call' && params?.name === MODELS_TOOL.name) {
     const text = await listModelsText(params.arguments?.harness);
@@ -403,7 +642,7 @@ if (require.main === module) {
     }
   });
   // The agent went away: its subagents go too.
-  const quit = () => { for (const c of running.values()) c.cancel(); setTimeout(() => process.exit(0), 200); };
+  const quit = () => { browserAgent.destroy(); for (const c of running.values()) c.cancel(); setTimeout(() => process.exit(0), 200); };
   process.stdin.on('end', quit);
   process.on('SIGTERM', quit);
   process.on('SIGINT', quit);

@@ -9,7 +9,7 @@ async function startAgentControl({ directory, dispatch }) {
   const token = crypto.randomBytes(32).toString('hex');
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
   const file = path.join(directory, `instance-${process.pid}.json`);
-  const server = http.createServer(async (req, res) => {
+  const server = http.createServer({ noDelay: true }, async (req, res) => {
     res.setHeader('Content-Type', 'application/json');
     const reply = (status, body) => { res.writeHead(status); res.end(JSON.stringify(body)); };
     if (req.headers.origin || req.headers.authorization !== `Bearer ${token}`) {
@@ -29,13 +29,14 @@ async function startAgentControl({ directory, dispatch }) {
     } catch (err) { reply(400, { error: err.message }); }
   });
   server.requestTimeout = 15000;
+  server.keepAliveTimeout = 60000;
   await new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(0, '127.0.0.1', resolve);
   });
   const descriptor = { version: 1, pid: process.pid, url: `http://127.0.0.1:${server.address().port}/rpc`, token };
   fs.writeFileSync(file, JSON.stringify(descriptor), { mode: 0o600, flag: 'wx' });
-  return { file, close() { server.close(); try { fs.unlinkSync(file); } catch {} } };
+  return { file, close() { server.close(); server.closeAllConnections?.(); try { fs.unlinkSync(file); } catch {} } };
 }
 
 // Validate the entire launch plan before creating UI or processes.
@@ -103,6 +104,7 @@ async function dispatchWithCapabilities(request, dispatch) {
   }
   const capability = request.method === 'navigate' ? 'browserNavigate'
     : request.method === 'act' ? 'browserAct'
+    : request.method === 'screenshot' ? 'browserScreenshot'
     : request.method === 'launch' && hasBrowser(request.params?.layout) ? 'browserLaunch'
     : (['secret-request', 'secret-list', 'secret-exec'].includes(request.method) || (request.method === 'launch' && hasSecrets(request.params?.layout))) ? 'secretRequest'
     : null;

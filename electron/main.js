@@ -80,6 +80,8 @@ if (process.platform !== 'win32') {
 let agentControl = null;
 const agentRequests = new Map();
 const pendingSecretRequests = new Map();
+let agentCapsCache = null; // { sender, caps }
+const agentCapsWatched = new WeakSet();
 ipcMain.on('agent:result', (event, payload) => {
   const { id, result, error } = payload || {};
   const pending = agentRequests.get(id);
@@ -115,7 +117,7 @@ function clearPendingSecrets(reason = 'Secret request cancelled') {
   }
 }
 async function dispatchAgentRequest(request) {
-  if (!request || !['list', 'launch', 'read', 'send', 'focus', 'arrange', 'resize', 'place', 'navigate', 'act', 'secret-request', 'secret-list', 'secret-exec'].includes(request.method)) throw new Error('Unknown method');
+  if (!request || !['list', 'launch', 'read', 'send', 'focus', 'arrange', 'resize', 'place', 'navigate', 'act', 'screenshot', 'secret-request', 'secret-list', 'secret-exec'].includes(request.method)) throw new Error('Unknown method');
   if (request.method === 'secret-list') {
     const paneId = typeof request.params?.paneId === 'string' && request.params.paneId.trim() ? request.params.paneId.trim() : null;
     return { secrets: getSecretStore().listNames(paneId) };
@@ -132,17 +134,30 @@ async function dispatchAgentRequest(request) {
   }
   const sender = mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents : null;
   if (!sender || sender.isDestroyed() || sender.isLoading()) throw new Error('Main window is not ready');
+  if (!agentCapsWatched.has(sender)) {
+    agentCapsWatched.add(sender);
+    const drop = () => { if (agentCapsCache?.sender === sender) agentCapsCache = null; };
+    sender.on('did-start-navigation', (_e, _u, isInPlace) => { if (!isInPlace) drop(); });
+    sender.on('did-finish-load', drop);
+    sender.on('render-process-gone', drop);
+    sender.on('destroyed', drop);
+  }
   const sendRenderer = req => new Promise((resolve, reject) => {
     if (sender.isDestroyed() || sender.isLoading()) return reject(new Error('Main window is not ready'));
     const id = require('crypto').randomUUID();
+    const longBrowser = (req.method === 'act' && (Array.isArray(req.params?.steps) || req.params?.action === 'waitFor' || req.params?.action === 'drag' || req.params?.action === 'type'))
+      || (req.method === 'navigate' && !!(req.params?.wait || req.params?.read || req.params?.screenshot));
     const timer = setTimeout(() => {
       agentRequests.delete(id);
       reject(new Error('Control request timed out; inspect list before retrying a mutation'));
-    }, 15000);
+    }, longBrowser ? 90000 : 15000);
     agentRequests.set(id, { resolve, reject, timer, sender });
     sender.send('agent:request', { ...req, id });
   });
-  const result = await dispatchWithCapabilities(request, req => {
+  const result = await dispatchWithCapabilities(request, async req => {
+    if (req.method === 'list' && request.method !== 'list' && agentCapsCache?.sender === sender) {
+      return { capabilities: agentCapsCache.caps };
+    }
     if (req.method === 'secret-request') {
       const parsed = validateSecretRequestParams(req.params);
       return new Promise((resolve, reject) => {
@@ -160,7 +175,11 @@ async function dispatchAgentRequest(request) {
     if (req.method === 'launch') {
       return sendRenderer({ ...req, params: getSecretStore().prepareLaunch(req.params) });
     }
-    return sendRenderer(req);
+    const res = await sendRenderer(req);
+    if (req.method === 'list' && res?.capabilities && typeof res.capabilities === 'object') {
+      agentCapsCache = { sender, caps: res.capabilities };
+    }
+    return res;
   });
   if (request.method === 'read' && result && typeof result.text === 'string') {
     return { ...result, text: getSecretStore().redact(result.text) };
@@ -2333,20 +2352,147 @@ ipcMain.handle('browser:read', async (event, id, options = {}) => {
   const guest = bviews.get(id)?.webContents;
   if (!guest || guest.isDestroyed()) throw new Error('Browser page is not ready');
   const snapshot = require('../browser-snapshot');
-  return guest.executeJavaScript(`(${snapshot.toString()})(document, ${JSON.stringify(options)})`);
+  const src = snapshot._tvSrc || (snapshot._tvSrc = snapshot.toString());
+  const payload = JSON.stringify(options);
+  const key = '__tvSnap2';
+  if (guest._tvSnapReady) {
+    const hit = await guest.executeJavaScript(`(p=>{const r=window.${key};return r?r(document,p):{__tvInit:1}})(${payload})`);
+    if (!hit || hit.__tvInit !== 1) return hit;
+  }
+  const out = await guest.executeJavaScript(`(p=>{const f=(${src});window.${key}=f;return f(document,p)})(${payload})`);
+  guest._tvSnapReady = true;
+  if (!guest._tvCacheHooked) {
+    guest._tvCacheHooked = true;
+    const clear = () => { guest._tvSnapReady = false; guest._tvActReady = false; };
+    guest.on?.('did-navigate', clear);
+    guest.on?.('dom-ready', clear);
+  }
+  return out;
 });
-ipcMain.handle('browser:act', async (event, id, act) => {
+ipcMain.handle('browser:act', async (event, id, act = {}) => {
   if (!mainWindow || event.sender !== mainWindow.webContents) throw new Error('Unauthorized browser actor');
   const guest = bviews.get(id)?.webContents;
   if (!guest || guest.isDestroyed()) throw new Error('Browser page is not ready');
   const actOnBrowserPage = require('../browser-act');
-  return guest.executeJavaScript(`(${actOnBrowserPage.toString()})(document, ${JSON.stringify(act)})`);
+  const src = actOnBrowserPage._tvSrc || (actOnBrowserPage._tvSrc = actOnBrowserPage.toString());
+  const payload = JSON.stringify(act);
+  const key = '__tvAct2';
+  const gesture = ['click', 'dblclick', 'mouseDown', 'mouseUp', 'drag', 'wheel', 'press', 'keyDown', 'keyUp', 'paste', 'select', 'check'].includes(act?.action)
+    || (act?.action === 'type' && act?.submit === true);
+  if (guest._tvActReady) {
+    const hit = await guest.executeJavaScript(`(p=>{const r=window.${key};return r?r(document,p):{__tvInit:1}})(${payload})`, gesture);
+    if (!hit || hit.__tvInit !== 1) return hit;
+  }
+  const out = await guest.executeJavaScript(`(p=>{const f=(${src});window.${key}=f;return f(document,p)})(${payload})`, gesture);
+  guest._tvActReady = true;
+  if (!guest._tvCacheHooked) {
+    guest._tvCacheHooked = true;
+    const clear = () => { guest._tvSnapReady = false; guest._tvActReady = false; };
+    guest.on?.('did-navigate', clear);
+    guest.on?.('dom-ready', clear);
+  }
+  return out;
 });
 // Keys pressed inside a <webview> guest never reach the renderer's keydown
 // listeners, so app shortcuts (pushed here by the renderer) are matched on the
 // guest and replayed in the main window.
 let browserShortcuts = [];
 ipcMain.on('browser:shortcuts', (_e, list) => { browserShortcuts = Array.isArray(list) ? list : []; });
+let _browserInputMod = null;
+const browserInputMod = () => _browserInputMod ??= require('./browser-input');
+function resolveAgentGuest(event, target) {
+  if (!mainWindow || event.sender !== mainWindow.webContents) throw new Error('Unauthorized browser actor');
+  if (target && typeof target === 'object') {
+    if (Number.isInteger(target.webContentsId)) {
+      const wc = webContents.fromId(target.webContentsId);
+      if (wc && !wc.isDestroyed() && wc.getType() === 'webview' && wc.hostWebContents?.id === event.sender.id) return wc;
+      throw new Error('Browser page is not ready');
+    }
+    if (typeof target.viewId === 'string') {
+      const wc = bviews.get(target.viewId)?.webContents;
+      if (wc && !wc.isDestroyed()) return wc;
+      throw new Error('Browser page is not ready');
+    }
+  }
+  throw new Error('Invalid browser input target');
+}
+ipcMain.handle('browser:input', async (event, target, op) => {
+  const wc = resolveAgentGuest(event, target);
+  const sender = event.sender;
+  const targetKey = Number.isInteger(target?.webContentsId)
+    ? { webContentsId: target.webContentsId }
+    : { viewId: target?.viewId };
+  let pending = null, flushTimer = 0, lastSentAt = 0;
+  const sendNow = ev => {
+    if (flushTimer) { clearTimeout(flushTimer); flushTimer = 0; }
+    pending = null;
+    lastSentAt = Date.now();
+    if (!sender.isDestroyed()) sender.send('browser:cursor-event', { target: targetKey, ...ev });
+  };
+  const emit = ev => {
+    if (sender.isDestroyed()) return;
+    // Drag/move progress events are already 12ms-throttled in browser-input.js; send them
+    // immediately so the cursor stays locked to the live stroke with sub-frame latency.
+    const urgent = ev.kind === 'dragStart' || ev.kind === 'dragMove' || ev.kind === 'dragEnd'
+      || ev.kind === 'moveStart' || ev.kind === 'moveStep' || ev.kind === 'moveEnd'
+      || ev.kind === 'mouseDown' || ev.kind === 'mouseUp' || ev.kind === 'release';
+    const now = Date.now();
+    if (urgent || now - lastSentAt >= 12) {
+      sendNow(ev);
+    } else {
+      pending = ev;
+      if (!flushTimer) flushTimer = setTimeout(() => { if (pending) sendNow(pending); }, 12);
+    }
+  };
+  try {
+    return await browserInputMod().runBrowserInput(wc, op, emit);
+  } finally {
+    if (pending) sendNow(pending);
+    else if (flushTimer) { clearTimeout(flushTimer); flushTimer = 0; }
+  }
+});
+ipcMain.handle('browser:capture', async (event, target, opts = {}) => {
+  const wc = resolveAgentGuest(event, target);
+  const format = opts?.format === 'png' ? 'png' : 'jpeg';
+  const quality = Math.max(10, Math.min(100, Math.round(Number(opts?.quality)) || 65));
+  const maxWidth = Math.max(100, Math.min(2560, Math.round(Number(opts?.maxWidth)) || 1024));
+  const zoom = typeof wc.getZoomFactor === 'function' ? (wc.getZoomFactor() || 1) : 1;
+  let captureRect;
+  if (opts?.rect && typeof opts.rect === 'object') {
+    const r = opts.rect;
+    captureRect = {
+      x: Math.max(0, Math.round(Number(r.x) * zoom)),
+      y: Math.max(0, Math.round(Number(r.y) * zoom)),
+      width: Math.max(1, Math.round(Number(r.width) * zoom)),
+      height: Math.max(1, Math.round(Number(r.height) * zoom)),
+    };
+  }
+  // Back/forward and fast navigations briefly race Viz surface swap (UnknownVizError /
+  // unavailable display surface / empty frame); retry up to 3 times with 30ms backoff.
+  let img;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      img = captureRect ? await wc.capturePage(captureRect) : await wc.capturePage();
+      if (!img.isEmpty() || attempt >= 3) break;
+    } catch (err) {
+      if (attempt >= 3 || !/UnknownVizError|display surface not available/i.test(err?.message || '')) throw err;
+    }
+    await new Promise(r => setTimeout(r, 30));
+  }
+  if (img.isEmpty()) throw new Error('Browser page has no painted frame yet');
+  const orig = img.getSize();
+  if (orig.width > maxWidth) img = img.resize({ width: maxWidth, quality: 'good' });
+  const sz = img.getSize();
+  const buf = format === 'png' ? img.toPNG() : img.toJPEG(quality);
+  return {
+    data: buf.toString('base64'),
+    mimeType: format === 'png' ? 'image/png' : 'image/jpeg',
+    width: sz.width, height: sz.height,
+    viewport: { w: Math.round(orig.width / zoom), h: Math.round(orig.height / zoom) },
+    zoom,
+    ...(captureRect ? { clipped: true } : {}),
+  };
+});
 // A browser tab's DevTools render in a native view laid over the tab's drawer
 // placeholder. Not a second <webview>: a webview-hosted DevTools frontend loads
 // but never attaches to the page (empty Elements, dead Console).
@@ -2442,6 +2588,7 @@ ipcMain.on('browser:devtools-bounds', (event, pageId, rect) => {
 // Inspect. "Open in new tab" and Find go to the renderer (it owns the tabs); Inspect opens the tab's DevTools drawer.
 function browserContextMenu(wc) {
   wc.on('context-menu', (_event, p) => {
+    if (_browserInputMod?.isAgentInputActive(wc)) return;
     const host = wc.hostWebContents, win = host && !host.isDestroyed() && BrowserWindow.fromWebContents(host);
     if (!win) return;
     const nav = wc.navigationHistory || wc;
@@ -2677,6 +2824,7 @@ app.whenReady().then(async () => {
       };
       wc.on('zoom-changed', (_e, dir) => zoomBy(dir === 'in' ? 0.5 : -0.5));
       wc.on('before-input-event', (event, input) => {
+        if (_browserInputMod?.isAgentInputActive(wc)) return;
         const zoomKey = input.type === 'keyDown' && (input.control || input.meta) && !input.alt
           ? { '=': 0.5, '+': 0.5, '-': -0.5, '0': 0 }[input.key] : undefined;
         if (zoomKey !== undefined) { event.preventDefault(); zoomBy(zoomKey); return; }

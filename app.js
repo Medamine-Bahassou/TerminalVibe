@@ -10778,6 +10778,7 @@
       : turn && (turn.sawBusy || (turn.sentAt && t?._idleAt > turn.sentAt + 300) || (!_pendingMsgs.has(ws.id) && Date.now() - turn.since > 1500));
     if (turn && !busy && finished) {
       _turns.delete(ws.id); turn = null;
+      hideAgentCursorsForPane(ws);
       const snap = ws.chat?.snaps?.at(-1); // when it ended: another chat's diff in this folder is checked against it
       if (snap && !snap.endAt) { snap.endAt = Date.now(); saveState(); }
     }
@@ -11084,6 +11085,7 @@
   }, true);
   // An agent finished its turn: update the chat now, not on the next poll.
   function chatAgentIdle(entry) {
+    hideAgentCursorsForPane(entry);
     void refreshUsageLimits(true, true);
     if (curChat() !== entry || !thrPage.offsetParent) return;
     _flowSig = '';
@@ -11311,6 +11313,7 @@
     tab.chat = { createdAt: Date.now(), storeId: uuid(), ...(tab.chat.scratch ? { scratch: true } : {}) }; // the old thread keeps its scratch folder
     tab._chatSeg = null; tab._scrollState = null;
     _pendingMsgs.delete(tab.id); _turns.delete(tab.id);
+    hideAgentCursorsForPane(tab);
     clearChatDraft(tab);
     setChatTabLabel(tab);
     if (curChat() === tab) _flowSig = '';
@@ -12769,6 +12772,7 @@
     else if (ev.type === 'models' && harnessOf(s.harness)?.acp) setGenericAcpModels(s.harness, ev.models);
     else if (ev.type === 'exit') {
       s.alive = s.busy = false; s.ask = null; t._agentWorking = false;
+      hideAgentCursorsForPane(t);
       _tabAgent.set(t.id, null);
       refreshWorkspaceProcsSoon();
       if (ev.error) noteChatError(t, `${name}: ${ev.error}`, s.harness);
@@ -14195,6 +14199,7 @@
   // Quit the agent running in a tab (Ctrl+C until it is back at its shell). Anything that is not
   // an agent is left alone.
   async function stopTabAgent(entry) {
+    hideAgentCursorsForPane(entry);
     if (entry._sdk?.alive) { // a structured session: end it (it holds no terminal)
       entry._sdk.alive = entry._sdk.busy = false; entry._sdk.ask = null; entry._agentWorking = false;
       _tabAgent.set(entry.id, null);
@@ -16701,67 +16706,334 @@
     if (openFile?.path) void showFile(openFile.path, openFile.line || 0, openFile.attachment ?? true);
     else void showDir(initialDir);
   }
+  let agentCursorLayerSeq = 0;
+  const liveAgentCursorTargets = new Map(); // 'wc:<id>' | 'view:<id>' -> cursorHost
+  const activeAgentCursorHosts = new Set(); // hosts whose agent cursor layer is currently visible
+  function registerLiveAgentCursor(nativeTarget, host, wsId) {
+    if (!host) return;
+    if (wsId) host._agentCursorWsId = wsId;
+    const key = Number.isInteger(nativeTarget?.webContentsId) ? `wc:${nativeTarget.webContentsId}`
+      : nativeTarget?.viewId ? `view:${nativeTarget.viewId}` : null;
+    if (key) {
+      liveAgentCursorTargets.set(key, host);
+      host._agentCursorNativeTarget = nativeTarget;
+    }
+  }
+  function releaseAndHideCursorHost(host) {
+    if (!host) return;
+    if (host._agentCursorNativeTarget && window.electronAPI?.browserInput) {
+      window.electronAPI.browserInput(host._agentCursorNativeTarget, { op: 'releaseAll', silentCursor: true }).catch(() => {});
+    }
+    host._setAgentCursorPressed?.(false);
+    host._clearAgentAnnotations?.();
+    host._hideAgentCursor?.(true, { force: true });
+    activeAgentCursorHosts.delete(host);
+  }
+  function hideAgentCursorsForPane(entry) {
+    if (!entry) return;
+    const roots = [entry._filePanel?.isConnected ? entry._filePanel : null, entry.el].filter(Boolean);
+    for (const root of roots) {
+      for (const page of root.querySelectorAll('.cfp-page')) {
+        if (page._hideAgentCursor) releaseAndHideCursorHost(page);
+      }
+    }
+    const found = findTermById(entry.id);
+    const ws = found?.ws;
+    if (ws) {
+      const otherBusy = getWorkspaceTerminals(ws).some(other => other !== entry && (other._sdk?.busy || other._agentWorking));
+      if (!otherBusy) {
+        for (const host of [...activeAgentCursorHosts]) {
+          if (host instanceof Node && !host.isConnected) { activeAgentCursorHosts.delete(host); continue; }
+          if (host._agentCursorWsId === ws.id || host === entry) releaseAndHideCursorHost(host);
+        }
+      }
+    } else if (entry._hideAgentCursor) {
+      releaseAndHideCursorHost(entry);
+    }
+  }
+  if (!SETTINGS_ONLY) window.electronAPI?.onBrowserCursorEvent?.(ev => {
+    const t = ev?.target;
+    const key = Number.isInteger(t?.webContentsId) ? `wc:${t.webContentsId}` : t?.viewId ? `view:${t.viewId}` : null;
+    if (!key) return;
+    const host = liveAgentCursorTargets.get(key);
+    if (!host) return;
+    if (host instanceof Node && !host.isConnected) { liveAgentCursorTargets.delete(key); return; }
+    host._liveAgentCursor?.(ev);
+  });
   // Agent e2e cursor layer, shared by browser tabs and chat right-panel pages: a host-DOM layer
-  // above the surface so the user watches the AI dive to its target, highlight it and act.
+  // above the surface so the user watches the AI glide to its target with a tapered comet trail,
+  // dual-ring click bursts, and pinned annotations (no target container, no badge).
   function attachAgentCursor(container, host) {
-    // Agent e2e cursor: a host-DOM layer above the surface so the user watches
-    // the AI dive to its target, highlight it and act (the live preview).
+    const gradId = `tv-trail-g-${++agentCursorLayerSeq}`;
     const agentLayer = document.createElement('div');
     agentLayer.className = 'browser-agent-layer';
     agentLayer.hidden = true;
-    agentLayer.innerHTML = `<svg class="browser-agent-trail" aria-hidden="true"><path d=""/></svg>`
-      + `<div class="browser-agent-ripple"></div><div class="browser-agent-notes"></div>`
-      + `<div class="browser-agent-cursor"><span class="browser-agent-cursor-glyph"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3L4 20l8-5 8 5Z"/></svg></span><span class="browser-agent-cursor-label"></span></div>`;
+    agentLayer.innerHTML = `<svg class="browser-agent-trail" aria-hidden="true">`
+      + `<defs><linearGradient id="${gradId}" gradientUnits="userSpaceOnUse">`
+      + `<stop offset="0%" stop-color="currentColor" stop-opacity="0"/>`
+      + `<stop offset="62%" stop-color="currentColor" stop-opacity="0.32"/>`
+      + `<stop offset="100%" stop-color="currentColor" stop-opacity="0.92"/>`
+      + `</linearGradient></defs>`
+      + `<path class="browser-agent-trail-prev" d=""/>`
+      + `<g class="browser-agent-trail-active">`
+      + `<path class="browser-agent-trail-glow" stroke="url(#${gradId})" d=""/>`
+      + `<path class="browser-agent-trail-core" stroke="url(#${gradId})" d=""/>`
+      + `</g></svg>`
+      + `<div class="browser-agent-burst" aria-hidden="true"><span class="browser-agent-ripple"></span><span class="browser-agent-ripple-outer"></span><span class="browser-agent-ripple-dot"></span></div>`
+      + `<div class="browser-agent-notes"></div>`
+      + `<div class="browser-agent-cursor"><span class="browser-agent-cursor-lift"><span class="browser-agent-cursor-glyph"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3L4 20l8-5 8 5Z"/></svg></span></span><span class="browser-agent-cursor-label"></span></div>`;
     container.appendChild(agentLayer);
-    const agentTrail = agentLayer.querySelector('.browser-agent-trail path');
-    const agentRipple = agentLayer.querySelector('.browser-agent-ripple');
+    const agentTrailSvg = agentLayer.querySelector('.browser-agent-trail');
+    const agentTrailGrad = agentLayer.querySelector(`#${gradId}`);
+    const agentTrailPrev = agentLayer.querySelector('.browser-agent-trail-prev');
+    const agentTrailActive = agentLayer.querySelector('.browser-agent-trail-active');
+    const agentTrailGlow = agentLayer.querySelector('.browser-agent-trail-glow');
+    const agentTrailCore = agentLayer.querySelector('.browser-agent-trail-core');
+    const agentBurst = agentLayer.querySelector('.browser-agent-burst');
     const agentCursorEl = agentLayer.querySelector('.browser-agent-cursor');
-    const agentCursorGlyph = agentLayer.querySelector('.browser-agent-cursor-glyph svg');
+    const agentCursorLift = agentLayer.querySelector('.browser-agent-cursor-lift');
     const agentCursorLabel = agentLayer.querySelector('.browser-agent-cursor-label');
     const agentNotes = agentLayer.querySelector('.browser-agent-notes');
-    const agentAnnotations = new Map(); // id -> { els, timer }
-    const agentPos = { x: null, y: null };
-    let agentRaf = 0, agentShowSeq = 0, agentWatchdog = 0, agentLabelTimer = 0, agentTrailTimer = 0;
-    // Direction-of-travel rotation: the glyph turns to face where the dive is heading
-    // (tangent of the swoop curve), smoothed so reversals don't spin. The rounded solid
-    // accent triangle-arrow points up at rest (-90deg screen angle).
-    const AGENT_CURSOR_BASE = -90;
-    let agentRot = 0, agentRotAt = 0;
-    const agentAngleWrap = a => ((a + 180) % 360 + 360) % 360 - 180;
-    const rotateAgentCursor = (dx, dy, snap = false) => {
-      if (!dx && !dy) return;
-      const target = agentAngleWrap(Math.atan2(dy, dx) * 180 / Math.PI - AGENT_CURSOR_BASE);
-      const now = performance.now();
-      if (snap || !agentRotAt) { agentRot = target; }
-      else {
-        const alpha = 1 - Math.exp(-Math.max(1, now - agentRotAt) / 35);
-        agentRot += agentAngleWrap(target - agentRot) * alpha;
-      }
-      agentRotAt = now;
-      agentRot = agentAngleWrap(agentRot);
-      agentCursorGlyph.style.transform = `rotate(${agentRot}deg)`;
+    const agentAnnotations = new Map(); // id -> { shape, shapeEl, bubble, resolve, bw, bh, timer, els, clearNote }
+    const agentPos = { x: null, y: null, vx: 0, vy: 0 };
+    let agentRaf = 0, agentShowSeq = 0, agentWatchdog = 0, agentLabelTimer = 0, agentTrailTimer = 0, agentHideTimer = 0;
+    let agentPendingPulse = null, agentPendingHide = false, agentLabelW = 80;
+    let liveDragPts = null, lastViewBox = '';
+    const polyD = pts => pts.map((p, i) => `${i === 0 ? 'M' : 'L'} ${p.x.toFixed(1)} ${p.y.toFixed(1)}`).join(' ');
+    const setTrailViewBox = (w, h) => {
+      const vb = `0 0 ${w} ${h}`;
+      if (lastViewBox !== vb) { lastViewBox = vb; agentTrailSvg.setAttribute('viewBox', vb); }
+    };
+    const drawCurvedTrail = (sx, sy, tx, ty) => {
+      const dx = tx - sx, dy = ty - sy, dist = Math.hypot(dx, dy);
+      if (dist < 2) return;
+      const lift = Math.max(12, Math.min(72, dist * 0.2));
+      let px = -dy / dist, py = dx / dist;
+      if (py > 0) { px = -px; py = -py; }
+      const c1x = sx + dx * 0.32 + px * lift, c1y = sy + dy * 0.32 + py * lift;
+      const c2x = sx + dx * 0.68 + px * lift * 0.72, c2y = sy + dy * 0.68 + py * lift * 0.72;
+      setTrailGrad(sx, sy, tx, ty);
+      setTrailPath(`M ${sx.toFixed(1)} ${sy.toFixed(1)} C ${c1x.toFixed(1)} ${c1y.toFixed(1)} ${c2x.toFixed(1)} ${c2y.toFixed(1)} ${tx.toFixed(1)} ${ty.toFixed(1)}`);
+      agentTrailActive.style.opacity = '';
+    };
+    const toContainerPt = (x, y, zoom, w, h) => {
+      const z = Number.isFinite(zoom) && zoom > 0 ? zoom : 1;
+      return {
+        x: Math.max(0, Math.min(w, x * z)),
+        y: Math.max(0, Math.min(h, y * z)),
+      };
     };
     const agentReducedMotion = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
-    const placeAgentCursor = (x, y) => {
+    const placeAgentCursor = (x, y, w = 0, h = 0) => {
       agentPos.x = x; agentPos.y = y;
-      agentCursorEl.style.transform = `translate3d(${x}px, ${y}px, 0)`;
+      agentCursorEl.style.transform = `translate3d(${x.toFixed(2)}px, ${y.toFixed(2)}px, 0)`;
+      if (w && h) {
+        agentCursorEl.classList.toggle('flip-x', x > w - agentLabelW - 24);
+        agentCursorEl.classList.toggle('flip-y', y > h - 46);
+      }
     };
+    const placeAgentBurst = (x, y) => {
+      agentBurst.style.transform = `translate3d(${x.toFixed(2)}px, ${y.toFixed(2)}px, 0)`;
+    };
+    const setTrailGrad = (x1, y1, x2, y2) => {
+      const dx = x2 - x1, dy = y2 - y1;
+      agentTrailGrad.setAttribute('x1', x1.toFixed(1));
+      agentTrailGrad.setAttribute('y1', y1.toFixed(1));
+      agentTrailGrad.setAttribute('x2', (dx || dy ? x2 : x1 + 0.1).toFixed(1));
+      agentTrailGrad.setAttribute('y2', y2.toFixed(1));
+    };
+    const setTrailPath = d => {
+      agentTrailCore.setAttribute('d', d);
+      agentTrailGlow.setAttribute('d', d);
+    };
+    const ghostCurrentTrail = () => {
+      const prevD = agentTrailCore.getAttribute('d');
+      if (!prevD || agentTrailActive.style.opacity === '0') return;
+      agentTrailPrev.setAttribute('d', prevD);
+      agentTrailPrev.classList.remove('fade');
+      void agentTrailPrev.getBoundingClientRect();
+      agentTrailPrev.classList.add('fade');
+    };
+    // Single-in-flight adaptive follow-along: polls at ~24ms while scrolling/resizing
+    // and backs off to 300ms while stationary, measuring cursor + all comments in one call.
+    let agentFollow = null, agentFollowBatch = null, agentFollowTimer = 0, agentFollowBusy = false, agentFollowSeq = 0, agentBusy = false;
+    const stopAgentFollow = () => {
+      agentFollowSeq++;
+      clearTimeout(agentFollowTimer);
+      agentFollowTimer = 0;
+      agentFollow = null;
+      agentFollowBatch = null;
+      agentFollowBusy = false;
+      agentCursorEl.classList.remove('offscreen');
+    };
+    const layoutAgentAnnotation = (ann, aim) => {
+      const w = container.clientWidth, h = container.clientHeight;
+      if (!w || !h || !aim?.viewport?.w || !aim?.viewport?.h) return;
+      let anchorTop = null, anchorBottom = null, centerX = w / 2;
+      if (aim.rect) {
+        const rx = aim.rect.x / aim.viewport.w * w, ry = aim.rect.y / aim.viewport.h * h;
+        const rw = Math.max(12, aim.rect.width / aim.viewport.w * w), rh = Math.max(12, aim.rect.height / aim.viewport.h * h);
+        centerX = rx + rw / 2;
+        if (ann.shapeEl && ann.shape === 'circle') {
+          const d = Math.max(rw, rh) * 1.28;
+          ann.shapeEl.style.width = `${d.toFixed(1)}px`;
+          ann.shapeEl.style.height = `${d.toFixed(1)}px`;
+          ann.shapeEl.style.transform = `translate3d(${(centerX - d / 2).toFixed(1)}px, ${(ry + rh / 2 - d / 2).toFixed(1)}px, 0)`;
+          anchorTop = ry + rh / 2 - d / 2; anchorBottom = ry + rh / 2 + d / 2;
+        } else if (ann.shapeEl && ann.shape === 'box') {
+          ann.shapeEl.style.width = `${(rw + 12).toFixed(1)}px`;
+          ann.shapeEl.style.height = `${(rh + 12).toFixed(1)}px`;
+          ann.shapeEl.style.transform = `translate3d(${(rx - 6).toFixed(1)}px, ${(ry - 6).toFixed(1)}px, 0)`;
+          anchorTop = ry - 6; anchorBottom = ry + rh + 6;
+        } else { anchorTop = ry; anchorBottom = ry + rh; }
+      } else if (Number.isFinite(aim.x) && Number.isFinite(aim.y)) {
+        centerX = aim.x / aim.viewport.w * w;
+        anchorTop = anchorBottom = aim.y / aim.viewport.h * h;
+      }
+      const bw = ann.bw || (ann.bw = ann.bubble.offsetWidth || 180);
+      const bh = ann.bh || (ann.bh = ann.bubble.offsetHeight || 32);
+      const bx = Math.max(8, Math.min(w - bw - 8, centerX - bw / 2));
+      let below = false;
+      let by = anchorTop !== null ? anchorTop - bh - 12 : 8;
+      if (by < 8) { by = anchorBottom !== null ? anchorBottom + 12 : 8; below = true; }
+      const caretX = Math.max(12, Math.min(bw - 12, centerX - bx));
+      ann.bubble.classList.toggle('is-below', below);
+      ann.bubble.style.setProperty('--caret-x', `${caretX.toFixed(1)}px`);
+      ann.bubble.style.transform = `translate3d(${bx.toFixed(1)}px, ${by.toFixed(1)}px, 0)`;
+      const hidden = !!(aim.offscreen || (aim.rect && (anchorBottom < -40 || anchorTop > h + 40)));
+      ann.bubble.classList.toggle('is-offscreen', hidden);
+      ann.shapeEl?.classList.toggle('is-offscreen', hidden);
+    };
+    const applyFollowPoint = (aim, w, h, smoothMs) => {
+      if (!aim?.viewport?.w || !aim?.viewport?.h) return;
+      const tx = Math.max(0, Math.min(w, aim.x / aim.viewport.w * w));
+      const ty = Math.max(0, Math.min(h, aim.y / aim.viewport.h * h));
+      agentCursorEl.classList.toggle('offscreen', !!aim.offscreen);
+      if (agentPos.x !== null && Math.hypot(tx - agentPos.x, ty - agentPos.y) < 0.25) return;
+      agentCursorEl.style.transition = smoothMs > 0 ? `transform ${smoothMs}ms linear, opacity 140ms ease-out` : '';
+      placeAgentCursor(tx, ty, w, h);
+      placeAgentBurst(tx, ty);
+    };
+    const scheduleFollow = (delay, seq) => {
+      clearTimeout(agentFollowTimer);
+      agentFollowTimer = setTimeout(() => { void tickFollow(seq); }, delay);
+    };
+    const tickFollow = async seq => {
+      agentFollowTimer = 0;
+      if (seq !== agentFollowSeq || agentFollowBusy) return;
+      const hasLegacyNotes = !agentFollowBatch && [...agentAnnotations.values()].some(a => a.resolve);
+      if (!agentFollowBatch && !agentFollow && !hasLegacyNotes) return;
+      if (agentLayer.hidden || document.hidden || agentRaf || agentBusy) { scheduleFollow(120, seq); return; }
+      const w = container.clientWidth, h = container.clientHeight;
+      if (!w || !h) { scheduleFollow(250, seq); return; }
+      agentFollowBusy = true;
+      let moving = false;
+      try {
+        if (agentFollowBatch) {
+          const snap = await agentFollowBatch().catch(() => null);
+          if (seq !== agentFollowSeq || agentRaf) return;
+          if (snap) {
+            moving = !!snap.moving;
+            if (snap.cur) applyFollowPoint(snap.cur, w, h, moving ? 22 : 90);
+            if (snap.notes) {
+              for (const [id, ann] of agentAnnotations) {
+                const aim = snap.notes[id];
+                if (aim) layoutAgentAnnotation(ann, aim);
+              }
+            }
+          }
+        } else {
+          if (agentFollow) {
+            const aim = await agentFollow().catch(() => null);
+            if (seq !== agentFollowSeq || agentRaf) return;
+            if (aim?.found) { moving = !!aim.moving; applyFollowPoint(aim, w, h, 80); }
+          }
+          for (const ann of agentAnnotations.values()) {
+            if (!ann.resolve) continue;
+            const aim = await ann.resolve().catch(() => null);
+            if (seq !== agentFollowSeq || agentRaf) return;
+            if (aim?.found) layoutAgentAnnotation(ann, aim);
+          }
+        }
+      } finally {
+        agentFollowBusy = false;
+        if (seq === agentFollowSeq && (agentFollowBatch || agentFollow || agentAnnotations.size)) {
+          scheduleFollow(moving ? 24 : 300, seq);
+        }
+      }
+    };
+    const startAgentFollow = () => {
+      if (agentFollowTimer || agentFollowBusy) return;
+      scheduleFollow(80, agentFollowSeq);
+    };
+    host._followAgentTarget = fn => {
+      agentFollow = typeof fn === 'function' ? fn : null;
+      if (!agentFollow && !agentFollowBatch) agentCursorEl.style.transition = '';
+      if (agentFollow) startAgentFollow();
+    };
+    host._followAgentBatch = fn => {
+      agentFollowBatch = typeof fn === 'function' ? fn : null;
+      if (agentFollowBatch) startAgentFollow();
+    };
+    host._stopAgentFollow = stopAgentFollow;
     // Persistent for the whole test/workflow: shown from the first action until the agent
-    // finishes (finish:true hides it now); it never auto-hides between steps, however long
+    // finishes (finish:true hides it); it never auto-hides between steps, however long
     // the agent pauses. Only the trail line (3s) and the action tooltip (5s) time out
     // after arriving (scheduleAgentFade below).
     const hideAgentCursorNow = () => {
-      clearTimeout(agentLabelTimer); clearTimeout(agentTrailTimer);
+      agentShowSeq++;
+      agentPendingHide = false;
+      agentPendingPulse = null;
+      liveDragPts = null;
+      agentPos.x = null; agentPos.y = null; agentPos.vx = 0; agentPos.vy = 0;
+      clearTimeout(agentLabelTimer); clearTimeout(agentTrailTimer); clearTimeout(agentHideTimer);
+      clearTimeout(agentWatchdog);
+      if (agentRaf) { cancelAnimationFrame(agentRaf); agentRaf = 0; }
+      stopAgentFollow();
       host._clearAgentAnnotations?.();
+      activeAgentCursorHosts.delete(host);
       const seq = agentShowSeq;
+      agentCursorEl.classList.remove('is-idle', 'is-pressed');
       agentLayer.classList.remove('show');
-      setTimeout(() => { if (seq === agentShowSeq) agentLayer.hidden = true; }, 300);
+      setTrailPath('');
+      setTimeout(() => { if (seq === agentShowSeq) agentLayer.hidden = true; }, 130);
     };
-    const hideAgentCursor = now => { if (now) hideAgentCursorNow(); };
+    const hideAgentCursor = (now, opts) => {
+      if (!now) return;
+      stopAgentFollow();
+      if (opts?.force) { hideAgentCursorNow(); return; }
+      if (agentRaf) { agentPendingHide = true; return; }
+      hideAgentCursorNow();
+    };
     const scheduleAgentFade = () => {
       clearTimeout(agentLabelTimer); clearTimeout(agentTrailTimer);
-      agentLabelTimer = setTimeout(() => { agentCursorLabel.style.opacity = '0'; }, 5000);
-      agentTrailTimer = setTimeout(() => { agentTrail.style.opacity = '0'; }, 3000);
+      agentLabelTimer = setTimeout(() => { agentCursorLabel.classList.add('is-faded'); }, 5000);
+      agentTrailTimer = setTimeout(() => { agentTrailActive.style.opacity = '0'; }, 3000);
+    };
+    const triggerPulseNow = kind => {
+      if (agentLayer.hidden) return;
+      const isClick = kind === 'click' || kind === 'dblclick';
+      const isSoft = kind === 'type' || kind === 'press' || kind === 'scroll' || kind === 'wheel' || kind === 'paste';
+      agentCursorEl.classList.remove('pulse', 'pulse-soft');
+      if (isClick || isSoft) agentBurst.classList.remove('go', 'go-soft');
+      // Single layout read restarts both animations without double synchronous reflow.
+      void agentCursorEl.offsetWidth;
+      agentCursorEl.classList.add(kind === 'click' ? 'pulse' : 'pulse-soft');
+      if (isClick) {
+        agentBurst.classList.add('go');
+        if (kind === 'dblclick') {
+          const seq = agentShowSeq;
+          setTimeout(() => {
+            if (seq !== agentShowSeq || agentLayer.hidden) return;
+            agentBurst.classList.remove('go', 'go-soft');
+            void agentBurst.offsetWidth;
+            agentBurst.classList.add('go');
+          }, 95);
+        }
+      } else if (isSoft) {
+        agentBurst.classList.add('go-soft');
+      }
+      scheduleAgentFade();
     };
     // Agent comments painted on the page: a shape around the target plus a floating text
     // tooltip the user reads in place (to indicate something, or ask about it). They persist
@@ -16772,6 +17044,7 @@
       clearTimeout(old.timer);
       old.els.forEach(el => el.remove());
       agentAnnotations.delete(id);
+      old.onRemove?.();
     };
     host._clearAgentAnnotations = () => { for (const id of [...agentAnnotations.keys()]) removeAgentAnnotation(id); };
     host._agentAnnotate = spec => {
@@ -16779,108 +17052,412 @@
       if (!w || !h || !spec?.viewport?.w || !spec?.viewport?.h || typeof spec.text !== 'string' || !spec.text) return false;
       const id = String(spec.id || 'main').slice(0, 40);
       removeAgentAnnotation(id);
+      agentPendingHide = false;
+      clearTimeout(agentHideTimer);
       agentLayer.hidden = false;
       agentLayer.classList.add('show');
       agentShowSeq++;
-      const els = [];
-      let anchorTop = null, anchorBottom = null, centerX = w / 2;
-      if (spec.rect) {
-        const rx = spec.rect.x / spec.viewport.w * w, ry = spec.rect.y / spec.viewport.h * h;
-        const rw = Math.max(12, spec.rect.width / spec.viewport.w * w), rh = Math.max(12, spec.rect.height / spec.viewport.h * h);
-        centerX = rx + rw / 2;
-        if (spec.shape === 'circle') {
-          const d = Math.max(rw, rh) * 1.3;
-          const el = document.createElement('div');
-          el.className = 'browser-agent-note-shape shape-circle';
-          Object.assign(el.style, { left: `${centerX - d / 2}px`, top: `${ry + rh / 2 - d / 2}px`, width: `${d}px`, height: `${d}px` });
-          agentNotes.append(el); els.push(el);
-          anchorTop = ry + rh / 2 - d / 2; anchorBottom = ry + rh / 2 + d / 2;
-        } else if (spec.shape === 'box') {
-          const el = document.createElement('div');
-          el.className = 'browser-agent-note-shape shape-box';
-          Object.assign(el.style, { left: `${rx - 6}px`, top: `${ry - 6}px`, width: `${rw + 12}px`, height: `${rh + 12}px` });
-          agentNotes.append(el); els.push(el);
-          anchorTop = ry - 6; anchorBottom = ry + rh + 6;
-        }
-      } else if (Number.isFinite(spec.x) && Number.isFinite(spec.y)) {
-        centerX = spec.x / spec.viewport.w * w;
-        anchorTop = anchorBottom = spec.y / spec.viewport.h * h;
+      const ann = { shape: spec.shape || 'box', shapeEl: null, bubble: null, bw: 0, bh: 0, resolve: typeof spec.resolve === 'function' ? spec.resolve : null, onRemove: typeof spec.onRemove === 'function' ? spec.onRemove : null, timer: 0, els: [] };
+      if (spec.rect && ann.shape !== 'none') {
+        ann.shapeEl = document.createElement('div');
+        ann.shapeEl.className = 'browser-agent-note-shape shape-' + ann.shape;
+        agentNotes.append(ann.shapeEl); ann.els.push(ann.shapeEl);
       }
-      const bubble = document.createElement('div');
-      bubble.className = 'browser-agent-note-bubble';
-      bubble.textContent = spec.text;
-      agentNotes.append(bubble); els.push(bubble);
-      const bw = bubble.offsetWidth || 180, bh = bubble.offsetHeight || 32;
-      const bx = Math.max(8, Math.min(w - bw - 8, centerX - bw / 2));
-      let by = anchorTop !== null ? anchorTop - bh - 10 : 8;
-      if (by < 8) by = anchorBottom !== null ? anchorBottom + 10 : 8;
-      Object.assign(bubble.style, { left: `${bx}px`, top: `${by}px` });
-      const timer = spec.ttl > 0 ? setTimeout(() => removeAgentAnnotation(id), spec.ttl * 1000) : 0;
-      agentAnnotations.set(id, { els, timer });
+      ann.bubble = document.createElement('div');
+      ann.bubble.className = 'browser-agent-note-bubble';
+      ann.bubble.textContent = spec.text;
+      agentNotes.append(ann.bubble); ann.els.push(ann.bubble);
+      layoutAgentAnnotation(ann, spec);
+      requestAnimationFrame(() => {
+        ann.shapeEl?.classList.add('in');
+        ann.bubble?.classList.add('in');
+      });
+      ann.timer = spec.ttl > 0 ? setTimeout(() => removeAgentAnnotation(id), spec.ttl * 1000) : 0;
+      agentAnnotations.set(id, ann);
+      if (ann.resolve || agentFollowBatch) startAgentFollow();
       return true;
+    };
+    const finishDive = (tx, ty, w, h) => {
+      agentRaf = 0;
+      agentPos.vx = 0; agentPos.vy = 0;
+      agentCursorLift.style.transform = '';
+      placeAgentCursor(tx, ty, w, h);
+      placeAgentBurst(tx, ty);
+      agentCursorEl.classList.add('is-idle');
+      if (agentPendingPulse) {
+        const k = agentPendingPulse;
+        agentPendingPulse = null;
+        triggerPulseNow(k);
+      } else {
+        scheduleAgentFade();
+      }
+      if (agentPendingHide) {
+        const seq = agentShowSeq;
+        clearTimeout(agentHideTimer);
+        agentHideTimer = setTimeout(() => { if (seq === agentShowSeq && agentPendingHide) hideAgentCursorNow(); }, 35);
+      }
     };
     host._animateAgentCursor = aim => new Promise(resolve => {
       const w = container.clientWidth, h = container.clientHeight;
       if (!w || !h || !aim?.viewport?.w || !aim?.viewport?.h || !Number.isFinite(aim.x) || !Number.isFinite(aim.y)) { resolve(false); return; }
-      const tx = Math.max(0, Math.min(w, aim.x / aim.viewport.w * w));
-      const ty = Math.max(0, Math.min(h, aim.y / aim.viewport.h * h));
+      const tx = aim.stay && agentPos.x !== null ? agentPos.x : Math.max(0, Math.min(w, aim.x / aim.viewport.w * w));
+      const ty = aim.stay && agentPos.y !== null ? agentPos.y : Math.max(0, Math.min(h, aim.y / aim.viewport.h * h));
       agentShowSeq++;
-      clearTimeout(agentLabelTimer); clearTimeout(agentTrailTimer);
+      agentPendingHide = false;
+      clearTimeout(agentLabelTimer); clearTimeout(agentTrailTimer); clearTimeout(agentHideTimer);
+      agentCursorEl.style.transition = '';
+      agentCursorEl.classList.remove('offscreen', 'is-idle');
       clearTimeout(agentWatchdog);
-      cancelAnimationFrame(agentRaf);
+      if (agentRaf) { cancelAnimationFrame(agentRaf); agentRaf = 0; }
+      const wasHidden = agentLayer.hidden;
       agentLayer.hidden = false;
-      agentLayer.querySelector('.browser-agent-trail').setAttribute('viewBox', `0 0 ${w} ${h}`);
-      agentCursorLabel.textContent = aim.label || 'Agent';
-      agentCursorLabel.style.opacity = '1';
-      clearTimeout(agentLabelTimer);
-      Object.assign(agentRipple.style, { left: `${tx}px`, top: `${ty}px` });
-      requestAnimationFrame(() => agentLayer.classList.add('show'));
-      const sx = agentPos.x ?? w / 2, sy = agentPos.y ?? h * 0.35;
-      const dist = Math.hypot(tx - sx, ty - sy);
-      agentTrail.style.opacity = '';
+      activeAgentCursorHosts.add(host);
+      setTrailViewBox(w, h);
+      const nextLabel = aim.label || 'Agent';
+      if (agentCursorLabel.textContent !== nextLabel) {
+        agentCursorLabel.textContent = nextLabel;
+        agentLabelW = Math.min(180, agentCursorLabel.offsetWidth || 80);
+      }
+      agentCursorLabel.classList.remove('is-faded');
+      placeAgentBurst(tx, ty);
+      const showSeq = agentShowSeq;
+      if (wasHidden || !agentLayer.classList.contains('show')) requestAnimationFrame(() => { if (showSeq === agentShowSeq && !agentLayer.hidden) agentLayer.classList.add('show'); });
+      const firstShow = agentPos.x === null;
+      const sx = firstShow ? Math.max(24, Math.min(w - 24, tx - 90)) : agentPos.x;
+      const sy = firstShow ? Math.max(24, ty - 70) : agentPos.y;
+      const dx = tx - sx, dy = ty - sy;
+      const dist = Math.hypot(dx, dy);
+      if (Array.isArray(aim.waypoints) && aim.waypoints.length >= 2) {
+        const scaled = aim.waypoints.map(wp => ({
+          x: Math.max(0, Math.min(w, wp.x / aim.viewport.w * w)),
+          y: Math.max(0, Math.min(h, wp.y / aim.viewport.h * h)),
+        }));
+        let totalLen = 0;
+        for (let i = 1; i < scaled.length; i++) {
+          totalLen += Math.hypot(scaled[i].x - scaled[i - 1].x, scaled[i].y - scaled[i - 1].y);
+        }
+        const firstWp = scaled[0], lastWp = scaled[scaled.length - 1];
+        if (agentReducedMotion() || totalLen < 1) {
+          agentCursorEl.classList.remove('is-pressed');
+          setTrailGrad(firstWp.x, firstWp.y, lastWp.x, lastWp.y);
+          setTrailPath(polyD(scaled));
+          agentTrailActive.style.opacity = '';
+          finishDive(lastWp.x, lastWp.y, w, h);
+          resolve(true);
+          return;
+        }
+        ghostCurrentTrail();
+        agentTrailActive.style.opacity = '';
+        if (aim.drag) agentCursorEl.classList.add('is-pressed');
+        placeAgentCursor(firstWp.x, firstWp.y, w, h);
+        const legs = scaled.length - 1;
+        const duration = Number.isFinite(aim.durationMs) && aim.durationMs > 0
+          ? Math.max(45, Math.min(5000, aim.durationMs))
+          : (scaled.length > 2 ? Math.min(280, legs * 18) : Math.max(55, Math.min(145, 45 + totalLen * 0.14)));
+        const startedAt = performance.now();
+        const settle = () => {
+          if (aim.drag) agentCursorEl.classList.remove('is-pressed');
+          setTrailGrad(firstWp.x, firstWp.y, lastWp.x, lastWp.y);
+          setTrailPath(polyD(scaled));
+          finishDive(lastWp.x, lastWp.y, w, h);
+          resolve(true);
+        };
+        const watchdog = agentWatchdog = setTimeout(() => { cancelAnimationFrame(agentRaf); settle(); }, duration + 260);
+        const step = now => {
+          const t = Math.min(1, (now - startedAt) / duration);
+          // Linear per-leg pacing matches browser-input.js and browser-act.js exactly.
+          const pos = t * legs;
+          const leg = Math.min(legs - 1, Math.floor(pos));
+          const frac = Math.min(1, pos - leg);
+          const a = scaled[leg], b = scaled[leg + 1];
+          const cx = a.x + (b.x - a.x) * frac;
+          const cy = a.y + (b.y - a.y) * frac;
+          const drawn = scaled.slice(0, leg + 1);
+          drawn.push({ x: cx, y: cy });
+          placeAgentCursor(cx, cy, w, h);
+          setTrailGrad(firstWp.x, firstWp.y, cx, cy);
+          setTrailPath(polyD(drawn));
+          if (t < 1) agentRaf = requestAnimationFrame(step);
+          else { clearTimeout(watchdog); settle(); }
+        };
+        agentRaf = requestAnimationFrame(step);
+        return;
+      }
       if (agentReducedMotion() || dist < 2) {
-        placeAgentCursor(tx, ty);
-        rotateAgentCursor(tx - sx, ty - sy, true);
-        agentTrail.setAttribute('d', `M ${sx} ${sy} L ${tx} ${ty}`);
-        scheduleAgentFade();
+        if (dist >= 1) {
+          setTrailGrad(sx, sy, tx, ty);
+          setTrailPath(`M ${sx.toFixed(1)} ${sy.toFixed(1)} L ${tx.toFixed(1)} ${ty.toFixed(1)}`);
+          agentTrailActive.style.opacity = '';
+        }
+        finishDive(tx, ty, w, h);
         resolve(true);
         return;
       }
-      // Skydive swoop: arc the dive above the straight line, bulging upward. Fast and tight.
-      const lift = Math.max(24, Math.min(120, dist * 0.3));
-      let px = -(ty - sy) / dist, py = (tx - sx) / dist;
+      ghostCurrentTrail();
+      agentTrailActive.style.opacity = '';
+      // Snappy Skydive cubic Bezier: carry momentum from any interrupted glide and arc cleanly upward.
+      const lift = Math.max(18, Math.min(96, dist * 0.24));
+      let px = -dy / dist, py = dx / dist;
       if (py > 0) { px = -px; py = -py; }
-      const cx = (sx + tx) / 2 + px * lift, cy = (sy + ty) / 2 + py * lift;
-      agentTrail.setAttribute('d', `M ${sx} ${sy} Q ${cx} ${cy} ${tx} ${ty}`);
-      agentTrail.style.strokeDasharray = '100';
-      agentTrail.style.strokeDashoffset = '100';
-      const duration = Math.max(110, Math.min(320, 90 + dist * 0.35));
+      const duration = Number.isFinite(aim.durationMs) ? Math.max(30, Math.min(400, aim.durationMs)) : Math.max(55, Math.min(125, 42 + dist * 0.13));
+      const mom = Math.min(0.45, duration / 400);
+      const hasVel = !firstShow && Math.hypot(agentPos.vx, agentPos.vy) > 0.08;
+      const c1x = hasVel ? sx + agentPos.vx * duration * mom : sx + dx * 0.32 + px * lift;
+      const c1y = hasVel ? sy + agentPos.vy * duration * mom : sy + dy * 0.32 + py * lift;
+      const c2x = sx + dx * 0.68 + px * lift * 0.72;
+      const c2y = sy + dy * 0.68 + py * lift * 0.72;
       const startedAt = performance.now();
-      // A minimized/occluded window pauses rAF; never stall the agent on the dive.
-      const watchdog = agentWatchdog = setTimeout(() => { cancelAnimationFrame(agentRaf); placeAgentCursor(tx, ty); rotateAgentCursor(tx - cx, ty - cy, true); scheduleAgentFade(); resolve(true); }, duration + 400);
+      let prevAt = startedAt, prevX = sx, prevY = sy;
+      const settle = () => {
+        setTrailGrad(sx, sy, tx, ty);
+        setTrailPath(`M ${sx.toFixed(1)} ${sy.toFixed(1)} C ${c1x.toFixed(1)} ${c1y.toFixed(1)} ${c2x.toFixed(1)} ${c2y.toFixed(1)} ${tx.toFixed(1)} ${ty.toFixed(1)}`);
+        finishDive(tx, ty, w, h);
+        resolve(true);
+      };
+      // A minimized/occluded window pauses rAF; never stall on the dive.
+      const watchdog = agentWatchdog = setTimeout(() => { cancelAnimationFrame(agentRaf); settle(); }, duration + 260);
+      const lerp = (a, b, t) => a + (b - a) * t;
       const step = now => {
         const t = Math.min(1, (now - startedAt) / duration);
-        const e = t * t * t * (t * (t * 6 - 15) + 10); // smootherstep: gentler accel/decel between steps
-        const u = 1 - e;
-        placeAgentCursor(u * u * sx + 2 * u * e * cx + e * e * tx, u * u * sy + 2 * u * e * cy + e * e * ty);
-        rotateAgentCursor(2 * u * (cx - sx) + 2 * e * (tx - cx), 2 * u * (cy - sy) + 2 * e * (ty - cy));
-        agentTrail.style.strokeDashoffset = String(100 * (1 - e));
+        // Fast launch, silky exponential settle (Skydive reflex feel).
+        const e = 1 - Math.pow(1 - t, 3.6);
+        const q0x = lerp(sx, c1x, e), q0y = lerp(sy, c1y, e);
+        const q1x = lerp(c1x, c2x, e), q1y = lerp(c1y, c2y, e);
+        const q2x = lerp(c2x, tx, e), q2y = lerp(c2y, ty, e);
+        const r0x = lerp(q0x, q1x, e), r0y = lerp(q0y, q1y, e);
+        const r1x = lerp(q1x, q2x, e), r1y = lerp(q1y, q2y, e);
+        const x = lerp(r0x, r1x, e), y = lerp(r0y, r1y, e);
+        const dt = Math.max(1, now - prevAt);
+        agentPos.vx = (x - prevX) / dt;
+        agentPos.vy = (y - prevY) / dt;
+        prevAt = now; prevX = x; prevY = y;
+        placeAgentCursor(x, y, w, h);
+        // Subtle altitude lift in the middle of the swoop arc.
+        const altitude = Math.sin(t * Math.PI);
+        agentCursorLift.style.transform = altitude > 0.01 ? `scale(${(1 + altitude * 0.11).toFixed(3)})` : '';
+        // Exact De Casteljau sub-curve keeps the comet head locked to the cursor apex with 0px lag.
+        setTrailGrad(sx, sy, x, y);
+        setTrailPath(`M ${sx.toFixed(1)} ${sy.toFixed(1)} C ${q0x.toFixed(1)} ${q0y.toFixed(1)} ${r0x.toFixed(1)} ${r0y.toFixed(1)} ${x.toFixed(1)} ${y.toFixed(1)}`);
         if (t < 1) agentRaf = requestAnimationFrame(step);
-        else { clearTimeout(watchdog); scheduleAgentFade(); resolve(true); }
+        else { clearTimeout(watchdog); settle(); }
       };
       agentRaf = requestAnimationFrame(step);
     });
-    host._agentCursorPulse = (kind, holdMs) => {
-      if (agentLayer.hidden) return;
-      agentCursorEl.classList.remove('pulse');
-      void agentCursorEl.offsetWidth;
-      agentCursorEl.classList.add('pulse');
-      if (kind === 'click') {
-        agentRipple.classList.remove('go');
-        void agentRipple.offsetWidth;
-        agentRipple.classList.add('go');
+    host._liveAgentCursor = ev => {
+      if (!ev) return;
+      const w = container.clientWidth, h = container.clientHeight;
+      if (!w || !h) return;
+      if (ev.kind === 'release') {
+        liveDragPts = null;
+        agentCursorEl.classList.remove('is-pressed');
+        return;
       }
-      scheduleAgentFade(); // trail fades at 3s, tooltip at 5s; the cursor itself stays until finish
+      agentShowSeq++;
+      agentPendingHide = false;
+      clearTimeout(agentLabelTimer); clearTimeout(agentTrailTimer); clearTimeout(agentHideTimer);
+      clearTimeout(agentWatchdog);
+      if (agentRaf) { cancelAnimationFrame(agentRaf); agentRaf = 0; }
+      agentCursorEl.style.transition = '';
+      agentCursorEl.classList.remove('offscreen', 'is-idle');
+      agentCursorLift.style.transform = '';
+      agentLayer.hidden = false;
+      activeAgentCursorHosts.add(host);
+      if (!agentLayer.classList.contains('show')) agentLayer.classList.add('show');
+      setTrailViewBox(w, h);
+      if (ev.label && agentCursorLabel.textContent !== ev.label) {
+        agentCursorLabel.textContent = ev.label;
+        agentLabelW = Math.min(180, agentCursorLabel.offsetWidth || 80);
+      }
+      agentCursorLabel.classList.remove('is-faded');
+      const appendLivePts = (pts, fallback) => {
+        if (!liveDragPts) liveDragPts = [];
+        const addPt = q => {
+          const prev = liveDragPts[liveDragPts.length - 1];
+          if (!prev || Math.hypot(q.x - prev.x, q.y - prev.y) >= 0.75) liveDragPts.push(q);
+        };
+        if (Array.isArray(pts) && pts.length) {
+          for (const raw of pts) {
+            if (Number.isFinite(raw?.x) && Number.isFinite(raw?.y)) addPt(toContainerPt(raw.x, raw.y, ev.zoom, w, h));
+          }
+        }
+        if (fallback) addPt(fallback);
+      };
+      const hasXY = Number.isFinite(ev.x) && Number.isFinite(ev.y);
+      const p = hasXY ? toContainerPt(ev.x, ev.y, ev.zoom, w, h) : null;
+      const firstShow = agentPos.x === null;
+      const prevX = firstShow && p ? Math.max(24, Math.min(w - 24, p.x - 75)) : agentPos.x;
+      const prevY = firstShow && p ? Math.max(24, p.y - 55) : agentPos.y;
+      if (ev.kind === 'dragStart' && p) {
+        ghostCurrentTrail();
+        agentTrailActive.style.opacity = '';
+        agentCursorEl.classList.add('is-pressed');
+        liveDragPts = [p];
+        setTrailPath('');
+        placeAgentCursor(p.x, p.y, w, h);
+        placeAgentBurst(p.x, p.y);
+        return;
+      }
+      if (ev.kind === 'dragMove' && p) {
+        agentCursorEl.classList.add('is-pressed');
+        if (!liveDragPts) liveDragPts = [agentPos.x !== null ? { x: agentPos.x, y: agentPos.y } : p];
+        appendLivePts(ev.pts, p);
+        placeAgentCursor(p.x, p.y, w, h);
+        if (liveDragPts.length >= 2) {
+          setTrailGrad(liveDragPts[0].x, liveDragPts[0].y, p.x, p.y);
+          setTrailPath(polyD(liveDragPts));
+          agentTrailActive.style.opacity = '';
+        }
+        return;
+      }
+      if (ev.kind === 'dragEnd' && p) {
+        if (ev.instant) { ghostCurrentTrail(); liveDragPts = []; }
+        else if (!liveDragPts) { liveDragPts = [agentPos.x !== null ? { x: agentPos.x, y: agentPos.y } : p]; }
+        appendLivePts(ev.pts, p);
+        agentCursorEl.classList.remove('is-pressed');
+        if (liveDragPts.length >= 2) {
+          setTrailGrad(liveDragPts[0].x, liveDragPts[0].y, p.x, p.y);
+          setTrailPath(polyD(liveDragPts));
+          agentTrailActive.style.opacity = '';
+        }
+        liveDragPts = null;
+        finishDive(p.x, p.y, w, h);
+        return;
+      }
+      if (ev.kind === 'moveStart' && p) {
+        const pressed = agentCursorEl.classList.contains('is-pressed');
+        if (!pressed || !liveDragPts) { ghostCurrentTrail(); liveDragPts = [p]; setTrailPath(''); }
+        else appendLivePts(null, p);
+        placeAgentCursor(p.x, p.y, w, h);
+        return;
+      }
+      if (ev.kind === 'moveStep' && p) {
+        if (!liveDragPts) liveDragPts = [agentPos.x !== null ? { x: agentPos.x, y: agentPos.y } : p];
+        appendLivePts(ev.pts, p);
+        placeAgentCursor(p.x, p.y, w, h);
+        if (liveDragPts.length >= 2) {
+          setTrailGrad(liveDragPts[0].x, liveDragPts[0].y, p.x, p.y);
+          setTrailPath(polyD(liveDragPts));
+          agentTrailActive.style.opacity = '';
+        }
+        return;
+      }
+      if (ev.kind === 'moveEnd' && p) {
+        if (!liveDragPts) liveDragPts = [agentPos.x !== null ? { x: agentPos.x, y: agentPos.y } : p];
+        appendLivePts(ev.pts, p);
+        if (liveDragPts.length >= 2) {
+          setTrailGrad(liveDragPts[0].x, liveDragPts[0].y, p.x, p.y);
+          setTrailPath(polyD(liveDragPts));
+          agentTrailActive.style.opacity = '';
+        }
+        if (agentCursorEl.classList.contains('is-pressed')) {
+          placeAgentCursor(p.x, p.y, w, h);
+          placeAgentBurst(p.x, p.y);
+          scheduleAgentFade();
+        } else {
+          liveDragPts = null;
+          finishDive(p.x, p.y, w, h);
+        }
+        return;
+      }
+      if (ev.kind === 'move' && p) {
+        if (agentCursorEl.classList.contains('is-pressed')) {
+          if (!liveDragPts) liveDragPts = [agentPos.x !== null ? { x: agentPos.x, y: agentPos.y } : p];
+          appendLivePts(null, p);
+          placeAgentCursor(p.x, p.y, w, h);
+          if (liveDragPts.length >= 2) {
+            setTrailGrad(liveDragPts[0].x, liveDragPts[0].y, p.x, p.y);
+            setTrailPath(polyD(liveDragPts));
+            agentTrailActive.style.opacity = '';
+          }
+          scheduleAgentFade();
+          return;
+        }
+        ghostCurrentTrail();
+        if (prevX !== null) drawCurvedTrail(prevX, prevY, p.x, p.y);
+        finishDive(p.x, p.y, w, h);
+        return;
+      }
+      if (ev.kind === 'click' && p) {
+        liveDragPts = null;
+        agentCursorEl.classList.remove('is-pressed');
+        ghostCurrentTrail();
+        if (prevX !== null) drawCurvedTrail(prevX, prevY, p.x, p.y);
+        placeAgentCursor(p.x, p.y, w, h);
+        placeAgentBurst(p.x, p.y);
+        agentCursorEl.classList.add('is-idle');
+        triggerPulseNow((ev.clickCount || 1) >= 2 ? 'dblclick' : 'click');
+        return;
+      }
+      if (ev.kind === 'mouseDown' && p) {
+        ghostCurrentTrail();
+        if (prevX !== null) drawCurvedTrail(prevX, prevY, p.x, p.y);
+        agentCursorEl.classList.add('is-pressed');
+        liveDragPts = [p];
+        placeAgentCursor(p.x, p.y, w, h);
+        placeAgentBurst(p.x, p.y);
+        triggerPulseNow('click');
+        return;
+      }
+      if (ev.kind === 'mouseUp' && p) {
+        agentCursorEl.classList.remove('is-pressed');
+        if (liveDragPts && liveDragPts.length >= 1) {
+          appendLivePts(null, p);
+          if (liveDragPts.length >= 2) {
+            setTrailGrad(liveDragPts[0].x, liveDragPts[0].y, p.x, p.y);
+            setTrailPath(polyD(liveDragPts));
+            agentTrailActive.style.opacity = '';
+          }
+        }
+        liveDragPts = null;
+        finishDive(p.x, p.y, w, h);
+        return;
+      }
+      if (ev.kind === 'wheel') {
+        liveDragPts = null;
+        if (p) {
+          if (prevX !== null && Math.hypot(p.x - prevX, p.y - prevY) >= 2) {
+            ghostCurrentTrail();
+            drawCurvedTrail(prevX, prevY, p.x, p.y);
+          }
+          placeAgentCursor(p.x, p.y, w, h);
+          placeAgentBurst(p.x, p.y);
+        } else if (agentPos.x === null) {
+          placeAgentCursor(w / 2, h / 2, w, h);
+          placeAgentBurst(w / 2, h / 2);
+        }
+        agentCursorEl.classList.add('is-idle');
+        triggerPulseNow('wheel');
+        return;
+      }
+      if (ev.kind === 'key' || ev.kind === 'type' || ev.kind === 'wait') {
+        if (p) {
+          if (prevX !== null && Math.hypot(p.x - prevX, p.y - prevY) >= 2) {
+            ghostCurrentTrail();
+            drawCurvedTrail(prevX, prevY, p.x, p.y);
+          }
+          placeAgentCursor(p.x, p.y, w, h);
+          placeAgentBurst(p.x, p.y);
+        } else if (agentPos.x === null) {
+          placeAgentCursor(w / 2, h / 2, w, h);
+          placeAgentBurst(w / 2, h / 2);
+        }
+        agentCursorEl.classList.add('is-idle');
+        triggerPulseNow(ev.kind === 'wait' ? 'wait' : ev.action || 'press');
+      }
+    };
+    host._agentCursorPulse = kind => {
+      if (agentLayer.hidden && !agentRaf) return;
+      if (agentRaf) { agentPendingPulse = kind; return; }
+      triggerPulseNow(kind);
+    };
+    host._setAgentCursorPressed = down => { agentCursorEl.classList.toggle('is-pressed', !!down); };
+    host._setAgentBusy = busy => {
+      const next = !!busy;
+      const wasBusy = agentBusy;
+      agentBusy = next;
+      if (wasBusy && !next && !agentLayer.hidden && (agentFollowBatch || agentFollow || agentAnnotations.size)) {
+        scheduleFollow(16, agentFollowSeq);
+      }
     };
     host._hideAgentCursor = hideAgentCursor;
   }
@@ -18196,6 +18773,7 @@
   }
   // A turn ended early. why: 'user' (Stop), 'crash' (the agent died mid-turn) or 'error' (its error row says so; no line).
   function markChatInterrupted(tab, why, at = Date.now()) {
+    hideAgentCursorsForPane(tab);
     tab.chat ||= { createdAt: Date.now() };
     tab.chat.interruptedAt = at;
     (tab.chat.interruptions ||= []).push({ at, why });
@@ -24492,6 +25070,7 @@
     const found = findTermById(id);
     // On screen = in the layout's visible tab, or a slot shown elsewhere (a chat's Ctrl+J terminal, a side chat panel).
     if (!found) return;
+    if (kind === 'agent') hideAgentCursorsForPane(found.term);
     const slot = document.getElementById('slot-' + id);
     // Hidden chat slots keep a layout box (visibility:hidden, workspace.css), so test real visibility, not client rects.
     if (document.hasFocus() && (isTermEntered(found.ws, id) || (!!slot && slot.checkVisibility({ visibilityProperty: true })))) return;
@@ -28878,6 +29457,143 @@
     return Object.keys(result).length ? result : undefined;
   }
 
+  const _agentGuestReady = new WeakMap(); // webview -> Set<window key>
+  async function execGuestCached(surface, key, fn, arg, userGesture = false) {
+    const src = fn._tvSrc || (fn._tvSrc = fn.toString());
+    const payload = JSON.stringify(arg);
+    const ready = _agentGuestReady.get(surface);
+    if (ready?.has(key)) {
+      const res = await surface.executeJavaScript(`(p=>{const r=window.${key};return r?r(document,p):{__tvInit:1}})(${payload})`, userGesture);
+      if (!res || res.__tvInit !== 1) return res;
+    }
+    const res = await surface.executeJavaScript(`(p=>{const f=(${src});window.${key}=f;return f(document,p)})(${payload})`, userGesture);
+    let set = _agentGuestReady.get(surface);
+    if (!set) {
+      set = new Set();
+      _agentGuestReady.set(surface, set);
+      const clear = () => set.clear();
+      surface.addEventListener?.('did-navigate', clear);
+      surface.addEventListener?.('dom-ready', clear);
+    }
+    set.add(key);
+    return res;
+  }
+
+  function waitWebviewNav(wv, mode, timeoutMs = 10000) {
+    if (!wv || typeof wv.addEventListener !== 'function') return Promise.resolve({ loaded: false, reason: 'No webview available' });
+    const ms = Math.max(100, Math.min(25000, Number.isFinite(timeoutMs) ? timeoutMs : 10000));
+    const readyEvent = mode === 'load' ? 'did-finish-load' : mode === 'history' ? 'did-navigate' : 'dom-ready';
+    return new Promise(resolve => {
+      let done = false;
+      const finish = value => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        wv.removeEventListener(readyEvent, onOk);
+        wv.removeEventListener('did-navigate-in-page', onInPage);
+        wv.removeEventListener('did-fail-load', onFail);
+        resolve(value);
+      };
+      const onOk = () => finish({ loaded: true });
+      const onInPage = e => { if (e?.isMainFrame !== false) finish({ loaded: true, inPage: true }); };
+      const onFail = e => {
+        if (e && (e.errorCode === -3 || e.isMainFrame === false)) return;
+        finish({ loaded: false, loadError: e?.errorDescription || `Load failed (${e?.errorCode ?? 'unknown'})` });
+      };
+      wv.addEventListener(readyEvent, onOk);
+      wv.addEventListener('did-navigate-in-page', onInPage);
+      wv.addEventListener('did-fail-load', onFail);
+      const timer = setTimeout(() => finish({ loaded: false, timedOut: true }), ms);
+    });
+  }
+
+  function parseSnapshotOptions(raw = {}) {
+    const o = raw && typeof raw === 'object' ? raw : {};
+    const options = {
+      maxChars: o.maxChars ?? 20000,
+      offset: o.offset ?? 0,
+      ...(o.full === true ? { full: true } : {}),
+      ...(o.noText === true ? { noText: true } : {}),
+      ...(o.noRects === true ? { noRects: true } : {}),
+      ...(o.shadow === false ? { shadow: false } : {}),
+      ...(o.viewportOnly === true ? { viewportOnly: true } : {}),
+      ...(typeof o.selector === 'string' && o.selector.trim() ? { selector: o.selector.trim() } : {}),
+      ...(o.maxLinks !== undefined ? { maxLinks: o.maxLinks } : {}),
+      ...(o.maxControls !== undefined ? { maxControls: o.maxControls } : {}),
+    };
+    if (!Number.isInteger(options.maxChars) || options.maxChars < 1 || options.maxChars > 100000 ||
+        !Number.isInteger(options.offset) || options.offset < 0) throw new Error('Use maxChars 1–100000 and a nonnegative integer offset');
+    if (options.selector !== undefined && options.selector.length > 500) throw new Error('selector must be max 500 chars');
+    return options;
+  }
+
+  async function readBrowserSurface(t, panelPage, rawOptions) {
+    const options = parseSnapshotOptions(rawOptions);
+    if (panelPage) {
+      const metadata = { paneId: t.id, type: 'chat', via: 'chat-panel', storedUrl: typeof chatPanelWebUrl === 'function' ? chatPanelWebUrl(t) : null };
+      try {
+        const wv = panelPage.querySelector('.cfp-webview');
+        if (!wv) throw new Error('Browser page has not been opened or loaded');
+        const snapshot = await execGuestCached(wv, '__tvSnap2', snapshotBrowserPage, options, false);
+        if (snapshot?.__tvError) throw new Error(snapshot.__tvError);
+        return { ...metadata, accessible: true, ...snapshot };
+      } catch (error) {
+        return { ...metadata, accessible: false, reason: error.message,
+          note: 'Only stored metadata is available; do not infer page content or search terms from it.' };
+      }
+    }
+    const metadata = { paneId: t.id, type: 'browser', storedUrl: t.url };
+    try {
+      const surface = t.browserContainer?.querySelector('.browser-surface');
+      let snapshot;
+      if (surface?.tagName?.toLowerCase() === 'webview') {
+        snapshot = await execGuestCached(surface, '__tvSnap2', snapshotBrowserPage, options, false);
+      } else if (t._viewCreated && window.electronAPI?.browserRead) {
+        snapshot = await window.electronAPI.browserRead(t.id, options);
+      } else if (surface) {
+        const doc = surface.contentDocument;
+        if (!doc) throw new Error('Cross-origin iframe content is inaccessible');
+        snapshot = snapshotBrowserPage(doc, options);
+      } else throw new Error('Browser page has not been opened or loaded');
+      if (snapshot?.__tvError) throw new Error(snapshot.__tvError);
+      return { ...metadata, accessible: true, ...snapshot };
+    } catch (error) {
+      return { ...metadata, accessible: false, reason: error.message,
+        note: 'Only stored metadata is available; do not infer page content or search terms from it.' };
+    }
+  }
+
+  function parseScreenshotOptions(raw) {
+    if (raw === undefined || raw === false) return null;
+    if (raw !== true && (typeof raw !== 'object' || Array.isArray(raw) || raw === null)) throw new Error('screenshot must be boolean or options object');
+    const o = raw === true ? {} : raw;
+    if (o.format !== undefined && o.format !== 'jpeg' && o.format !== 'png') throw new Error('format must be "jpeg" or "png"');
+    if (o.quality !== undefined && (!Number.isInteger(o.quality) || o.quality < 10 || o.quality > 100)) throw new Error('quality must be an integer 10–100');
+    if (o.maxWidth !== undefined && (!Number.isInteger(o.maxWidth) || o.maxWidth < 100 || o.maxWidth > 2560)) throw new Error('maxWidth must be an integer 100–2560');
+    let rect;
+    if (o.rect !== undefined) {
+      const r = o.rect;
+      if (!r || typeof r !== 'object' || Array.isArray(r) || !Number.isFinite(r.x) || !Number.isFinite(r.y) || !Number.isFinite(r.width) || !Number.isFinite(r.height) || r.x < 0 || r.y < 0 || r.width < 1 || r.height < 1) {
+        throw new Error('screenshot rect must be {x, y, width, height} with x,y >= 0 and width,height >= 1');
+      }
+      rect = { x: r.x, y: r.y, width: r.width, height: r.height };
+    }
+    return { format: o.format, quality: o.quality, maxWidth: o.maxWidth, ...(rect ? { rect } : {}) };
+  }
+
+  async function captureBrowserSurface(t, panelPage, opts) {
+    if (typeof window === 'undefined' || !window.electronAPI?.browserCapture) throw new Error('Screenshots require the TerminalVibe desktop app');
+    const surface = panelPage ? panelPage.querySelector('.cfp-webview') : t.browserContainer?.querySelector('.browser-surface');
+    let captureTarget = null;
+    if (surface?.tagName?.toLowerCase() === 'webview' && typeof surface.getWebContentsId === 'function') {
+      try { const id = surface.getWebContentsId(); if (Number.isInteger(id)) captureTarget = { webContentsId: id }; } catch {}
+    } else if (t._viewCreated) {
+      captureTarget = { viewId: t.id };
+    }
+    if (!captureTarget) throw new Error('Browser page is not ready for screenshot');
+    return window.electronAPI.browserCapture(captureTarget, opts);
+  }
+
   function agentBrowserUrl(value) {
     let url;
     try { url = typeof value === 'string' && new URL(value); } catch {}
@@ -28897,7 +29613,7 @@
           bounds: rect ? { x: rect.x, y: rect.y, width: rect.width, height: rect.height } : null };
       }) });
     if (method === 'list') return {
-      capabilities: { launchAsTab: true, launchIntoWorkspace: true, launchBesidePane: true, paneSizing: true, panePlacement: true, compactPanes: true, browserRead: true, browserLaunch: true, browserNavigate: true, browserAct: true, secretRequest: true },
+      capabilities: { launchAsTab: true, launchIntoWorkspace: true, launchBesidePane: true, paneSizing: true, panePlacement: true, compactPanes: true, browserRead: true, browserLaunch: true, browserNavigate: true, browserAct: true, browserBatch: true, browserNativeInput: true, browserScreenshot: true, secretRequest: true },
       minimumPaneSize: { width: SPLIT_MIN_PX, height: SPLIT_MIN_PX },
       activeWorkspaceId: activeWsId,
       activePaneId: findWs(activeWsId)?.activeTermId || null,
@@ -29061,73 +29777,261 @@
       return { paneId: t.id };
     }
     if (method === 'navigate') {
-      const url = agentBrowserUrl(p.url);
+      const navAction = p.action !== undefined ? String(p.action).toLowerCase() : null;
+      if (navAction !== null && !['back', 'forward', 'reload', 'stop'].includes(navAction)) throw new Error('navigate action must be "back", "forward", "reload", or "stop"');
+      const url = navAction ? null : agentBrowserUrl(p.url);
+      if (p.wait !== undefined && p.wait !== false && p.wait !== true && p.wait !== 'dom' && p.wait !== 'load') throw new Error('wait must be true, false, "dom", or "load"');
+      if (p.read !== undefined && typeof p.read !== 'boolean' && (typeof p.read !== 'object' || Array.isArray(p.read) || p.read === null)) throw new Error('read must be boolean or snapshot options object');
+      const wantWait = navAction !== 'stop' && (p.wait === true || p.wait === 'dom' || p.wait === 'load' || ((!!p.read || !!p.screenshot) && p.wait !== false));
+      const readOpts = p.read === true ? { maxChars: 4000 } : (p.read || null);
+      if (readOpts) parseSnapshotOptions(readOpts);
+      const shotOpts = parseScreenshotOptions(p.screenshot);
+      const focusPane = () => {
+        if (typeof activeWsId === 'undefined' || activeWsId !== wsp.id) activateWorkspace(wsp.id);
+        if (wsp.activeTermId !== t.id) activateTerminal(wsp.id, t.id);
+      };
+      const runHistory = (wv, viewId) => {
+        if (wv?.tagName?.toLowerCase() === 'webview') {
+          if (navAction === 'back') { if (!wv.canGoBack?.()) return { navigated: false, reason: 'No previous page in history' }; wv.goBack(); }
+          else if (navAction === 'forward') { if (!wv.canGoForward?.()) return { navigated: false, reason: 'No forward page in history' }; wv.goForward(); }
+          else if (navAction === 'reload') wv.reload();
+          else if (navAction === 'stop') wv.stop?.();
+          _agentGuestReady.delete(wv);
+          return { navigated: true };
+        }
+        if (viewId && window.electronAPI) {
+          if (navAction === 'back') window.electronAPI.browserBack?.(viewId);
+          else if (navAction === 'forward') window.electronAPI.browserForward?.(viewId);
+          else if (navAction === 'reload') window.electronAPI.browserReload?.(viewId);
+          return { navigated: true };
+        }
+        return { navigated: false, reason: `Browser ${navAction} is unavailable for this pane` };
+      };
       // A chat pane navigates its right-panel browser, merged into the chat tab (opened here if
       // none is up), so the conversation and the page under the agent stay side by side.
       if (t.threadHistory && typeof chatPanelWebPage === 'function' && typeof openChatBrowserPanel === 'function') {
-        const page = chatPanelWebPage(t);
+        let page = chatPanelWebPage(t);
+        if (navAction) {
+          if (!page) throw new Error('Chat pane has no open right-panel browser');
+          page._stopAgentFollow?.();
+          const wv = page.querySelector('.cfp-webview');
+          const waitMode = (navAction === 'back' || navAction === 'forward') && p.wait !== 'load' ? 'history' : p.wait;
+          const waitPromise = wantWait ? waitWebviewNav(wv, waitMode, p.timeoutMs) : null;
+          const hist = runHistory(wv, null);
+          if (!hist.navigated) return { paneId: t.id, type: 'chat', via: 'chat-panel', action: navAction, navigated: false, reason: hist.reason, url: chatPanelWebUrl?.(t) || '' };
+          focusPane();
+          const navState = waitPromise ? await waitPromise : null;
+          const [snapshot, screenshot] = await Promise.all([
+            readOpts ? readBrowserSurface(t, page, readOpts) : null,
+            shotOpts ? captureBrowserSurface(t, page, shotOpts) : null,
+          ]);
+          return { paneId: t.id, type: 'chat', via: 'chat-panel', action: navAction, url: chatPanelWebUrl?.(t) || '', navigated: true, ...(navState || {}), ...(snapshot ? { snapshot } : {}), ...(screenshot ? { screenshot } : {}) };
+        }
+        let waitPromise = null;
         if (page) {
+          page._stopAgentFollow?.();
           const wv = page.querySelector('.cfp-webview'), input = page.querySelector('.cfp-web-url');
           if (input) input.value = url;
+          _agentGuestReady.delete(wv);
+          if (wantWait) waitPromise = waitWebviewNav(wv, p.wait, p.timeoutMs);
           try { if (page._webReady && wv.loadURL) wv.loadURL(url)?.catch(() => {}); else wv.src = url; } catch { try { wv.src = url; } catch {} }
-          if (typeof activateChatPanelTab === 'function') activateChatPanelTab(page);
-        } else openChatBrowserPanel(t, url);
-        activateWorkspace(wsp.id);
-        activateTerminal(wsp.id, t.id);
+          if (page.hidden !== false && typeof activateChatPanelTab === 'function') activateChatPanelTab(page);
+        } else {
+          page = openChatBrowserPanel(t, url) || chatPanelWebPage(t);
+          if (wantWait && page) waitPromise = waitWebviewNav(page.querySelector('.cfp-webview'), p.wait, p.timeoutMs);
+        }
+        focusPane();
         saveState();
+        const navState = waitPromise ? await waitPromise : null;
+        const [snapshot, screenshot] = await Promise.all([
+          readOpts && page ? readBrowserSurface(t, page, readOpts) : null,
+          shotOpts && page ? captureBrowserSurface(t, page, shotOpts) : null,
+        ]);
         return { paneId: t.id, type: 'chat', via: 'chat-panel', url, navigated: true,
-          note: 'Navigation requested in the chat right-panel browser; page load success is not confirmed.' };
+          ...(navState || {}), ...(snapshot ? { snapshot } : {}), ...(screenshot ? { screenshot } : {}),
+          ...(!wantWait ? { note: 'Navigation requested in the chat right-panel browser; page load success is not confirmed.' } : {}) };
       }
       if (t.type !== 'browser') throw new Error('Expected a browser pane or a chat pane (its right-panel browser opens merged in the chat tab)');
+      t._stopAgentFollow?.();
+      const surface = t.browserContainer?.querySelector('.browser-surface');
+      if (navAction) {
+        const waitMode = (navAction === 'back' || navAction === 'forward') && p.wait !== 'load' ? 'history' : p.wait;
+        const waitPromise = wantWait && surface?.tagName?.toLowerCase() === 'webview' ? waitWebviewNav(surface, waitMode, p.timeoutMs) : null;
+        const hist = runHistory(surface, t._viewCreated ? t.id : null);
+        if (!hist.navigated) return { paneId: t.id, type: 'browser', action: navAction, navigated: false, reason: hist.reason, url: t.url };
+        const navState = waitPromise ? await waitPromise : null;
+        const [snapshot, screenshot] = await Promise.all([
+          readOpts ? readBrowserSurface(t, null, readOpts) : null,
+          shotOpts ? captureBrowserSurface(t, null, shotOpts) : null,
+        ]);
+        const liveUrl = (surface?.tagName?.toLowerCase() === 'webview' ? (() => { try { return surface.getURL(); } catch { return ''; } })() : '') || snapshot?.url || t.url;
+        return { paneId: t.id, type: 'browser', action: navAction, url: liveUrl, navigated: true, ...(navState || {}), ...(snapshot ? { snapshot } : {}), ...(screenshot ? { screenshot } : {}) };
+      }
+      const waitPromise = wantWait && surface?.tagName?.toLowerCase() === 'webview' ? waitWebviewNav(surface, p.wait, p.timeoutMs) : null;
+      if (surface) _agentGuestReady.delete(surface);
       if (t._loadUrl) await t._loadUrl(url);
       else t.url = url; // A lazy, unopened tab loads this URL on first display.
       saveState();
+      const navState = waitPromise ? await waitPromise : null;
+      const [snapshot, screenshot] = await Promise.all([
+        readOpts ? readBrowserSurface(t, null, readOpts) : null,
+        shotOpts ? captureBrowserSurface(t, null, shotOpts) : null,
+      ]);
       return { paneId: t.id, type: 'browser', url, navigated: true,
-        note: 'Navigation requested; page load success is not confirmed.' };
+        ...(navState || {}), ...(snapshot ? { snapshot } : {}), ...(screenshot ? { screenshot } : {}),
+        ...(!wantWait ? { note: 'Navigation requested; page load success is not confirmed.' } : {}) };
     }
     if (method === 'act') {
       // A chat pane acts on the browser merged into its right panel, when one is open there.
       const panelPage = t.type !== 'browser' && t.threadHistory && typeof chatPanelWebPage === 'function' ? chatPanelWebPage(t) : null;
       if (t.type !== 'browser' && !panelPage) throw new Error('Expected a browser pane or a chat pane with an open right-panel browser (navigate one there first)');
-      const action = p.action;
-      if (!['click', 'type', 'scroll', 'hover', 'press', 'wait'].includes(action)) throw new Error('action must be one of click, type, scroll, hover, press, wait');
-      const target = (p.target && typeof p.target === 'object' && !Array.isArray(p.target)) ? p.target : {};
-      const hasTarget = target.ref !== undefined || target.selector !== undefined || target.text !== undefined || target.label !== undefined || (Number.isFinite(target.x) && Number.isFinite(target.y));
-      if (['click', 'type', 'hover'].includes(action) && !hasTarget) throw new Error('click, type and hover need a target: {ref} from a browser read, {selector}, {text}, {label}, or {x, y} in page coordinates');
-      if (target.selector !== undefined && (typeof target.selector !== 'string' || !target.selector.trim() || target.selector.length > 500)) throw new Error('target.selector must be a CSS selector string (max 500 chars)');
-      if (target.text !== undefined && (typeof target.text !== 'string' || !target.text.trim() || target.text.length > 200)) throw new Error('target.text must be non-empty text (max 200 chars)');
-      if (target.label !== undefined && (typeof target.label !== 'string' || !target.label.trim() || target.label.length > 200)) throw new Error('target.label must be non-empty text (max 200 chars)');
-      if (target.ref !== undefined && (typeof target.ref !== 'string' || !/^[a-z]\d+$/.test(target.ref))) throw new Error('target.ref must be a ref from a browser read (e.g. "c0", "l2")');
-      if (target.x !== undefined || target.y !== undefined) {
-        if (!Number.isFinite(target.x) || !Number.isFinite(target.y) || target.x < 0 || target.y < 0) throw new Error('target.x and target.y must be nonnegative page coordinates');
-      }
-      if (action === 'type' && (typeof p.text !== 'string' || p.text.length > 2000)) throw new Error('type needs text (max 2000 chars)');
-      if (action === 'press' && (typeof p.key !== 'string' || !p.key.trim() || p.key.length > 20)) throw new Error('press needs a key (single character or Enter, Escape, Tab, Backspace, ArrowUp, …)');
       if (p.finish !== undefined && typeof p.finish !== 'boolean') throw new Error('finish must be boolean (true on the last act of a workflow fades the cursor)');
-      if (action === 'scroll') {
-        for (const axis of ['dy', 'dx']) if (p[axis] !== undefined && (!Number.isFinite(p[axis]) || Math.abs(p[axis]) > 100000)) throw new Error(`${axis} must be a finite pixel amount (max 100000)`);
-      }
-      let waitMs = 500;
-      if (action === 'wait') {
-        waitMs = p.ms === undefined ? 500 : p.ms;
-        if (!Number.isInteger(waitMs) || waitMs < 0 || waitMs > 10000) throw new Error('wait ms must be an integer 0–10000');
-      }
-      if (typeof actOnBrowserPage !== 'function') return { paneId: t.id, action, acted: false, reason: 'The running page lacks browserAct support; refresh the page or restart Electron to load the update.' };
-      // Live preview: bring the tab (or the chat, panel page up) forward so the user watches.
-      activateWorkspace(wsp.id);
-      activateTerminal(wsp.id, t.id);
-      if (panelPage && typeof activateChatPanelTab === 'function') activateChatPanelTab(panelPage);
+      if (p.read !== undefined && typeof p.read !== 'boolean' && (typeof p.read !== 'object' || Array.isArray(p.read) || p.read === null)) throw new Error('read must be boolean or snapshot options object');
+      const isBatch = Array.isArray(p.steps);
+      const isWheelTicks = p.action === 'wheel' && Number.isInteger(p.steps);
+      if (p.steps !== undefined && !isWheelTicks && (!isBatch || p.steps.length < 1 || p.steps.length > 100)) throw new Error('steps must be an array of 1–100 action objects');
+      const paceMs = p.paceMs === undefined ? 0 : p.paceMs;
+      if (!Number.isFinite(paceMs) || paceMs < 0 || paceMs > 2000) throw new Error('paceMs must be 0–2000');
+      const readOpts = p.read === true ? { maxChars: 4000 } : (p.read || null);
+      if (readOpts) parseSnapshotOptions(readOpts);
+      const shotOpts = parseScreenshotOptions(p.screenshot);
+      const VALID_ACTIONS = ['click', 'dblclick', 'type', 'paste', 'select', 'check', 'scroll', 'wheel', 'hover', 'move', 'mouseDown', 'mouseUp', 'press', 'keyDown', 'keyUp', 'back', 'forward', 'reload', 'wait', 'waitFor', 'comment', 'drag', 'release'];
+      const hasAnyTarget = obj => !!(obj && typeof obj === 'object' && !Array.isArray(obj) && (obj.ref !== undefined || obj.selector !== undefined || obj.text !== undefined || obj.label !== undefined || obj.role !== undefined || (Number.isFinite(obj.x) && Number.isFinite(obj.y))));
+      const checkTargetFields = (obj, prefix) => {
+        if (obj.selector !== undefined && (typeof obj.selector !== 'string' || !obj.selector.trim() || obj.selector.length > 500)) throw new Error(`${prefix}.selector must be a CSS selector string (max 500 chars)`);
+        if (obj.text !== undefined && (typeof obj.text !== 'string' || !obj.text.trim() || obj.text.length > 200)) throw new Error(`${prefix}.text must be non-empty text (max 200 chars)`);
+        if (obj.label !== undefined && (typeof obj.label !== 'string' || !obj.label.trim() || obj.label.length > 200)) throw new Error(`${prefix}.label must be non-empty text (max 200 chars)`);
+        if (obj.role !== undefined && (typeof obj.role !== 'string' || !/^[a-zA-Z][\w-]{0,31}$/.test(obj.role.trim()))) throw new Error(`${prefix}.role must be an ARIA role name (e.g. "button", "textbox", "tab")`);
+        if (obj.name !== undefined && (typeof obj.name !== 'string' || !obj.name.trim() || obj.name.length > 200)) throw new Error(`${prefix}.name must be non-empty text (max 200 chars)`);
+        if (obj.nth !== undefined && (!Number.isInteger(obj.nth) || obj.nth < 0 || obj.nth > 500)) throw new Error(`${prefix}.nth must be an integer 0–500`);
+        if (obj.exact !== undefined && typeof obj.exact !== 'boolean') throw new Error(`${prefix}.exact must be boolean`);
+        if (obj.offset !== undefined) {
+          if (!obj.offset || typeof obj.offset !== 'object' || Array.isArray(obj.offset) || !Number.isFinite(obj.offset.x) || !Number.isFinite(obj.offset.y) || Math.abs(obj.offset.x) > 10000 || Math.abs(obj.offset.y) > 10000) {
+            throw new Error(`${prefix}.offset must be {x, y} finite pixel offsets (max 10000)`);
+          }
+        }
+        if (obj.ref !== undefined && (typeof obj.ref !== 'string' || !/^[a-z]\d+$/.test(obj.ref))) throw new Error(`${prefix}.ref must be a ref from a browser read (e.g. "c0", "l2")`);
+        if (obj.x !== undefined || obj.y !== undefined) {
+          if (!Number.isFinite(obj.x) || !Number.isFinite(obj.y) || obj.x < 0 || obj.y < 0) throw new Error(`${prefix}.x and ${prefix}.y must be nonnegative page coordinates`);
+        }
+      };
+      const VALID_MODS = new Set(['ctrl', 'control', 'ctl', 'shift', 'alt', 'option', 'opt', 'meta', 'cmd', 'command', 'super', 'win', 'os', 'mod', 'cmdorctrl', 'commandorcontrol']);
+      const checkModifiers = mods => {
+        if (mods === undefined) return;
+        if (!Array.isArray(mods) || mods.length > 8 || mods.some(m => typeof m !== 'string' || !VALID_MODS.has(m.trim().toLowerCase()))) {
+          throw new Error('modifiers must be an array of modifier names (ctrl, shift, alt, meta, mod)');
+        }
+      };
+      const checkButton = btn => {
+        if (btn === undefined) return;
+        if (typeof btn !== 'string' || !['left', 'right', 'middle'].includes(btn.toLowerCase())) {
+          throw new Error('button must be "left", "right", or "middle"');
+        }
+      };
+      const validateStep = s => {
+        if (!s || typeof s !== 'object' || Array.isArray(s)) throw new Error('Each step must be an object');
+        const action = s.action;
+        if (!VALID_ACTIONS.includes(action)) throw new Error(`action must be one of ${VALID_ACTIONS.join(', ')}`);
+        const target = (s.target && typeof s.target === 'object' && !Array.isArray(s.target)) ? s.target : {};
+        const hasTarget = hasAnyTarget(target);
+        if (['click', 'dblclick', 'hover', 'move', 'comment', 'select', 'check'].includes(action) && !hasTarget) {
+          throw new Error(`${action} needs a target: {ref} from a browser read, {selector}, {role}, {text}, {label}, or {x, y} in page coordinates`);
+        }
+        if (action === 'waitFor' && !hasTarget && !(typeof s.urlContains === 'string' && s.urlContains.length)) {
+          throw new Error('waitFor needs a target or urlContains');
+        }
+        checkTargetFields(target, 'target');
+        checkModifiers(s.modifiers);
+        checkButton(s.button);
+        if (s.clickCount !== undefined && (!Number.isInteger(s.clickCount) || s.clickCount < 1 || s.clickCount > 3)) throw new Error('clickCount must be an integer 1–3');
+        if (action === 'type') {
+          if (typeof s.text !== 'string' || s.text.length > 10000) throw new Error('type needs text (max 10000 chars)');
+          if (s.delayMs !== undefined && (!Number.isFinite(s.delayMs) || s.delayMs < 0 || s.delayMs > 200)) throw new Error('type delayMs must be 0–200');
+        }
+        if (action === 'paste' && (typeof s.text !== 'string' || s.text.length > 100000)) throw new Error('paste needs text (max 100000 chars)');
+        if (action === 'select' && s.value === undefined && s.label === undefined && s.text === undefined && s.index === undefined) throw new Error('select needs value, label (or text), or index');
+        if (action === 'check' && s.checked !== undefined && typeof s.checked !== 'boolean') throw new Error('check checked must be boolean');
+        if (['press', 'keyDown', 'keyUp'].includes(action)) {
+          if (typeof s.key !== 'string' || !s.key.length || (s.key !== ' ' && !s.key.trim()) || s.key.length > 64) {
+            throw new Error(`${action} needs a key (e.g. "a", "Enter", "Ctrl+Shift+z", "Mod+a", "ArrowUp", "Space", "F2")`);
+          }
+          if (action === 'press' && s.repeat !== undefined && (!Number.isInteger(s.repeat) || s.repeat < 1 || s.repeat > 50)) throw new Error('press repeat must be an integer 1–50');
+          if (action === 'press' && s.holdMs !== undefined && (!Number.isFinite(s.holdMs) || s.holdMs < 0 || s.holdMs > 5000)) throw new Error('press holdMs must be 0–5000');
+        }
+        if (action === 'comment') {
+          if (typeof s.text !== 'string' || !s.text.trim() || s.text.length > 300) throw new Error('comment needs text (max 300 chars)');
+          if (s.shape !== undefined && !['box', 'circle', 'none'].includes(s.shape)) throw new Error('comment shape must be box, circle or none');
+          if (s.id !== undefined && (typeof s.id !== 'string' || s.id.length > 40)) throw new Error('comment id must be a short string (max 40 chars)');
+          if (s.ttl !== undefined && (!Number.isFinite(s.ttl) || s.ttl < 0 || s.ttl > 300)) throw new Error('comment ttl must be seconds 0–300 (0 persists until finish)');
+        }
+        if (action === 'scroll' || action === 'wheel') {
+          for (const axis of ['dy', 'dx']) if (s[axis] !== undefined && (!Number.isFinite(s[axis]) || Math.abs(s[axis]) > 100000)) throw new Error(`${axis} must be a finite pixel amount (max 100000)`);
+          const wheelTicks = s.ticks !== undefined ? s.ticks : s.steps;
+          if (action === 'wheel' && wheelTicks !== undefined && (!Number.isInteger(wheelTicks) || wheelTicks < 1 || wheelTicks > 40)) throw new Error('wheel ticks/steps must be an integer 1–40');
+        }
+        if (action === 'move' || action === 'hover') {
+          if (s.segments !== undefined && (!Number.isInteger(s.segments) || s.segments < 1 || s.segments > 200)) throw new Error(`${action} segments must be an integer 1–200`);
+          if (s.durationMs !== undefined && (!Number.isFinite(s.durationMs) || s.durationMs < 0 || s.durationMs > 5000)) throw new Error(`${action} durationMs must be 0–5000`);
+        }
+        if (action === 'drag') {
+          const hasPoints = Array.isArray(s.points);
+          if (hasPoints) {
+            if (s.points.length < 2 || s.points.length > 200) throw new Error('drag points must be an array of 2–200 targets');
+            for (let i = 0; i < s.points.length; i++) {
+              if (!hasAnyTarget(s.points[i])) throw new Error(`drag points[${i}] needs {ref|selector|text|label|x,y}`);
+              checkTargetFields(s.points[i], `points[${i}]`);
+            }
+          } else {
+            if (!hasTarget) throw new Error('drag needs a target (start) and "to" (end), or a "points" array of 2–200 points');
+            const to = (s.to && typeof s.to === 'object' && !Array.isArray(s.to)) ? s.to : {};
+            if (!hasAnyTarget(to)) throw new Error('drag needs a "to" target: {ref} from a browser read, {selector}, {text}, {label}, or {x, y} in page coordinates');
+            checkTargetFields(to, 'to');
+          }
+          if (s.segments !== undefined && (!Number.isInteger(s.segments) || s.segments < 1 || s.segments > 200)) throw new Error('drag segments must be an integer 1–200');
+          if (s.durationMs !== undefined && (!Number.isFinite(s.durationMs) || s.durationMs < 0 || s.durationMs > 5000)) throw new Error('drag durationMs must be 0–5000');
+          if (s.html5 !== undefined && typeof s.html5 !== 'boolean') throw new Error('drag html5 must be boolean');
+        }
+        let waitMs = 500;
+        if (action === 'wait') {
+          waitMs = s.ms === undefined ? 500 : s.ms;
+          if (!Number.isInteger(waitMs) || waitMs < 0 || waitMs > 10000) throw new Error('wait ms must be an integer 0–10000');
+        }
+        if (action === 'waitFor') {
+          if (s.timeoutMs !== undefined && (!Number.isFinite(s.timeoutMs) || s.timeoutMs < 0 || s.timeoutMs > 15000)) throw new Error('waitFor timeoutMs must be 0–15000');
+          if (s.enabled !== undefined && typeof s.enabled !== 'boolean') throw new Error('waitFor enabled must be boolean');
+          if (s.urlContains !== undefined && (typeof s.urlContains !== 'string' || !s.urlContains.length || s.urlContains.length > 500)) throw new Error('waitFor urlContains must be a non-empty string (max 500 chars)');
+        }
+        return { s, action, target, hasTarget, waitMs };
+      };
+      const rawSteps = isBatch ? p.steps : [p];
+      const steps = rawSteps.map(validateStep);
+      if (typeof actOnBrowserPage !== 'function') return { paneId: t.id, ...(isBatch ? { ok: false, results: [] } : { action: steps[0].action, acted: false }), reason: 'The running page lacks browserAct support; refresh the page or restart Electron to load the update.' };
+      // Live preview: bring the tab (or the chat, panel page up) forward only when not already active.
+      if (typeof activeWsId === 'undefined' || activeWsId !== wsp.id) activateWorkspace(wsp.id);
+      if (wsp.activeTermId !== t.id) activateTerminal(wsp.id, t.id);
+      if (panelPage && panelPage.hidden !== false && typeof activateChatPanelTab === 'function') activateChatPanelTab(panelPage);
       const cursorHost = panelPage || t;
+      if (cursorHost) cursorHost._agentCursorWsId = wsp.id;
+      const hasLiveCursor = () => typeof window !== 'undefined' && typeof window.electronAPI?.onBrowserCursorEvent === 'function' && typeof cursorHost._liveAgentCursor === 'function';
+      const via = panelPage ? { via: 'chat-panel' } : {};
       const aimUrl = () => panelPage ? (typeof chatPanelWebUrl === 'function' ? chatPanelWebUrl(t) : '') || '' : t.url;
-      const guestParams = { action, phase: 'resolve',
-        ...(hasTarget ? { target } : {}),
-        ...(action === 'type' ? { text: p.text, clear: p.clear !== false, submit: p.submit === true } : {}),
-        ...(action === 'press' ? { key: p.key } : {}),
-        ...(action === 'scroll' ? { dy: p.dy, dx: p.dx } : {}) };
-      const runGuest = async params => {
-        const surface = panelPage ? panelPage.querySelector('.cfp-webview') : t.browserContainer?.querySelector('.browser-surface');
+      const getSurface = () => panelPage ? panelPage.querySelector('.cfp-webview') : t.browserContainer?.querySelector('.browser-surface');
+      const getNativeTarget = () => {
+        if (typeof window === 'undefined' || !window.electronAPI?.browserInput) return null;
+        const surface = getSurface();
+        let nt = null;
+        if (surface?.tagName?.toLowerCase() === 'webview' && typeof surface.getWebContentsId === 'function') {
+          try { const id = surface.getWebContentsId(); if (Number.isInteger(id)) nt = { webContentsId: id }; } catch {}
+        } else if (t._viewCreated) {
+          nt = { viewId: t.id };
+        }
+        if (nt && typeof registerLiveAgentCursor === 'function') registerLiveAgentCursor(nt, cursorHost, wsp.id);
+        return nt;
+      };
+      const runGuest = async (params, userGesture = false) => {
+        const surface = getSurface();
         if (surface?.tagName?.toLowerCase() === 'webview') {
-          return surface.executeJavaScript(`(${actOnBrowserPage.toString()})(document, ${JSON.stringify(params)})`);
+          return execGuestCached(surface, '__tvAct2', actOnBrowserPage, params, userGesture);
         } else if (t._viewCreated && window.electronAPI?.browserAct) {
           return window.electronAPI.browserAct(t.id, params);
         } else if (surface) {
@@ -29137,82 +30041,574 @@
         }
         throw new Error('Browser page has not been opened or loaded');
       };
-      const verb = action === 'click' ? 'Click' : action === 'type' ? `Type “${String(p.text).slice(0, 24)}”` : action === 'hover' ? 'Hover' : action === 'scroll' ? 'Scroll' : action === 'press' ? `Press ${p.key}` : `Wait ${waitMs}ms`;
-      try {
+      const runNative = (op) => {
+        const nt = getNativeTarget();
+        return nt ? window.electronAPI.browserInput(nt, op) : null;
+      };
+      // Chromium's InputRouter is FIFO, so consecutive native sendInputEvent calls need 0ms
+      // between them; only flush briefly before crossing to a DOM read, screenshot, or return.
+      let nativeDirty = false;
+      let lastZoom = 1, lastViewport = null, lastUrl = null, lastTitle = '';
+      const flushIfDirty = async () => {
+        if (!nativeDirty) return;
+        nativeDirty = false;
+        await new Promise(resolve => setTimeout(resolve, 6));
+      };
+      const getFastViewport = () => {
+        if (lastViewport && lastViewport.w > 0 && lastViewport.h > 0) return lastViewport;
+        const surface = getSurface();
+        const w = surface?.clientWidth || (panelPage ? panelPage.querySelector('.cfp-web-body')?.clientWidth : t.browserContainer?.querySelector('.browser-content')?.clientWidth) || 1;
+        const h = surface?.clientHeight || (panelPage ? panelPage.querySelector('.cfp-web-body')?.clientHeight : t.browserContainer?.querySelector('.browser-content')?.clientHeight) || 1;
+        return { w: Math.max(1, Math.round(w / lastZoom)), h: Math.max(1, Math.round(h / lastZoom)) };
+      };
+      const syncMeta = () => {
+        const surface = getSurface();
+        if (surface?.tagName?.toLowerCase() === 'webview') {
+          try { const u = surface.getURL?.(); if (u) lastUrl = u; } catch {}
+          try { const ti = surface.getTitle?.(); if (typeof ti === 'string') lastTitle = ti; } catch {}
+        }
+        return { url: lastUrl || aimUrl(), title: lastTitle };
+      };
+      const isPurePoint = obj => !!(obj && typeof obj === 'object' && !Array.isArray(obj)
+        && Number.isFinite(obj.x) && Number.isFinite(obj.y)
+        && obj.ref === undefined && obj.selector === undefined && obj.role === undefined
+        && obj.text === undefined && obj.label === undefined && obj.offset === undefined);
+      const hasZoomModifier = mods => Array.isArray(mods) && mods.some(m => ['ctrl', 'control', 'ctl', 'meta', 'cmd', 'command', 'super', 'mod', 'cmdorctrl', 'commandorcontrol'].includes(String(m).trim().toLowerCase()));
+      const canFastNative = ({ s, action, target, hasTarget }) => {
+        if (p.awaitAnimation === true || s.awaitAnimation === true) return false;
+        if (action === 'press' || action === 'keyDown' || action === 'keyUp') return !hasTarget;
+        if (action === 'click' || action === 'dblclick' || action === 'move' || action === 'hover') return isPurePoint(target);
+        if (action === 'mouseDown' || action === 'mouseUp') return !hasTarget || isPurePoint(target);
+        if (action === 'drag') {
+          if (s.html5 === true) return false;
+          if (Array.isArray(s.points)) return s.points.every(isPurePoint);
+          return isPurePoint(target) && isPurePoint(s.to);
+        }
+        if (action === 'wheel') return (!hasTarget || isPurePoint(target)) && hasZoomModifier(s.modifiers);
+        if (action === 'wait' || action === 'release') return true;
+        return false;
+      };
+      const verbOf = ({ s, action, hasTarget, waitMs }) => {
+        const btn = (s.button || 'left').toLowerCase();
+        const clickVerb = btn === 'right' ? 'Right-click' : btn === 'middle' ? 'Middle-click'
+          : (action === 'dblclick' || s.clickCount === 2 ? 'Double-click' : s.clickCount === 3 ? 'Triple-click' : 'Click');
+        return (action === 'click' || action === 'dblclick') ? clickVerb
+          : action === 'mouseDown' ? (btn === 'right' ? 'Hold right' : btn === 'middle' ? 'Hold middle' : 'Hold')
+          : action === 'mouseUp' ? 'Release'
+          : action === 'type' ? `Type “${String(s.text).slice(0, 24)}”`
+          : action === 'paste' ? `Paste (${String(s.text).length})`
+          : action === 'select' ? 'Select'
+          : action === 'check' ? (s.checked === false ? 'Uncheck' : 'Check')
+          : action === 'back' ? 'Back'
+          : action === 'forward' ? 'Forward'
+          : action === 'reload' ? 'Reload'
+          : action === 'comment' ? `“${String(s.text).slice(0, 32)}”`
+          : action === 'hover' ? 'Hover'
+          : action === 'move' ? 'Move'
+          : (action === 'scroll' || action === 'wheel') ? (hasTarget && !s.dy && !s.dx ? 'Scroll' : (s.dy < 0 ? 'Scroll ↑' : s.dx > 0 ? 'Scroll →' : s.dx < 0 ? 'Scroll ←' : 'Scroll ↓'))
+          : action === 'press' ? `Press ${s.key}${s.repeat > 1 ? ` ×${s.repeat}` : ''}`
+          : action === 'keyDown' ? `Hold ${s.key}`
+          : action === 'keyUp' ? `Release ${s.key}`
+          : action === 'drag' ? (Array.isArray(s.points) ? 'Draw' : 'Drag')
+          : action === 'release' ? 'Release all'
+          : action === 'waitFor' ? 'Wait'
+          : `Wait ${waitMs}ms`;
+      };
+      const toFastNativeOp = (step) => {
+        const { s, action, target, hasTarget, waitMs } = step;
+        const btn = (s.button || 'left').toLowerCase();
+        const label = verbOf(step);
+        if (action === 'wait') return { op: 'sleep', ms: waitMs, label };
+        if (action === 'release') return { op: 'releaseAll', label };
+        if (action === 'click' || action === 'dblclick') return { op: 'click', x: target.x, y: target.y, button: btn, clickCount: s.clickCount || (action === 'dblclick' ? 2 : 1), modifiers: s.modifiers, label };
+        if (action === 'hover' || action === 'move') return { op: 'move', x: target.x, y: target.y, segments: s.segments, durationMs: s.durationMs, modifiers: s.modifiers, label };
+        if (action === 'mouseDown' || action === 'mouseUp') return { op: action, x: hasTarget ? target.x : undefined, y: hasTarget ? target.y : undefined, button: btn, clickCount: s.clickCount, modifiers: s.modifiers, label };
+        if (action === 'drag') {
+          const pts = Array.isArray(s.points) ? s.points.map(pt => ({ x: pt.x, y: pt.y })) : [{ x: target.x, y: target.y }, { x: s.to.x, y: s.to.y }];
+          return { op: 'drag', points: pts, button: btn, modifiers: s.modifiers, segments: s.segments, durationMs: s.durationMs, label };
+        }
+        if (action === 'wheel') return { op: 'wheel', x: hasTarget ? target.x : undefined, y: hasTarget ? target.y : undefined, dx: s.dx ?? 0, dy: s.dy ?? 0, steps: s.ticks ?? s.steps, modifiers: s.modifiers, label };
+        if (action === 'press') return { op: 'press', key: s.key, modifiers: s.modifiers, repeat: s.repeat, holdMs: s.holdMs, label };
+        return { op: action, key: s.key, modifiers: s.modifiers, label };
+      };
+      const runFastNativeRun = async (runSteps, nativeTarget) => {
+        const live = hasLiveCursor();
+        if (live && typeof registerLiveAgentCursor === 'function') registerLiveAgentCursor(nativeTarget, cursorHost, wsp.id);
+        const ops = [], opToStep = [];
+        for (let k = 0; k < runSteps.length; k++) {
+          ops.push(toFastNativeOp(runSteps[k]));
+          opToStep.push(k);
+          if (paceMs > 0 && k < runSteps.length - 1) {
+            ops.push({ op: 'sleep', ms: paceMs });
+            opToStep.push(k);
+          }
+        }
+        // When live cursor streaming is available, browser-input.js pushes exact per-step
+        // and per-frame drag/move coordinates directly as events are injected into Chromium.
+        // Fall back to pre-animating the last visual step only for non-live stubs.
+        const vpBefore = getFastViewport();
+        let lastVisual = null, pressedState = null;
+        for (const st of runSteps) {
+          if (st.action === 'mouseDown') pressedState = true;
+          else if (st.action === 'mouseUp' || st.action === 'release') pressedState = false;
+          if (['click', 'dblclick', 'hover', 'move', 'drag', 'mouseDown', 'mouseUp', 'wheel'].includes(st.action)) lastVisual = st;
+        }
+        if (live && lastVisual) cursorHost._followAgentTarget?.(null);
+        const vis = lastVisual || runSteps[runSteps.length - 1];
+        const canPreAnimate = !live && vis && vis.action !== 'release' && (vis.action === 'drag' || vis.hasTarget) && (lastViewport || lastZoom === 1);
+        if (canPreAnimate) {
+          if (pressedState !== null) cursorHost._setAgentCursorPressed?.(pressedState);
+          const isDrag = vis.action === 'drag';
+          const dragPoints = isDrag ? (Array.isArray(vis.s.points) ? vis.s.points : [vis.target, vis.s.to]) : null;
+          const ax = dragPoints ? dragPoints[0].x : vis.target.x;
+          const ay = dragPoints ? dragPoints[0].y : vis.target.y;
+          cursorHost._followAgentTarget?.(null);
+          animateForAction(vis.action, vis.s, { x: ax, y: ay, rect: null, viewport: vpBefore }, verbOf(vis), vis.hasTarget, dragPoints, false);
+        }
+        const payload = ops.length === 1 ? ops[0] : { op: 'batch', ops };
+        let res;
+        try {
+          res = await window.electronAPI.browserInput(nativeTarget, payload);
+        } catch (err) {
+          if ((live || canPreAnimate) && (pressedState === true || runSteps.some(st => st.action === 'drag'))) cursorHost._setAgentCursorPressed?.(false);
+          const m = /\[batch:(\d+)\]\s*/.exec(String(err.message || ''));
+          if (m) {
+            err.stepOffset = opToStep[Number(m[1])] ?? 0;
+            err.message = err.message.replace(/\[batch:\d+\]\s*/, '');
+          }
+          throw err;
+        }
+        const zoomChanged = res?.zoom > 0 && res.zoom !== lastZoom;
+        if (zoomChanged) { lastViewport = null; lastZoom = res.zoom; }
+        const hasInputEvent = runSteps.some(st => st.action !== 'wait' && st.action !== 'release');
+        if (hasInputEvent) nativeDirty = true;
+        if (runSteps.some(st => st.action === 'release')) {
+          runGuest({ phase: 'releaseAll' }, false).catch(() => {});
+          if (runSteps[runSteps.length - 1].action === 'release') nativeDirty = false;
+        }
+        if (!live && (!canPreAnimate || zoomChanged)) {
+          const vp = getFastViewport();
+          if (pressedState !== null) cursorHost._setAgentCursorPressed?.(pressedState);
+          if (vis && vis.action !== 'release') {
+            const isDrag = vis.action === 'drag';
+            const dragPoints = isDrag ? (Array.isArray(vis.s.points) ? vis.s.points : [vis.target, vis.s.to]) : null;
+            const ax = dragPoints ? dragPoints[0].x : (Number.isFinite(vis.target.x) ? vis.target.x : (res?.x ?? vp.w / 2));
+            const ay = dragPoints ? dragPoints[0].y : (Number.isFinite(vis.target.y) ? vis.target.y : (res?.y ?? vp.h / 2));
+            if (isDrag || vis.hasTarget) cursorHost._followAgentTarget?.(null);
+            animateForAction(vis.action, vis.s, { x: ax, y: ay, rect: null, viewport: vp }, verbOf(vis), vis.hasTarget, dragPoints, false);
+          }
+        }
+        const meta = syncMeta();
+        return runSteps.map(st => {
+          const { s, action, target, waitMs } = st;
+          if (action === 'wait') return { paneId: t.id, action, acted: true, waitedMs: waitMs, ...via, ...meta };
+          if (action === 'release') return { paneId: t.id, action, acted: true, ...via, ...meta };
+          const pts = action === 'drag' ? (Array.isArray(s.points) ? s.points : [target, s.to]) : null;
+          const dragMeta = pts ? {
+            dragFrom: { x: Math.round(pts[0].x), y: Math.round(pts[0].y) },
+            dragTo: { x: Math.round(pts[pts.length - 1].x), y: Math.round(pts[pts.length - 1].y) },
+          } : {};
+          return { paneId: t.id, action, acted: true, trusted: true, ...dragMeta, ...via, ...meta };
+        });
+      };
+      let followBatchWired = false;
+      const wireFollowBatch = () => {
+        if (followBatchWired || typeof cursorHost._followAgentBatch !== 'function') return;
+        followBatchWired = true;
+        cursorHost._followAgentBatch(() => runGuest({ phase: 'follow' }, false));
+      };
+      const NATIVE_ACTIONS = new Set(['click', 'dblclick', 'hover', 'move', 'mouseDown', 'mouseUp', 'drag', 'wheel', 'press', 'keyDown', 'keyUp', 'type', 'paste', 'release']);
+      const animateForAction = (action, s, aim, verb, hasTarget, dragPoints, awaitAnim) => {
+        if (!aim?.viewport) return null;
+        const isDrag = action === 'drag' && Array.isArray(dragPoints) && dragPoints.length >= 2;
+        const endPt = isDrag ? dragPoints[dragPoints.length - 1] : null;
+        const stay = (action === 'scroll' || action === 'wheel' || action === 'press' || action === 'keyDown' || action === 'keyUp' || action === 'type' || action === 'paste' || action === 'mouseDown' || action === 'mouseUp') && !hasTarget && !isDrag;
+        const anim = cursorHost._animateAgentCursor?.({
+          x: endPt ? endPt.x : aim.x, y: endPt ? endPt.y : aim.y,
+          rect: isDrag ? null : aim.rect, viewport: aim.viewport, label: verb, stay,
+          ...(isDrag ? { waypoints: dragPoints, drag: true, durationMs: s.durationMs } : {}),
+        });
+        if (!awaitAnim) anim?.catch(() => {});
+        const pulseKind = action === 'dblclick' || (action === 'click' && (s.clickCount || 1) >= 2) ? 'dblclick' : action;
+        if (action === 'mouseDown') cursorHost._setAgentCursorPressed?.(true);
+        else if (action === 'mouseUp' || action === 'release') cursorHost._setAgentCursorPressed?.(false);
+        cursorHost._agentCursorPulse?.(pulseKind);
+        return awaitAnim ? anim : null;
+      };
+      const executeStep = async (step) => {
+        const { s, action, target, hasTarget, waitMs } = step;
+        const optional = s.optional === true;
+        const awaitAnim = s.awaitAnimation === true || p.awaitAnimation === true;
+        const btn = (s.button || 'left').toLowerCase();
+        const verb = verbOf(step);
         if (action === 'wait') {
           const wrap = panelPage ? panelPage.querySelector('.cfp-web-body') : t.browserContainer?.querySelector('.browser-content');
-          await cursorHost._animateAgentCursor?.({ x: wrap?.clientWidth ? wrap.clientWidth / 2 : 0, y: wrap?.clientHeight ? wrap.clientHeight / 2 : 0, rect: null, viewport: { w: wrap?.clientWidth || 1, h: wrap?.clientHeight || 1 }, label: verb })?.catch(() => {});
-          cursorHost._agentCursorPulse?.('wait', waitMs + 2500); // keep the cursor up through the wait
-          await new Promise(resolve => setTimeout(resolve, waitMs));
-          return { paneId: t.id, action, acted: true, waitedMs: waitMs, ...(panelPage ? { via: 'chat-panel' } : {}), url: aimUrl() };
+          const anim = cursorHost._animateAgentCursor?.({ x: wrap?.clientWidth ? wrap.clientWidth / 2 : 0, y: wrap?.clientHeight ? wrap.clientHeight / 2 : 0, rect: null, viewport: { w: wrap?.clientWidth || 1, h: wrap?.clientHeight || 1 }, label: verb, stay: true });
+          if (awaitAnim) await anim?.catch(() => {});
+          else anim?.catch(() => {});
+          cursorHost._agentCursorPulse?.('wait');
+          if (waitMs > 0) await new Promise(resolve => setTimeout(resolve, waitMs));
+          return { paneId: t.id, action, acted: true, waitedMs: waitMs, ...via, url: aimUrl() };
         }
-        const aim = await runGuest(guestParams);
-        if (!aim?.found) return { paneId: t.id, action, acted: false, reason: aim?.reason || 'Target not found', ...(panelPage ? { via: 'chat-panel' } : {}), url: aim?.url || aimUrl() };
-        await cursorHost._animateAgentCursor?.({ x: aim.x, y: aim.y, rect: aim.rect, viewport: aim.viewport, label: verb })?.catch(() => {});
-        cursorHost._agentCursorPulse?.(action);
-        let performed;
-        try {
-          performed = await runGuest({ ...guestParams, phase: 'perform' });
-        } catch (error) {
-          // A click that navigates destroys the guest context mid-call; the
-          // action was still dispatched on the page.
-          if (action !== 'click') return { paneId: t.id, action, acted: false, reason: error.message, ...(panelPage ? { via: 'chat-panel' } : {}), url: aimUrl() };
-          performed = { acted: true, note: `Action dispatched; the page navigated during it (${error.message}).` };
+        if (action === 'back' || action === 'forward' || action === 'reload') {
+          await flushIfDirty();
+          lastViewport = null;
+          const nav = await handleAgentRequest({ method: 'navigate', params: { paneId: t.id, action, wait: s.wait ?? true, timeoutMs: s.timeoutMs } });
+          return { paneId: t.id, action, acted: !!nav.navigated, ...(nav.reason ? { reason: nav.reason } : {}), ...via, url: nav.url || aimUrl() };
+        }
+        const clearFlag = s.clear !== undefined ? s.clear === true : hasTarget;
+        const guestParams = { action,
+          ...(hasTarget ? { target } : {}),
+          ...(s.button !== undefined ? { button: btn } : {}),
+          ...(s.clickCount !== undefined ? { clickCount: s.clickCount } : {}),
+          ...(s.modifiers !== undefined ? { modifiers: s.modifiers } : {}),
+          ...(action === 'type' ? { text: s.text, clear: clearFlag, submit: s.submit === true, delayMs: s.delayMs } : {}),
+          ...(action === 'paste' ? { text: s.text } : {}),
+          ...(action === 'select' ? { value: s.value, label: s.label, text: s.text, index: s.index } : {}),
+          ...(action === 'check' ? { checked: s.checked !== false } : {}),
+          ...(['press', 'keyDown', 'keyUp'].includes(action) ? { key: s.key, repeat: s.repeat, holdMs: s.holdMs } : {}),
+          ...(action === 'scroll' || action === 'wheel' ? { dy: s.dy, dx: s.dx, smooth: s.smooth === true, steps: s.ticks ?? s.steps } : {}),
+          ...(action === 'move' || action === 'hover' ? { segments: s.segments, durationMs: s.durationMs } : {}),
+          ...(action === 'waitFor' ? { gone: s.gone === true, enabled: s.enabled === true, urlContains: s.urlContains, timeoutMs: s.timeoutMs } : {}),
+          ...(action === 'drag' ? { to: s.to, points: s.points, segments: s.segments, durationMs: s.durationMs, html5: s.html5 } : {}) };
+        if (action === 'waitFor') {
+          await flushIfDirty();
+          const res = await runGuest({ ...guestParams, phase: 'run' }, false);
+          if (!res?.acted) {
+            return { paneId: t.id, action, acted: false, ...(optional ? { skipped: true } : {}), reason: res?.reason || 'Target not found', ...via, url: res?.url || aimUrl() };
+          }
+          return { paneId: t.id, action, acted: true, ...(res.gone ? { gone: true } : {}), ...via, url: res.url || aimUrl(), title: res.title || '' };
+        }
+        const isElementTarget = !!(target.ref || target.selector || target.text || target.label || target.role);
+        if (action === 'comment') {
+          await flushIfDirty();
+          const noteId = String(s.id || 'main').slice(0, 40);
+          const aim = await runGuest({ action: 'comment', phase: 'resolve', target, noteId }, false);
+          if (!aim?.found) return { paneId: t.id, action, acted: false, ...(optional ? { skipped: true } : {}), reason: aim?.reason || 'Target not found', ...via, url: aim?.url || aimUrl() };
+          const anim = cursorHost._animateAgentCursor?.({ x: aim.x, y: aim.y, rect: aim.rect, viewport: aim.viewport, label: verb });
+          if (awaitAnim) await anim?.catch(() => {});
+          else anim?.catch(() => {});
+          cursorHost._agentCursorPulse?.('comment');
+          if (isElementTarget) {
+            wireFollowBatch();
+            cursorHost._followAgentTarget?.(async () => {
+              const next = await runGuest({ action: 'comment', phase: 'resolve', target, measureOnly: true }, false).catch(() => null);
+              return next?.found ? next : null;
+            });
+          }
+          const annotated = cursorHost._agentAnnotate?.({
+            x: aim.x, y: aim.y, rect: aim.rect, viewport: aim.viewport, text: s.text, shape: s.shape || 'box', id: noteId, ttl: s.ttl || 0,
+            resolve: async () => { const next = await runGuest({ action: 'comment', phase: 'resolve', target, measureOnly: true }, false).catch(() => null); return next?.found ? next : null; },
+            onRemove: () => { runGuest({ phase: 'follow', followClear: noteId }, false).catch(() => {}); },
+          });
+          return { paneId: t.id, action, acted: !!annotated, ...(!annotated ? { reason: 'Could not paint the comment (page not laid out yet)' } : {}), ...via, url: aim.url || aimUrl(), title: aim.title || '', target: aim.label || aim.tag ? { tag: aim.tag || '', label: aim.label || '' } : undefined };
+        }
+        // Prefer Chromium's native trusted input in Electron (isTrusted: true, CSS :hover,
+        // setPointerCapture, Tab focus, native editing, zoom scaling, cross-origin frames).
+        // Fall back to browser-act.js DOM dispatch for iframes, specialized inputs (range/color/date),
+        // and HTML5 draggable="true" drags (where Wayland/Linux native drag loops intercept drop).
+        const nativeTarget = NATIVE_ACTIONS.has(action) ? getNativeTarget() : null;
+        if (nativeTarget && action === 'release') {
+          await window.electronAPI.browserInput(nativeTarget, { op: 'releaseAll' }).catch(() => {});
+          await runGuest({ phase: 'releaseAll' }, false).catch(() => {});
+          cursorHost._setAgentCursorPressed?.(false);
+          return { paneId: t.id, action, acted: true, ...via, url: aimUrl() };
+        }
+        if (nativeTarget && canFastNative(step) && action !== 'wait') {
+          try {
+            return (await runFastNativeRun([step], nativeTarget))[0];
+          } catch (error) {
+            if (!['click', 'dblclick', 'drag', 'press'].includes(action) || /trailing|modifier|button|Unknown|batch/i.test(error.message)) {
+              return { paneId: t.id, action, acted: false, reason: error.message, ...via, url: aimUrl() };
+            }
+            return { paneId: t.id, action, acted: true, trusted: true, note: `Action dispatched; the page navigated during it (${error.message}).`, ...via, url: aimUrl() };
+          }
+        }
+        if (nativeTarget && !(action === 'drag' && s.html5 === true)) {
+          await flushIfDirty();
+          const wantFocus = (action === 'type' || action === 'paste' || action === 'press' || action === 'keyDown') && isElementTarget;
+          const prep = await runGuest({
+            ...guestParams, phase: 'prepare',
+            focusEl: wantFocus,
+            selectAllOnFocus: action === 'type' && clearFlag,
+            appendCaret: action === 'type' && hasTarget && !clearFlag,
+            trackSubmit: action === 'type' && s.submit === true,
+          }, false);
+          if (prep?.viewport) lastViewport = prep.viewport;
+          if (prep?.url) lastUrl = prep.url;
+          if (typeof prep?.title === 'string') lastTitle = prep.title;
+          if (!prep?.found) {
+            return { paneId: t.id, action, acted: false, ...(optional ? { skipped: true } : {}), reason: prep?.reason || 'Target not found', ...via, url: prep?.url || aimUrl() };
+          }
+          if (action === 'type' || action === 'paste') {
+            if (prep.isPassword || (!hasTarget && prep.activeIsPassword)) {
+              return { paneId: t.id, action, acted: false, reason: `Refusing to ${action} into a password field; the user enters credentials themselves`, ...via, url: prep.url || aimUrl() };
+            }
+            if (action === 'type' && !prep.editable && !(!hasTarget && prep.tag === 'iframe')) {
+              return { paneId: t.id, action, acted: false, reason: hasTarget ? `Target <${prep.tag || 'element'}> is not a text field` : 'No focused text field; pass a target or click an input first', ...via, url: prep.url || aimUrl() };
+            }
+          }
+          let prepForDom = null;
+          const forceDom = (action === 'type' && prep.specialValue)
+            || (action === 'drag' && s.html5 !== false && btn === 'left' && prep.draggable);
+          if (forceDom) prepForDom = prep;
+          if (!forceDom) {
+            const live = hasLiveCursor();
+            const dragPoints = action === 'drag'
+              ? (prep.points || [{ x: prep.x, y: prep.y }, prep.to])
+              : null;
+            if (awaitAnim) await animateForAction(action, s, prep, verb, hasTarget, dragPoints, true)?.catch(() => {});
+            else if (!live) animateForAction(action, s, prep, verb, hasTarget, dragPoints, false);
+            const silentCursor = awaitAnim && action !== 'drag';
+            let nativeOp;
+            if (action === 'click' || action === 'dblclick') {
+              nativeOp = { op: 'click', x: prep.x, y: prep.y, button: btn, clickCount: s.clickCount || (action === 'dblclick' ? 2 : 1), modifiers: s.modifiers, label: verb, silentCursor };
+            } else if (action === 'hover' || action === 'move') {
+              nativeOp = { op: 'move', x: prep.x, y: prep.y, segments: s.segments, durationMs: s.durationMs, modifiers: s.modifiers, label: verb, silentCursor };
+            } else if (action === 'mouseDown' || action === 'mouseUp') {
+              nativeOp = { op: action, x: hasTarget ? prep.x : undefined, y: hasTarget ? prep.y : undefined, button: btn, clickCount: s.clickCount, modifiers: s.modifiers, label: verb, silentCursor };
+            } else if (action === 'drag') {
+              nativeOp = { op: 'drag', points: dragPoints, button: btn, modifiers: s.modifiers, segments: s.segments, durationMs: s.durationMs, label: verb, silentCursor };
+            } else if (action === 'wheel') {
+              nativeOp = { op: 'wheel', x: hasTarget ? prep.x : undefined, y: hasTarget ? prep.y : undefined, dx: s.dx ?? 0, dy: s.dy ?? 0, steps: s.ticks ?? s.steps, modifiers: s.modifiers, label: verb, silentCursor };
+            } else if (action === 'press') {
+              nativeOp = { op: 'press', key: s.key, modifiers: s.modifiers, repeat: s.repeat, holdMs: s.holdMs, x: hasTarget ? prep.x : undefined, y: hasTarget ? prep.y : undefined, label: verb, silentCursor };
+            } else if (action === 'keyDown' || action === 'keyUp') {
+              nativeOp = { op: action, key: s.key, modifiers: s.modifiers, x: hasTarget ? prep.x : undefined, y: hasTarget ? prep.y : undefined, label: verb, silentCursor };
+            } else if (action === 'type') {
+              nativeOp = { op: 'type', text: s.text, clear: clearFlag, preChecked: true, preSelected: !!prep.preSelected, delayMs: s.delayMs, submit: s.submit === true, x: hasTarget ? prep.x : undefined, y: hasTarget ? prep.y : undefined, label: verb, silentCursor };
+            } else if (action === 'paste') {
+              nativeOp = { op: 'paste', text: s.text, preChecked: true, x: hasTarget ? prep.x : undefined, y: hasTarget ? prep.y : undefined, label: verb, silentCursor };
+            }
+            if (hasTarget && (action === 'type' || action === 'paste' || action === 'press') && !isElementTarget) {
+              // Coordinate target on type/paste/press: click there first so the page focuses it.
+              await runNative({ op: 'click', x: prep.x, y: prep.y, button: 'left', clickCount: 1, silentCursor: true });
+              nativeDirty = true;
+            }
+            let extra = {};
+            try {
+              const nRes = await runNative(nativeOp);
+              if (nRes?.zoom > 0) {
+                if (nRes.zoom !== lastZoom) lastViewport = null;
+                lastZoom = nRes.zoom;
+              }
+              if (action !== 'type' || nRes?.usedInputRouter) nativeDirty = true;
+              if (action === 'type') {
+                if (s.submit === true || prep.hasMaxLength) {
+                  await flushIfDirty();
+                  const after = await runGuest({ action: 'type', phase: 'afterType', ...(hasTarget ? { target } : {}), submit: s.submit === true }, s.submit === true).catch(() => null);
+                  if (after?.valueLength !== undefined) extra.valueLength = after.valueLength;
+                  if (after?.url) extra.url = lastUrl = after.url;
+                  if (after?.title !== undefined) extra.title = lastTitle = after.title;
+                } else {
+                  extra.valueLength = clearFlag ? s.text.length : (prep.prevValueLength ?? 0) + s.text.length;
+                }
+              } else if (action === 'wheel') {
+                const hasZoomMod = hasZoomModifier(s.modifiers);
+                if (!hasZoomMod) {
+                  await flushIfDirty();
+                  const after = await runGuest({ action: 'wheel', phase: 'afterWheel', x: prep.x, y: prep.y, dx: s.dx ?? 0, dy: s.dy ?? 0, scrollBefore: prep.scrollBefore, fallbackScroll: true }, false).catch(() => null);
+                  if (after) extra = { prevented: after.prevented, scrollX: after.scrollX, scrollY: after.scrollY };
+                }
+              }
+            } catch (error) {
+              if (action === 'drag' || action === 'mouseDown') cursorHost._setAgentCursorPressed?.(false);
+              if (!['click', 'dblclick', 'drag', 'press', 'type'].includes(action)) {
+                return { paneId: t.id, action, acted: false, reason: error.message, ...via, url: aimUrl() };
+              }
+              extra.note = `Action dispatched; the page navigated during it (${error.message}).`;
+            }
+            if (isElementTarget) {
+              wireFollowBatch();
+              cursorHost._followAgentTarget?.(async () => {
+                const next = await runGuest({ ...guestParams, phase: 'resolve', measureOnly: true }, false).catch(() => null);
+                return next?.found ? next : null;
+              });
+            }
+            const dragMeta = dragPoints ? {
+              dragFrom: { x: Math.round(dragPoints[0].x), y: Math.round(dragPoints[0].y) },
+              dragTo: { x: Math.round(dragPoints[dragPoints.length - 1].x), y: Math.round(dragPoints[dragPoints.length - 1].y) },
+            } : {};
+            return { paneId: t.id, action, acted: true, trusted: true, ...dragMeta, ...extra, ...via,
+              url: extra.url || prep.url || aimUrl(), title: extra.title !== undefined ? extra.title : (prep.title || ''),
+              target: prep.label || prep.tag ? { tag: prep.tag || '', label: prep.label || '' } : undefined };
+          }
+          if (prepForDom && !awaitAnim && action === 'drag' && prepForDom.viewport) {
+            const dragPoints = prepForDom.points || [{ x: prepForDom.x, y: prepForDom.y }, prepForDom.to];
+            animateForAction(action, s, prepForDom, verb, hasTarget, dragPoints, false);
+            step._domPreAnimated = true;
+          }
+        }
+        // Single-phase DOM resolve + perform (iframe/web mode, specialized inputs, HTML5 DnD,
+        // and scroll). Pass awaitAnimation:true for the resolve -> glide -> perform sequence.
+        await flushIfDirty();
+        let aim, performed;
+        const useUserGesture = ['click', 'dblclick', 'mouseDown', 'mouseUp', 'press', 'keyDown', 'keyUp', 'drag', 'wheel', 'paste', 'select', 'check'].includes(action)
+          || (action === 'type' && s.submit === true);
+        if (awaitAnim) {
+          aim = await runGuest({ ...guestParams, phase: 'resolve' }, false);
+          if (!aim?.found) return { paneId: t.id, action, acted: false, ...(optional ? { skipped: true } : {}), reason: aim?.reason || 'Target not found', ...via, url: aim?.url || aimUrl() };
+          await animateForAction(action, s, aim, verb, hasTarget, null, true)?.catch(() => {});
+          try { performed = await runGuest({ ...guestParams, phase: 'perform' }, useUserGesture); }
+          catch (error) {
+            if (!['click', 'dblclick', 'drag'].includes(action)) return { paneId: t.id, action, acted: false, reason: error.message, ...via, url: aimUrl() };
+            performed = { acted: true, note: `Action dispatched; the page navigated during it (${error.message}).` };
+          }
+        } else {
+          let domPreAnimated = !!step._domPreAnimated;
+          if (!domPreAnimated && action === 'drag') {
+            const purePts = Array.isArray(s.points)
+              ? (s.points.every(isPurePoint) ? s.points : null)
+              : (isPurePoint(target) && isPurePoint(s.to) ? [target, s.to] : null);
+            if (purePts) {
+              animateForAction(action, s, { x: purePts[0].x, y: purePts[0].y, rect: null, viewport: getFastViewport() }, verb, hasTarget, purePts, false);
+              domPreAnimated = true;
+            }
+          }
+          try {
+            performed = await runGuest({ ...guestParams, phase: 'run' }, useUserGesture);
+            aim = performed;
+          } catch (error) {
+            if (!['click', 'dblclick', 'drag'].includes(action)) return { paneId: t.id, action, acted: false, reason: error.message, ...via, url: aimUrl() };
+            performed = { found: true, acted: true, note: `Action dispatched; the page navigated during it (${error.message}).` };
+            aim = performed;
+          }
+          if (!performed?.found) return { paneId: t.id, action, acted: false, ...(optional ? { skipped: true } : {}), reason: performed?.reason || 'Target not found', ...via, url: performed?.url || aimUrl() };
+          if (!domPreAnimated && performed.viewport) {
+            const dragPoints = action === 'drag' ? performed.points : null;
+            animateForAction(action, s, performed, verb, hasTarget, dragPoints, false);
+          }
+        }
+        if (isElementTarget && performed?.acted) {
+          wireFollowBatch();
+          cursorHost._followAgentTarget?.(async () => {
+            const next = await runGuest({ ...guestParams, phase: 'resolve', measureOnly: true }, false).catch(() => null);
+            return next?.found ? next : null;
+          });
         }
         return { paneId: t.id, action, acted: !!performed?.acted, ...(performed?.reason ? { reason: performed.reason } : {}),
           ...(performed?.note ? { note: performed.note } : {}),
+          ...(performed?.html5 ? { html5: true } : {}),
+          ...(performed?.selected ? { selected: performed.selected } : {}),
+          ...(performed?.checked !== undefined ? { checked: performed.checked, changed: performed.changed } : {}),
           ...(performed?.valueLength !== undefined ? { valueLength: performed.valueLength } : {}),
-          ...(panelPage ? { via: 'chat-panel' } : {}),
-          url: performed?.url || aim.url || aimUrl(), title: performed?.title || aim.title || '',
-          target: aim.label || aim.tag ? { tag: aim.tag || '', label: aim.label || '' } : undefined };
+          ...(performed?.dragFrom ? { dragFrom: performed.dragFrom, dragTo: performed.dragTo } : {}),
+          ...(performed?.scrollY !== undefined ? { scrollX: performed.scrollX, scrollY: performed.scrollY } : {}),
+          ...(performed?.prevented !== undefined ? { prevented: performed.prevented } : {}),
+          ...via, url: performed?.url || aim?.url || aimUrl(), title: performed?.title || aim?.title || '',
+          target: aim?.label || aim?.tag ? { tag: aim.tag || '', label: aim.label || '' } : undefined };
+      };
+      const compactStepResult = (item, prevUrl, prevTitle) => {
+        if (p.verbose === true) return item;
+        const out = { action: item.action, acted: item.acted };
+        for (const k of ['skipped', 'gone', 'trusted', 'html5', 'reason', 'note', 'waitedMs', 'valueLength', 'dragFrom', 'dragTo', 'selected', 'checked', 'changed', 'scrollX', 'scrollY', 'prevented']) {
+          if (item[k] !== undefined) out[k] = item[k];
+        }
+        if (item.target && (item.target.tag || item.target.label)) {
+          const tgt = {};
+          if (item.target.tag) tgt.tag = item.target.tag;
+          if (item.target.label) tgt.label = item.target.label;
+          out.target = tgt;
+        }
+        if (item.url && item.url !== prevUrl) out.url = item.url;
+        if (item.title && item.title !== prevTitle) out.title = item.title;
+        return out;
+      };
+      cursorHost._setAgentBusy?.(true);
+      try {
+        if (!isBatch) {
+          const res = await executeStep(steps[0]);
+          await flushIfDirty();
+          const wantFeedback = res.acted || res.skipped || p.readOnError;
+          if (wantFeedback && (readOpts || shotOpts)) {
+            const [snap, shot] = await Promise.all([
+              readOpts ? readBrowserSurface(t, panelPage, readOpts) : null,
+              shotOpts ? captureBrowserSurface(t, panelPage, shotOpts) : null,
+            ]);
+            if (snap) res.snapshot = snap;
+            if (shot) res.screenshot = shot;
+          }
+          return res;
+        }
+        const results = [];
+        let failedIndex = -1, prevUrl = null, prevTitle = null, lastRaw = null;
+        const pushRes = raw => {
+          lastRaw = raw;
+          results.push(compactStepResult(raw, prevUrl, prevTitle));
+          if (raw.url) prevUrl = raw.url;
+          if (raw.title) prevTitle = raw.title;
+        };
+        const batchNativeTarget = getNativeTarget();
+        for (let i = 0; i < steps.length; ) {
+          if (batchNativeTarget && canFastNative(steps[i])) {
+            let j = i;
+            while (j < steps.length && canFastNative(steps[j])) j++;
+            const runSteps = steps.slice(i, j);
+            if (runSteps.some(st => st.action !== 'wait')) {
+              try {
+                const runRes = await runFastNativeRun(runSteps, batchNativeTarget);
+                for (const r of runRes) pushRes(r);
+                i = j;
+                if (paceMs > 0 && i < steps.length) await new Promise(resolve => setTimeout(resolve, paceMs));
+                continue;
+              } catch (error) {
+                const off = Number.isInteger(error.stepOffset) ? error.stepOffset : 0;
+                const failRes = { paneId: t.id, action: steps[i + off].action, acted: false, reason: error.message, ...via, url: aimUrl() };
+                pushRes(failRes);
+                failedIndex = i + off;
+                break;
+              }
+            }
+          }
+          const res = await executeStep(steps[i]);
+          pushRes(res);
+          if (!res.acted && !res.skipped) { failedIndex = i; break; }
+          i++;
+          if (paceMs > 0 && i < steps.length) await new Promise(resolve => setTimeout(resolve, paceMs));
+        }
+        await flushIfDirty();
+        const ok = failedIndex === -1;
+        const wantFeedback = ok || p.readOnError;
+        const [snapshot, screenshot] = wantFeedback && (readOpts || shotOpts)
+          ? await Promise.all([
+              readOpts ? readBrowserSurface(t, panelPage, readOpts) : null,
+              shotOpts ? captureBrowserSurface(t, panelPage, shotOpts) : null,
+            ])
+          : [null, null];
+        return { paneId: t.id, ok, count: results.length, total: steps.length, ...(ok ? {} : { failedIndex, reason: lastRaw?.reason || 'Step failed' }),
+          ...via, url: lastRaw?.url || aimUrl(), title: lastRaw?.title || '', results, ...(snapshot ? { snapshot } : {}), ...(screenshot ? { screenshot } : {}) };
       } finally {
-        // The cursor stays up between workflow steps; only the last act (finish:true) fades
-        // it now — otherwise the idle timeout in attachAgentCursor does, if the agent stops.
-        if (p.finish) cursorHost._hideAgentCursor?.(true);
+        cursorHost._setAgentBusy?.(false);
+        if (p.finish) {
+          const nt = getNativeTarget();
+          if (nt) window.electronAPI.browserInput(nt, { op: 'releaseAll', silentCursor: true }).catch(() => {});
+          runGuest({ phase: 'releaseAll' }, false).catch(() => {});
+          cursorHost._setAgentCursorPressed?.(false);
+          cursorHost._clearAgentAnnotations?.();
+          cursorHost._hideAgentCursor?.(true);
+          runGuest({ phase: 'follow', followClear: '*' }, false).catch(() => {});
+        }
       }
+    }
+    if (method === 'screenshot') {
+      const panelPage = t.type !== 'browser' && t.threadHistory && typeof chatPanelWebPage === 'function' ? chatPanelWebPage(t) : null;
+      if (t.type !== 'browser' && !panelPage) throw new Error('Expected a browser pane or a chat pane with an open right-panel browser');
+      const opts = parseScreenshotOptions(p) || {};
+      const shot = await captureBrowserSurface(t, panelPage, opts);
+      return {
+        paneId: t.id, type: panelPage ? 'chat' : 'browser', ...(panelPage ? { via: 'chat-panel' } : {}),
+        url: panelPage ? (typeof chatPanelWebUrl === 'function' ? chatPanelWebUrl(t) : '') || '' : t.url,
+        ...shot,
+      };
     }
     // A chat pane read with browser parameters snapshots the browser merged into its right
     // panel; a plain read (lines) still returns the chat/terminal transcript below.
     if (t.threadHistory && method === 'read' && typeof chatPanelWebPage === 'function' &&
-        (p.browser === true || p.maxChars !== undefined || p.offset !== undefined || p.full === true)) {
+        (p.browser === true || p.maxChars !== undefined || p.offset !== undefined || p.full === true || p.noText === true || p.noRects === true || p.shadow !== undefined || p.viewportOnly === true || p.selector !== undefined)) {
       const page = chatPanelWebPage(t);
-      if (page) {
-        const options = { maxChars: p.maxChars ?? 20000, offset: p.offset ?? 0, ...(p.full === true ? {full:true} : {}) };
-        if (!Number.isInteger(options.maxChars) || options.maxChars < 1 || options.maxChars > 100000 ||
-            !Number.isInteger(options.offset) || options.offset < 0) throw new Error('Use maxChars 1–100000 and a nonnegative integer offset');
-        const metadata = { paneId: t.id, type: 'chat', via: 'chat-panel', storedUrl: typeof chatPanelWebUrl === 'function' ? chatPanelWebUrl(t) : null };
-        try {
-          const snapshot = await page.querySelector('.cfp-webview').executeJavaScript(`(${snapshotBrowserPage.toString()})(document, ${JSON.stringify(options)})`);
-          return { ...metadata, accessible: true, ...snapshot };
-        } catch (error) {
-          return { ...metadata, accessible: false, reason: error.message,
-            note: 'Only stored metadata is available; do not infer page content or search terms from it.' };
-        }
-      }
+      if (page) return readBrowserSurface(t, page, p);
     }
-    if (t.type === 'browser' && method === 'read') {
-      const options = { maxChars: p.maxChars ?? 20000, offset: p.offset ?? 0, ...(p.full === true ? {full:true} : {}) };
-      if (!Number.isInteger(options.maxChars) || options.maxChars < 1 || options.maxChars > 100000 ||
-          !Number.isInteger(options.offset) || options.offset < 0) throw new Error('Use maxChars 1–100000 and a nonnegative integer offset');
-      const metadata = { paneId: t.id, type: 'browser', storedUrl: t.url };
-      try {
-        const surface = t.browserContainer?.querySelector('.browser-surface');
-        let snapshot;
-        if (surface?.tagName?.toLowerCase() === 'webview') {
-          snapshot = await surface.executeJavaScript(`(${snapshotBrowserPage.toString()})(document, ${JSON.stringify(options)})`);
-        } else if (t._viewCreated && window.electronAPI?.browserRead) {
-          snapshot = await window.electronAPI.browserRead(t.id, options);
-        } else if (surface) {
-          const doc = surface.contentDocument;
-          if (!doc) throw new Error('Cross-origin iframe content is inaccessible');
-          snapshot = snapshotBrowserPage(doc, options);
-        } else throw new Error('Browser page has not been opened or loaded');
-        return { ...metadata, accessible: true, ...snapshot };
-      } catch (error) {
-        return { ...metadata, accessible: false, reason: error.message,
-          note: 'Only stored metadata is available; do not infer page content or search terms from it.' };
-      }
-    }
+    if (t.type === 'browser' && method === 'read') return readBrowserSurface(t, null, p);
     if (t.type === 'browser') throw new Error('Expected a terminal pane');
     if (method === 'send') {
       if (t.locked || t.dead) throw new Error('Pane is locked or exited');

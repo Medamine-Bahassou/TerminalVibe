@@ -1169,29 +1169,71 @@ body.low-cpu :is(#close-confirm-overlay, #chat-schedule, #agent-updates, #prov-a
   body.ui-animations #splash.hide { display:none; transition:opacity 160ms ease-out, visibility 0s linear 160ms, display 0s linear 160ms; transition-behavior:allow-discrete; }
 }
 
-/* ── Browser agent cursor: the e2e live preview. A host-DOM layer above the
-   page surface (pointer-events none, so it never blocks the page or the user):
-   only the cursor itself shows — it dives along a swooping arc with a fading
-   trail, turns into its direction of travel, ripples on click, and its action
-   tooltip fades about a second after arriving while the cursor stays up for
-   the whole workflow. No target container, no badge chrome. ── */
-.browser-agent-layer { position:absolute; inset:0; z-index:6; overflow:hidden; pointer-events:none; opacity:0; transition:opacity 180ms ease-out; }
+/* ── Browser agent cursor: Skydive-style live e2e preview. Host-DOM overlay
+   above the page surface (pointer-events none). Rounded solid accent triangle
+   glides in a fixed pointer pose along a tapered gradient trail, triggers a
+   dual-ring burst on click, and stays alive until finish:true (trail fades at
+   3s, tooltip at 5s). No target ring container, no top-left badge chrome. ── */
+.browser-agent-layer { position:absolute; inset:0; z-index:6; overflow:hidden; pointer-events:none; opacity:0; transition:opacity 110ms ease-out; box-shadow:inset 0 0 0 1.5px color-mix(in srgb, var(--accent) 30%, transparent); }
 .browser-agent-layer.show { opacity:1; }
 .browser-agent-layer[hidden] { display:none; }
-.browser-agent-trail { position:absolute; inset:0; width:100%; height:100%; overflow:visible; }
-.browser-agent-trail path { fill:none; stroke:var(--accent); stroke-width:2; stroke-linecap:round; opacity:.55; transition:opacity 300ms ease-out; }
-.browser-agent-layer:not(.show) .browser-agent-trail path { opacity:0; }
-.browser-agent-ripple { position:absolute; width:38px; height:38px; margin:-19px 0 0 -19px; border:2px solid var(--accent); border-radius:50% !important; corner-shape:round; opacity:0; }
-.browser-agent-ripple.go { animation:browser-agent-ripple 450ms ease-out; }
-@keyframes browser-agent-ripple { 0% { transform:scale(.35); opacity:.9; } 100% { transform:scale(1.5); opacity:0; } }
-.browser-agent-cursor { position:absolute; left:0; top:0; width:24px; height:24px; will-change:transform; filter:drop-shadow(0 2px 6px #0008); }
-.browser-agent-cursor-glyph { display:block; }
-.browser-agent-cursor svg { display:block; width:30px; height:30px; margin:-4px 0 0 -15px; transform-origin:50% 12%; }
+.browser-agent-trail { position:absolute; inset:0; width:100%; height:100%; overflow:visible; color:var(--accent); }
+.browser-agent-trail-active { opacity:1; transition:opacity 220ms ease-out; }
+.browser-agent-trail-core { fill:none; stroke-width:2.2; stroke-linecap:round; stroke-linejoin:round; }
+.browser-agent-trail-glow { fill:none; stroke-width:6.5; stroke-linecap:round; stroke-linejoin:round; opacity:.24; }
+.browser-agent-trail-prev { fill:none; stroke:color-mix(in srgb, var(--accent) 42%, transparent); stroke-width:1.6; stroke-linecap:round; opacity:0; }
+.browser-agent-trail-prev.fade { animation:browser-agent-trail-ghost 260ms ease-out forwards; }
+@keyframes browser-agent-trail-ghost { 0% { opacity:.45; } 100% { opacity:0; } }
+.browser-agent-layer:not(.show) .browser-agent-trail-active { opacity:0; }
+.browser-agent-burst { position:absolute; left:0; top:0; width:0; height:0; will-change:transform; pointer-events:none; }
+.browser-agent-ripple,
+.browser-agent-ripple-outer,
+.browser-agent-ripple-dot { position:absolute; left:0; top:0; border-radius:50% !important; corner-shape:round; opacity:0; will-change:transform, opacity; }
+.browser-agent-ripple { width:34px; height:34px; margin:-17px 0 0 -17px; border:2px solid var(--accent); }
+.browser-agent-ripple-outer { width:46px; height:46px; margin:-23px 0 0 -23px; border:1.5px solid color-mix(in srgb, var(--accent) 55%, transparent); }
+.browser-agent-ripple-dot { width:8px; height:8px; margin:-4px 0 0 -4px; background:var(--accent); }
+.browser-agent-burst.go .browser-agent-ripple { animation:browser-agent-ripple-in 240ms cubic-bezier(.16, 1, .3, 1); }
+.browser-agent-burst.go .browser-agent-ripple-outer { animation:browser-agent-ripple-out 300ms cubic-bezier(.16, 1, .3, 1) 25ms; }
+.browser-agent-burst.go .browser-agent-ripple-dot { animation:browser-agent-ripple-dot 170ms ease-out; }
+.browser-agent-burst.go-soft .browser-agent-ripple { border-width:1.5px; animation:browser-agent-ripple-soft 200ms ease-out; }
+@keyframes browser-agent-ripple-in { 0% { transform:scale(.22); opacity:.95; } 100% { transform:scale(1.25); opacity:0; } }
+@keyframes browser-agent-ripple-out { 0% { transform:scale(.35); opacity:.65; } 100% { transform:scale(1.55); opacity:0; } }
+@keyframes browser-agent-ripple-dot { 0% { transform:scale(.6); opacity:.9; } 50% { transform:scale(1.35); opacity:.5; } 100% { transform:scale(1.8); opacity:0; } }
+@keyframes browser-agent-ripple-soft { 0% { transform:scale(.3); opacity:.6; } 100% { transform:scale(1.05); opacity:0; } }
+.browser-agent-cursor { position:absolute; left:0; top:0; width:0; height:0; will-change:transform; opacity:1; transition:opacity 140ms ease-out; }
+.browser-agent-cursor.offscreen { opacity:.42; }
+.browser-agent-cursor-lift { display:block; will-change:transform; }
+.browser-agent-cursor-glyph { display:block; will-change:transform; }
+.browser-agent-cursor svg { display:block; width:30px; height:30px; margin:-4px 0 0 -15px; transform-origin:50% 12%; transform:rotate(-25deg); filter:drop-shadow(0 1px 2px #0008) drop-shadow(0 3px 10px color-mix(in srgb, var(--accent) 26%, #0005)); }
 .browser-agent-cursor svg path { fill:var(--accent); stroke:var(--accent); stroke-width:2.6; stroke-linejoin:round; }
-.browser-agent-cursor.pulse .browser-agent-cursor-glyph { animation:browser-agent-dip 220ms ease-out; }
-@keyframes browser-agent-dip { 0% { transform:scale(1); } 40% { transform:scale(.82); } 100% { transform:scale(1); } }
-.browser-agent-cursor-label { position:absolute; left:15px; top:15px; max-width:180px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; background:var(--accent); color:#0d1017; font:500 11px/1 var(--ui-font); padding:4px 7px; border-radius:6px !important; transition:opacity 250ms ease-out; }
+.browser-agent-cursor.is-idle .browser-agent-cursor-lift { animation:browser-agent-breathe 2.6s ease-in-out infinite; }
+@keyframes browser-agent-breathe { 0%, 100% { transform:scale(1); } 50% { transform:scale(1.045); } }
+.browser-agent-cursor.pulse .browser-agent-cursor-glyph { animation:browser-agent-dip 125ms cubic-bezier(.22, 1, .36, 1); }
+.browser-agent-cursor.pulse-soft .browser-agent-cursor-glyph { animation:browser-agent-dip-soft 105ms ease-out; }
+.browser-agent-cursor.is-pressed .browser-agent-cursor-glyph { transform:scale(.84) translate3d(0, 1.5px, 0); }
+@keyframes browser-agent-dip { 0% { transform:scale(1); } 38% { transform:scale(.79); } 100% { transform:scale(1); } }
+@keyframes browser-agent-dip-soft { 0% { transform:scale(1); } 45% { transform:scale(.9); } 100% { transform:scale(1); } }
+.browser-agent-cursor-label { position:absolute; left:18px; top:20px; max-width:176px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; background:var(--accent); color:#0d1017; font:500 11px/1.15 var(--ui-font); padding:4px 8px; border-radius:6px !important; box-shadow:0 2px 10px #0006, 0 0 0 1px color-mix(in srgb, #000 18%, transparent); opacity:1; transform:translate3d(0, 0, 0); transition:opacity 140ms ease-out, transform 140ms ease-out; }
+.browser-agent-cursor-label.is-faded { opacity:0; transform:translate3d(0, 3px, 0); }
+.browser-agent-cursor.flip-x .browser-agent-cursor-label { left:auto; right:14px; }
+.browser-agent-cursor.flip-y .browser-agent-cursor-label { top:auto; bottom:14px; }
+/* Agent comments painted on the page: a shape around the target plus a lifted floating
+   callout with a directional caret. Persist until replaced, ttl, or workflow finish. */
+.browser-agent-notes { position:absolute; inset:0; pointer-events:none; }
+.browser-agent-note-shape { position:absolute; left:0; top:0; border:1.5px solid var(--accent); pointer-events:none; will-change:transform, opacity; opacity:0; transition:opacity 100ms ease-out; }
+.browser-agent-note-shape.in { opacity:1; }
+.browser-agent-note-shape.is-offscreen { opacity:0; }
+.browser-agent-note-shape.shape-box { border-radius:10px !important; background:color-mix(in srgb, var(--accent) 10%, transparent); box-shadow:0 0 0 3px color-mix(in srgb, var(--accent) 14%, transparent); }
+.browser-agent-note-shape.shape-circle { border-radius:50% !important; corner-shape:round; background:color-mix(in srgb, var(--accent) 9%, transparent); box-shadow:0 0 0 3px color-mix(in srgb, var(--accent) 12%, transparent); }
+.browser-agent-note-bubble { position:absolute; left:0; top:0; max-width:248px; background:var(--ui-surface); color:var(--fg); border:1px solid color-mix(in srgb, var(--accent) 34%, var(--border)); border-radius:10px !important; box-shadow:0 2px 6px #0005, 0 12px 28px #0007; font:400 12px/1.45 var(--ui-font); padding:8px 11px; pointer-events:none; will-change:transform, opacity; opacity:0; transition:opacity 100ms ease-out; }
+.browser-agent-note-bubble.in { opacity:1; }
+.browser-agent-note-bubble.is-offscreen { opacity:0; }
+.browser-agent-note-bubble::after { content:''; position:absolute; left:var(--caret-x, 50%); bottom:-5px; width:8px; height:8px; margin-left:-4px; background:var(--ui-surface); border-right:1px solid color-mix(in srgb, var(--accent) 34%, var(--border)); border-bottom:1px solid color-mix(in srgb, var(--accent) 34%, var(--border)); transform:rotate(45deg); }
+.browser-agent-note-bubble.is-below::after { bottom:auto; top:-5px; transform:rotate(-135deg); }
+body.low-cpu .browser-agent-cursor svg { filter:drop-shadow(0 1px 3px #0008); }
+body.low-cpu .browser-agent-cursor.is-idle .browser-agent-cursor-lift { animation:none; }
+body.low-cpu .browser-agent-trail-glow { display:none; }
 @media (prefers-reduced-motion: reduce) {
-  .browser-agent-layer, .browser-agent-trail path, .browser-agent-cursor-label { transition:none; }
-  .browser-agent-cursor.pulse .browser-agent-cursor-glyph, .browser-agent-ripple.go { animation:none; }
+  .browser-agent-layer, .browser-agent-trail-active, .browser-agent-cursor, .browser-agent-cursor-label, .browser-agent-note-shape, .browser-agent-note-bubble { transition:none; }
+  .browser-agent-cursor.is-idle .browser-agent-cursor-lift, .browser-agent-cursor.pulse .browser-agent-cursor-glyph, .browser-agent-cursor.pulse-soft .browser-agent-cursor-glyph, .browser-agent-trail-prev.fade, .browser-agent-burst.go span, .browser-agent-burst.go-soft span { animation:none; }
 }

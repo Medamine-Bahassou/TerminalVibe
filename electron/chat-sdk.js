@@ -1653,7 +1653,7 @@ const sessions = new Map();
 // ELECTRON_RUN_AS_NODE goes in the server's own config: in the agent's env it would turn any Electron app the agent
 // runs into Node.
 // ponytail: Antigravity (ACP mcpServers) isn't wired; the server keeps the access picked when the agent started.
-const DELEGATE_ENV = ['TERMINALVIBE_DELEGATE_LAUNCH', 'TERMINALVIBE_DELEGATE_ACCESS', 'TERMINALVIBE_DELEGATE_ACCESS_FILE', 'TERMINALVIBE_DELEGATE_CWD', 'TERMINALVIBE_DATA_DIR'];
+const DELEGATE_ENV = ['TERMINALVIBE_DELEGATE_LAUNCH', 'TERMINALVIBE_DELEGATE_ACCESS', 'TERMINALVIBE_DELEGATE_ACCESS_FILE', 'TERMINALVIBE_DELEGATE_CWD', 'TERMINALVIBE_DATA_DIR', 'TERMINALVIBE_CONTROL_FILE', 'TERMINALVIBE_PANE_ID'];
 // The chat's permission pick as the subagent's access. A headless subagent can't ask, so it never gets more than
 // the chat allows without asking: Ask first in Codex, OpenCode or Antigravity (which run the tool without a card)
 // is read only; Claude Code asks before the tool runs, so its Ask first may edit.
@@ -1682,6 +1682,8 @@ function delegateMcp(opts, env, dataDir, platform = process.platform) {
     ...(accessFile ? { TERMINALVIBE_DELEGATE_ACCESS_FILE: accessFile } : {}),
     TERMINALVIBE_DELEGATE_CWD: opts.cwd || '',
     ...(dataDir ? { TERMINALVIBE_DATA_DIR: dataDir } : {}),
+    ...(env?.TERMINALVIBE_CONTROL_FILE ? { TERMINALVIBE_CONTROL_FILE: env.TERMINALVIBE_CONTROL_FILE } : {}),
+    ...(env?.TERMINALVIBE_PANE_ID ? { TERMINALVIBE_PANE_ID: env.TERMINALVIBE_PANE_ID } : {}),
   };
   // Packaged: the script is unpacked from app.asar (asarUnpack) so the agent can run it.
   const script = path.join(__dirname, 'delegate-mcp.js').replace(/app\.asar([\\/])/, 'app.asar.unpacked$1');

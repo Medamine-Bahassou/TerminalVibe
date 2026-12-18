@@ -106,10 +106,20 @@ const codexCtx = home => ({ codexHome: home, env: { ...process.env, CODEX_HOME: 
   });
   const textOf = r => r.result.content[0].text;
   try {
-    await call(1, 'initialize', {});
+    const init = await call(1, 'initialize', {});
+    assert((init.result.instructions || '').length <= 4096, `instructions too long: ${(init.result.instructions || '').length}`);
     const listed = await call(2, 'tools/list', {});
     const names = listed.result.tools.map(t => t.name);
-    assert(names.includes('delegate_task') && names.includes('list_models'), `tools: ${names}`);
+    assert(names.includes('delegate_task') && names.includes('list_models') && names.includes('browser_act') && names.includes('browser_read') && names.includes('browser_navigate') && names.includes('browser_screenshot'), `tools: ${names}`);
+    const actTool = listed.result.tools.find(t => t.name === 'browser_act');
+    assert.equal(actTool.inputSchema.properties.steps.maxItems, 100);
+    assert.equal(actTool.inputSchema.properties.steps.items.properties.action.enum.length, 23);
+    assert(actTool.inputSchema.properties.screenshot && actTool.inputSchema.properties.verbose && actTool.inputSchema.properties.ticks, 'browser_act speed/feedback schema props');
+    const navTool = listed.result.tools.find(t => t.name === 'browser_navigate');
+    assert(!navTool.inputSchema.required, 'browser_navigate url must be optional when action is set');
+    assert(navTool.inputSchema.properties.screenshot, 'browser_navigate inline screenshot prop');
+    assert(listed.result.tools.find(t => t.name === 'browser_read').inputSchema.properties.selector, 'browser_read selector prop');
+    assert(listed.result.tools.find(t => t.name === 'browser_screenshot').inputSchema.properties.rect, 'browser_screenshot rect prop');
     assert.match(listed.result.tools.find(t => t.name === 'delegate_task').inputSchema.properties.model.description, /list_models/);
 
     assert.match(textOf(await call(3, 'tools/call', { name: 'list_models', arguments: { harness: 'opencode' } })), /opencode\/hy4-flash-free/);

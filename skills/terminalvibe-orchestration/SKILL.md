@@ -333,44 +333,36 @@ mutation times out, inspect `list` before retrying to avoid duplicate panes.
 
 ## Drive the page: e2e `act` with a live cursor preview
 
-`act` performs real clicks, typing, scrolling, hover and key presses inside an
-existing browser pane — the e2e counterpart of `read`. The tab is brought to
-the front, and the user watches a live preview: an "Agent is controlling this
-tab" badge, the AI cursor diving to the target along an arc, a ring around
-the target element, and a ripple on click. Check `browserAct` in
-`list.capabilities` first; if absent, the running backend/page needs updating
-(do not work around it).
+`act` drives an existing browser pane (or a chat pane's merged right-panel browser) using **real trusted Chromium mouse and keyboard input** in Electron (`isTrusted:true`, real CSS `:hover`, `setPointerCapture`, `Tab` focus traversal, zoom-accurate coordinates, and cross-origin iframe targeting), with a full-fidelity DOM fallback in web/iframe mode. When the `terminalvibe` MCP tools (`browser_navigate`, `browser_read`, `browser_act`, `browser_screenshot`) are available, call them directly — they reuse a persistent keep-alive connection with zero shell/Node startup overhead. Otherwise use `tv.js` (`paneId` defaults to `TERMINALVIBE_PANE_ID` for `navigate`, `read`, `act`, and `screenshot`).
 
-Target one element per call, most specific first: `{"ref":"c0"}` or
-`{"ref":"l2"}` from a browser `read` (refs are per-read; re-read after
-navigations or major re-renders), `{"selector":"#submit"}`, `{"text":"Sign in"}`
-(visible text, exact match preferred), `{"label":"Search"}` (aria-label,
-placeholder or associated label), or `{"x":120,"y":300}` in page coordinates.
+The rounded accent triangle cursor glides concurrently along a tapered trail with a dual-ring click burst (double burst on double-click, pressed state during `mouseDown` / `drag`, and exact waypoint tracing along drag polylines), so calls finish quickly without waiting on animation frames (pass `"awaitAnimation":true` to wait for the glide before acting). There is no target ring container and no top-left status pill.
+
+Target one element per step (all element targets automatically pierce **open Shadow DOM**), most specific first: `{"ref":"c0"}` or `{"ref":"l2"}` from a browser `read` (O(1) cached refs; re-read after full navigations), `{"selector":"#submit"}` (skips hidden duplicates), `{"role":"button","name":"Save"}` (ARIA or implicit HTML role + optional accessible name), `{"text":"Sign in"}` (visible text, exact match preferred), `{"label":"Search"}` (aria-label, placeholder or associated label), or `{"x":120,"y":300}` in page CSS coordinates. Any element target also accepts `"nth"` (0-based match index), `"exact":true` (exact text/label/name), and `"offset":{"x":dx,"y":dy}` (pixels from element center, useful for sliders and canvases).
+
+**Batch multi-step workflows in one call** using `steps` (1–100 actions; contiguous pure-coordinate/targetless native actions coalesce into a single main-process IPC with zero per-step DOM round-trips or sleep), `waitFor` (MutationObserver-backed, supports `gone:true`, `enabled:true`, `urlContains`, and `timeoutMs` 0–15000), `optional:true` (skips missing targets like cookie banners without aborting), `read:true` (returns the updated snapshot inline), and `screenshot:true` (returns a screenshot inline in the same call). Batch `results[]` omit repeated `paneId`/`via`/unchanged `url`/`title` by default to keep payloads compact (pass `"verbose":true` to include them). Pass `"html5":true` on coordinate-only `drag` steps if dragging an HTML5 `draggable="true"` element (element-targeted drags auto-detect it).
 
 ```sh
-node scripts/tv.js act '{"paneId":"BROWSER_ID","action":"click","target":{"text":"Sign in"}}'
-node scripts/tv.js act '{"paneId":"BROWSER_ID","action":"type","target":{"label":"Search"},"text":"youtube","submit":true}'
-node scripts/tv.js act '{"paneId":"BROWSER_ID","action":"scroll","dy":900}'
-node scripts/tv.js act '{"paneId":"BROWSER_ID","action":"press","key":"Escape"}'
-node scripts/tv.js act '{"paneId":"BROWSER_ID","action":"wait","ms":800}'
+node scripts/tv.js navigate '{"url":"https://www.youtube.com/","wait":true}'
+node scripts/tv.js act '{"steps":[{"action":"click","target":{"text":"Reject all"},"optional":true},{"action":"click","target":{"label":"Search"}},{"action":"waitFor","target":{"selector":"input[name=search_query]"}},{"action":"type","target":{"selector":"input[name=search_query]"},"text":"xqc","submit":true}],"read":{"maxChars":3000}}'
 ```
 
-Actions: `click`, `hover`, `type` (replaces the field value unless
-`"clear":false`; `"submit":true` presses Enter afterwards), `scroll`
-(`dy`/`dx` pixels, default one viewport; or a target to scroll into view),
-`press` (one key: a character or Enter/Escape/Tab/Backspace/Arrow…, sent to
-the focused element), `wait` (`ms` 0–10000). The AI cursor appears on the
-first action of a workflow and stays visible between steps for as long as
-the workflow/test runs — it never auto-hides: pass `"finish":true` on the
-last act to fade it then. Only the dive trail (3s) and the action tooltip
-(5s) time out after each step arrives. The result reports `acted`,
-the new `url`/`title`, and what it targeted; `acted:false` with a `reason`
-means nothing was clicked or typed (target gone, password field, cross-origin
-iframe) — adjust the target or `read` again instead of retrying blindly.
-Typing into password fields is refused: the user enters credentials
-themselves (see the secret flow). After a navigation-causing click, `read`
-the pane to confirm the new page before continuing. In web mode only
-same-origin iframes can be driven; cross-origin pages return `acted:false`.
+Single actions also work directly:
+
+```sh
+node scripts/tv.js act '{"action":"click","target":{"text":"Sign in"}}'
+node scripts/tv.js act '{"action":"press","key":"Mod+a"}'
+node scripts/tv.js act '{"action":"wheel","dy":-120,"modifiers":["ctrl"]}'
+node scripts/tv.js screenshot '{"format":"jpeg","quality":75}' --out /tmp/page.jpg
+```
+
+Actions (23 total):
+- **Mouse**: `click` (`button`: `left`|`right`|`middle`, `clickCount`: 1–3, `modifiers`), `dblclick` (alias for `clickCount:2`), `hover` / `move` (preserves held mouse buttons; optional `segments` 1–200, `durationMs` 0–5000), `mouseDown` / `mouseUp` (hold/release button at optional target or current pointer position), `drag` (press-and-move-release: `target` → `to`, OR `points` array of 2–200 targets/`{x,y}` for freehand/polyline drawing; `button`, `modifiers`, `segments` 1–200, `durationMs` 0–5000 — multi-point `points[]` defaults to 24ms/leg capped at 400ms so Chromium delivers every corner without coalescing; `html5` auto-enables HTML5 `DataTransfer` drag-and-drop on `[draggable="true"]`), `wheel` (fires real `wheel` events for canvas pan and `Ctrl+wheel` zoom; `dx`/`dy`, `steps` 1–40, `modifiers`; falls back to scrolling when unprevented), `scroll` (instant `scrollBy` by default, pass `"smooth":true` for animated scroll).
+- **Keyboard**: `type` (`target` is **optional** — omit to type at the current caret without clearing; with `target`, replaces value unless `"clear":false`; max 10000 chars; `"delayMs"` 0–200 for per-character keystrokes; `"submit":true` sends Enter and falls back to `form.requestSubmit()`; also handles `range`/`color`/`date`/`time` inputs), `paste` (trusted one-way paste up to 100000 chars while preserving and restoring the user's clipboard), `press` (key or chord like `"Enter"`, `" "`, `"Space"`, `"Ctrl+Shift+z"`, `"Mod+a"`, `"Ctrl++"`, `"ArrowLeft"`, `"F2"`; optional `modifiers`, `repeat` 1–50, `holdMs` 0–5000), `keyDown` / `keyUp` (hold/release keys or modifiers across mouse actions, e.g. `Space`+drag pan), `release` (release all held mouse buttons and keys).
+- **Forms, history & flow**: `select` (pick `<select>` option(s) by `value`, `label`/`text`, or `index`; arrays for `<select multiple>`), `check` (idempotent `"checked":true|false` on checkbox/radio/switch), `back` / `forward` / `reload` (history navigation inside a batch; optional `wait`), `wait` (`ms` 0–10000), `waitFor` (`gone:true`, `enabled:true`, `urlContains`, `timeoutMs` 0–15000), `comment` (floating callout bubble with `box`|`circle`|`none` shape, `text` max 300 chars, optional `id`, `ttl` seconds).
+
+`navigate` also accepts `"action":"back"|"forward"|"reload"|"stop"` (making `url` optional), `"wait":true|"dom"|"load"`, `timeoutMs`, `read:true|opts`, and `screenshot:true|opts` (when both are passed, `read` and `screenshot` run in parallel). `read` returns `viewport`, `scroll`, `focused` element, links/controls/canvases with `[x,y,w,h]` `rect`s, truthy state flags (`disabled`/`checked`/`pressed`/`selected`/`expanded`/`readonly`), and `<select>` `options`; pass `"selector"` to scope to a subtree (fastest on large pages), `"noText":true`, `"noRects":true`, `"shadow":false`, `"viewportOnly":true`, `maxLinks`, or `maxControls` for minimal payloads. `browser_screenshot` (or `tv.js screenshot`, or inline `screenshot:true|opts` on `act`/`navigate`) captures a JPEG/PNG image (default `jpeg`, `quality:65`, `maxWidth:1024`, optional `rect:{x,y,width,height}` clip region in CSS px).
+
+The AI cursor appears on the first action and stays visible (and follows the target when the page scrolls) for the whole workflow — it never auto-hides: pass `"finish":true` on the last act to **release any held keys/mouse buttons**, clear comments, and fade the cursor. Only the dive trail (3s) and the action tooltip (5s) time out after arrival. Typing and pasting into password fields are always refused (both targeted and focused): the user enters credentials themselves (see the secret flow). While agent input is active in Electron, app-level webview shortcuts and the default native context-menu popup are suppressed so page shortcuts (e.g. `Ctrl+F`, `Ctrl+Z`) and custom right-click menus reach the page cleanly.
 
 Chat panes: a browser opened from the chat UI lives merged in the chat tab's
 right panel (beside the conversation), not in a separate browser tab — chat

@@ -1,0 +1,92 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="2040" height="860" viewBox="0 0 2040 860">
+<defs><marker id="ah" markerWidth="10" markerHeight="8" refX="9" refY="4" orient="auto"><path d="M0,0 L10,4 L0,8 z" fill="#495057"/></marker></defs>
+<rect width="100%" height="100%" fill="#ffffff"/>
+<text x="40" y="52" font-family="Segoe UI, sans-serif" font-size="34" font-weight="bold" fill="#1e1e1e">Skydive — how it works</text>
+<text x="40" y="92" font-family="Segoe UI, sans-serif" font-size="16" fill="#868e96">Real-time network topology &amp; flow analyzer: per-node agents push topology + flows to a central analyzer (source: skydive.network/documentation)</text>
+<rect x="40" y="140" width="260" height="150" rx="14" fill="#e7f5ff" stroke="#1971c2" stroke-width="2"/>
+<text x="170.0" y="172" text-anchor="middle" font-family="Segoe UI, sans-serif" font-size="17" font-weight="bold" fill="#1e1e1e">INFRASTRUCTURE</text>
+<text x="170.0" y="198" text-anchor="middle" font-family="Segoe UI, sans-serif" font-size="14" fill="#343a40">Hosts · VMs · containers</text>
+<text x="170.0" y="218" text-anchor="middle" font-family="Segoe UI, sans-serif" font-size="14" fill="#343a40">K8s nodes · OVS · Docker</text>
+<text x="170.0" y="238" text-anchor="middle" font-family="Segoe UI, sans-serif" font-size="14" fill="#343a40">OpenStack / Neutron</text>
+<rect x="380" y="140" width="260" height="150" rx="14" fill="#fff3bf" stroke="#e6a817" stroke-width="2"/>
+<text x="510.0" y="172" text-anchor="middle" font-family="Segoe UI, sans-serif" font-size="17" font-weight="bold" fill="#1e1e1e">SKYDIVE AGENT  (per node)</text>
+<text x="510.0" y="198" text-anchor="middle" font-family="Segoe UI, sans-serif" font-size="14" fill="#343a40">Topology probes: netlink, netns,</text>
+<text x="510.0" y="218" text-anchor="middle" font-family="Segoe UI, sans-serif" font-size="14" fill="#343a40">OVSDB, ethtool, LLDP, Docker…</text>
+<text x="510.0" y="238" text-anchor="middle" font-family="Segoe UI, sans-serif" font-size="14" fill="#343a40">Flow probes: sFlow, AF_PACKET,</text>
+<text x="510.0" y="258" text-anchor="middle" font-family="Segoe UI, sans-serif" font-size="14" fill="#343a40">PCAP, DPDK, eBPF, OVS mirror</text>
+<rect x="720" y="140" width="260" height="150" rx="14" fill="#d3f9d8" stroke="#2b8a3e" stroke-width="2"/>
+<text x="850.0" y="172" text-anchor="middle" font-family="Segoe UI, sans-serif" font-size="17" font-weight="bold" fill="#1e1e1e">AGENT GRAPH + FLOW TABLE</text>
+<text x="850.0" y="198" text-anchor="middle" font-family="Segoe UI, sans-serif" font-size="14" fill="#343a40">Local in-memory graph</text>
+<text x="850.0" y="218" text-anchor="middle" font-family="Segoe UI, sans-serif" font-size="14" fill="#343a40">Flow table: L2–L4 classified</text>
+<text x="850.0" y="238" text-anchor="middle" font-family="Segoe UI, sans-serif" font-size="14" fill="#343a40">packets, per-flow metrics</text>
+<rect x="1060" y="140" width="260" height="150" rx="14" fill="#ffe8cc" stroke="#e8590c" stroke-width="2"/>
+<text x="1190.0" y="172" text-anchor="middle" font-family="Segoe UI, sans-serif" font-size="17" font-weight="bold" fill="#1e1e1e">ANALYZER  (central)</text>
+<text x="1190.0" y="198" text-anchor="middle" font-family="Segoe UI, sans-serif" font-size="14" fill="#343a40">Graph engine: event-based,</text>
+<text x="1190.0" y="218" text-anchor="middle" font-family="Segoe UI, sans-serif" font-size="14" fill="#343a40">full history kept</text>
+<text x="1190.0" y="238" text-anchor="middle" font-family="Segoe UI, sans-serif" font-size="14" fill="#343a40">Flow enhancer: where captured,</text>
+<text x="1190.0" y="258" text-anchor="middle" font-family="Segoe UI, sans-serif" font-size="14" fill="#343a40">origin &amp; destination of flow</text>
+<rect x="1400" y="140" width="260" height="150" rx="14" fill="#e5dbff" stroke="#7048e8" stroke-width="2"/>
+<text x="1530.0" y="172" text-anchor="middle" font-family="Segoe UI, sans-serif" font-size="17" font-weight="bold" fill="#1e1e1e">ELASTICSEARCH</text>
+<text x="1530.0" y="198" text-anchor="middle" font-family="Segoe UI, sans-serif" font-size="14" fill="#343a40">Time-series datastore</text>
+<text x="1530.0" y="218" text-anchor="middle" font-family="Segoe UI, sans-serif" font-size="14" fill="#343a40">Topology history + flows</text>
+<text x="1530.0" y="238" text-anchor="middle" font-family="Segoe UI, sans-serif" font-size="14" fill="#343a40">+ interface metrics</text>
+<rect x="1740" y="140" width="260" height="150" rx="14" fill="#ffe3e3" stroke="#e03131" stroke-width="2"/>
+<text x="1870.0" y="172" text-anchor="middle" font-family="Segoe UI, sans-serif" font-size="17" font-weight="bold" fill="#1e1e1e">CONSUMERS</text>
+<text x="1870.0" y="198" text-anchor="middle" font-family="Segoe UI, sans-serif" font-size="14" fill="#343a40">WebUI: live topology graph</text>
+<text x="1870.0" y="218" text-anchor="middle" font-family="Segoe UI, sans-serif" font-size="14" fill="#343a40">CLI · REST / WebSocket API</text>
+<text x="1870.0" y="238" text-anchor="middle" font-family="Segoe UI, sans-serif" font-size="14" fill="#343a40">Grafana dashboards · Alerts</text>
+<rect x="40" y="430" width="260" height="140" rx="14" fill="#e7f5ff" stroke="#1971c2" stroke-width="2"/>
+<text x="170.0" y="462" text-anchor="middle" font-family="Segoe UI, sans-serif" font-size="17" font-weight="bold" fill="#1e1e1e">1 · CAPTURE / QUERY REQUEST</text>
+<text x="170.0" y="488" text-anchor="middle" font-family="Segoe UI, sans-serif" font-size="14" fill="#343a40">API · CLI · WebUI asks:</text>
+<text x="170.0" y="508" text-anchor="middle" font-family="Segoe UI, sans-serif" font-size="14" fill="#343a40">&quot;capture traffic on …&quot;</text>
+<text x="170.0" y="528" text-anchor="middle" font-family="Segoe UI, sans-serif" font-size="14" fill="#343a40">or runs a Gremlin query</text>
+<rect x="380" y="430" width="260" height="140" rx="14" fill="#d3f9d8" stroke="#2b8a3e" stroke-width="2"/>
+<text x="510.0" y="462" text-anchor="middle" font-family="Segoe UI, sans-serif" font-size="17" font-weight="bold" fill="#1e1e1e">ETCD</text>
+<text x="510.0" y="488" text-anchor="middle" font-family="Segoe UI, sans-serif" font-size="14" fill="#343a40">Stores API objects:</text>
+<text x="510.0" y="508" text-anchor="middle" font-family="Segoe UI, sans-serif" font-size="14" fill="#343a40">captures, alerts, rules</text>
+<text x="510.0" y="528" text-anchor="middle" font-family="Segoe UI, sans-serif" font-size="14" fill="#343a40">Agents watch it &amp; react</text>
+<rect x="720" y="430" width="260" height="140" rx="14" fill="#fff3bf" stroke="#e6a817" stroke-width="2"/>
+<text x="850.0" y="462" text-anchor="middle" font-family="Segoe UI, sans-serif" font-size="17" font-weight="bold" fill="#1e1e1e">ON-DEMAND PROBES</text>
+<text x="850.0" y="488" text-anchor="middle" font-family="Segoe UI, sans-serif" font-size="14" fill="#343a40">Watches etcd + graph</text>
+<text x="850.0" y="508" text-anchor="middle" font-family="Segoe UI, sans-serif" font-size="14" fill="#343a40">Matches nodes against the</text>
+<text x="850.0" y="528" text-anchor="middle" font-family="Segoe UI, sans-serif" font-size="14" fill="#343a40">Gremlin expression in request</text>
+<rect x="1060" y="430" width="260" height="140" rx="14" fill="#ffe8cc" stroke="#e8590c" stroke-width="2"/>
+<text x="1190.0" y="462" text-anchor="middle" font-family="Segoe UI, sans-serif" font-size="17" font-weight="bold" fill="#1e1e1e">GREMLIN ENGINE</text>
+<text x="1190.0" y="488" text-anchor="middle" font-family="Segoe UI, sans-serif" font-size="14" fill="#343a40">Graph-traversal language</text>
+<text x="1190.0" y="508" text-anchor="middle" font-family="Segoe UI, sans-serif" font-size="14" fill="#343a40">Queries live graph (agents)</text>
+<text x="1190.0" y="528" text-anchor="middle" font-family="Segoe UI, sans-serif" font-size="14" fill="#343a40">or history (Elasticsearch)</text>
+<rect x="1400" y="430" width="600" height="140" rx="14" fill="#f1f3f5" stroke="#868e96" stroke-width="2"/>
+<text x="1700.0" y="462" text-anchor="middle" font-family="Segoe UI, sans-serif" font-size="17" font-weight="bold" fill="#1e1e1e">SDN DRIVERS ENRICH TOPOLOGY (analyzer-side probes)</text>
+<text x="1700.0" y="488" text-anchor="middle" font-family="Segoe UI, sans-serif" font-size="14" fill="#343a40">Kubernetes · Istio · OVN · Neutron · OpenContrail · libvirt …</text>
+<text x="1700.0" y="508" text-anchor="middle" font-family="Segoe UI, sans-serif" font-size="14" fill="#343a40">Poll the global control plane and merge it into the same graph</text>
+<rect x="40" y="640" width="1960" height="120" rx="14" fill="#f8f9fa" stroke="#adb5bd" stroke-width="2"/>
+<text x="1020.0" y="672" text-anchor="middle" font-family="Segoe UI, sans-serif" font-size="17" font-weight="bold" fill="#1e1e1e">HOW TO READ THIS SCHEMA</text>
+<text x="1020.0" y="698" text-anchor="middle" font-family="Segoe UI, sans-serif" font-size="14" fill="#343a40">Top row = data plane: probes observe the infrastructure, agents forward graph events and flow records to the analyzer, which enhances flows with topology and indexes everything.   Bottom row = control plane: a capture request lands in etcd, on-demand probes find matching graph nodes and switch probes on.</text>
+<text x="1020.0" y="718" text-anchor="middle" font-family="Segoe UI, sans-serif" font-size="14" fill="#343a40">One static binary per node · agents keep a local memory graph · every topology change is retained in history, so past events stay troubleshootable even after interfaces disappear.</text>
+<path d="M300,215 L380,215" fill="none" stroke="#495057" stroke-width="2"  marker-end="url(#ah)"/>
+<path d="M640,215 L720,215" fill="none" stroke="#495057" stroke-width="2"  marker-end="url(#ah)"/>
+<path d="M980,215 L1060,215" fill="none" stroke="#495057" stroke-width="2"  marker-end="url(#ah)"/>
+<path d="M1320,215 L1400,215" fill="none" stroke="#495057" stroke-width="2"  marker-end="url(#ah)"/>
+<path d="M1660,215 L1740,215" fill="none" stroke="#495057" stroke-width="2"  marker-end="url(#ah)"/>
+<path d="M1190,140 L1190,102 L1870,102 L1870,140" fill="none" stroke="#495057" stroke-width="2"  marker-end="url(#ah)"/>
+<path d="M300,500 L380,500" fill="none" stroke="#495057" stroke-width="2"  marker-end="url(#ah)"/>
+<path d="M640,500 L720,500" fill="none" stroke="#495057" stroke-width="2"  marker-end="url(#ah)"/>
+<path d="M850,430 L850,340 L510,340 L510,290" fill="none" stroke="#495057" stroke-width="2"  marker-end="url(#ah)"/>
+<path d="M1190,430 L1190,290" fill="none" stroke="#495057" stroke-width="2"  marker-end="url(#ah)"/>
+<path d="M1280,430 L1280,340 L1480,340 L1480,290" fill="none" stroke="#495057" stroke-width="2" stroke-dasharray="7 5" marker-end="url(#ah)"/>
+<text x="274" y="242" font-family="Segoe UI, sans-serif" font-size="13" fill="#495057">host /</text>
+<text x="274" y="259" font-family="Segoe UI, sans-serif" font-size="13" fill="#495057">network state</text>
+<text x="622" y="242" font-family="Segoe UI, sans-serif" font-size="13" fill="#495057">packets +</text>
+<text x="622" y="259" font-family="Segoe UI, sans-serif" font-size="13" fill="#495057">topology</text>
+<text x="950" y="242" font-family="Segoe UI, sans-serif" font-size="13" fill="#495057">graph events</text>
+<text x="950" y="259" font-family="Segoe UI, sans-serif" font-size="13" fill="#495057">+ flow records</text>
+<text x="1328" y="183" font-family="Segoe UI, sans-serif" font-size="13" fill="#495057">index</text>
+<text x="1678" y="183" font-family="Segoe UI, sans-serif" font-size="13" fill="#495057">query</text>
+<text x="1360" y="76" font-family="Segoe UI, sans-serif" font-size="13" fill="#495057">live graph notifications (WebSocket)</text>
+<text x="286" y="525" font-family="Segoe UI, sans-serif" font-size="13" fill="#495057">create</text>
+<text x="286" y="542" font-family="Segoe UI, sans-serif" font-size="13" fill="#495057">capture</text>
+<text x="656" y="470" font-family="Segoe UI, sans-serif" font-size="13" fill="#495057">watch</text>
+<text x="530" y="318" font-family="Segoe UI, sans-serif" font-size="13" fill="#495057">start flow probe on matching nodes</text>
+<text x="1202" y="340" font-family="Segoe UI, sans-serif" font-size="13" fill="#495057">live traversal</text>
+<text x="1292" y="362" font-family="Segoe UI, sans-serif" font-size="13" fill="#495057">past: history</text>
+</svg>

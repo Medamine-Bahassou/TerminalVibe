@@ -235,6 +235,13 @@ contextBridge.exposeInMainWorld('electronAPI', {
   browserCreate: (id, url) => ipcRenderer.send('browser:create', id, url),
   browserRead: (id, options) => ipcRenderer.invoke('browser:read', id, options),
   browserAct: (id, act) => ipcRenderer.invoke('browser:act', id, act),
+  browserInput: (target, op) => ipcRenderer.invoke('browser:input', target, op),
+  onBrowserCursorEvent: (cb) => {
+    const l = (_e, data) => cb(data);
+    ipcRenderer.on('browser:cursor-event', l);
+    return () => ipcRenderer.removeListener('browser:cursor-event', l);
+  },
+  browserCapture: (target, opts) => ipcRenderer.invoke('browser:capture', target, opts),
   browserResize: (id, rect) => ipcRenderer.send('browser:resize', id, rect),
   browserShow: (id) => ipcRenderer.send('browser:show', id),
   browserHide: (id) => ipcRenderer.send('browser:hide', id),

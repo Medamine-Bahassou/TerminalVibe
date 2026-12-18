@@ -108,13 +108,24 @@ async function resolveLauncher(provider) {
   throw new Error(`${provider} launcher unavailable${failures.length ? ` (failed --version: ${failures.join(', ')})` : ''}. No provider was substituted.`);
 }
 
-async function rpc(descriptor, method, params = {}, timeoutMs = 20000) {
+const keepAliveAgent = new http.Agent({ keepAlive: true, maxSockets: 4 });
+const descriptorCache = new Map();
+function loadDescriptor(descriptor) {
+  const hit = descriptorCache.get(descriptor);
+  if (hit) return hit;
   const d = readJson(descriptor);
   const url = new URL(d.url);
   if (url.protocol !== 'http:' || url.hostname !== '127.0.0.1' || url.pathname !== '/rpc') throw new Error('Invalid local control endpoint');
+  const entry = { d, url };
+  descriptorCache.set(descriptor, entry);
+  return entry;
+}
+
+async function rpc(descriptor, method, params = {}, timeoutMs = 20000) {
+  const { d, url } = loadDescriptor(descriptor);
   const body = JSON.stringify({ method, params });
   return new Promise((resolve, reject) => {
-    const req = http.request(url, { method: 'POST', headers: { Authorization: `Bearer ${d.token}`, 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) } }, res => {
+    const req = http.request(url, { method: 'POST', agent: keepAliveAgent, headers: { Authorization: `Bearer ${d.token}`, 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) } }, res => {
       let output = '';
       res.setEncoding('utf8');
       res.on('data', data => { output += data; });
@@ -145,7 +156,7 @@ async function main(args) {
   const originalArgs = [...args];
   const method = args.shift();
   if (!method || method === '--help') {
-    console.log('tv.js pair --provider claude|codex [--prompt TEXT] [--cwd DIR]\ntv.js context [--provider claude|codex]\ntv.js instances | list | launch|arrange --file FILE|- | read|send|focus|resize|place|navigate|act JSON\ntv.js secret-list | secret-request JSON | secret-exec JSON\nsecret-request: {name:"API_KEY",reason:"Why it is needed",replace?:false} (prompts user; returns only variable name, never value)\nsecret-exec: {secrets:["API_KEY"],cwd:"/abs/dir",command:"..."|argv:[...],timeoutMs?:60000} (injects secrets and redacts output)\nnavigate: {paneId,url:"https://example.com/"}\nact (browser e2e; the user sees the AI cursor dive to the target first, and it stays up for the whole workflow): {paneId,action:"click"|"type"|"scroll"|"hover"|"press"|"wait",target:{ref|selector|text|label|x,y},text?,clear?,submit?,key?,dy?,dx?,ms?,finish?} — finish:true on the last step fades the cursor; type refuses password fields\nlaunch in current split: {workspaceId,anchorPaneId,placement:{mode:"tab"},layout:LEAF}\nlaunch browser leaf: {name:"Browser",type:"browser",url:"https://example.com/"}\nread: terminal {paneId,lines:100} or browser {paneId,maxChars:20000,offset:0}\nresize: {paneId,width:"min"|"auto"|PIXELS,height:"min"|"auto"|PIXELS}\nplace: {paneId,anchorPaneId,side:"left"|"right"|"top"|"bottom",compact:true}\nThe instance hosting this process is selected automatically, then TERMINALVIBE_CONTROL_FILE, then a sole live instance. Use --instance FILE otherwise.\nlaunch --inspect includes pane snapshots. JSON also accepts --file FILE|- (UTF-8 BOM supported).');
+    console.log('tv.js pair --provider claude|codex [--prompt TEXT] [--cwd DIR]\ntv.js context [--provider claude|codex]\ntv.js instances | list | launch|arrange --file FILE|- | read|send|focus|resize|place|navigate|act|screenshot JSON [--out FILE]\ntv.js secret-list | secret-request JSON | secret-exec JSON\nsecret-request: {name:"API_KEY",reason:"Why it is needed",replace?:false} (prompts user; returns only variable name, never value)\nsecret-exec: {secrets:["API_KEY"],cwd:"/abs/dir",command:"..."|argv:[...],timeoutMs?:60000} (injects secrets and redacts output)\nnavigate: {paneId?,url?:"https://example.com/",action?:"back"|"forward"|"reload"|"stop",wait?:true|"dom"|"load",timeoutMs?:10000,read?:true|opts}\nact (trusted Chromium input + live Skydive cursor; batch 1–100 via steps[]): {paneId?,action:"click"|"dblclick"|"type"|"paste"|"select"|"check"|"scroll"|"wheel"|"hover"|"move"|"mouseDown"|"mouseUp"|"press"|"keyDown"|"keyUp"|"back"|"forward"|"reload"|"wait"|"waitFor"|"comment"|"drag"|"release",target:{ref|selector|role|name|text|label|nth|exact|offset|x,y},button?:"left"|"right"|"middle",clickCount?:1-3,modifiers?:[],to?,points?:[],segments?:1-200,durationMs?:0-5000,html5?,text?,clear?,submit?,delayMs?:0-200,value?,label?,index?,checked?,key?,repeat?:1-50,holdMs?:0-5000,dy?,dx?,smooth?,steps?:1-40,ms?,gone?,enabled?,urlContains?,timeoutMs?,optional?,shape?,id?,ttl?,steps?:[...],paceMs?,awaitAnimation?,read?:true|opts,finish?} — type/paste refuse password fields; finish:true releases held keys/buttons and hides cursor\nscreenshot: {paneId?,format?:"jpeg"|"png",quality?:72,maxWidth?:1280} [--out FILE] — captures the embedded browser page\nlaunch in current split: {workspaceId,anchorPaneId,placement:{mode:"tab"},layout:LEAF}\nlaunch browser leaf: {name:"Browser",type:"browser",url:"https://example.com/"}\nread: terminal {paneId?,lines:100} or browser {paneId?,browser?:true,maxChars?:20000,offset?:0,noText?:true,noRects?:true,shadow?:true,viewportOnly?:true}\nresize: {paneId,width:"min"|"auto"|PIXELS,height:"min"|"auto"|PIXELS}\nplace: {paneId,anchorPaneId,side:"left"|"right"|"top"|"bottom",compact:true}\npaneId defaults to TERMINALVIBE_PANE_ID for act, navigate, read, screenshot and secret-*. The instance hosting this process is selected automatically, then TERMINALVIBE_CONTROL_FILE, then a sole live instance. Use --instance FILE otherwise.\nlaunch --inspect includes pane snapshots. JSON also accepts --file FILE|- (UTF-8 BOM supported).');
     return;
   }
   let descriptor = process.env.TERMINALVIBE_CONTROL_FILE;
@@ -155,7 +166,8 @@ async function main(args) {
     descriptor = args[index + 1]; args.splice(index, 2);
   }
   const directory = path.join(os.homedir(), '.terminalvibe', 'control');
-  const found = instances(directory);
+  const needsScan = method === 'instances' || index === -1 || (process.platform === 'win32' && !descriptor);
+  const found = needsScan ? instances(directory) : [];
   // Resolve the distro from the actual UNC cwd; never ask the agent to probe
   // both OSes or feed Linux paths through a Git Bash shell.
   if (process.platform === 'win32' && (descriptor?.startsWith('/') || (!descriptor && !found.some(d => d.alive)))) {
@@ -172,7 +184,7 @@ async function main(args) {
     console.log(JSON.stringify(found, null, 2));
     return;
   }
-  if (!['context', 'pair', 'list', 'launch', 'arrange', 'read', 'send', 'focus', 'resize', 'place', 'navigate', 'act', 'secret-request', 'secret-list', 'secret-exec'].includes(method)) throw new Error('Unknown method (use --help)');
+  if (!['context', 'pair', 'list', 'launch', 'arrange', 'read', 'send', 'focus', 'resize', 'place', 'navigate', 'act', 'screenshot', 'secret-request', 'secret-list', 'secret-exec'].includes(method)) throw new Error('Unknown method (use --help)');
   if (index === -1) descriptor = selectInstance(found, descriptor);
   if (!descriptor) throw new Error('No live instance found. Start TerminalVibe or pass --instance FILE from the backend OS.');
   if (method === 'context' || method === 'pair') {
@@ -210,6 +222,13 @@ async function main(args) {
     if (method !== 'launch') throw new Error('--inspect is only supported for launch');
     args.splice(args.indexOf('--inspect'), 1);
   }
+  let outFile = null;
+  const outIdx = args.indexOf('--out');
+  if (outIdx !== -1) {
+    if (method !== 'screenshot') throw new Error('--out is only supported for screenshot');
+    if (!args[outIdx + 1]) throw new Error('--out needs a file path');
+    outFile = args[outIdx + 1]; args.splice(outIdx, 2);
+  }
   let params = {};
   if (args[0] === '--file' && args.length === 2) params = readJson(args[1] === '-' ? 0 : args[1]);
   else if (args.length === 1) params = JSON.parse(args[0]);
@@ -218,7 +237,7 @@ async function main(args) {
     (Array.isArray(node.children) && node.children.some(hasBrowser)));
   const hasSecrets = node => !!node && (Array.isArray(node.secrets) && node.secrets.length > 0 ||
     (Array.isArray(node.children) && node.children.some(hasSecrets)));
-  if (['secret-request', 'secret-list', 'secret-exec'].includes(method) || (method === 'launch' && hasSecrets(params.layout))) {
+  if (['secret-request', 'secret-list', 'secret-exec', 'act', 'navigate', 'read', 'screenshot'].includes(method) || (method === 'launch' && hasSecrets(params.layout))) {
     if (params.paneId === undefined && process.env.TERMINALVIBE_PANE_ID) params.paneId = process.env.TERMINALVIBE_PANE_ID;
   }
   if (method === 'secret-exec' && params.cwd === undefined) {
@@ -227,18 +246,35 @@ async function main(args) {
   if (method === 'launch' && params.placement?.mode === 'tab' && !(await rpc(descriptor, 'list')).capabilities?.launchAsTab) {
     throw new Error('The running TerminalVibe backend/page lacks launchAsTab. No panes were changed. Save active terminal work, restart the backend and refresh the page (or restart Electron), then retry.');
   }
-  const capability = method === 'navigate' ? 'browserNavigate'
-    : method === 'act' ? 'browserAct'
-    : method === 'launch' && hasBrowser(params.layout) ? 'browserLaunch'
+  // Backend enforces browserNavigate/browserAct via dispatchWithCapabilities, so skip the
+  // extra client-side list round-trip on hot browser calls (only translate Unknown method).
+  const preflightCap = method === 'launch' && hasBrowser(params.layout) ? 'browserLaunch'
     : (['secret-request', 'secret-list', 'secret-exec'].includes(method) || (method === 'launch' && hasSecrets(params.layout))) ? 'secretRequest'
     : null;
-  if (capability && !(await rpc(descriptor, 'list')).capabilities?.[capability]) {
-    throw new Error(`The running TerminalVibe backend/page lacks ${capability}. No panes were changed. Save active terminal work, restart the dev backend and refresh the tab (or restart Electron), then retry. Do not relaunch to work around this mismatch.`);
+  if (preflightCap && !(await rpc(descriptor, 'list')).capabilities?.[preflightCap]) {
+    throw new Error(`The running TerminalVibe backend/page lacks ${preflightCap}. No panes were changed. Save active terminal work, restart the dev backend and refresh the tab (or restart Electron), then retry. Do not relaunch to work around this mismatch.`);
   }
-  const timeoutMs = method === 'secret-request' || method === 'secret-exec' ? 310000 : 20000;
-  const result = await rpc(descriptor, method, params, timeoutMs);
+  const longBrowser = (method === 'act' && (Array.isArray(params.steps) || params.action === 'waitFor' || params.action === 'drag' || params.action === 'type'))
+    || (method === 'navigate' && !!(params.wait || params.read));
+  const timeoutMs = method === 'secret-request' || method === 'secret-exec' ? 310000 : longBrowser ? 95000 : 20000;
+  let result;
+  try {
+    result = await rpc(descriptor, method, params, timeoutMs);
+  } catch (err) {
+    if ((method === 'act' || method === 'navigate' || method === 'screenshot') && /Unknown method/i.test(err.message)) {
+      const cap = method === 'act' ? 'browserAct' : method === 'screenshot' ? 'browserScreenshot' : 'browserNavigate';
+      throw new Error(`The running TerminalVibe backend/page lacks ${cap}. No panes were changed. Save active terminal work, restart the dev backend and refresh the tab (or restart Electron), then retry.`);
+    }
+    throw err;
+  }
   if (inspect) result.snapshots = await snapshots(descriptor, result.launches);
+  if (outFile && method === 'screenshot' && typeof result?.data === 'string') {
+    fs.writeFileSync(outFile, Buffer.from(result.data, 'base64'));
+    const { data, ...meta } = result;
+    console.log(JSON.stringify({ ...meta, savedTo: path.resolve(outFile), bytes: Buffer.byteLength(data, 'base64') }, null, 2));
+    return;
+  }
   console.log(JSON.stringify(result, null, 2));
 }
-if (require.main === module) main(process.argv.slice(2)).catch(err => { console.error(err.message); process.exitCode = 1; });
+if (require.main === module) main(process.argv.slice(2)).catch(err => { console.error(err.message); process.exitCode = 1; }).finally(() => keepAliveAgent.destroy());
 module.exports = { main, linuxPath, wslInvocation, instances, resolveLauncher, ancestorPids, selectInstance };
