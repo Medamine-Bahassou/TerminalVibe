@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="470" viewBox="0 0 760 470">
+<rect x="0" y="0" width="760" height="470" rx="12" fill="#141414" stroke="none" stroke-width="1"/>
+<text x="20" y="36" font-family="Geist,'Segoe UI',system-ui,sans-serif" font-size="12.5" font-weight="400" fill="#8a8a8a" text-anchor="start">Worked for 39s</text>
+<path d="M 118 26 l 5 4 l -5 4" fill="none" stroke="#666666" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M 20 46 H 740" stroke="#242424" stroke-width="1"/>
+<path d="M 27.5 61 c -4.2 -1.5 -7.199999999999999 1.7999999999999998 -6.3 5.7 c -4.5 3.0 -3.3 8.25 1.2 10.799999999999999 c 1.2 3.3 4.5 4.2 6.3 2.4 c 4.5 -0.8999999999999999 4.5 -5.1000000000000005 1.5 -7.5 c 3.5999999999999996 -2.4 2.6999999999999997 -7.199999999999999 -1.2 -9.3 c -2.1 -1.5 -4.5 -0.8999999999999999 -7.5 0.3 Z" fill="none" stroke="#8a8a8a" stroke-width="1.5" stroke-linejoin="round"/><path d="M 27.5 63.3 v 8.25" stroke="#8a8a8a" stroke-width="1.4"/>
+<text x="44" y="73" font-family="Geist,'Segoe UI',system-ui,sans-serif" font-size="12.5" font-weight="500" fill="#8a8a8a" text-anchor="start">Thought</text>
+<text x="106" y="73" font-family="Geist,'Segoe UI',system-ui,sans-serif" font-size="12.5" font-weight="400" fill="#666666" text-anchor="start">Opening the page to draw the house, then I'll check the result before recoloring it…</text>
+<path d="M 724 66 l 5 4 l -5 4" fill="none" stroke="#666666" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M 30.92 97.68 a 4.760000000000001 4.760000000000001 0 0 0 -5.6000000000000005 4.760000000000001 L 22.52 106.92 a 2.24 2.24 0 0 0 3.36 3.36 L 30.08 101.88 a 5.6000000000000005 5.6000000000000005 0 0 0 4.760000000000001 -5.6000000000000005 L 28.68 100.2 l 2.52 -2.52 Z" fill="none" stroke="#8a8a8a" stroke-width="1.5" stroke-linejoin="round"/>
+<text x="44" y="109" font-family="Geist,'Segoe UI',system-ui,sans-serif" font-size="12.5" font-weight="500" fill="#8a8a8a" text-anchor="start">Used 3 tools</text>
+<path d="M 724 102 l 5 4 l -5 4" fill="none" stroke="#666666" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="38" y="128" width="696" height="32" rx="10" fill="none" stroke="none" stroke-width="1"/>
+<path d="M 42 133 V 155" stroke="#5b9cf5" stroke-width="2.5" stroke-linecap="round"/>
+<circle cx="57.5" cy="143.5" r="6.5" fill="none" stroke="#5b9cf5" stroke-width="1.5"/><path d="M 51.5 143.5 H 63.5 M 57.5 137 a 4.2 6.5 0 0 1 0 13 a 4.2 6.5 0 0 1 0 -13" fill="none" stroke="#5b9cf5" stroke-width="1.3"/>
+<text x="74" y="148" font-family="'Geist Mono',ui-monospace,monospace" font-size="12" font-weight="500" fill="#e6e6e6" text-anchor="start">browser_navigate</text>
+<text x="196" y="148" font-family="Geist,'Segoe UI',system-ui,sans-serif" font-size="12" font-weight="400" fill="#666666" text-anchor="start">excalidraw.com</text>
+<text x="724" y="148" font-family="'Geist Mono',ui-monospace,monospace" font-size="11.5" font-weight="400" fill="#8a8a8a" text-anchor="end">excalidraw.com</text>
+<path d="M 700 143 l 3.5 3.5 L 708 139" fill="none" stroke="#8a8a8a" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="38" y="168" width="696" height="32" rx="10" fill="none" stroke="none" stroke-width="1"/>
+<path d="M 42 173 V 195" stroke="#5b9cf5" stroke-width="2.5" stroke-linecap="round"/>
+<circle cx="57.5" cy="183.5" r="6.5" fill="none" stroke="#5b9cf5" stroke-width="1.5"/><path d="M 51.5 183.5 H 63.5 M 57.5 177 a 4.2 6.5 0 0 1 0 13 a 4.2 6.5 0 0 1 0 -13" fill="none" stroke="#5b9cf5" stroke-width="1.3"/>
+<text x="74" y="188" font-family="'Geist Mono',ui-monospace,monospace" font-size="12" font-weight="500" fill="#e6e6e6" text-anchor="start">browser_act</text>
+<text x="196" y="188" font-family="Geist,'Segoe UI',system-ui,sans-serif" font-size="12" font-weight="400" fill="#666666" text-anchor="start">click 842,195 · drag 300,210→420,300</text>
+<text x="724" y="188" font-family="'Geist Mono',ui-monospace,monospace" font-size="11.5" font-weight="400" fill="#8a8a8a" text-anchor="end">right panel</text>
+<path d="M 700 183 l 3.5 3.5 L 708 179" fill="none" stroke="#8a8a8a" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M 54.14 215.56 a 4.42 4.42 0 0 0 -5.2 4.42 L 46.34 224.14 a 2.08 2.08 0 0 0 3.12 3.12 L 53.36 219.46 a 5.2 5.2 0 0 0 4.42 -5.2 L 52.06 217.9 l 2.34 -2.34 Z" fill="none" stroke="#666666" stroke-width="1.5" stroke-linejoin="round"/>
+<text x="68" y="226" font-family="'Geist Mono',ui-monospace,monospace" font-size="12" font-weight="400" fill="#8a8a8a" text-anchor="start">read</text>
+<text x="150" y="226" font-family="Geist,'Segoe UI',system-ui,sans-serif" font-size="12" font-weight="400" fill="#666666" text-anchor="start">app.js · tool rows</text>
+<path d="M 700 221 l 3.5 3.5 L 708 217" fill="none" stroke="#8a8a8a" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M 724 218 l 5 4 l -5 4" fill="none" stroke="#666666" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="20" y="260" font-family="Geist,'Segoe UI',system-ui,sans-serif" font-size="11.5" font-weight="400" fill="#666666" text-anchor="start">Accent edge marks rows that acted in the browser surface; host/pane at right in mono.</text>
+<path d="M 20 432 H 740" stroke="#242424" stroke-width="1"/>
+<text x="20" y="452" font-family="Geist,'Segoe UI',system-ui,sans-serif" font-size="13" font-weight="600" fill="#e6e6e6" text-anchor="start">C — Panel-linked accent edge</text>
+<text x="20" y="468" font-family="Geist,'Segoe UI',system-ui,sans-serif" font-size="11.5" font-weight="400" fill="#8a8a8a" text-anchor="start">Left accent bar + pane/host at right. Host needs summary enrichment; edge is CSS.</text>
+</svg>

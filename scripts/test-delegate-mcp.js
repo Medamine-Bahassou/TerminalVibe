@@ -117,6 +117,12 @@ const codexCtx = home => ({ codexHome: home, env: { ...process.env, CODEX_HOME: 
     assert(actTool.inputSchema.properties.steps.items.properties.action.enum.includes('left_click') && actTool.inputSchema.properties.steps.items.properties.keys, 'Skydive-style primitive aliases missing from schema');
     assert(actTool.inputSchema.properties.actions, 'browser_act actions[] alias prop missing');
     assert(actTool.inputSchema.properties.screenshot && actTool.inputSchema.properties.verbose && actTool.inputSchema.properties.ticks, 'browser_act speed/feedback schema props');
+    assert(actTool.inputSchema.properties.tabId, 'browser_act tabId prop missing');
+    const navTool2 = listed.result.tools.find(t => t.name === 'browser_navigate');
+    assert(navTool2.inputSchema.properties.tabId && navTool2.inputSchema.properties.newTab, 'browser_navigate tabId/newTab props missing');
+    assert(listed.result.tools.find(t => t.name === 'browser_read').inputSchema.properties.tabId, 'browser_read tabId prop missing');
+    assert(listed.result.tools.find(t => t.name === 'browser_evaluate').inputSchema.properties.tabId, 'browser_evaluate tabId prop missing');
+    assert(listed.result.tools.find(t => t.name === 'browser_screenshot').inputSchema.properties.tabId, 'browser_screenshot tabId prop missing');
     const navTool = listed.result.tools.find(t => t.name === 'browser_navigate');
     assert(!navTool.inputSchema.required, 'browser_navigate url must be optional when action is set');
     assert(navTool.inputSchema.properties.screenshot, 'browser_navigate inline screenshot prop');

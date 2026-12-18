@@ -16803,6 +16803,77 @@
       + `<div class="browser-agent-notes"></div>`
       + `<div class="browser-agent-cursor"><span class="browser-agent-cursor-lift"><span class="browser-agent-cursor-glyph"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3L4 20l8-5 8 5Z"/></svg></span></span><span class="browser-agent-cursor-label"></span></div>`;
     container.appendChild(agentLayer);
+    // Agent status over the working area: while an act executes (agentBusy) a
+    // plain-text status ("Agent is using this browser", top-left, no pill
+    // container) plus a "Take control" button show WITHOUT blocking the page
+    // (pointer-events:none except the button; normal cursor; guest not blurred),
+    // so the user can keep interacting cooperatively. Take control releases
+    // held inputs and latches host._tvTakeover — acts then refuse until the
+    // user hands control back via the takeover text/button.
+    const agentLockEl = document.createElement('div');
+    agentLockEl.className = 'browser-agent-lock';
+    agentLockEl.hidden = true;
+    agentLockEl.innerHTML = '<div class="browser-agent-lock-bar"><span class="browser-agent-lock-badge"><i class="ph ph-lock" aria-hidden="true"></i>Agent is using this browser</span><button type="button" class="browser-agent-lock-btn">Take control</button></div>';
+    const agentTakeoverEl = document.createElement('div');
+    agentTakeoverEl.className = 'browser-agent-takeover';
+    agentTakeoverEl.hidden = true;
+    agentTakeoverEl.innerHTML = '<div class="browser-agent-lock-bar is-takeover"><span class="browser-agent-lock-badge"><i class="ph ph-lock-simple-open" aria-hidden="true"></i>You have control</span><button type="button" class="browser-agent-lock-btn">Hand back to agent</button></div>';
+    container.appendChild(agentLockEl);
+    container.appendChild(agentTakeoverEl);
+    // Hover-gated status (design A note): the text/button bar shows only while
+    // the pointer is over this tab's working area or its strip tab. Tracked on
+    // document mousemove (rAF-throttled) because host :hover does not reliably
+    // fire over the native <webview> surface; CSS :hover/:focus-within on the
+    // container covers the same cases visually as a fallback.
+    container.classList.add('tv-agent-host');
+    let hoverRaf = 0, hoverTimer = 0, hoverPt = null;
+    const updateAgentHover = () => {
+      hoverRaf = 0;
+      clearTimeout(hoverTimer); hoverTimer = 0;
+      if (!hoverPt) return;
+      const inside = rect => !!rect && hoverPt.x >= rect.left && hoverPt.x <= rect.right && hoverPt.y >= rect.top && hoverPt.y <= rect.bottom;
+      let on = inside(container.getBoundingClientRect());
+      if (!on) { try { on = inside(host._tab?.getBoundingClientRect?.()); } catch {} }
+      container.classList.toggle('tv-agent-hover', on);
+    };
+    document.addEventListener('mousemove', e => {
+      hoverPt = { x: e.clientX, y: e.clientY };
+      if (!hoverRaf && !hoverTimer) {
+        hoverRaf = requestAnimationFrame(updateAgentHover);
+        // rAF pauses in hidden windows; fall back to a timer tick.
+        hoverTimer = setTimeout(() => {
+          hoverTimer = 0;
+          if (hoverRaf) { cancelAnimationFrame(hoverRaf); hoverRaf = 0; updateAgentHover(); }
+        }, 32);
+      }
+    }, { passive: true });
+    const refreshAgentLock = () => {
+      // Cooperative, not a hard switch: the status text/button overlay never
+      // blocks the page (pointer-events:none except the button), the guest is
+      // never blurred, and the user's own cursor stays normal. The user can
+      // click/type in the page at any time while the agent works; "Take
+      // control" only pauses the AGENT (latch + releaseAll) for exclusive use.
+      const locked = !!agentBusy && !host._tvTakeover;
+      agentLockEl.hidden = !locked;
+      agentTakeoverEl.hidden = !host._tvTakeover;
+    };
+    agentLockEl.querySelector('.browser-agent-lock-btn').addEventListener('click', e => {
+      e.stopPropagation();
+      host._tvTakeover = true;
+      interruptMotion();
+      agentCursorEl.classList.remove('is-pressed');
+      agentCursorLift.style.transform = '';
+      try {
+        const nt = host._agentCursorNativeTarget;
+        if (nt && window.electronAPI?.browserInput) window.electronAPI.browserInput(nt, { op: 'releaseAll', silentCursor: true }).catch(() => {});
+      } catch {}
+      refreshAgentLock();
+    });
+    agentTakeoverEl.querySelector('.browser-agent-lock-btn').addEventListener('click', e => {
+      e.stopPropagation();
+      host._tvTakeover = false;
+      refreshAgentLock();
+    });
     const agentTrailSvg = agentLayer.querySelector('.browser-agent-trail');
     const agentTrailGrad = agentLayer.querySelector(`#${gradId}`);
     const agentTrailPrev = agentLayer.querySelector('.browser-agent-trail-prev');
@@ -17201,6 +17272,7 @@
       const seq = agentShowSeq;
       agentCursorEl.classList.remove('is-idle', 'is-pressed');
       agentLayer.classList.remove('show');
+      refreshAgentLock();
       setTrailPath('');
       setTimeout(() => { if (seq === agentShowSeq) agentLayer.hidden = true; }, 130);
     };
@@ -17558,21 +17630,58 @@
       const next = !!busy;
       const wasBusy = agentBusy;
       agentBusy = next;
+      refreshAgentLock();
       if (wasBusy && !next && !agentLayer.hidden && (agentFollowBatch || agentFollow || agentAnnotations.size)) {
         scheduleFollow(16, agentFollowSeq);
       }
     };
     host._hideAgentCursor = hideAgentCursor;
   }
-  // The chat pane's open right-panel browser page (merged into the chat tab), if any.
-  function chatPanelWebPage(owner) {
-    if (!owner) return null;
-    const roots = [owner._filePanel?.isConnected ? owner._filePanel : null, owner.el].filter(Boolean);
-    for (const root of roots) {
-      const page = [...root.querySelectorAll('.cfp-page')].find(p => p.querySelector(':scope .cfp-webview'));
-      if (page) return page;
+  // The chat pane's open right-panel browser pages (merged into the chat tab), if any.
+  // Each browser panel page is a tab (stable agent-facing id `wt<n>`): agent tools
+  // address one with tabId (activating it so coordinates are valid), or create one
+  // with navigate newTab:true. Without a tabId the VISIBLE browser tab is targeted.
+  let _agentWebTabSeq = 0;
+  function agentWebTabId(page) {
+    if (!page) return null;
+    if (!page._webTabId) {
+      page._webTabId = 'wt' + (++_agentWebTabSeq);
+      try { page.dataset.webTab = page._webTabId; } catch {}
     }
-    return null;
+    return page._webTabId;
+  }
+  function chatPanelWebPages(owner) {
+    if (!owner) return [];
+    const roots = [owner._filePanel?.isConnected ? owner._filePanel : null, owner.el].filter(Boolean);
+    const seen = new Set(), pages = [];
+    for (const root of roots) {
+      for (const p of root.querySelectorAll('.cfp-page')) {
+        if (seen.has(p) || !p.querySelector(':scope .cfp-webview')) continue;
+        seen.add(p); pages.push(p);
+      }
+    }
+    return pages;
+  }
+  function chatPanelWebPage(owner, tabId) {
+    const pages = chatPanelWebPages(owner);
+    if (!pages.length) return null;
+    if (tabId) {
+      const byId = pages.find(p => agentWebTabId(p) === String(tabId));
+      if (!byId) return null;
+      if (byId.hidden && typeof activateChatPanelTab === 'function') activateChatPanelTab(byId);
+      return byId;
+    }
+    return pages.find(p => !p.hidden) || pages[0];
+  }
+  function panelBrowserTabs(owner) {
+    return chatPanelWebPages(owner).map(p => {
+      const wv = p.querySelector(':scope .cfp-webview');
+      let url = '';
+      try { url = wv?.getURL?.() || ''; } catch {}
+      if (!url) url = p.querySelector(':scope .cfp-web-url')?.value || '';
+      const title = p._tab?.querySelector('.cfp-tab-name')?.textContent || p.getAttribute('aria-label') || url;
+      return { tabId: agentWebTabId(p), title, url, active: !p.hidden };
+    });
   }
   function chatPanelWebUrl(owner) {
     const page = chatPanelWebPage(owner), wv = page?.querySelector('.cfp-webview');
@@ -17591,6 +17700,7 @@
         + '<div class="cfp-body cfp-web-body"></div>' });
     if (!page) return;
     page.classList.add('cfp-web');
+    agentWebTabId(page);
     const input = page.querySelector('.cfp-web-url');
     let wv = document.createElement('webview');
     wv.className = 'cfp-webview';
@@ -17612,7 +17722,7 @@
     wv.addEventListener('did-navigate', sync);
     wv.addEventListener('did-navigate-in-page', e => { if (e.isMainFrame) sync(e); });
     wv.addEventListener('page-title-updated', e => name(e.title || host(input.value)));
-    wv.addEventListener('new-window', e => { e.preventDefault(); try { wv.loadURL(e.url)?.catch(() => {}); } catch { try { wv.src = e.url; } catch { } } }); // stays in this page
+    wv.addEventListener('new-window', e => { e.preventDefault(); openChatBrowserPanel(owner, e.url); }); // popups open as a new panel tab
     // The page's icon on its tab (the globe until one arrives, and again on a new page).
     const setIcon = src => {
       const old = page._tab.querySelector(':scope > i, :scope > .cfp-tab-favicon');
@@ -17708,7 +17818,7 @@
         body.insertAdjacentHTML('beforeend', `<div class="cfp-empty cfp-web-error"><i class="ph ph-warning-circle" aria-hidden="true"></i>`
           + `<span>Can’t reach ${escHtml(host(e.validatedURL || input.value))}</span><button type="button" class="cfp-empty-btn" data-web="retry">Try again</button></div>`);
       });
-      fresh.addEventListener('new-window', e => { e.preventDefault(); try { fresh.loadURL(e.url)?.catch(() => {}); } catch { try { fresh.src = e.url; } catch {} } });
+      fresh.addEventListener('new-window', e => { e.preventDefault(); openChatBrowserPanel(owner, e.url); });
       return fresh;
     };
     return page;
@@ -29701,7 +29811,7 @@
   async function readBrowserSurface(t, panelPage, rawOptions) {
     const options = parseSnapshotOptions(rawOptions);
     if (panelPage) {
-      const metadata = { paneId: t.id, type: 'chat', via: 'chat-panel', storedUrl: typeof chatPanelWebUrl === 'function' ? chatPanelWebUrl(t) : null };
+      const metadata = { paneId: t.id, type: 'chat', via: 'chat-panel', ...(typeof agentWebTabId === 'function' ? { tabId: agentWebTabId(panelPage) } : panelPage._webTabId ? { tabId: panelPage._webTabId } : {}), storedUrl: typeof chatPanelWebUrl === 'function' ? chatPanelWebUrl(t) : null };
       try {
         const wv = panelPage.querySelector('.cfp-webview');
         if (!wv) throw new Error('Browser page has not been opened or loaded');
@@ -29780,7 +29890,12 @@
         const rect = document.getElementById('group-' + group?.id)?.getBoundingClientRect();
         return { id: t.id, name: t.label, cwd: t.cwd, dead: !!t.dead, type: t.type || 'terminal',
           ...(t.type === 'browser' ? { url: t.url } : {}),
-          ...(t.threadHistory && typeof chatPanelWebUrl === 'function' ? (u => u ? { panelBrowser: { url: u } } : {})(chatPanelWebUrl(t)) : {}),
+          ...(t.threadHistory && typeof chatPanelWebUrl === 'function' ? (u => {
+            if (!u) return {};
+            const tabs = typeof panelBrowserTabs === 'function' ? panelBrowserTabs(t) : [];
+            const active = tabs.find(x => x.active);
+            return { panelBrowser: { url: u, ...(active ? { tabId: active.tabId } : {}), ...(tabs.length ? { tabs } : {}) } };
+          })(chatPanelWebUrl(t)) : {}),
           agentManaged: !!t.agentManaged, groupId: group?.id, size: group?.size,
           bounds: rect ? { x: rect.x, y: rect.y, width: rect.width, height: rect.height } : null };
       }) });
@@ -29982,7 +30097,11 @@
       // A chat pane navigates its right-panel browser, merged into the chat tab (opened here if
       // none is up), so the conversation and the page under the agent stay side by side.
       if (t.threadHistory && typeof chatPanelWebPage === 'function' && typeof openChatBrowserPanel === 'function') {
-        let page = chatPanelWebPage(t);
+        if (p.tabId !== undefined && (typeof p.tabId !== 'string' || !p.tabId.trim() || p.tabId.length > 64)) throw new Error('navigate tabId must be a tab id string from list/describe panelBrowser.tabs (e.g. "wt1")');
+        if (p.newTab !== undefined && typeof p.newTab !== 'boolean') throw new Error('navigate newTab must be boolean (true opens a NEW right-panel browser tab)');
+        const tabMetaOf = pg => pg && typeof agentWebTabId === 'function' ? { tabId: agentWebTabId(pg) } : (pg?._webTabId ? { tabId: pg._webTabId } : {});
+        let page = p.newTab === true && !navAction ? openChatBrowserPanel(t, url) : chatPanelWebPage(t, p.tabId);
+        if (p.tabId && !page && p.newTab !== true) throw new Error(`No right-panel browser tab "${p.tabId}" on this chat pane (see list panelBrowser.tabs)`);
         if (navAction) {
           if (!page) throw new Error('Chat pane has no open right-panel browser');
           page._stopAgentFollow?.();
@@ -30011,14 +30130,14 @@
             waitPromise = wantWait ? waitWebviewNav(wv, waitMode, p.timeoutMs) : null;
             hist = runHistory(wv, null);
           }
-          if (!hist.navigated) return { paneId: t.id, type: 'chat', via: 'chat-panel', action: navAction, navigated: false, reason: hist.reason, url: chatPanelWebUrl?.(t) || '' };
+          if (!hist.navigated) return { paneId: t.id, type: 'chat', via: 'chat-panel', ...tabMetaOf(page), action: navAction, navigated: false, reason: hist.reason, url: chatPanelWebUrl?.(t) || '' };
           focusPane();
           const navState = waitPromise ? await waitPromise : null;
           const [snapshot, screenshot] = await Promise.all([
             readOpts ? readBrowserSurface(t, page, readOpts) : null,
             shotOpts ? captureBrowserSurface(t, page, shotOpts) : null,
           ]);
-          return { paneId: t.id, type: 'chat', via: 'chat-panel', action: navAction, url: chatPanelWebUrl?.(t) || '', navigated: true, ...(navState || {}), ...(snapshot ? { snapshot } : {}), ...(screenshot ? { screenshot } : {}) };
+          return { paneId: t.id, type: 'chat', via: 'chat-panel', ...tabMetaOf(page), action: navAction, url: chatPanelWebUrl?.(t) || '', navigated: true, ...(navState || {}), ...(snapshot ? { snapshot } : {}), ...(screenshot ? { screenshot } : {}) };
         }
         let waitPromise = null;
         if (page) {
@@ -30040,7 +30159,7 @@
           readOpts && page ? readBrowserSurface(t, page, readOpts) : null,
           shotOpts && page ? captureBrowserSurface(t, page, shotOpts) : null,
         ]);
-        return { paneId: t.id, type: 'chat', via: 'chat-panel', url: snapshot?.url || (typeof chatPanelWebUrl === 'function' ? chatPanelWebUrl(t) : null) || url, navigated: true,
+        return { paneId: t.id, type: 'chat', via: 'chat-panel', ...tabMetaOf(page), url: snapshot?.url || (typeof chatPanelWebUrl === 'function' ? chatPanelWebUrl(t) : null) || url, navigated: true,
           ...(navState || {}), ...(snapshot ? { snapshot } : {}), ...(screenshot ? { screenshot } : {}),
           ...(!wantWait ? { note: 'Navigation requested in the chat right-panel browser; page load success is not confirmed.' } : {}) };
       }
@@ -30077,7 +30196,8 @@
     }
     if (method === 'act') {
       // A chat pane acts on the browser merged into its right panel, when one is open there.
-      const panelPage = t.type !== 'browser' && t.threadHistory && typeof chatPanelWebPage === 'function' ? chatPanelWebPage(t) : null;
+      if (p.tabId !== undefined && (typeof p.tabId !== 'string' || !p.tabId.trim() || p.tabId.length > 64)) throw new Error('tabId must be a tab id string from list panelBrowser.tabs (e.g. "wt1")');
+      const panelPage = t.type !== 'browser' && t.threadHistory && typeof chatPanelWebPage === 'function' ? chatPanelWebPage(t, p.tabId) : null;
       if (t.type !== 'browser' && !panelPage) throw new Error('Expected a browser pane or a chat pane with an open right-panel browser (navigate one there first)');
       if (p.finish !== undefined && typeof p.finish !== 'boolean') throw new Error('finish must be boolean (true on the last act of a workflow fades the cursor)');
       if (p.read !== undefined && typeof p.read !== 'boolean' && (typeof p.read !== 'object' || Array.isArray(p.read) || p.read === null)) throw new Error('read must be boolean or snapshot options object');
@@ -30253,8 +30373,14 @@
       const cursorHost = panelPage || t;
       if (cursorHost) cursorHost._agentCursorWsId = wsp.id;
       const hasLiveCursor = () => typeof window !== 'undefined' && typeof window.electronAPI?.onBrowserCursorEvent === 'function' && typeof cursorHost._liveAgentCursor === 'function';
-      const via = panelPage ? { via: 'chat-panel' } : {};
+      const via = panelPage ? { via: 'chat-panel', ...(typeof agentWebTabId === 'function' ? { tabId: agentWebTabId(panelPage) } : panelPage._webTabId ? { tabId: panelPage._webTabId } : {}) } : {};
       const aimUrl = () => panelPage ? (typeof chatPanelWebUrl === 'function' ? chatPanelWebUrl(t) : '') || '' : t.url;
+      // User forced control via the lock overlay's "Take control" button: refuse
+      // new acts until they hand control back (latch stays set; see attachAgentCursor).
+      if (cursorHost._tvTakeover) {
+        const reason = 'User has taken control of this browser (lock released via "Take control"). Ask the user to hand control back ("Hand back to agent" in the browser area) before retrying.';
+        return isBatch ? { paneId: t.id, ok: false, count: 0, total: steps.length, failedIndex: 0, reason, ...via, results: [] } : { paneId: t.id, action: steps[0].action, acted: false, reason, ...via, url: aimUrl() };
+      }
       const getSurface = () => panelPage ? panelPage.querySelector('.cfp-webview') : t.browserContainer?.querySelector('.browser-surface');
       const getNativeTarget = () => {
         if (typeof window === 'undefined' || !window.electronAPI?.browserInput) return null;
@@ -30927,6 +31053,11 @@
         };
         const batchNativeTarget = getNativeTarget();
         for (let i = 0; i < steps.length; ) {
+          if (cursorHost._tvTakeover) {
+            failedIndex = i;
+            lastRaw = { reason: 'User took control of the browser mid-batch (lock released via "Take control")' };
+            break;
+          }
           if (batchNativeTarget && canFastNative(steps[i])) {
             let j = i;
             while (j < steps.length && canFastNative(steps[j])) j++;
@@ -30978,7 +31109,7 @@
       }
     }
     if (method === 'evaluate') {
-      const panelPage = t.type !== 'browser' && t.threadHistory && typeof chatPanelWebPage === 'function' ? chatPanelWebPage(t) : null;
+      const panelPage = t.type !== 'browser' && t.threadHistory && typeof chatPanelWebPage === 'function' ? chatPanelWebPage(t, p.tabId) : null;
       if (t.type !== 'browser' && !panelPage) throw new Error('Expected a browser pane or a chat pane with an open right-panel browser');
       if (typeof p.expression !== 'string' || !p.expression.length || p.expression.length > 100000) throw new Error('evaluate needs an expression string (max 100000 chars)');
       const timeoutMs = p.timeoutMs === undefined ? 15000 : p.timeoutMs;
@@ -31016,7 +31147,7 @@
         value: res.value, valueType: res.valueType, ...(res.pending ? { pending: true } : {}), ...liveMeta() };
     }
     if (method === 'screenshot') {
-      const panelPage = t.type !== 'browser' && t.threadHistory && typeof chatPanelWebPage === 'function' ? chatPanelWebPage(t) : null;
+      const panelPage = t.type !== 'browser' && t.threadHistory && typeof chatPanelWebPage === 'function' ? chatPanelWebPage(t, p.tabId) : null;
       if (t.type !== 'browser' && !panelPage) throw new Error('Expected a browser pane or a chat pane with an open right-panel browser');
       const opts = parseScreenshotOptions(p) || {};
       const shot = await captureBrowserSurface(t, panelPage, opts);
@@ -31030,7 +31161,7 @@
     // panel; a plain read (lines) still returns the chat/terminal transcript below.
     if (t.threadHistory && method === 'read' && typeof chatPanelWebPage === 'function' &&
         (p.browser === true || p.maxChars !== undefined || p.offset !== undefined || p.full === true || p.noText === true || p.noRects === true || p.shadow !== undefined || p.viewportOnly === true || p.selector !== undefined)) {
-      const page = chatPanelWebPage(t);
+      const page = chatPanelWebPage(t, p.tabId);
       if (page) return readBrowserSurface(t, page, p);
     }
     if (t.type === 'browser' && method === 'read') return readBrowserSurface(t, null, p);

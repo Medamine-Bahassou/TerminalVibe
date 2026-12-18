@@ -73,17 +73,22 @@ app.whenReady().then(async () => {
       _followAgentTarget: fn => { entry._follow = fn; } };
     surface.className = 'browser-surface';
     // Chat pane with a merged right-panel browser page, backed by the same real webview.
-    const panelPage = { _webReady:true, _aim:null, _pulse:null, _hideCalls:0,
+    const panelPage = { _webReady:true, _webTabId:'wt1', hidden:false, _aim:null, _pulse:null, _hideCalls:0,
       _animateAgentCursor: aim => { panelPage._aim = aim; return Promise.resolve(true); },
       _agentCursorPulse: kind => { panelPage._pulse = kind; }, _hideAgentCursor: () => { panelPage._hideCalls++; },
       _agentAnnotate: spec => { panelPage._note = spec; return true; }, _clearAgentAnnotations: () => { panelPage._cleared = (panelPage._cleared || 0) + 1; },
       querySelector: sel => sel.includes('webview') ? surface : sel.includes('cfp-web-url') ? {value:''} : sel.includes('cfp-web-body') ? document.body : null };
-    const chatEntry = { id:'chat', type:'terminal', threadHistory:true, _panelPage:panelPage, _opened:null };
+    const panelPage2 = { _webReady:true, _webTabId:'wt2', hidden:true, _aim:null, _pulse:null, _hideCalls:0, _activated:0,
+      _animateAgentCursor: aim => { panelPage2._aim = aim; return Promise.resolve(true); },
+      _agentCursorPulse: kind => { panelPage2._pulse = kind; }, _hideAgentCursor: () => { panelPage2._hideCalls++; },
+      _agentAnnotate: () => true, _clearAgentAnnotations: () => {},
+      querySelector: sel => sel.includes('webview') ? surface : sel.includes('cfp-web-url') ? {value:''} : sel.includes('cfp-web-body') ? document.body : null };
+    const chatEntry = { id:'chat', type:'terminal', threadHistory:true, _panelPage:panelPage, _panelPages:[panelPage, panelPage2], _opened:null };
     const workspace = {id:'workspace', terminals:[entry, chatEntry]}, workspaces = [workspace];
     const findTermById = id => id === entry.id ? {term:entry, ws:workspace} : id === chatEntry.id ? {term:chatEntry, ws:workspace} : null;
     const getWorkspaceTerminals = ws => ws.terminals;
-    const activateWorkspace = () => {}; const activateTerminal = () => {}; const activateChatPanelTab = () => {};
-    const chatPanelWebPage = t => t._panelPage || null;
+    const activateWorkspace = () => {}; const activateTerminal = () => {}; const activateChatPanelTab = p => { p.hidden = false; p._activated = (p._activated || 0) + 1; };
+    const chatPanelWebPage = (t, tabId) => { const pages = t._panelPage ? (t._panelPages || [t._panelPage]) : []; if (tabId) { const byId = pages.find(p => p._webTabId === tabId) || null; if (byId && byId.hidden) activateChatPanelTab(byId); return byId; } return pages.find(p => !p.hidden) || pages[0] || null; };
     const chatPanelWebUrl = t => t._panelPage ? 'https://example.com/shop' : null;
     const openChatBrowserPanel = (t, url) => { t._opened = url; t._panelPage = panelPage; return panelPage; };
     const serializeLayout = () => null; const findGroupContainingTerm = () => null;
@@ -148,6 +153,15 @@ app.whenReady().then(async () => {
     check(panelPage._pulse === 'click' && panelPage._aim && panelPage._aim.label === 'Click', 'Panel cursor did not dive');
     check(panelPage._hideCalls === 0, 'Panel cursor hid between workflow steps');
     check(await guest('window.counter') === 2, 'Panel click did not reach the page');
+    // Multi-tab panel routing: tabId activates + targets the chosen tab; unknown tabId rejects; newTab creates.
+    const counterBeforeTab = await guest('window.counter');
+    const tabClick = await chatAct({action:'click', target:{selector:'#go'}, tabId:'wt2'});
+    check(tabClick.acted && tabClick.tabId === 'wt2' && panelPage2._activated >= 1 && (await guest('window.counter')) === counterBeforeTab + 1, 'tabId act routing failed: ' + JSON.stringify(tabClick));
+    let badTabRejected = false;
+    try { await chatAct({action:'click', target:{selector:'#go'}, tabId:'wt99'}); } catch { badTabRejected = true; }
+    check(badTabRejected, 'unknown tabId must be rejected');
+    const navTab = await handleAgentRequest({method:'navigate', params:{paneId:chatEntry.id, url:'https://example.com/tab3', newTab:true}});
+    check(navTab.via === 'chat-panel' && navTab.tabId && chatEntry._opened === 'https://example.com/tab3', 'newTab navigate failed: ' + JSON.stringify(navTab));
     chatEntry._panelPage = null;
     const navNew = await handleAgentRequest({method:'navigate', params:{paneId:chatEntry.id, url:'https://example.com/fresh'}});
     check(navNew.via === 'chat-panel' && chatEntry._opened === 'https://example.com/fresh', 'Chat-panel navigate (open new) failed: ' + JSON.stringify(navNew));
@@ -160,7 +174,9 @@ app.whenReady().then(async () => {
     entry.type = 'browser';
 
     // Direct guest contract: resolve reports a viewport point inside the page.
-    const resolved = await guest('(async () => { const f = ' + actOnBrowserPage.toString() + '; return f(document, {action:"click", phase:"resolve", target:{text:"Went"}}); })()');
+    // (Reload the fixture first: the chat-navigate above may have replaced it.)
+    await new Promise(res => { surface.addEventListener('dom-ready', res, { once: true }); surface.src = 'data:text/html,' + encodeURIComponent(${JSON.stringify(fixture)}); });
+    const resolved = await guest('(async () => { const f = ' + actOnBrowserPage.toString() + '; return f(document, {action:"click", phase:"resolve", target:{text:"Go"}}); })()');
     check(resolved.found && resolved.x >= 0 && resolved.viewport.w > 0, 'Guest resolve contract broken');
     // Cursor persistence: no hide across steps; finish:true on the last act fades it.
     check(entry._hideCalls === 0, 'Cursor hid between workflow steps');
@@ -311,6 +327,14 @@ app.whenReady().then(async () => {
     check(keyAlias.acted, 'key/keys[] alias failed: ' + JSON.stringify(keyAlias));
     const hotkeyAlias = await act({action:'hotkey', keys:['Control', 'a']});
     check(hotkeyAlias.acted, 'hotkey keys[] alias failed: ' + JSON.stringify(hotkeyAlias));
+    // User takeover latch: acts refuse while the user holds control.
+    entry._tvTakeover = true;
+    const counterBeforeTakeover = await guest('window.counter');
+    const blockedClick = await act({action:'click', target:{selector:'#go'}});
+    check(!blockedClick.acted && /taken control/i.test(blockedClick.reason || '') && (await guest('window.counter')) === counterBeforeTakeover, 'takeover must refuse acts: ' + JSON.stringify(blockedClick));
+    const blockedBatch = await act({steps:[{action:'click', target:{selector:'#go'}}]});
+    check(blockedBatch.ok === false && blockedBatch.failedIndex === 0, 'takeover must refuse batches: ' + JSON.stringify(blockedBatch));
+    entry._tvTakeover = false;
     // P0 fast-native path: stub browserInput, verify hit echo + honest acted + batch abort.
     window.__fastOps = [];
     window.electronAPI = { browserInput: async (target, op) => { window.__fastOps.push(op.op); return { ok:true, zoom:1, x:op.x || 0, y:op.y || 0, count:Array.isArray(op.ops) ? op.ops.length : 1, results:[] }; } };
@@ -522,6 +546,27 @@ app.whenReady().then(async () => {
     const endPos = posOf();
     if (!endPos || Math.hypot(endPos[0] - 180, endPos[1] - 120) > 2) throw new Error('Wrong end pos: ' + JSON.stringify(endPos));
     if (!core.getAttribute('d').includes('180.0 120.0')) throw new Error('Trail missing dragEnd point: ' + core.getAttribute('d'));
+    // Agent lock: busy shows the lock bar; Take control latches takeover and
+    // swaps to the pill; Hand back clears it; not-busy hides the lock.
+    host._setAgentBusy(true);
+    const lockEl = box.querySelector('.browser-agent-lock');
+    if (!lockEl || lockEl.hidden) throw new Error('Agent lock not shown while busy');
+    if (!box.classList.contains('tv-agent-host')) throw new Error('container not marked tv-agent-host');
+    document.body.dispatchEvent(new MouseEvent('mousemove', { clientX: 10, clientY: 10, bubbles: true }));
+    await new Promise(r => setTimeout(r, 80));
+    if (!box.classList.contains('tv-agent-hover')) throw new Error('hover class not set inside working area');
+    document.body.dispatchEvent(new MouseEvent('mousemove', { clientX: 9999, clientY: 9999, bubbles: true }));
+    await new Promise(r => setTimeout(r, 80));
+    if (box.classList.contains('tv-agent-hover')) throw new Error('hover class stuck outside working area');
+    lockEl.querySelector('.browser-agent-lock-btn').click();
+    if (!host._tvTakeover) throw new Error('Take control did not latch takeover');
+    if (!lockEl.hidden) throw new Error('Lock still visible after takeover');
+    const takeoverEl = box.querySelector('.browser-agent-takeover');
+    if (!takeoverEl || takeoverEl.hidden) throw new Error('Takeover pill not shown');
+    takeoverEl.querySelector('.browser-agent-lock-btn').click();
+    if (host._tvTakeover) throw new Error('Hand back did not clear takeover');
+    host._setAgentBusy(false);
+    if (!lockEl.hidden) throw new Error('Lock visible while not busy');
     // Start a rAF animation then immediately force-hide (turn end): must stay hidden forever.
     host._animateAgentCursor({ x: 300, y: 200, viewport: { w: 400, h: 300 }, label: 'Click', durationMs: 300 });
     host._hideAgentCursor(true, { force: true });

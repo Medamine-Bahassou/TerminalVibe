@@ -1177,6 +1177,29 @@ body.low-cpu :is(#close-confirm-overlay, #chat-schedule, #agent-updates, #prov-a
 .browser-agent-layer { position:absolute; inset:0; z-index:6; overflow:hidden; pointer-events:none; opacity:0; transition:opacity 110ms ease-out; box-shadow:inset 0 0 0 1.5px color-mix(in srgb, var(--accent) 30%, transparent); }
 .browser-agent-layer.show { opacity:1; }
 .browser-agent-layer[hidden] { display:none; }
+/* Agent status over the working area while an act executes (design A): plain
+   text top-left + plain text button top-right, NO pill/container/scrim. The bar
+   appears only while hovering the tab/working area (container :hover, a JS
+   .tv-agent-hover class from document mousemove, or keyboard focus inside);
+   the accent inset border frame stays visible the whole time the agent is
+   using the browser. Page stays fully interactive (pointer-events:none except
+   the button itself, normal cursor). Taking control swaps the text to
+   "You have control" + Hand back (no frame). */
+.browser-agent-lock { position:absolute; inset:0; z-index:7; pointer-events:none; box-shadow:inset 0 0 0 2px color-mix(in srgb, var(--accent) 55%, transparent); animation:browser-agent-lock-in 140ms ease-out; }
+.browser-agent-lock[hidden], .browser-agent-takeover[hidden] { display:none; }
+@keyframes browser-agent-lock-in { from { opacity:0; } to { opacity:1; } }
+.browser-agent-lock-bar { position:absolute; top:10px; left:12px; right:12px; display:flex; align-items:center; justify-content:space-between; gap:10px; pointer-events:none; opacity:0; visibility:hidden; transition:opacity 140ms ease-out, visibility 0s linear 140ms; }
+.tv-agent-host:hover .browser-agent-lock-bar,
+.tv-agent-host.tv-agent-hover .browser-agent-lock-bar,
+.tv-agent-host:focus-within .browser-agent-lock-bar { opacity:1; visibility:visible; transition:opacity 140ms ease-out, visibility 0s; }
+.browser-agent-lock-badge { display:inline-flex; align-items:center; gap:7px; color:var(--fg); font:500 12.5px var(--ui-font); text-shadow:0 1px 10px var(--bg), 0 0 6px var(--bg), 0 0 2px var(--bg); white-space:nowrap; pointer-events:none; }
+.browser-agent-lock-badge i.ph { font-size:13px; color:var(--accent); }
+.browser-agent-lock-btn { pointer-events:auto; background:transparent; color:var(--accent); border:0; padding:4px 2px; font:500 12.5px var(--ui-font); text-shadow:0 1px 10px var(--bg), 0 0 6px var(--bg), 0 0 2px var(--bg); cursor:pointer; }
+.browser-agent-lock-btn:hover { text-decoration:underline; text-underline-offset:3px; }
+.browser-agent-takeover { position:absolute; top:10px; left:50%; transform:translateX(-50%); z-index:7; pointer-events:none; animation:browser-agent-lock-in 140ms ease-out; }
+.browser-agent-takeover .browser-agent-lock-bar { position:static; }
+.browser-agent-takeover .browser-agent-lock-btn { color:var(--fg); }
+@media (prefers-reduced-motion: reduce) { .browser-agent-lock, .browser-agent-takeover, .browser-agent-lock-bar { animation:none; transition:none; } }
 .browser-agent-trail { position:absolute; inset:0; width:100%; height:100%; overflow:visible; color:var(--accent); }
 .browser-agent-trail-active { opacity:1; transition:opacity 220ms ease-out; }
 .browser-agent-trail-core { fill:none; stroke-width:2.2; stroke-linecap:round; stroke-linejoin:round; }

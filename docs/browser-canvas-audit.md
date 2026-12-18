@@ -83,6 +83,26 @@ Covered by sampled-glide assertions in `test-browser-act.js` (settle +
 monotonic intermediate positions) and alias asserts in
 `test-delegate-mcp.js` / `test-browser-act.js`.
 
+Multi-tab panel browser + agent lock: right-panel browser pages carry stable
+tab ids (`wt<n>`, assigned in `openChatBrowserPanel`); `list` exposes
+`panelBrowser:{url,tabId,tabs[]}`; `navigate` accepts `tabId` (targets +
+activates that tab) and `newTab:true` (opens a fresh tab, returns its id);
+`read/act/evaluate/screenshot` accept `tabId`; page popups (`new-window`)
+open as new panel tabs. While an act executes, an accent inset border frames
+the working area and a plain-text "Agent is using this browser" status
+(top-left, no pill container, hover-gated over the tab/working area) plus a
+**Take control** button show over the working area WITHOUT blocking it
+(pointer-events:none except the button, normal cursor, guest never blurred):
+the user can keep interacting cooperatively while the agent works, and only
+exclusive pauses are switched. Clicking Take control releases held inputs,
+latches `host._tvTakeover`, and swaps to a plain "You have control" text
+(**Hand back to agent** clears the latch); acts refuse while latched (entry +
+mid-batch checks). Styling lives in
+`workspace.css` (`.browser-agent-lock*`), logic in `attachAgentCursor`.
+Covered in `test-browser-act.js` (tab routing/activation, unknown-tab
+rejection, newTab, takeover refusal, lock show/takeover/hand-back) and
+`test-delegate-mcp.js` (schema props).
+
 ## Summary
 
 | # | Issue | Severity | Status in current tree |

@@ -376,6 +376,18 @@ paneId operate on the panel page in place (results carry
 chat `read` with `lines` still returns the transcript. Prefer this merged
 panel over launching a separate browser tab when the user is working in a
 chat and wants to watch the agent drive the page beside the conversation.
+The panel browser is **multi-tab**: `list` shows
+`panelBrowser:{url,tabId,tabs:[{tabId,title,url,active}]}`; pass
+`"tabId":"wt1"` to `navigate`/`read`/`act`/`evaluate`/`screenshot` to target
+(and activate) a specific tab, or `"newTab":true` on `navigate` to open a
+fresh tab instead of reusing the current one (page popups also open as new
+tabs). While you act, an accent border frames the working area and a plain-text
+"Agent is using this browser" status (top-left, no pill) appears when the user
+hovers the tab — it does **not** block the user (no overlay, normal cursor):
+they can keep clicking/typing in the page cooperatively at any time.
+If they want exclusive control they click **Take control**, which releases your
+held inputs and makes subsequent acts refuse until they click **Hand back to
+agent**; treat that refusal as a hard stop, not a retry.
 
 ## Inspect terminals and browser tabs
 

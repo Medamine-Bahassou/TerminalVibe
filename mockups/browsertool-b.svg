@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="470" viewBox="0 0 760 470">
+<rect x="0" y="0" width="760" height="470" rx="12" fill="#141414" stroke="none" stroke-width="1"/>
+<text x="20" y="36" font-family="Geist,'Segoe UI',system-ui,sans-serif" font-size="12.5" font-weight="400" fill="#8a8a8a" text-anchor="start">Worked for 39s</text>
+<path d="M 118 26 l 5 4 l -5 4" fill="none" stroke="#666666" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M 20 46 H 740" stroke="#242424" stroke-width="1"/>
+<path d="M 27.5 61 c -4.2 -1.5 -7.199999999999999 1.7999999999999998 -6.3 5.7 c -4.5 3.0 -3.3 8.25 1.2 10.799999999999999 c 1.2 3.3 4.5 4.2 6.3 2.4 c 4.5 -0.8999999999999999 4.5 -5.1000000000000005 1.5 -7.5 c 3.5999999999999996 -2.4 2.6999999999999997 -7.199999999999999 -1.2 -9.3 c -2.1 -1.5 -4.5 -0.8999999999999999 -7.5 0.3 Z" fill="none" stroke="#8a8a8a" stroke-width="1.5" stroke-linejoin="round"/><path d="M 27.5 63.3 v 8.25" stroke="#8a8a8a" stroke-width="1.4"/>
+<text x="44" y="73" font-family="Geist,'Segoe UI',system-ui,sans-serif" font-size="12.5" font-weight="500" fill="#8a8a8a" text-anchor="start">Thought</text>
+<text x="106" y="73" font-family="Geist,'Segoe UI',system-ui,sans-serif" font-size="12.5" font-weight="400" fill="#666666" text-anchor="start">Opening the page to draw the house, then I'll check the result before recoloring it…</text>
+<path d="M 724 66 l 5 4 l -5 4" fill="none" stroke="#666666" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M 30.92 97.68 a 4.760000000000001 4.760000000000001 0 0 0 -5.6000000000000005 4.760000000000001 L 22.52 106.92 a 2.24 2.24 0 0 0 3.36 3.36 L 30.08 101.88 a 5.6000000000000005 5.6000000000000005 0 0 0 4.760000000000001 -5.6000000000000005 L 28.68 100.2 l 2.52 -2.52 Z" fill="none" stroke="#8a8a8a" stroke-width="1.5" stroke-linejoin="round"/>
+<text x="44" y="109" font-family="Geist,'Segoe UI',system-ui,sans-serif" font-size="12.5" font-weight="500" fill="#8a8a8a" text-anchor="start">Used 3 tools</text>
+<path d="M 724 102 l 5 4 l -5 4" fill="none" stroke="#666666" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M 46 134 L 46 144 L 49.5 141.5 L 51.5 146 L 53.5 145 L 51.5 140.8 L 56 140.8 Z" fill="none" stroke="#5b9cf5" stroke-width="1.5" stroke-linejoin="round"/><path d="M 55 133 l 1.8 2.6 M 57.5 137.5 h -3" stroke="#5b9cf5" stroke-width="1.4" stroke-linecap="round"/>
+<text x="70" y="144" font-family="'Geist Mono',ui-monospace,monospace" font-size="12" font-weight="500" fill="#e6e6e6" text-anchor="start">excalidraw.com</text>
+<text x="724" y="144" font-family="'Geist Mono',ui-monospace,monospace" font-size="11" font-weight="400" fill="#666666" text-anchor="end">browser_navigate</text>
+<path d="M 700 156 l 3.5 3.5 L 708 152" fill="none" stroke="#8a8a8a" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M 46 172 L 46 182 L 49.5 179.5 L 51.5 184 L 53.5 183 L 51.5 178.8 L 56 178.8 Z" fill="none" stroke="#5b9cf5" stroke-width="1.5" stroke-linejoin="round"/><path d="M 55 171 l 1.8 2.6 M 57.5 175.5 h -3" stroke="#5b9cf5" stroke-width="1.4" stroke-linecap="round"/>
+<text x="70" y="182" font-family="'Geist Mono',ui-monospace,monospace" font-size="12" font-weight="500" fill="#e6e6e6" text-anchor="start">click 842,195</text>
+<text x="164.89999999999998" y="182" font-family="'Geist Mono',ui-monospace,monospace" font-size="12" font-weight="400" fill="#666666" text-anchor="start">· drag 300,210→420,300</text>
+<text x="724" y="182" font-family="'Geist Mono',ui-monospace,monospace" font-size="11" font-weight="400" fill="#666666" text-anchor="end">browser_act</text>
+<path d="M 700 194 l 3.5 3.5 L 708 190" fill="none" stroke="#8a8a8a" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M 54.14 209.56 a 4.42 4.42 0 0 0 -5.2 4.42 L 46.34 218.14 a 2.08 2.08 0 0 0 3.12 3.12 L 53.36 213.46 a 5.2 5.2 0 0 0 4.42 -5.2 L 52.06 211.9 l 2.34 -2.34 Z" fill="none" stroke="#666666" stroke-width="1.5" stroke-linejoin="round"/>
+<text x="68" y="220" font-family="'Geist Mono',ui-monospace,monospace" font-size="12" font-weight="400" fill="#8a8a8a" text-anchor="start">read</text>
+<text x="150" y="220" font-family="Geist,'Segoe UI',system-ui,sans-serif" font-size="12" font-weight="400" fill="#666666" text-anchor="start">app.js · tool rows</text>
+<path d="M 700 215 l 3.5 3.5 L 708 211" fill="none" stroke="#8a8a8a" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M 724 212 l 5 4 l -5 4" fill="none" stroke="#666666" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="20" y="254" font-family="Geist,'Segoe UI',system-ui,sans-serif" font-size="11.5" font-weight="400" fill="#666666" text-anchor="start">The row reads like the action itself: verb + coordinates/host in mono, tool name quiet at right.</text>
+<path d="M 20 432 H 740" stroke="#242424" stroke-width="1"/>
+<text x="20" y="452" font-family="Geist,'Segoe UI',system-ui,sans-serif" font-size="13" font-weight="600" fill="#e6e6e6" text-anchor="start">B — Primitive action line</text>
+<text x="20" y="468" font-family="Geist,'Segoe UI',system-ui,sans-serif" font-size="11.5" font-weight="400" fill="#8a8a8a" text-anchor="start">Verb-first mono summary (click 842,195). Needs summary enrichment from call args.</text>
+</svg>

@@ -482,11 +482,13 @@ const STEP_SCHEMA = {
 const BROWSER_TOOLS = [
   {
     name: 'browser_navigate',
-    description: 'Open or navigate the embedded browser (in a chat pane, opens/uses the merged right-panel browser), or trigger back/forward/reload/stop. Pass wait:true to wait for dom-ready (or "load") and read:true to get the page snapshot in one call.',
+    description: 'Open or navigate the embedded browser (in a chat pane, opens/uses the merged right-panel browser; tabId targets one of its browser tabs — activating it — and newTab:true opens a NEW right-panel tab, returning its tabId), or trigger back/forward/reload/stop. Pass wait:true to wait for dom-ready (or "load") and read:true to get the page snapshot in one call.',
     inputSchema: {
       type: 'object',
       properties: {
         paneId: { type: 'string', description: 'Optional; defaults to the current chat pane.' },
+        tabId: { type: 'string', description: 'Chat pane only: right-panel browser tab id ("wt1"…) from list panelBrowser.tabs. Activates that tab. Omit for the visible tab.' },
+        newTab: { type: 'boolean', description: 'Chat pane only: open a NEW right-panel browser tab (and navigate it). The result includes its tabId.' },
         url: { type: 'string', description: 'Absolute http(s) URL (required unless action is set).' },
         action: { type: 'string', enum: ['back', 'forward', 'reload', 'stop'], description: 'History/reload navigation instead of a new URL.' },
         wait: { type: ['boolean', 'string'], description: 'true/"dom" waits for dom-ready; "load" waits for did-finish-load.' },
@@ -504,6 +506,7 @@ const BROWSER_TOOLS = [
       type: 'object',
       properties: {
         paneId: { type: 'string', description: 'Optional; defaults to the current chat pane.' },
+        tabId: { type: 'string', description: 'Chat pane only: right-panel browser tab id from list panelBrowser.tabs (activates it). Omit for the visible tab.' },
         selector: { type: 'string', description: 'Optional CSS selector to scope the snapshot to a single subtree (much faster on large pages).' },
         maxChars: { type: 'integer' }, offset: { type: 'integer' }, full: { type: 'boolean' },
         noText: { type: 'boolean' }, noRects: { type: 'boolean' }, shadow: { type: 'boolean' },
@@ -523,6 +526,7 @@ const BROWSER_TOOLS = [
         ...STEP_SCHEMA.properties,
         steps: { type: 'array', items: STEP_SCHEMA, maxItems: 100, description: 'Batch 1–100 sequential actions in one fast RPC.' },
         actions: { type: 'array', items: STEP_SCHEMA, maxItems: 100, description: 'Alias for steps[]: a compact Skydive-style primitive stream, e.g. [{action:"mouse_move",x:842,y:195},{action:"left_click",x:842,y:195},{action:"type",text:"quarterly_report.pdf"},{action:"key",keys:["Return"]},{action:"done"}]. Translated to canonical actions internally; contiguous primitive steps coalesce into one main-process IPC batch.' },
+        tabId: { type: 'string', description: 'Chat pane only: right-panel browser tab id from list panelBrowser.tabs (activates it). Omit for the visible tab. Results echo tabId.' },
         paceMs: { type: 'number', description: 'Optional delay (0–2000ms) between batched steps.' },
         read: READ_OPTS_SCHEMA,
         screenshot: SCREENSHOT_OPTS_SCHEMA,
@@ -540,6 +544,7 @@ const BROWSER_TOOLS = [
       type: 'object',
       properties: {
         paneId: { type: 'string', description: 'Optional; defaults to the current chat pane.' },
+        tabId: { type: 'string', description: 'Chat pane only: right-panel browser tab id from list panelBrowser.tabs (activates it).' },
         expression: { type: 'string', description: 'JavaScript expression to evaluate.' },
         timeoutMs: { type: 'number', description: 'Timeout in ms (default 15000).' },
       },
@@ -554,6 +559,7 @@ const BROWSER_TOOLS = [
       type: 'object',
       properties: {
         paneId: { type: 'string', description: 'Optional; defaults to the current chat pane.' },
+        tabId: { type: 'string', description: 'Chat pane only: right-panel browser tab id from list panelBrowser.tabs (activates it).' },
         format: { type: 'string', enum: ['jpeg', 'png'], description: 'Image format (default jpeg).' },
         quality: { type: 'integer', description: 'JPEG quality 10–100 (default 65).' },
         maxWidth: { type: 'integer', description: 'Max image width in px 100–2560 (default 1024).' },
