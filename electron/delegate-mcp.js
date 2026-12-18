@@ -377,12 +377,11 @@ function browserRpcOnce(ctrl, method, params, timeoutMs) {
       method: 'POST', agent: browserAgent,
       headers: { Authorization: `Bearer ${ctrl.token}`, 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) },
     }, res => {
-      let out = '';
-      res.setEncoding('utf8');
-      res.on('data', c => { out += c; });
+      const chunks = [];
+      res.on('data', c => { chunks.push(c); });
       res.on('end', () => {
         try {
-          const reply = JSON.parse(out);
+          const reply = JSON.parse(Buffer.concat(chunks).toString('utf8'));
           if (reply.error || res.statusCode !== 200) reject(new Error(reply.error || `HTTP ${res.statusCode}`));
           else resolve(reply.result);
         } catch (err) { reject(err); }
@@ -398,8 +397,9 @@ async function callBrowserRpc(method, rawArgs = {}) {
   if (params.paneId === undefined && process.env.TERMINALVIBE_PANE_ID) params.paneId = process.env.TERMINALVIBE_PANE_ID;
   if (!params.paneId) throw new Error('paneId is required (TERMINALVIBE_PANE_ID is not set)');
   if (method === 'read') params.browser = true;
-  const longOp = (method === 'act' && (Array.isArray(params.steps) || params.action === 'waitFor' || params.action === 'drag' || params.action === 'type'))
-    || (method === 'navigate' && !!(params.wait || params.read));
+  const longOp = method === 'screenshot' || method === 'evaluate'
+    || (method === 'act' && (Array.isArray(params.steps) || params.action === 'waitFor' || params.action === 'drag' || params.action === 'type' || params.action === 'upload'))
+    || (method === 'navigate' && !!(params.wait || params.read || params.screenshot));
   const timeoutMs = longOp ? 95000 : 20000;
   try {
     return await browserRpcOnce(resolveControl(false), method, params, timeoutMs);
@@ -413,7 +413,7 @@ async function callBrowserRpc(method, rawArgs = {}) {
 
 const TARGET_SCHEMA = {
   type: 'object',
-  description: 'Element target (pierces open shadow DOM): ref ("c0"/"l2" from browser_read), CSS selector, ARIA role (+ optional name/text/label), visible text, label, or {x,y}. Optional nth (0-based match), exact (boolean), and offset ({x,y} px from center).',
+  description: 'Element target (pierces open shadow DOM): ref ("c0"/"l2" from browser_read), CSS selector, ARIA role (+ optional name/text/label), visible text, label, or {x,y} in CSS pixels relative to the guest viewport (never screenshot-image pixels — use the screenshot coords.scale to convert). Optional nth (0-based match), exact (boolean), and offset ({x,y} px from center).',
   properties: {
     ref: { type: 'string' }, selector: { type: 'string' }, role: { type: 'string' }, name: { type: 'string' },
     text: { type: 'string' }, label: { type: 'string' },
@@ -443,15 +443,16 @@ const MODIFIERS_SCHEMA = {
 const STEP_SCHEMA = {
   type: 'object',
   properties: {
-    action: { type: 'string', enum: ['click', 'dblclick', 'type', 'paste', 'select', 'check', 'scroll', 'wheel', 'hover', 'move', 'mouseDown', 'mouseUp', 'press', 'keyDown', 'keyUp', 'back', 'forward', 'reload', 'wait', 'waitFor', 'comment', 'drag', 'release'] },
+    action: { type: 'string', enum: ['click', 'dblclick', 'type', 'paste', 'select', 'check', 'scroll', 'wheel', 'hover', 'move', 'mouseDown', 'mouseUp', 'press', 'keyDown', 'keyUp', 'back', 'forward', 'reload', 'wait', 'waitFor', 'comment', 'drag', 'release', 'upload', 'left_click', 'right_click', 'middle_click', 'double_click', 'mouse_move', 'key', 'hotkey', 'done'], description: 'Canonical actions, plus Skydive-style HID aliases: left_click/right_click/middle_click (click with that button), double_click, mouse_move (move), key/hotkey (press; use keys[]), done (release). Top-level {x,y} on a step is accepted as its target.' },
+    files: { type: 'array', items: { type: 'object', properties: { name: { type: 'string' }, type: { type: 'string' }, text: { type: 'string' }, dataBase64: { type: 'string' } }, required: ['name'] }, description: 'upload: files to set on a file input or drop on a dropzone ({name, text} or {name, dataBase64} for binary).' },
     target: TARGET_SCHEMA,
     button: { type: 'string', enum: ['left', 'right', 'middle'], description: 'Mouse button for click/dblclick/mouseDown/mouseUp/drag (default left).' },
     clickCount: { type: 'integer', description: 'Click count 1–3 (e.g. 2=double-click, 3=triple-click).' },
     modifiers: MODIFIERS_SCHEMA,
     to: { ...TARGET_SCHEMA, description: 'Drag end target (when not using points[]).' },
-    points: { type: 'array', items: TARGET_SCHEMA, minItems: 2, maxItems: 200, description: 'Drag polyline/freehand path (2–200 targets or {x,y} points).' },
-    segments: { type: 'integer', description: 'drag/move/hover: intermediate steps (1–200).' },
-    durationMs: { type: 'number', description: 'drag/move/hover: total duration in ms (0–5000; drag with points[] defaults to 24ms/leg capped at 400ms so corners are delivered without coalescing).' },
+    points: { type: 'array', items: TARGET_SCHEMA, minItems: 2, maxItems: 200, description: 'Drag polyline/freehand path (2–200 targets or {x,y} points). Drawing: straight edges = endpoints only (never invent intermediates), closed shapes = one stroke returning to the exact start point, curves = sparse smooth points; omit segments/durationMs so the stroke auto-compiles (closure snap is size-scaled so tiny open strokes are never folded shut). Drag results echo stroke:{count,spacing,simplified,snappedClosed,durationMs} (emittedPoints only with verbose:true).' },
+    segments: { type: 'integer', description: 'drag/move/hover: intermediate steps (1–200). Omit for drawing — drag then auto-compiles the stroke instead.' },
+    durationMs: { type: 'number', description: 'drag/move/hover: total duration in ms (0–5000). Omit for drawing: drag auto-compiles (simplify + even resample + ~8ms/move pacing, capped 4500ms) so canvas pens receive every move.' },
     html5: { type: 'boolean', description: 'drag: force or disable HTML5 drag-and-drop DataTransfer events (auto-enabled on [draggable="true"]).' },
     text: { type: 'string' }, clear: { type: 'boolean' }, submit: { type: 'boolean' },
     delayMs: { type: 'number', description: 'type: per-character keystroke delay in ms (0–200, default 0 = instant insertText).' },
@@ -460,8 +461,9 @@ const STEP_SCHEMA = {
     index: { description: 'select: 0-based option index integer (or array for multi-select).' },
     checked: { type: 'boolean', description: 'check: desired state (default true).' },
     key: { type: 'string', description: 'press/keyDown/keyUp: key or chord (e.g. "Enter", "a", " ", "Space", "Ctrl+Shift+z", "Mod+a", "Ctrl++", "ArrowLeft", "F2").' },
+    keys: { type: 'array', items: { type: 'string' }, maxItems: 8, description: 'press/key/hotkey: key-name array joined with + (e.g. ["Return"] or ["Control","Shift","z"] or ["Command","Space"]).' },
     repeat: { type: 'integer', description: 'press: repeat count 1–50.' },
-    holdMs: { type: 'number', description: 'press: hold duration before release (0–5000ms).' },
+    holdMs: { type: 'number', description: 'press: hold duration before release (0–5000ms). click/dblclick: long-press dwell between pointerdown and pointerup per count (0–5000ms).' },
     dy: { type: 'number' }, dx: { type: 'number' }, smooth: { type: 'boolean' },
     ticks: { type: 'integer', description: 'wheel: number of wheel ticks (1–40, default 1; use ticks on single-step wheel to avoid colliding with batch steps[]).' },
     steps: { type: 'integer', description: 'wheel (inside steps[] batch): alias for ticks (1–40, default 1).' },
@@ -472,6 +474,8 @@ const STEP_SCHEMA = {
     optional: { type: 'boolean', description: 'If true, skip without aborting when the target is not found.' },
     shape: { type: 'string', enum: ['box', 'circle', 'none'] }, id: { type: 'string' }, ttl: { type: 'number' },
     awaitAnimation: { type: 'boolean' },
+    probe: { type: 'string', description: 'JS expression evaluated in the page before and after this step. Result includes probe:{before,after,changed}; unchanged means the step had no effect (acted:false, noEffect:true, batch aborts unless optional:true). Use for canvas scenes: e.g. probe element counts/selection via the page\'s own state.' },
+    checkpoint: { type: ['boolean', 'object'], description: 'Capture feedback immediately after this step, inside the batch (true = read with maxChars 4000). Object form: {read?, screenshot?, probe?} with the same shapes as the top-level read/screenshot options. Failures degrade to checkpoint.readError/screenshotError instead of failing the batch.', properties: { read: READ_OPTS_SCHEMA, screenshot: SCREENSHOT_OPTS_SCHEMA, probe: { type: 'string' } } },
   },
   required: ['action'],
 };
@@ -495,7 +499,7 @@ const BROWSER_TOOLS = [
   },
   {
     name: 'browser_read',
-    description: 'Read a compact live snapshot (viewport, scroll, focused element, text, links, controls & canvases with refs, [x,y,w,h] rects, states, and <select> options; pierces open shadow DOM). Pass noText:true, noRects:true, or viewportOnly:true for minimal payloads.',
+    description: 'Read a compact live snapshot (viewport {w,h,dpr} in CSS px, scroll, focused element, text, links, controls & canvases with refs, [x,y,w,h] rects in CSS px, states, and <select> options; pierces open shadow DOM). Pass noText:true, noRects:true, or viewportOnly:true for minimal payloads.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -511,13 +515,14 @@ const BROWSER_TOOLS = [
   },
   {
     name: 'browser_act',
-    description: 'Drive the embedded browser with real trusted Chromium mouse & keyboard input (isTrusted:true, CSS :hover, setPointerCapture, zoom-accurate, open shadow DOM) and a live Skydive cursor. Run one action or batch 1–100 via steps[]. Mouse: click (left/right/middle, clickCount 1–3, modifiers), dblclick, hover, move, mouseDown, mouseUp, drag (target→to or points[] polyline, HTML5 DnD auto on draggable), wheel (dx/dy/modifiers for canvas pan & Ctrl+wheel zoom), scroll. Keyboard: type (target optional — types at caret when focused; delayMs for per-key), paste (trusted clipboard paste without clobbering user clipboard), press (keys & chords like Ctrl+Shift+z/Mod+a, repeat, holdMs), keyDown, keyUp, release. Forms & flow: select, check, back, forward, reload, wait, waitFor (gone/enabled/urlContains), comment. Pass finish:true on the final step to release held keys/buttons and hide the cursor.',
+    description: 'Drive the embedded browser with real trusted Chromium mouse & keyboard input (isTrusted:true, CSS :hover, setPointerCapture, zoom-accurate, open shadow DOM) and a live Skydive cursor. Run one action or batch 1–100 via steps[]. Mouse: click (left/right/middle, clickCount 1–3, modifiers), dblclick, hover, move, mouseDown, mouseUp, drag (target→to or points[] polyline — for canvas drawing use points[] with endpoints/corners only for straight edges, return to start to close shapes, omit segments/durationMs so strokes auto-compile, and screenshot-verify between strokes; HTML5 DnD auto on draggable), wheel (dx/dy/modifiers for canvas pan & Ctrl+wheel zoom), scroll. Keyboard: type (target optional — types at caret when focused; delayMs for per-key), paste (trusted clipboard paste without clobbering user clipboard), press (keys & chords like Ctrl+Shift+z/Mod+a, repeat, holdMs), keyDown, keyUp, release. Forms & flow: select, check, back, forward, reload, wait, waitFor (gone/enabled/urlContains), comment. Pass finish:true on the final step to release held keys/buttons and hide the cursor. Per-step results report dispatched (events sent), hit {tag,label,rect} for point/drag steps, viewport/zoom, and outOfViewport; acted:false with a reason when a point hits nothing or falls outside the viewport. For canvas apps add "probe":"<JS expression>" to a step to verify it actually changed page state (unchanged probe ⇒ acted:false/noEffect and the batch aborts), and/or "checkpoint":{read|screenshot|probe} to capture feedback mid-batch instead of only at the end — never fire long unverified batches on canvas pages. Destructive presses (Delete/Backspace) REQUIRE a probe on the same step so the deletion is verified before/after.',
     inputSchema: {
       type: 'object',
       properties: {
         paneId: { type: 'string', description: 'Optional; defaults to the current chat pane.' },
         ...STEP_SCHEMA.properties,
         steps: { type: 'array', items: STEP_SCHEMA, maxItems: 100, description: 'Batch 1–100 sequential actions in one fast RPC.' },
+        actions: { type: 'array', items: STEP_SCHEMA, maxItems: 100, description: 'Alias for steps[]: a compact Skydive-style primitive stream, e.g. [{action:"mouse_move",x:842,y:195},{action:"left_click",x:842,y:195},{action:"type",text:"quarterly_report.pdf"},{action:"key",keys:["Return"]},{action:"done"}]. Translated to canonical actions internally; contiguous primitive steps coalesce into one main-process IPC batch.' },
         paceMs: { type: 'number', description: 'Optional delay (0–2000ms) between batched steps.' },
         read: READ_OPTS_SCHEMA,
         screenshot: SCREENSHOT_OPTS_SCHEMA,
@@ -529,8 +534,22 @@ const BROWSER_TOOLS = [
     annotations: { title: 'Control browser page', readOnlyHint: false, destructiveHint: false, openWorldHint: true },
   },
   {
+    name: 'browser_evaluate',
+    description: 'Evaluate a JavaScript expression in the embedded browser page and return its serialized value (circular/deep values capped, bigint/non-finite as strings, Dates tagged). Guest throws surface with their stack; a busy page times out via timeoutMs.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        paneId: { type: 'string', description: 'Optional; defaults to the current chat pane.' },
+        expression: { type: 'string', description: 'JavaScript expression to evaluate.' },
+        timeoutMs: { type: 'number', description: 'Timeout in ms (default 15000).' },
+      },
+      required: ['expression'],
+    },
+    annotations: { title: 'Evaluate in browser page', readOnlyHint: false, destructiveHint: false, openWorldHint: true },
+  },
+  {
     name: 'browser_screenshot',
-    description: 'Capture a screenshot image of the embedded browser page (great for inspecting canvases, diagrams, icons, and layouts). Returns an image block plus CSS viewport metadata.',
+    description: 'Capture a screenshot image of the embedded browser page (great for inspecting canvases, diagrams, icons, and layouts). Returns an image block plus coords metadata {viewport (full CSS size), image {w,h}, scale (image px per CSS px — divide image pixels by scale to get act CSS coordinates), zoom, dpr?, rect? (CSS clip when clipped)}.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -544,7 +563,7 @@ const BROWSER_TOOLS = [
     annotations: { title: 'Screenshot browser page', readOnlyHint: true, destructiveHint: false, openWorldHint: true },
   },
 ];
-const BROWSER_TOOL_MAP = { browser_navigate: 'navigate', browser_read: 'read', browser_act: 'act', browser_screenshot: 'screenshot' };
+const BROWSER_TOOL_MAP = { browser_navigate: 'navigate', browser_read: 'read', browser_act: 'act', browser_evaluate: 'evaluate', browser_screenshot: 'screenshot' };
 const GUIDE = {
   name: 'orchestration_guide',
   description: 'How to control TerminalVibe: open agents, terminals or browser tabs in existing or new splits, navigate browser panes, '

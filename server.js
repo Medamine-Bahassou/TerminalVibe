@@ -30,7 +30,7 @@ const pendingSecretRequests = new Map();
 const controlReady = startAgentControl({
   directory: path.join(os.homedir(), '.terminalvibe', 'control'),
   async dispatch(request) {
-    if (!request || !['list', 'launch', 'read', 'send', 'focus', 'arrange', 'resize', 'place', 'navigate', 'act', 'screenshot', 'secret-request', 'secret-list', 'secret-exec'].includes(request.method)) throw new Error('Unknown method');
+    if (!request || !['list', 'launch', 'read', 'send', 'focus', 'arrange', 'resize', 'place', 'navigate', 'act', 'evaluate', 'screenshot', 'secret-request', 'secret-list', 'secret-exec'].includes(request.method)) throw new Error('Unknown method');
     if (request.method === 'secret-list') {
       const paneId = typeof request.params?.paneId === 'string' && request.params.paneId.trim() ? request.params.paneId.trim() : null;
       return { secrets: secretStore.listNames(paneId) };

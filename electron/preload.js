@@ -235,6 +235,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   browserCreate: (id, url) => ipcRenderer.send('browser:create', id, url),
   browserRead: (id, options) => ipcRenderer.invoke('browser:read', id, options),
   browserAct: (id, act) => ipcRenderer.invoke('browser:act', id, act),
+  browserEvaluate: (target, expression, timeoutMs) => ipcRenderer.invoke('browser:evaluate', target, expression, timeoutMs),
   browserInput: (target, op) => ipcRenderer.invoke('browser:input', target, op),
   onBrowserCursorEvent: (cb) => {
     const l = (_e, data) => cb(data);
@@ -248,7 +249,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   browserNavigate: (id, url) => ipcRenderer.send('browser:navigate', id, url),
   browserBack: (id) => ipcRenderer.send('browser:back', id),
   browserForward: (id) => ipcRenderer.send('browser:forward', id),
-  browserReload: (id) => ipcRenderer.send('browser:reload', id),
+  browserReload: (id) => ipcRenderer.invoke('browser:reload', id),
   browserZoom: (id, level) => ipcRenderer.send('browser:zoom', id, level),
   browserDestroy: (id) => ipcRenderer.send('browser:destroy', id),
   browserSetShortcuts: (list) => ipcRenderer.send('browser:shortcuts', list),

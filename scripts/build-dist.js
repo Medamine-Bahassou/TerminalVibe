@@ -84,6 +84,10 @@ if (esbuild) {
   let before = 0, after = 0, count = 0;
   for (const a of assets) {
     if (!/\.(js|css)$/.test(a)) continue;
+    // browser-act.js / browser-snapshot.js are serialized into guests via Function.toString();
+    // minifying them drops file-scope helpers (keepNames) and the guest copy then throws
+    // "h is not defined" / "p is not a function" on real pages (Draw.io). Ship them verbatim.
+    if (a === 'browser-act.js' || a === 'browser-snapshot.js') continue;
     const file = path.join(dist, a);
     const src = fs.readFileSync(file, 'utf8');
     const { code } = esbuild.transformSync(src, a.endsWith('.css')

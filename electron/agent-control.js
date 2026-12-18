@@ -17,18 +17,19 @@ async function startAgentControl({ directory, dispatch }) {
     }
     if (req.method !== 'POST' || req.url !== '/rpc') { reply(404, { error: 'Use POST /rpc' }); return; }
     try {
-      let body = '', size = 0;
+      const chunks = []; let size = 0;
       for await (const chunk of req) {
         size += chunk.length;
         if (size > 1024 * 1024) { reply(413, { error: 'Request too large' }); return; }
-        body += chunk;
+        chunks.push(chunk);
       }
+      const body = Buffer.concat(chunks).toString('utf8');
       const request = JSON.parse(body);
       const result = await dispatch(request);
       reply(200, { result });
     } catch (err) { reply(400, { error: err.message }); }
   });
-  server.requestTimeout = 15000;
+  server.requestTimeout = 120000;
   server.keepAliveTimeout = 60000;
   await new Promise((resolve, reject) => {
     server.once('error', reject);
@@ -104,6 +105,7 @@ async function dispatchWithCapabilities(request, dispatch) {
   }
   const capability = request.method === 'navigate' ? 'browserNavigate'
     : request.method === 'act' ? 'browserAct'
+    : request.method === 'evaluate' ? 'browserEvaluate'
     : request.method === 'screenshot' ? 'browserScreenshot'
     : request.method === 'launch' && hasBrowser(request.params?.layout) ? 'browserLaunch'
     : (['secret-request', 'secret-list', 'secret-exec'].includes(request.method) || (request.method === 'launch' && hasSecrets(request.params?.layout))) ? 'secretRequest'

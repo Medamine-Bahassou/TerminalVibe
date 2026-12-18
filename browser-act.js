@@ -13,6 +13,97 @@
     const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
     const isMac = /mac|iphone|ipad|ipod/i.test(win.navigator?.platform || win.navigator?.userAgent || '');
 
+    /* __tvCompileStrokeStart */
+    // Twin of electron/draw-path.js compileStroke (shipped defaults only) —
+    // keep in sync: scripts/test-draw-path.js asserts identical output.
+    // Drag-drawing default path: RDP-simplify jitter, snap near-closures,
+    // resample at even spacing, pace moves so canvas pens don't coalesce them.
+    function compileStrokeTV(rawPoints) {
+      const EPS = 1.5, PACE_MS = 8, MAX_POINTS = 420, CLOSE_SNAP_PX = 12;
+      const dPt = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+      const rdpChain = (points, eps) => {
+        const n = points.length;
+        if (n <= 2 || !(eps > 0)) return points.slice();
+        const keep = new Array(n).fill(false);
+        keep[0] = keep[n - 1] = true;
+        const stack = [[0, n - 1]];
+        while (stack.length) {
+          const [s, e] = stack.pop();
+          if (e <= s + 1) continue;
+          const a = points[s], b = points[e];
+          const dx = b.x - a.x, dy = b.y - a.y;
+          const len = Math.hypot(dx, dy) || 1e-9;
+          let maxD = -1, idx = -1;
+          for (let i = s + 1; i < e; i++) {
+            const p = points[i];
+            const d = Math.abs((p.x - a.x) * dy - (p.y - a.y) * dx) / len;
+            if (d > maxD) { maxD = d; idx = i; }
+          }
+          if (maxD > eps) { keep[idx] = true; stack.push([s, idx], [idx, e]); }
+        }
+        return points.filter((_, i) => keep[i]);
+      };
+      const simplify = (points, eps) => {
+        const n = points.length;
+        if (n <= 2 || !(eps > 0)) return points.slice();
+        if (dPt(points[0], points[n - 1]) > 0.75) return rdpChain(points, eps);
+        let far = 0, farD = -1;
+        for (let i = 1; i < n; i++) {
+          const d = dPt(points[0], points[i]);
+          if (d > farD) { farD = d; far = i; }
+        }
+        if (far === 0) return points.slice();
+        return rdpChain(points.slice(0, far + 1), eps).concat(rdpChain(points.slice(far), eps).slice(1));
+      };
+      const resample = (points, spacing) => {
+        if (points.length < 2) return points.slice();
+        const out = [points[0]];
+        for (let i = 1; i < points.length; i++) {
+          const a = points[i - 1], b = points[i];
+          const len = dPt(a, b);
+          if (len < 1e-9) continue;
+          const steps = Math.max(1, Math.round(len / spacing));
+          for (let k = 1; k <= steps; k++) {
+            const t = k / steps;
+            out.push(k === steps ? { x: b.x, y: b.y } : { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t });
+          }
+        }
+        return out;
+      };
+      const clean = [];
+      for (const p of Array.isArray(rawPoints) ? rawPoints : []) {
+        const x = Number(p?.x), y = Number(p?.y);
+        if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+        const pt = { x, y };
+        if (!clean.length || dPt(clean[clean.length - 1], pt) >= 0.75) clean.push(pt);
+      }
+      if (clean.length < 2) return { points: clean, durationMs: 0, snappedClosed: false };
+      // Size-scaled closure snap (twin of electron/draw-path.js): tiny open
+      // strokes must not fold shut just because endpoints sit ~10px apart.
+      let snappedClosed = false;
+      if (clean.length >= 4) {
+        let rawLen = 0;
+        for (let i = 1; i < clean.length; i++) rawLen += dPt(clean[i - 1], clean[i]);
+        const snapPx = Math.min(CLOSE_SNAP_PX, Math.max(2, rawLen * 0.03));
+        if (dPt(clean[0], clean[clean.length - 1]) <= snapPx) {
+          clean[clean.length - 1] = { x: clean[0].x, y: clean[0].y };
+          snappedClosed = true;
+        }
+      }
+      const simplified = simplify(clean, EPS);
+      let totalLen = 0;
+      for (let i = 1; i < simplified.length; i++) totalLen += dPt(simplified[i - 1], simplified[i]);
+      let spacing = Math.min(6.5, Math.max(4, totalLen / 300));
+      let points = resample(simplified, spacing);
+      while (points.length > MAX_POINTS) {
+        spacing *= 1.25;
+        points = resample(simplified, spacing);
+      }
+      const durationMs = Math.max(90, Math.min(4500, points.length * PACE_MS));
+      return { points, durationMs, snappedClosed };
+    }
+    /* __tvCompileStrokeEnd */
+
     // Keep connected refs for follow-along and track passive scroll/resize activity
     // so the host can poll at high rate only while the viewport is moving.
     let follow = win.__tvFollow;
@@ -45,7 +136,7 @@
     };
     const clean = text => String(text || '').replace(/\s+/g, ' ').trim().slice(0, 120);
     const labelOf = el => {
-      const own = clean(el.getAttribute?.('aria-label') || el.labels?.[0]?.innerText || el.getAttribute?.('placeholder') || el.alt || el.getAttribute?.('alt') || el.title || el.innerText || '');
+      const own = clean(el.getAttribute?.('aria-label') || el.labels?.[0]?.textContent || el.getAttribute?.('placeholder') || el.alt || el.getAttribute?.('alt') || el.title || el.textContent || '');
       if (own) return own;
       return el.type === 'password' || el.type === 'file' ? '' : clean(el.value || '');
     };
@@ -299,9 +390,12 @@
       }
       if (main.length === 1) {
         const cc = main.charCodeAt(0);
-        if (cc >= 48 && cc <= 57) return { key: main, code: `Digit${main}`, keyCode: cc, mods, modKey: null, printable: true };
+        // Shift+digit must report the SHIFTED glyph as key ("!" not "1") and
+        // Shift+letter an uppercase key, exactly like a real keyboard — apps
+        // checking e.key === "!" (e.g. Excalidraw zoom-to-fit) depend on it.
+        if (cc >= 48 && cc <= 57) return { key: mods.shift ? ({ '1': '!', '2': '@', '3': '#', '4': '$', '5': '%', '6': '^', '7': '&', '8': '*', '9': '(', '0': ')' })[main] : main, code: `Digit${main}`, keyCode: cc, mods, modKey: null, printable: true };
         if (cc >= 65 && cc <= 90) { mods.shift = true; return { key: main, code: `Key${main}`, keyCode: cc, mods, modKey: null, printable: true }; }
-        if (cc >= 97 && cc <= 122) return { key: main, code: `Key${main.toUpperCase()}`, keyCode: cc - 32, mods, modKey: null, printable: true };
+        if (cc >= 97 && cc <= 122) return { key: mods.shift ? main.toUpperCase() : main, code: `Key${main.toUpperCase()}`, keyCode: cc - 32, mods, modKey: null, printable: true };
         if (PUNCT_CODE[main]) {
           const [code, keyCode, sh] = PUNCT_CODE[main];
           if (sh) mods.shift = true;
@@ -409,6 +503,41 @@
         }
       }
       return { ok: true, ...state() };
+    }
+
+    // Lightweight hit probe (one round-trip for a whole fast-native run): for each
+    // CSS point, the topmost element there. Lets the host report a hit echo and
+    // detect "dispatched into nothing / outside the viewport" instead of blindly
+    // claiming acted:true. Points are [ {x,y}, … ] in CSS px.
+    if (act.phase === 'hitTest') {
+      const vw = win.innerWidth || 1, vh = win.innerHeight || 1;
+      const rawPoints = Array.isArray(act.points) ? act.points : [];
+      const hits = rawPoints.map(p => {
+        const x = Number(p?.x), y = Number(p?.y);
+        if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+        if (x < 0 || y < 0 || x >= vw || y >= vh) return null;
+        const el = deepElementFromPoint(x, y);
+        if (!el || el === doc.documentElement) return null;
+        const tag = el.tagName?.toLowerCase() || '';
+        const label = (tag === 'body' || tag === 'html' || tag === 'canvas') ? '' : labelOf(el);
+        let rect = null;
+        try { const r = el.getBoundingClientRect(); rect = { x: Math.round(r.x), y: Math.round(r.y), width: Math.round(r.width), height: Math.round(r.height) }; } catch {}
+        // Hit stack (topmost first): lets the agent see WHAT covers a canvas point
+        // (e.g. a style panel) instead of discovering intercepted drags late.
+        let stack = null;
+        try {
+          const els = typeof doc.elementsFromPoint === 'function' ? doc.elementsFromPoint(x, y) : [];
+          stack = els.slice(0, 4).map(n => {
+            const t = n.tagName?.toLowerCase() || '';
+            return { tag: t, label: (t === 'body' || t === 'html' || t === 'canvas') ? '' : labelOf(n) };
+          });
+          if (stack.length && stack[0].tag !== tag) stack.unshift({ tag, label });
+          stack = stack.slice(0, 4);
+        } catch { stack = null; }
+        const occludedBy = stack && stack.length > 1 && stack[1].tag === 'canvas' ? stack[0] : undefined;
+        return { tag, label, rect, ...(stack && stack.length > 1 ? { stack } : {}), ...(occludedBy ? { occludedBy } : {}) };
+      });
+      return { hits, viewport: { w: vw, h: vh }, ...state() };
     }
 
     function setNativeValue(el, next) {
@@ -721,7 +850,7 @@
       if (t.text) {
         const needle = String(t.text);
         const fastText = el => el.textContent || el.value || el.getAttribute?.('aria-label') || el.alt || '';
-        const textOf = el => clean(el.innerText || el.value || el.getAttribute?.('aria-label') || el.alt || '');
+        const textOf = el => clean(el.textContent || el.value || el.getAttribute?.('aria-label') || el.alt || '');
         const light = pickInteractive(textOf, needle, fastText, nth, exact, [doc]) || findByTextFallback(needle, nth, exact, [doc]);
         const el = light || (getShadowRoots().length ? (pickInteractive(textOf, needle, fastText, nth, exact, [doc, ...getShadowRoots()]) || findByTextFallback(needle, nth, exact, [doc, ...getShadowRoots()])) : null);
         return el ? { el, offset } : { error: `No visible element containing text "${needle.slice(0, 80)}"` };
@@ -823,6 +952,7 @@
         if (first.el) trackFollow(first.el); else follow.cur = null;
         return {
           found: true, x: resolvedPoints[0].x, y: resolvedPoints[0].y,
+          outOfViewport: resolvedPoints.some(p => p.x < 0 || p.y < 0 || p.x >= vw || p.y >= vh),
           rect: first.el ? measure(first.el, false).rect : null,
           viewport: { w: vw, h: vh }, tag: startEl?.tagName?.toLowerCase() || '', label: startEl ? labelOf(startEl) : '',
           points: resolvedPoints, draggable, activeIsPassword, ...state(),
@@ -895,6 +1025,7 @@
       }
       return {
         found: true, x, y,
+        outOfViewport: x < 0 || y < 0 || x >= vw || y >= vh,
         rect: at?.rect || null, viewport: { w: vw, h: vh },
         tag: at?.tag || aimEl?.tagName?.toLowerCase() || '',
         inputType: at?.inputType || aimEl?.type || '',
@@ -959,7 +1090,8 @@
           obs = new win.MutationObserver(schedule);
           obs.observe(doc.documentElement || doc, { childList: true, subtree: true, attributes: true, attributeFilter: ['style', 'class', 'hidden', 'aria-hidden', 'disabled', 'aria-disabled', 'open'] });
         } catch {}
-        poll = setInterval(() => probe(true), 50);
+        let pollTicks = 0;
+        poll = setInterval(() => probe(++pollTicks % 5 === 0), 50);
         timer = setTimeout(() => finish({ found: false, acted: false, reason: `Timed out after ${timeoutMs}ms waiting for target${gone ? ' to disappear' : ''}`, ...state() }), timeoutMs);
       });
     }
@@ -999,18 +1131,27 @@
       const res = await actOnBrowserPage(doc, { phase: 'releaseAll' });
       return { found: true, acted: true, ...base, ...res };
     }
+    const hitOf = h => {
+      if (!h) return null;
+      const t = h.tagName?.toLowerCase() || '';
+      return { tag: t, label: (t === 'body' || t === 'html' || t === 'canvas') ? '' : labelOf(h) };
+    };
+
     if (action === 'hover' || action === 'move') {
       const mods = mergeMods(inp.mods, parseMods(act.modifiers));
       const segments = Math.max(1, Math.min(200, Math.round(Number(act.segments)) || 1));
       const durationMs = Math.max(0, Math.min(5000, Number(act.durationMs) || 0));
       const sx = inp.x, sy = inp.y;
-      const delay = segments > 1 ? durationMs / segments : 0;
+      const moveStart = nowMs();
       let hit = null;
       for (let i = 1; i <= segments; i++) {
         const px = segments === 1 ? x : sx + (x - sx) * (i / segments);
         const py = segments === 1 ? y : sy + (y - sy) * (i / segments);
         hit = movePointerTo(px, py, mods, inp.buttons, el);
-        if (delay > 0 && i < segments) await sleep(delay);
+        if (durationMs > 0 && i < segments) {
+          const wait = moveStart + durationMs * i / segments - nowMs();
+          if (wait > 0) await sleep(wait);
+        }
       }
       if (!hit && !point) return { found: false, acted: false, reason: 'No element at the target point', ...state() };
       return { found: true, acted: true, ...base, ...state() };
@@ -1021,45 +1162,55 @@
       const detail = Math.max(1, Math.min(3, Math.round(Number(act.clickCount)) || 1));
       const hit = movePointerTo(x, y, mods, inp.buttons, el);
       if (!hit) return { found: false, acted: false, reason: 'No element at the target point', ...state() };
+      await sleep(12);
       inp.buttons |= bMask;
       pointerEv(hit, 'pointerdown', x, y, bNum, inp.buttons, mods);
       const ok = mouseEv(hit, 'mousedown', x, y, bNum, inp.buttons, mods, detail);
       if (ok && bNum === 0) { try { hit.focus?.({ preventScroll: true }); } catch {} }
-      if (bNum === 2) mouseEv(hit, 'contextmenu', x, y, 2, inp.buttons, mods, 0);
-      return { found: true, acted: true, ...base, ...state() };
+      // No contextmenu here: on Windows a real right press fires it on release
+      // (dispatched by mouseUp below), matching the native trusted path.
+      return { found: true, acted: true, hit: hitOf(hit), ...base, ...state() };
     }
     if (action === 'mouseUp') {
       const [bNum, bMask] = getButton(act.button);
       const mods = mergeMods(inp.mods, parseMods(act.modifiers));
       const detail = Math.max(1, Math.min(3, Math.round(Number(act.clickCount)) || 1));
-      inp.x = x; inp.y = y;
-      const hit = deepElementFromPoint(x, y) || el || doc.body;
+      const wasHeld = !!(inp.buttons & bMask);
+      // Move (button still held) to the release point first: apps tracking a
+      // drag from moves must see the final segment, not a teleporting up.
+      const hit = movePointerTo(x, y, mods, inp.buttons, el) || deepElementFromPoint(x, y) || el || doc.body;
       inp.buttons &= ~bMask;
       pointerEv(hit, 'pointerup', x, y, bNum, inp.buttons, mods);
       mouseEv(hit, 'mouseup', x, y, bNum, inp.buttons, mods, detail);
-      return { found: true, acted: true, ...base, ...state() };
+      if (bNum === 2 && wasHeld) mouseEv(hit, 'contextmenu', x, y, 2, inp.buttons, mods, 0);
+      return { found: true, acted: true, hit: hitOf(hit), ...base, ...state() };
     }
     if (action === 'click' || action === 'dblclick') {
-      const aim = el || deepElementFromPoint(x, y);
+      // Physical hit wins over the resolved element: dispatching straight to
+      // el clicked THROUGH covering overlays (unlike a real mouse, and unlike
+      // the native path). Child elements still bubble to el's handlers.
+      const aim = deepElementFromPoint(x, y) || el;
       if (!aim) return { found: false, acted: false, reason: 'No element at the target point', ...state() };
       const [bNum, bMask] = getButton(act.button);
       const mods = mergeMods(inp.mods, parseMods(act.modifiers));
       const clickCount = Math.max(1, Math.min(3, Math.round(Number(act.clickCount)) || (action === 'dblclick' ? 2 : 1)));
-      const hit = el || aim;
+      const holdMs = Math.max(0, Math.min(5000, Number(act.holdMs) || 0));
+      const hit = aim;
       movePointerTo(x, y, mods, inp.buttons, hit);
       for (let c = 1; c <= clickCount; c++) {
         const downButtons = inp.buttons | bMask;
         pointerEv(hit, 'pointerdown', x, y, bNum, downButtons, mods);
         const okDown = mouseEv(hit, 'mousedown', x, y, bNum, downButtons, mods, c);
         if (okDown && bNum === 0 && c === 1) { try { hit.focus?.({ preventScroll: true }); } catch {} }
-        if (bNum === 2) mouseEv(hit, 'contextmenu', x, y, 2, downButtons, mods, 0);
+        if (holdMs > 0) await sleep(holdMs);
         pointerEv(hit, 'pointerup', x, y, bNum, inp.buttons, mods);
         mouseEv(hit, 'mouseup', x, y, bNum, inp.buttons, mods, c);
         if (bNum === 0) mouseEv(hit, 'click', x, y, 0, inp.buttons, mods, c);
         else mouseEv(hit, 'auxclick', x, y, bNum, inp.buttons, mods, c);
+        if (bNum === 2) mouseEv(hit, 'contextmenu', x, y, 2, inp.buttons, mods, 0);
       }
       if (bNum === 0 && clickCount >= 2) mouseEv(hit, 'dblclick', x, y, 0, inp.buttons, mods, 2);
-      return { found: true, acted: true, ...base, ...state() };
+      return { found: true, acted: true, hit: hitOf(hit), ...base, ...state() };
     }
     if (action === 'drag') {
       const [bNum, bMask] = getButton(act.button);
@@ -1083,18 +1234,37 @@
         pts = [{ x, y }, { x: end.x, y: end.y }];
       }
       const p0 = pts[0], pEnd = pts[pts.length - 1];
-      startEl = startEl || deepElementFromPoint(p0.x, p0.y);
+      // Physical topmost element at the start point wins (see click): a
+      // resolved-but-covered start element must not receive the pointerdown.
+      startEl = deepElementFromPoint(p0.x, p0.y) || startEl;
       if (!startEl) return { found: false, acted: false, reason: 'No element at the drag start point', ...state() };
       const draggableEl = startEl.closest?.('[draggable="true"]');
       const useHtml5 = act.html5 === true || (act.html5 !== false && bNum === 0 && !!draggableEl);
-      const totalSegs = Math.max(1, Math.min(200, Math.round(Number(act.segments)) || (pts.length === 2 ? 12 : pts.length - 1)));
-      const durationMs = Math.max(0, Math.min(5000, Number(act.durationMs) || 0));
+      // Default drawing path (no explicit segments/durationMs, pointer drag):
+      // compile the stroke (see compileStrokeTV) instead of 1 move per leg.
+      // Explicit timing and HTML5 DnD keep the legacy interpolation exactly.
+      let compiledDurationMs = null;
+      let compiledStrokeInfo = null;
+      if (!useHtml5 && act.segments === undefined && act.durationMs === undefined && pts.length >= 2) {
+        const compiled = compileStrokeTV(pts);
+        if (compiled.points.length >= 2) {
+          pts = compiled.points; compiledDurationMs = compiled.durationMs;
+          compiledStrokeInfo = { count: compiled.points.length, snappedClosed: compiled.snappedClosed === true, durationMs: compiled.durationMs, emittedPoints: compiled.points };
+        }
+      }
+      const totalSegs = compiledDurationMs !== null
+        ? pts.length - 1
+        : Math.max(1, Math.min(200, Math.round(Number(act.segments)) || (pts.length === 2 ? 12 : pts.length - 1)));
+      const durationMs = compiledDurationMs !== null
+        ? compiledDurationMs
+        : Math.max(0, Math.min(5000, Number(act.durationMs) || 0));
       const legs = pts.length - 1;
       const segsPerLeg = pts.length === 2 ? totalSegs : Math.max(1, Math.round(totalSegs / legs));
       const totalSteps = segsPerLeg * legs;
       const delay = totalSteps > 0 ? durationMs / totalSteps : 0;
       const downButtons = inp.buttons | bMask;
       movePointerTo(p0.x, p0.y, mods, inp.buttons, startEl);
+      await sleep(16);
       pointerEv(startEl, 'pointerdown', p0.x, p0.y, bNum, downButtons, mods);
       mouseEv(startEl, 'mousedown', p0.x, p0.y, bNum, downButtons, mods, 1);
       if (useHtml5 && typeof win.DragEvent === 'function') {
@@ -1105,6 +1275,7 @@
         }));
         const src = draggableEl || startEl;
         const started = dragEv(src, 'dragstart', p0.x, p0.y);
+        const dragStartAt = nowMs();
         if (started !== false) {
           let lastOver = null, stepIdx = 0;
           for (let leg = 0; leg < legs; leg++) {
@@ -1120,7 +1291,10 @@
               }
               dragEv(over, 'dragover', px, py);
               stepIdx++;
-              if (delay > 0 && stepIdx < totalSteps) await sleep(delay);
+              if (durationMs > 0 && stepIdx < totalSteps) {
+                const wait = dragStartAt + durationMs * stepIdx / totalSteps - nowMs();
+                if (wait > 0) await sleep(wait);
+              }
             }
           }
           const dropTarget = deepElementFromPoint(pEnd.x, pEnd.y) || lastOver || src;
@@ -1130,20 +1304,31 @@
         }
       }
       let stepIdx = 0;
+      const dragStartAt = nowMs();
       for (let leg = 0; leg < legs; leg++) {
         const a = pts[leg], b = pts[leg + 1];
         for (let i = 1; i <= segsPerLeg; i++) {
           const px = a.x + (b.x - a.x) * (i / segsPerLeg), py = a.y + (b.y - a.y) * (i / segsPerLeg);
           movePointerTo(px, py, mods, downButtons, startEl);
           stepIdx++;
-          if (delay > 0 && stepIdx < totalSteps) await sleep(delay);
+          if (stepIdx < totalSteps) {
+            if (compiledDurationMs !== null) {
+              // Per-step sleep, no deadline catch-up bursts (twin of the
+              // native path): bursts coalesce into one frame in the page.
+              await sleep(Math.max(16, delay));
+            } else if (durationMs > 0) {
+              const wait = dragStartAt + durationMs * stepIdx / totalSteps - nowMs();
+              if (wait > 0) await sleep(wait);
+            }
+          }
         }
       }
       const endEl = deepElementFromPoint(pEnd.x, pEnd.y) || startEl;
       inp.x = pEnd.x; inp.y = pEnd.y;
       pointerEv(endEl, 'pointerup', pEnd.x, pEnd.y, bNum, inp.buttons, mods);
       mouseEv(endEl, 'mouseup', pEnd.x, pEnd.y, bNum, inp.buttons, mods, 1);
-      return { found: true, acted: true, dragFrom: { x: Math.round(p0.x), y: Math.round(p0.y) }, dragTo: { x: Math.round(pEnd.x), y: Math.round(pEnd.y) }, points: pts, segments: totalSteps, ...base, x: p0.x, y: p0.y, ...state() };
+      if (bNum === 2) mouseEv(endEl, 'contextmenu', pEnd.x, pEnd.y, 2, inp.buttons, mods, 0);
+      return { found: true, acted: true, hit: hitOf(startEl), dragFrom: { x: Math.round(p0.x), y: Math.round(p0.y) }, dragTo: { x: Math.round(pEnd.x), y: Math.round(pEnd.y) }, points: pts, segments: totalSteps, stroke: compiledStrokeInfo || { count: pts.length, segments: totalSteps, legacy: true }, ...base, x: p0.x, y: p0.y, ...state() };
     }
     if (action === 'wheel') {
       const mods = mergeMods(inp.mods, parseMods(act.modifiers));
@@ -1369,8 +1554,162 @@
       follow.movingUntil = nowMs() + (act.smooth ? 500 : 120);
       return { found: true, acted: true, scrollX: win.scrollX, scrollY: win.scrollY, ...base, ...state() };
     }
+    if (action === 'upload') {
+      const aim = el || deepElementFromPoint(x, y);
+      if (!aim) return { found: false, acted: false, reason: 'No element at the target point', ...state() };
+      const files = Array.isArray(act.files) ? act.files : [];
+      if (!files.length) return { found: true, acted: false, reason: 'upload needs files [{name, text|dataBase64, type?}]', ...base, ...state() };
+      const makeFile = f => {
+        let bytes;
+        if (typeof f.dataBase64 === 'string') {
+          const bin = atob(f.dataBase64);
+          bytes = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        } else {
+          bytes = new win.TextEncoder().encode(String(f.text ?? ''));
+        }
+        return new win.File([bytes], String(f.name || 'upload.bin'), { type: String(f.type || '') });
+      };
+      const fileObjs = files.map(makeFile);
+      const dt = new win.DataTransfer();
+      for (const fo of fileObjs) dt.items.add(fo);
+      let mode;
+      if (aim.tagName === 'INPUT' && aim.type === 'file') {
+        aim.files = dt.files;
+        aim.dispatchEvent(new win.Event('input', { bubbles: true }));
+        aim.dispatchEvent(new win.Event('change', { bubbles: true }));
+        mode = 'input';
+      } else {
+        mode = 'drop';
+        const dragEv = (type) => {
+          if (typeof win.DragEvent === 'function') {
+            aim.dispatchEvent(new win.DragEvent(type, { bubbles: true, cancelable: true, clientX: x, clientY: y, ...screenOf(x, y), dataTransfer: dt, view: win }));
+          } else {
+            aim.dispatchEvent(new win.MouseEvent(type === 'drop' ? 'drop' : type, { bubbles: true, cancelable: true, clientX: x, clientY: y, view: win }));
+          }
+        };
+        dragEv('dragenter');
+        dragEv('dragover');
+        const dropped = typeof win.DragEvent === 'function'
+          ? aim.dispatchEvent(new win.DragEvent('drop', { bubbles: true, cancelable: true, clientX: x, clientY: y, ...screenOf(x, y), dataTransfer: dt, view: win }))
+          : true;
+        dragEv('dragleave');
+        if (!dropped && aim.tagName === 'INPUT') { /* already handled above */ }
+      }
+      return { found: true, acted: true, mode, files: fileObjs.map(f => ({ name: f.name, size: f.size, type: f.type })), ...base, ...state() };
+    }
     return { found: true, acted: false, reason: `Unknown action ${action}`, ...base, ...state() };
   }
+
+  // Builds an evaluate program string for executeJavaScript (CDP injection, so page CSP
+  // 'unsafe-eval' does not apply). The expression source is inlined (into an async IIFE), a
+  // returned function is invoked once, promise results are awaited unless awaitPromise===false,
+  // and the value is serialized safely: circular -> '[circular]', depth -> '[max-depth]',
+  // arrays capped at 50, bigint/non-finite -> strings, Date/Map/Set/RegExp/Error/DOM nodes
+  // tagged, undefined -> value null with valueType 'undefined'. Guest throws return
+  // {__tvError: stack} as a VALUE (never a page-level uncaught error).
+  function browserEvalProgram(expression, awaitPromise = true) {
+    function __tvSer(v, d, seen) {
+      if (v === null) return null;
+      const t = typeof v;
+      if (t === 'undefined') return null;
+      if (t === 'number') return Number.isFinite(v) ? v : String(v);
+      if (t === 'bigint') return v.toString();
+      if (t === 'string' || t === 'boolean') return v;
+      if (t === 'symbol') return String(v);
+      if (t === 'function') return { __function: v.name || 'anonymous' };
+      if (v instanceof Date) return { __date: isNaN(v.getTime()) ? null : v.toISOString() };
+      if (v instanceof RegExp) return { __regexp: String(v) };
+      if (v instanceof Error) return { __error: v.message, stack: String(v.stack || '').slice(0, 2000) };
+      if (typeof Node !== 'undefined' && v instanceof Node) {
+        return v.nodeType === 1
+          ? { __node: v.tagName.toLowerCase(), id: v.id || '', text: String(v.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 200) }
+          : { __node: String(v.nodeName || '').toLowerCase() };
+      }
+      if (d >= 5) return '[max-depth]';
+      if (seen.has(v)) return '[circular]';
+      seen.add(v);
+      try {
+        if (Array.isArray(v)) return v.slice(0, 50).map(x => __tvSer(x, d + 1, seen));
+        if (v instanceof Map) return { __map: [...v.entries()].slice(0, 50).map(([k, val]) => [__tvSer(k, d + 1, seen), __tvSer(val, d + 1, seen)]) };
+        if (v instanceof Set) return { __set: [...v].slice(0, 50).map(x => __tvSer(x, d + 1, seen)) };
+        const out = {};
+        const keys = Object.keys(v).slice(0, 100);
+        for (let i = 0; i < keys.length; i++) out[keys[i]] = __tvSer(v[keys[i]], d + 1, seen);
+        return out;
+      } catch (e) { return '[unserializable: ' + String(e && e.message || e).slice(0, 100) + ']'; }
+      finally { seen.delete(v); }
+    }
+    const expr = String(expression ?? '').replace(/;\s*$/, '');
+    const awaitFlag = awaitPromise === false ? 'false' : 'true';
+    return '(async() => { try { let __v = (' + expr + '); if (typeof __v === "function") __v = __v();'
+      + ' const __pending = !!(__v && (typeof __v === "object" || typeof __v === "function") && typeof __v.then === "function");'
+      + ' if (__pending && ' + awaitFlag + ') __v = await __v;'
+      + ' const __ser = (' + __tvSer.toString() + ');'
+      + ' if (__pending && !' + awaitFlag + ') return { __tvOk: true, pending: true, value: null, valueType: typeof __v };'
+      + ' return { __tvOk: true, value: __ser(__v, 0, new WeakSet()), valueType: __v === undefined ? "undefined" : typeof __v };'
+      + ' } catch (e) { return { __tvError: String(e && e.stack || e) }; } })()';
+  }
+
+  // Runs inside a page (stringified in app.js too): highlight the hovered element, resolve with
+  // the clicked one's selector/text/HTML, or null on Escape or window.__tvPickCancel().
+  function pickPageElement(accent) {
+    return new Promise(resolve => {
+      window.__tvPickCancel?.();
+      const box = document.createElement('div');
+      box.style.cssText = `position:fixed;z-index:2147483647;pointer-events:none;display:none;box-sizing:border-box;border:2px solid ${accent};background:color-mix(in srgb,${accent} 15%,transparent);border-radius:2px`;
+      document.documentElement.appendChild(box);
+      const cursor = new CSSStyleSheet();
+      cursor.replaceSync('*, *::before, *::after { cursor: crosshair !important; }');
+      document.adoptedStyleSheets = [...document.adoptedStyleSheets, cursor];
+      const esc = s => (window.CSS?.escape ? CSS.escape(s) : s);
+      const selectorOf = el => {
+        const parts = [];
+        for (let n = el; n && n.nodeType === 1 && n !== document.documentElement && parts.length < 6; n = n.parentElement) {
+          if (n.id && document.querySelectorAll('#' + esc(n.id)).length === 1) { parts.unshift('#' + esc(n.id)); break; }
+          let part = n.localName;
+          const same = n.parentElement ? [...n.parentElement.children].filter(c => c.localName === n.localName) : [];
+          if (same.length > 1) part += `:nth-of-type(${same.indexOf(n) + 1})`;
+          parts.unshift(part);
+        }
+        return parts.join(' > ');
+      };
+      const move = e => {
+        const r = e.target.getBoundingClientRect();
+        Object.assign(box.style, { display: 'block', left: r.left + 'px', top: r.top + 'px', width: r.width + 'px', height: r.height + 'px' });
+      };
+      const swallow = e => { e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation(); };
+      const swallowed = ['mousedown', 'mouseup', 'pointerdown', 'pointerup', 'auxclick', 'dblclick'];
+      const done = value => {
+        removeEventListener('mousemove', move, true);
+        removeEventListener('click', click, true);
+        removeEventListener('keydown', key, true);
+        swallowed.forEach(t => removeEventListener(t, swallow, true));
+        box.remove();
+        document.adoptedStyleSheets = document.adoptedStyleSheets.filter(s => s !== cursor);
+        delete window.__tvPickCancel;
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve(value)));
+      };
+      const click = e => {
+        swallow(e);
+        const el = e.target, html = el.outerHTML;
+        const r = el.getBoundingClientRect(), x = Math.max(0, r.left), y = Math.max(0, r.top);
+        const rect = { x: Math.floor(x), y: Math.floor(y), width: Math.ceil(Math.min(innerWidth, r.right) - x), height: Math.ceil(Math.min(innerHeight, r.bottom) - y) };
+        done({ url: location.href, selector: selectorOf(el), rect,
+          text: (el.innerText || '').trim().replace(/\s+/g, ' ').slice(0, 500),
+          html: html.length > 4000 ? html.slice(0, 4000) + '\n<!-- … truncated -->' : html });
+      };
+      const key = e => { if (e.key === 'Escape') { swallow(e); done(null); } };
+      addEventListener('mousemove', move, true);
+      addEventListener('click', click, true);
+      addEventListener('keydown', key, true);
+      swallowed.forEach(t => addEventListener(t, swallow, true));
+      window.__tvPickCancel = () => done(null);
+    });
+  }
+
+  actOnBrowserPage.pickPageElement = pickPageElement;
+  actOnBrowserPage.browserEvalProgram = browserEvalProgram;
   if (typeof module !== 'undefined' && module.exports) module.exports = actOnBrowserPage;
-  else globalThis.actOnBrowserPage = actOnBrowserPage;
+  else { globalThis.actOnBrowserPage = actOnBrowserPage; globalThis.pickPageElement = pickPageElement; globalThis.browserEvalProgram = browserEvalProgram; }
 })();

@@ -5,6 +5,7 @@
 // native editing, zoom-accurate coordinates, and cross-origin iframe targeting.
 
 const { clipboard } = require('electron');
+const { compileStroke } = require('./draw-path');
 
 const IS_MAC = process.platform === 'darwin';
 
@@ -231,10 +232,18 @@ function send(wc, event) {
 async function moveAlong(wc, st, fromX, fromY, toX, toY, segments, durationMs, extraMods, z, emit, label) {
   const n = Math.max(1, Math.min(200, Math.round(Number(segments)) || 1));
   const dur = Math.max(0, Math.min(5000, Number(durationMs) || 0));
-  const delay = dur / n;
   const mods = buildModifiers(st, extraMods);
   const stream = !!(emit && dur > 0 && n > 1);
   let lastEmit = 0, pendingPts = [];
+  const moveStart = Date.now();
+  // Deadline pacing (not per-step sleep): Windows timers quantize to ~15.6ms, so sleeping
+  // `delay` per step stretches a 60ms move to ~95ms cumulatively; sleeping until each
+  // step's deadline lets later steps catch up without drifting.
+  const paceTo = async i => {
+    if (dur <= 0 || i >= n) return;
+    const wait = moveStart + dur * i / n - Date.now();
+    if (wait > 0) await sleep(wait);
+  };
   if (stream) {
     lastEmit = Date.now();
     emit({ kind: 'moveStart', x: fromX, y: fromY, zoom: z, label });
@@ -247,13 +256,13 @@ async function moveAlong(wc, st, fromX, fromY, toX, toY, segments, durationMs, e
     if (stream) {
       pendingPts.push({ x: st.x, y: st.y });
       const now = Date.now();
-      if (i < n && (delay >= 12 || now - lastEmit >= 12)) {
+      if (i < n && (dur / n >= 12 || now - lastEmit >= 12)) {
         lastEmit = now;
         emit({ kind: 'moveStep', x: st.x, y: st.y, zoom: z, pts: pendingPts });
         pendingPts = [];
       }
     }
-    if (delay > 0 && i < n) await sleep(delay);
+    await paceTo(i);
   }
   if (stream) {
     emit({ kind: 'moveEnd', x: st.x, y: st.y, zoom: z, pts: pendingPts, label });
@@ -362,9 +371,11 @@ async function execSingleOp(wc, st, op, z, onEvent) {
     const button = normalizeButton(op.button);
     const clickCount = Math.max(1, Math.min(3, Math.round(Number(op.clickCount)) || 1));
     const mods = normalizeMods(op.modifiers);
-    const samePos = st.moved && (!Number.isFinite(op.x) || op.x === st.x) && (!Number.isFinite(op.y) || op.y === st.y);
     const { x, y } = pt(wc, st, op.x, op.y, z);
-    if (!samePos) send(wc, { type: 'mouseMove', x, y, modifiers: buildModifiers(st, mods) });
+    // Always hover first (even at the cached position): the page may have
+    // scrolled or lost hover state since the last move.
+    send(wc, { type: 'mouseMove', x, y, modifiers: buildModifiers(st, mods) });
+    await sleep(12);
     st.buttons.add(button);
     send(wc, { type: 'mouseDown', x, y, button, clickCount, modifiers: buildModifiers(st, mods) });
     if (emit) emit({ kind: 'mouseDown', x: st.x, y: st.y, zoom: z, button, label: op.label });
@@ -376,6 +387,10 @@ async function execSingleOp(wc, st, op, z, onEvent) {
     const clickCount = Math.max(1, Math.min(3, Math.round(Number(op.clickCount)) || 1));
     const mods = normalizeMods(op.modifiers);
     const { x, y } = pt(wc, st, op.x, op.y, z);
+    // Move to the release point first (button still held): apps tracking a
+    // drag from pointermoves must see the path to the up position — jumping
+    // straight to mouseUp loses the final segment.
+    send(wc, { type: 'mouseMove', x, y, modifiers: buildModifiers(st, mods) });
     st.buttons.delete(button);
     send(wc, { type: 'mouseUp', x, y, button, clickCount, modifiers: buildModifiers(st, mods) });
     if (emit) emit({ kind: 'mouseUp', x: st.x, y: st.y, zoom: z, button, label: op.label });
@@ -384,6 +399,7 @@ async function execSingleOp(wc, st, op, z, onEvent) {
   if (kind === 'click') {
     const button = normalizeButton(op.button);
     const clickCount = Math.max(1, Math.min(3, Math.round(Number(op.clickCount)) || 1));
+    const holdMs = Math.max(0, Math.min(5000, Number(op.holdMs) || 0));
     const mods = normalizeMods(op.modifiers);
     const { x, y } = pt(wc, st, op.x, op.y, z);
     await withTempMods(wc, st, mods, async () => {
@@ -391,6 +407,7 @@ async function execSingleOp(wc, st, op, z, onEvent) {
       for (let c = 1; c <= clickCount; c++) {
         st.buttons.add(button);
         send(wc, { type: 'mouseDown', x, y, button, clickCount: c, modifiers: buildModifiers(st) });
+        if (holdMs > 0) await sleep(holdMs);
         st.buttons.delete(button);
         send(wc, { type: 'mouseUp', x, y, button, clickCount: c, modifiers: buildModifiers(st) });
       }
@@ -402,13 +419,33 @@ async function execSingleOp(wc, st, op, z, onEvent) {
   if (kind === 'drag') {
     const button = normalizeButton(op.button);
     const mods = normalizeMods(op.modifiers);
-    const points = Array.isArray(op.points) && op.points.length >= 2
+    let points = Array.isArray(op.points) && op.points.length >= 2
       ? op.points
       : [{ x: op.fromX, y: op.fromY }, { x: op.toX, y: op.toY }];
-    const totalSegs = Math.max(1, Math.min(200, Math.round(Number(op.segments)) || (points.length === 2 ? 12 : points.length - 1)));
-    const durationMs = op.durationMs === undefined && points.length > 2
-      ? Math.min(280, (points.length - 1) * 18)
-      : Math.max(0, Math.min(5000, Number(op.durationMs) || 0));
+    // Default drawing path (no explicit segments/durationMs): run the stroke
+    // compiler (electron/draw-path.js) — RDP-simplify jitter, snap closures,
+    // resample evenly, pace so the receiving app gets every move. Explicit
+    // segments/durationMs keep the legacy interpolation exactly.
+    let compiledDurationMs = null;
+    let compiledStrokeInfo = null;
+    if (op.segments === undefined && op.durationMs === undefined) {
+      const compiled = compileStroke(points);
+      if (compiled.points.length >= 2) {
+        points = compiled.points; compiledDurationMs = compiled.durationMs;
+        compiledStrokeInfo = {
+          count: compiled.points.length, spacing: compiled.spacing, simplified: compiled.simplified,
+          snappedClosed: compiled.snappedClosed === true, durationMs: compiled.durationMs, emittedPoints: compiled.points,
+        };
+      }
+    }
+    const totalSegs = compiledDurationMs !== null
+      ? points.length - 1
+      : Math.max(1, Math.min(200, Math.round(Number(op.segments)) || (points.length === 2 ? 12 : points.length - 1)));
+    const durationMs = compiledDurationMs !== null
+      ? compiledDurationMs
+      : op.durationMs === undefined && points.length > 2
+        ? Math.min(280, (points.length - 1) * 18)
+        : Math.max(0, Math.min(5000, Number(op.durationMs) || 0));
     const legs = points.length - 1;
     const segsPerLeg = points.length === 2 ? totalSegs : Math.max(1, Math.round(totalSegs / legs));
     const totalSteps = segsPerLeg * legs;
@@ -417,6 +454,9 @@ async function execSingleOp(wc, st, op, z, onEvent) {
     await withTempMods(wc, st, mods, async () => {
       const start = pt(wc, st, points[0].x, points[0].y, z);
       send(wc, { type: 'mouseMove', x: start.x, y: start.y, modifiers: buildModifiers(st) });
+      // Hover dwell: tools that activate on hover/focus (and a just-switched
+      // tool awaiting its first pointerdown) miss same-tick down+move drags.
+      await sleep(16);
       st.buttons.add(button);
       send(wc, { type: 'mouseDown', x: start.x, y: start.y, button, clickCount: 1, modifiers: buildModifiers(st) });
       let lastEmit = 0, pendingPts = [];
@@ -425,6 +465,7 @@ async function execSingleOp(wc, st, op, z, onEvent) {
         emit({ kind: 'dragStart', x: st.x, y: st.y, zoom: z, button, label: op.label });
       }
       const dragMods = buildModifiers(st);
+      const dragStartAt = Date.now();
       let stepIdx = 0;
       for (let leg = 0; leg < legs; leg++) {
         const a = points[leg], b = points[leg + 1];
@@ -443,7 +484,17 @@ async function execSingleOp(wc, st, op, z, onEvent) {
               pendingPts = [];
             }
           }
-          if (delay > 0 && stepIdx < totalSteps) await sleep(delay);
+          if (stepIdx < totalSteps) {
+            if (compiledDurationMs !== null) {
+              // Per-step sleep (no deadline catch-up): deadline pacing bursts
+              // moves after a timer overshoot and the renderer coalesces the
+              // burst into one frame — short drags arrived as down/up only.
+              await sleep(Math.max(16, delay));
+            } else if (durationMs > 0) {
+              const wait = dragStartAt + durationMs * stepIdx / totalSteps - Date.now();
+              if (wait > 0) await sleep(wait);
+            }
+          }
         }
       }
       const last = points[points.length - 1];
@@ -457,7 +508,10 @@ async function execSingleOp(wc, st, op, z, onEvent) {
       }
     });
     if (button === 'right') st.suppressUntil = Math.max(st.suppressUntil, Date.now() + 500);
-    return { ok: true, x: st.x, y: st.y, button };
+    return {
+      ok: true, x: st.x, y: st.y, button,
+      stroke: compiledStrokeInfo || { count: points.length, segments: totalSteps, legacy: true },
+    };
   }
   if (kind === 'wheel') {
     const mods = normalizeMods(op.modifiers);
@@ -593,7 +647,16 @@ async function execSingleOp(wc, st, op, z, onEvent) {
   throw new Error(`Unknown browser input op: ${kind}`);
 }
 
+const inputQueues = new WeakMap(); // webContents -> tail promise: one input stream per guest, in call order
 async function runBrowserInput(wc, op, onEvent) {
+  if (!wc || wc.isDestroyed?.()) throw new Error('Browser page is not ready');
+  const prev = inputQueues.get(wc) || Promise.resolve();
+  const run = prev.catch(() => {}).then(() => runBrowserInputNow(wc, op, onEvent));
+  inputQueues.set(wc, run);
+  return run;
+}
+
+async function runBrowserInputNow(wc, op, onEvent) {
   if (!wc || wc.isDestroyed?.()) throw new Error('Browser page is not ready');
   const st = getState(wc);
   st.activeCount++;

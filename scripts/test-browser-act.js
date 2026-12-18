@@ -4,7 +4,7 @@ const fs = require('fs');
 const path = require('path');
 if (!process.versions.electron) {
   const result = require('child_process').spawnSync(require('electron'), [__filename, '--no-sandbox'], {
-    stdio: 'inherit', env: { ...process.env, ELECTRON_RUN_AS_NODE: '' }
+    stdio: 'inherit', env: { ...process.env, ELECTRON_RUN_AS_NODE: undefined }
   });
   process.exit(result.status ?? 1);
 }
@@ -15,7 +15,7 @@ const actOnBrowserPage = require('../browser-act');
 const { runBrowserInput, parseKeySpec, releaseAll } = require('../electron/browser-input');
 const root = path.join(__dirname, '..');
 let win;
-const timer = setTimeout(() => { console.error('Browser act test timed out'); app.exit(1); }, 30000);
+const timer = setTimeout(() => { console.error('Browser act test timed out'); app.exit(1); }, 120000);
 app.whenReady().then(async () => {
   win = new BrowserWindow({ show: false, webPreferences: { webviewTag: true, backgroundThrottling: false } });
   await win.loadURL('about:blank');
@@ -59,6 +59,7 @@ app.whenReady().then(async () => {
     const check = (value, message) => { if (!value) throw new Error(message); };
     const snapshotBrowserPage = ${snapshot.toString()};
     const actOnBrowserPage = ${actOnBrowserPage.toString()};
+    const browserEvalProgram = ${actOnBrowserPage.browserEvalProgram.toString()};
     const surface = document.createElement('webview');
     surface.style.cssText = 'display:flex;width:600px;height:400px';
     surface.src = 'data:text/html,' + encodeURIComponent(${JSON.stringify(fixture)});
@@ -229,6 +230,99 @@ app.whenReady().then(async () => {
     let dragRejected = false;
     try { await act({action:'drag', target:{x:1,y:1}}); } catch { dragRejected = true; }
     check(dragRejected, 'Drag without to-target accepted');
+    // Compiled drawing default: no segments/durationMs -> dense straight stroke.
+    await guest('window.scrollTo(0, 0); window.dragLog.length = 0;');
+    const drawn = await act({action:'drag', points:[{x:20,y:150},{x:180,y:150}]});
+    check(drawn.acted, 'Compiled drag failed: ' + JSON.stringify(drawn));
+    const drawLog = (await guest('window.dragLog.join(" ")')).split(' ').filter(s => s.startsWith('mousemove:1:') || s.startsWith('pointermove:1:'));
+    check(drawLog.length > 10, 'Compiled drag should emit many moves for a 160px line, got ' + drawLog.length + ': ' + drawLog.join(' '));
+    check(drawLog.every(s => /,150$/.test(s)), 'Compiled straight drag wobbled off y=150: ' + drawLog.join(' '));
+    // P0: probe-verified effects, in-batch checkpoints, degraded screenshot feedback.
+    await guest('window.scrollTo(0, 0)');
+    const counterNow = await guest('window.counter');
+    const probedClick = await act({action:'click', target:{selector:'#go'}, probe:'window.counter'});
+    check(probedClick.acted && probedClick.dispatched && probedClick.probe?.changed === true && probedClick.probe.after === counterNow + 1, 'probe-changed click failed: ' + JSON.stringify(probedClick));
+    check(probedClick.viewport?.w > 0, 'act viewport echo missing: ' + JSON.stringify(probedClick));
+    const noEffect = await act({action:'hover', target:{selector:'#go'}, probe:'window.counter'});
+    check(!noEffect.acted && noEffect.noEffect && noEffect.probe?.changed === false, 'probe no-effect not detected: ' + JSON.stringify(noEffect));
+    const batchAbort = await act({steps:[{action:'hover', target:{selector:'#go'}, probe:'window.counter'}, {action:'click', target:{selector:'#go'}}]});
+    check(batchAbort.ok === false && batchAbort.failedIndex === 0 && (await guest('window.counter')) === counterNow + 1, 'batch did not abort on no-effect probe: ' + JSON.stringify(batchAbort));
+    const cpClick = await act({action:'click', target:{selector:'#go'}, checkpoint:{probe:'window.counter', screenshot:true}});
+    check(cpClick.acted && cpClick.checkpoint?.probe === counterNow + 2, 'checkpoint probe failed: ' + JSON.stringify(cpClick));
+    check(typeof cpClick.checkpoint?.screenshotError === 'string', 'checkpoint screenshot failure must degrade to screenshotError: ' + JSON.stringify(cpClick.checkpoint));
+    const shotDegraded = await act({action:'wait', ms:1, screenshot:true});
+    check(shotDegraded.acted && typeof shotDegraded.screenshotError === 'string', 'inline screenshot failure must degrade, not throw: ' + JSON.stringify(shotDegraded));
+    const outsideClick = await act({action:'click', target:{x:99999, y:10}});
+    check(!outsideClick.acted, 'out-of-viewport click claimed acted: ' + JSON.stringify(outsideClick));
+    // P1/P2: stroke echo, shifted-key glyphs, destructive gate, viewport-change tripwire.
+    check(drawn.stroke?.count > 10 && drawn.stroke?.snappedClosed === false && !drawn.stroke?.emittedPoints, 'compiled stroke echo missing: ' + JSON.stringify(drawn.stroke));
+    const drawnVerbose = await act({action:'drag', points:[{x:20,y:170},{x:180,y:170}], verbose:true});
+    check(drawnVerbose.stroke?.emittedPoints?.length === drawnVerbose.stroke?.count, 'verbose stroke emittedPoints missing: ' + JSON.stringify(drawnVerbose.stroke)?.slice(0, 300));
+    await act({action:'press', key:'Shift+1'});
+    check((await guest('window.lastKey')) === '!', 'Shift+1 must report key "!" (DOM path), got ' + await guest('window.lastKey'));
+    await act({action:'press', key:'Shift+a'});
+    check((await guest('window.lastKey')) === 'A', 'Shift+a must report key "A" (DOM path), got ' + await guest('window.lastKey'));
+    let deleteRejected = false;
+    try { await act({action:'press', key:'Delete'}); } catch { deleteRejected = true; }
+    check(deleteRejected, 'destructive Delete without probe must be rejected');
+    const delProbed = await act({action:'press', key:'Delete', probe:'window.counter'});
+    check(delProbed.probe?.changed === false && !delProbed.acted && delProbed.noEffect, 'probed Delete with no effect must report no-effect: ' + JSON.stringify(delProbed));
+    surface.style.width = '500px';
+    await new Promise(r => setTimeout(r, 250));
+    const resizedClick = await act({action:'click', target:{selector:'#go'}});
+    check(resizedClick.viewportChanged === true, 'viewportChanged not flagged after resize: ' + JSON.stringify(resizedClick));
+    surface.style.width = '600px';
+    await new Promise(r => setTimeout(r, 250));
+    // Physical dispatch: a covered element target must hit the overlay, not click through it.
+    await guest('window.scrollTo(0, 0); document.getElementById("ovl")?.remove(); window.__ovl = 0; (() => { const d = document.createElement("div"); const r = document.getElementById("go").getBoundingClientRect(); d.id = "ovl"; d.style.cssText = "position:fixed;left:" + r.left + "px;top:" + r.top + "px;width:" + r.width + "px;height:" + r.height + "px;background:red"; d.onclick = () => { window.__ovl = 1; }; document.body.append(d); })()');
+    const counterBeforeCover = await guest('window.counter');
+    const coveredClick = await act({action:'click', target:{selector:'#go'}});
+    check(coveredClick.acted && coveredClick.hit?.tag === 'div' && (await guest('window.counter')) === counterBeforeCover && (await guest('window.__ovl')) === 1, 'covered click must hit the overlay physically: ' + JSON.stringify(coveredClick));
+    await guest('document.getElementById("ovl").remove()');
+    // Right-button contextmenu fires AFTER mouseup (Windows/native parity), incl. right drags.
+    await guest('window.__ctxOrder = []; document.addEventListener("contextmenu", () => window.__ctxOrder.push("contextmenu"), true); document.addEventListener("mouseup", () => window.__ctxOrder.push("mouseup"), true);');
+    await act({action:'click', target:{selector:'#go'}, button:'right'});
+    const ctxOrder = await guest('window.__ctxOrder.join(",")');
+    check(ctxOrder.indexOf('mouseup') >= 0 && ctxOrder.indexOf('contextmenu') > ctxOrder.indexOf('mouseup'), 'DOM right-click contextmenu must follow mouseup: ' + ctxOrder);
+    await guest('window.__ctxOrder.length = 0; window.scrollTo(0, 0); window.dragLog.length = 0;');
+    await act({action:'drag', points:[{x:20,y:30},{x:120,y:30}], button:'right'});
+    const ctxDragOrder = await guest('window.__ctxOrder.join(",")');
+    check(ctxDragOrder.indexOf('mouseup') >= 0 && ctxDragOrder.indexOf('contextmenu') > ctxDragOrder.indexOf('mouseup'), 'DOM right-drag contextmenu must follow mouseup: ' + ctxDragOrder);
+    // Split mouseUp moves to the release point before lifting.
+    await guest('window.scrollTo(0, 0); window.dragLog.length = 0;');
+    await act({action:'mouseDown', target:{x:20,y:20}});
+    await act({action:'move', target:{x:60,y:20}});
+    await act({action:'mouseUp', target:{x:120,y:20}});
+    const splitLog = await guest('window.dragLog.join(" ")');
+    check(/pointermove:1:120,20/.test(splitLog) && splitLog.indexOf('pointermove:1:120,20') < splitLog.indexOf('mouseup:0:120,20'), 'split mouseUp must move to release point first: ' + splitLog);
+    // Click holdMs dwell (DOM path).
+    await guest('window.__hold = []; const g = document.getElementById("go"); g.onpointerdown = () => window.__hold.push(performance.now()); g.onpointerup = () => window.__hold.push(performance.now()); true;');
+    await act({action:'click', target:{selector:'#go'}, holdMs:150});
+    const holdDiffDom = await guest('window.__hold.length >= 2 ? Math.round(window.__hold[1] - window.__hold[0]) : -1');
+    check(holdDiffDom >= 100, 'click holdMs dwell missing (DOM): ' + holdDiffDom);
+    // Skydive-style compact primitives: actions[] alias, mouse_move/left_click
+    // with top-level {x,y}, key with keys[] array.
+    await guest('window.scrollTo(0, 0)');
+    const goRectAlias = await guest('(()=>{const r=document.getElementById("go").getBoundingClientRect(); return {x:Math.round(r.x + r.width / 2), y:Math.round(r.y + r.height / 2)};})()');
+    const counterAlias0 = await guest('window.counter');
+    const aliasBatch = await act({actions:[{action:'mouse_move', x:goRectAlias.x, y:goRectAlias.y}, {action:'left_click', x:goRectAlias.x, y:goRectAlias.y}]});
+    check(aliasBatch.ok && (await guest('window.counter')) === counterAlias0 + 1, 'Skydive-style actions[] aliases failed: ' + JSON.stringify(aliasBatch));
+    const keyAlias = await act({action:'key', keys:['Escape']});
+    check(keyAlias.acted, 'key/keys[] alias failed: ' + JSON.stringify(keyAlias));
+    const hotkeyAlias = await act({action:'hotkey', keys:['Control', 'a']});
+    check(hotkeyAlias.acted, 'hotkey keys[] alias failed: ' + JSON.stringify(hotkeyAlias));
+    // P0 fast-native path: stub browserInput, verify hit echo + honest acted + batch abort.
+    window.__fastOps = [];
+    window.electronAPI = { browserInput: async (target, op) => { window.__fastOps.push(op.op); return { ok:true, zoom:1, x:op.x || 0, y:op.y || 0, count:Array.isArray(op.ops) ? op.ops.length : 1, results:[] }; } };
+    await guest('window.__fastOps=[]; window.scrollTo(0, 0)');
+    const cvMid = await guest('(()=>{const r=document.getElementById("cv").getBoundingClientRect(); return {x:Math.round(r.x + r.width / 2), y:Math.round(r.y + r.height / 2)};})()');
+    const fastClick = await act({action:'click', target:{x:cvMid.x, y:cvMid.y}});
+    check(fastClick.acted && fastClick.dispatched && fastClick.hit?.tag === 'canvas' && fastClick.viewport?.w > 0, 'fast-path hit echo failed: ' + JSON.stringify(fastClick));
+    const fastOutside = await act({action:'click', target:{x:99999, y:10}});
+    check(!fastOutside.acted && fastOutside.outOfViewport && /outside/.test(fastOutside.reason || ''), 'fast-path out-of-viewport not flagged: ' + JSON.stringify(fastOutside));
+    const fastBatch = await act({steps:[{action:'click', target:{x:99999, y:10}}, {action:'click', target:{x:cvMid.x, y:cvMid.y}}]});
+    check(fastBatch.ok === false && fastBatch.failedIndex === 0, 'fast batch did not abort on out-of-viewport step: ' + JSON.stringify(fastBatch));
+    delete window.electronAPI;
     // Navigate with a panel page already open loads into its webview (last: moves the guest).
     // Rich snapshot metadata, targeting (nth/exact/role/alt/offset/shadow DOM), forms, and input actions.
     const rich = await read();
@@ -258,7 +352,7 @@ app.whenReady().then(async () => {
     // DOM Shift+ArrowLeft backward selection & type-at-caret.
     await act({action:'type', target:{label:'Search'}, text:'abcd'});
     await act({action:'press', key:'Shift+ArrowLeft', repeat:2});
-    await act({action:'press', key:'Backspace'});
+    await act({action:'press', key:'Backspace', probe:'document.querySelector("input").value'});
     await act({action:'type', text:'Z'});
     check(await guest('document.querySelector("input").value') === 'abZ', 'DOM Shift+ArrowLeft/caret insert failed: ' + await guest('document.querySelector("input").value'));
     // waitFor enabled:true.
@@ -303,7 +397,11 @@ app.whenReady().then(async () => {
   assert.equal(parseKeySpec(' ').keyCode, 'Space');
   assert.throws(() => parseKeySpec('Ctrl+'), /trailing/);
   const guestWc = webContents.fromId(result.wcId);
-  await guestWc.loadURL('data:text/html,' + encodeURIComponent('<input id="i" value="orig" style="position:fixed;left:10px;top:10px;width:160px"><input id="p" type="password" value="sec" style="position:fixed;left:10px;top:50px">'));
+  // The reused guest may still be finishing the chat-navigate load from the
+  // handler scenario, and loadURL on that wc aborts internally on Windows;
+  // navigate via the webview element instead and wait for its dom-ready.
+  const nativeFixtureUrl = 'data:text/html,' + encodeURIComponent('<input id="i" value="orig" style="position:fixed;left:10px;top:10px;width:160px"><input id="p" type="password" value="sec" style="position:fixed;left:10px;top:50px">');
+  await win.webContents.executeJavaScript(`new Promise(res => { const s = document.querySelector('webview'); s.addEventListener('dom-ready', () => res(true), { once: true }); s.src = ${JSON.stringify(nativeFixtureUrl)}; })`);
   await guestWc.executeJavaScript('document.getElementById("i").focus()');
   await runBrowserInput(guestWc, { op: 'type', text: 'fresh', clear: true });
   await new Promise(r => setTimeout(r, 30));
@@ -333,6 +431,35 @@ app.whenReady().then(async () => {
   assert.equal(instantEvs[0].kind, 'dragEnd');
   assert.equal(instantEvs[0].instant, true);
   assert.equal(instantEvs[0].pts.length, 2);
+  // Compiled drawing default (native): no segments/durationMs -> dense moves.
+  await guestWc.executeJavaScript('window._mv=[];document.addEventListener("pointermove",e=>{if(e.buttons)window._mv.push([Math.round(e.clientX),Math.round(e.clientY)])},true);');
+  const compiledDragRes = await runBrowserInput(guestWc, { op: 'drag', points: [{ x: 10, y: 180 }, { x: 170, y: 180 }], label: 'Draw' });
+  await new Promise(r => setTimeout(r, 30));
+  const nativeMoves = await guestWc.executeJavaScript('window._mv');
+  // Dense emission is asserted via the stroke echo (platform-independent);
+  // the page may coalesce 8ms-paced moves in hidden windows (observed on
+  // Windows: only first/last survive), so page-side we assert exact endpoints.
+  assert(compiledDragRes.stroke?.count > 10 && compiledDragRes.stroke?.snappedClosed === false && compiledDragRes.stroke?.emittedPoints?.length === compiledDragRes.stroke?.count, `compiled stroke echo missing: ${JSON.stringify(compiledDragRes.stroke)?.slice(0, 200)}`);
+  const nativeMoves180 = nativeMoves.filter(([, y]) => y === 180);
+  assert(nativeMoves180.length >= 2 && nativeMoves180[0][0] < 20 && nativeMoves180[nativeMoves180.length - 1][0] === 170, `Native compiled drag endpoints wrong: ${JSON.stringify(nativeMoves)}`);
+  assert(nativeMoves180.every(([, y]) => y === 180), `Native compiled straight drag wobbled: ${JSON.stringify(nativeMoves)}`);
+  // Right-button compiled drag must deliver held-button moves (per-step pacing
+  // floor, no deadline bursts), split mouseUp must move first, click holdMs dwells.
+  await guestWc.executeJavaScript('window._mv2=[];window._seq=[];window._downT=0;window._upT=0;document.addEventListener("pointermove",e=>{if(e.buttons&2)window._mv2.push([Math.round(e.clientX),Math.round(e.clientY)]); if(e.buttons)window._seq.push("pointermove:"+Math.round(e.clientX))},true);document.addEventListener("pointerdown",e=>{if(e.button===0)window._downT=performance.now()},true);document.addEventListener("pointerup",e=>{if(e.button===0){window._upT=performance.now();window._seq.push("pointerup:"+Math.round(e.clientX))}},true);');
+  const rDragRes = await runBrowserInput(guestWc, { op: 'drag', points: [{ x: 10, y: 150 }, { x: 410, y: 150 }], button: 'right', label: 'R-draw' });
+  await new Promise(r => setTimeout(r, 150));
+  const rMoves = await guestWc.executeJavaScript('window._mv2');
+  assert(rDragRes.stroke?.count > 50, `right compiled stroke echo missing: ${JSON.stringify(rDragRes.stroke)?.slice(0, 160)}`);
+  assert(rMoves.length >= 3 && rMoves[rMoves.length - 1][0] === 410, `right-drag held moves not delivered (${rMoves.length}): ${JSON.stringify(rMoves.slice(0, 5))}`);
+  await runBrowserInput(guestWc, { op: 'batch', ops: [{ op: 'mouseDown', x: 10, y: 160, button: 'left', label: 'd' }, { op: 'move', x: 60, y: 160, segments: 2, durationMs: 20, label: 'm' }, { op: 'mouseUp', x: 170, y: 160, button: 'left', label: 'u' }] });
+  await new Promise(r => setTimeout(r, 120));
+  const seq = await guestWc.executeJavaScript('window._seq.join(" ")');
+  assert(seq.indexOf('pointermove:170') >= 0 && seq.indexOf('pointermove:170') < seq.indexOf('pointerup:170'), 'split mouseUp must move to release point first: ' + seq);
+  await guestWc.executeJavaScript('window._downT = 0; window._upT = 0;');
+  const holdRes = await runBrowserInput(guestWc, { op: 'click', x: 30, y: 160, holdMs: 150, label: 'hold' });
+  await new Promise(r => setTimeout(r, 80));
+  const holdDiffNative = await guestWc.executeJavaScript('window._downT && window._upT ? Math.round(window._upT - window._downT) : -1');
+  assert(holdRes.ok && holdDiffNative >= 100, `native click holdMs dwell missing: ${holdDiffNative}ms`);
   const batchEvs = [];
   await runBrowserInput(guestWc, { op: 'batch', ops: [
     { op: 'click', x: 15, y: 15, label: 'Click' },
@@ -366,11 +493,35 @@ app.whenReady().then(async () => {
     if (!cur.classList.contains('is-pressed')) throw new Error('Cursor not pressed on dragStart');
     if (!cur.style.transform.includes('20px, 30px')) throw new Error('Wrong start pos: ' + cur.style.transform);
     host._liveAgentCursor({ kind: 'dragMove', x: 100, y: 80, zoom: 1, pts: [{ x: 60, y: 55 }, { x: 100, y: 80 }] });
-    if (!cur.style.transform.includes('100px, 80px')) throw new Error('Cursor did not follow dragMove: ' + cur.style.transform);
+    // Spring integrator: cursor glides through intermediate positions (no
+    // teleport) and settles exactly on the streamed point.
+    const posOf = () => { const m = cur.style.transform.match(/translate3d\\((-?[\\d.]+)px,\\s*(-?[\\d.]+)px/); return m ? [+m[1], +m[2]] : null; };
+    const glideSamples = [];
+    for (let i = 0; i < 18; i++) {
+      await new Promise(r => setTimeout(r, 50));
+      const pp = posOf();
+      if (pp) glideSamples.push(pp);
+      const last = glideSamples[glideSamples.length - 1];
+      if (last && Math.hypot(last[0] - 100, last[1] - 80) < 0.4) break;
+    }
+    const glideEnd = glideSamples[glideSamples.length - 1];
+    if (!glideEnd || Math.hypot(glideEnd[0] - 100, glideEnd[1] - 80) > 2) throw new Error('Cursor did not settle on dragMove point: ' + JSON.stringify(glideEnd) + ' samples=' + JSON.stringify(glideSamples));
+    const distinctGlide = new Set(glideSamples.map(p => p.map(v => Math.round(v)).join(',')));
+    if (distinctGlide.size < 4) throw new Error('Cursor teleported instead of gliding: ' + JSON.stringify(glideSamples));
+    for (let i = 1; i < glideSamples.length; i++) {
+      if (glideSamples[i][0] < glideSamples[i - 1][0] - 0.6) throw new Error('Glide x not monotonic: ' + JSON.stringify(glideSamples));
+    }
     if (!core.getAttribute('d').includes('100.0 80.0')) throw new Error('Trail missing dragMove point: ' + core.getAttribute('d'));
     host._liveAgentCursor({ kind: 'dragEnd', x: 180, y: 120, zoom: 1, pts: [{ x: 180, y: 120 }], label: 'Draw' });
     if (cur.classList.contains('is-pressed')) throw new Error('Cursor stuck pressed after dragEnd');
-    if (!cur.style.transform.includes('180px, 120px')) throw new Error('Wrong end pos: ' + cur.style.transform);
+    for (let i = 0; i < 18; i++) {
+      await new Promise(r => setTimeout(r, 50));
+      const pp = posOf();
+      if (pp && Math.hypot(pp[0] - 180, pp[1] - 120) < 0.4) break;
+    }
+    const endPos = posOf();
+    if (!endPos || Math.hypot(endPos[0] - 180, endPos[1] - 120) > 2) throw new Error('Wrong end pos: ' + JSON.stringify(endPos));
+    if (!core.getAttribute('d').includes('180.0 120.0')) throw new Error('Trail missing dragEnd point: ' + core.getAttribute('d'));
     // Start a rAF animation then immediately force-hide (turn end): must stay hidden forever.
     host._animateAgentCursor({ x: 300, y: 200, viewport: { w: 400, h: 300 }, label: 'Click', durationMs: 300 });
     host._hideAgentCursor(true, { force: true });

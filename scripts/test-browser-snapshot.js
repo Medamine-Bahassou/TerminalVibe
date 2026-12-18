@@ -6,7 +6,7 @@ const vm = require('vm');
 const assert = require('node:assert/strict');
 if (!process.versions.electron) {
   const result = require('child_process').spawnSync(require('electron'), [__filename, '--no-sandbox'], {
-    stdio: 'inherit', env: { ...process.env, ELECTRON_RUN_AS_NODE: '' }
+    stdio: 'inherit', env: { ...process.env, ELECTRON_RUN_AS_NODE: undefined }
   });
   process.exit(result.status ?? 1);
 }
@@ -85,8 +85,8 @@ app.whenReady().then(async () => {
   const ipcSource = mainSource.slice(mainSource.indexOf("ipcMain.handle('browser:read'"), mainSource.indexOf('// Keys pressed inside a <webview>'));
   let ipcRead;
   vm.runInNewContext(ipcSource, {
-    ipcMain: { handle: (_name, fn) => { ipcRead = fn; } }, mainWindow:win,
-    bviews:new Map([['native',native]]), require: () => snapshot
+    ipcMain: { handle: (name, fn) => { if (name === 'browser:read') ipcRead = fn; } }, mainWindow:win,
+    bviews:new Map([['native',native]]), require: () => snapshot, setTimeout, clearTimeout
   });
   const nativeResult = await ipcRead({sender:win.webContents}, 'native', {maxChars:100});
   assert.equal(nativeResult.title, 'Gmail results');

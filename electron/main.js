@@ -117,7 +117,7 @@ function clearPendingSecrets(reason = 'Secret request cancelled') {
   }
 }
 async function dispatchAgentRequest(request) {
-  if (!request || !['list', 'launch', 'read', 'send', 'focus', 'arrange', 'resize', 'place', 'navigate', 'act', 'screenshot', 'secret-request', 'secret-list', 'secret-exec'].includes(request.method)) throw new Error('Unknown method');
+  if (!request || !['list', 'launch', 'read', 'send', 'focus', 'arrange', 'resize', 'place', 'navigate', 'act', 'evaluate', 'screenshot', 'secret-request', 'secret-list', 'secret-exec'].includes(request.method)) throw new Error('Unknown method');
   if (request.method === 'secret-list') {
     const paneId = typeof request.params?.paneId === 'string' && request.params.paneId.trim() ? request.params.paneId.trim() : null;
     return { secrets: getSecretStore().listNames(paneId) };
@@ -145,7 +145,8 @@ async function dispatchAgentRequest(request) {
   const sendRenderer = req => new Promise((resolve, reject) => {
     if (sender.isDestroyed() || sender.isLoading()) return reject(new Error('Main window is not ready'));
     const id = require('crypto').randomUUID();
-    const longBrowser = (req.method === 'act' && (Array.isArray(req.params?.steps) || req.params?.action === 'waitFor' || req.params?.action === 'drag' || req.params?.action === 'type'))
+    const longBrowser = req.method === 'evaluate' || req.method === 'screenshot'
+      || (req.method === 'act' && (Array.isArray(req.params?.steps) || req.params?.action === 'waitFor' || req.params?.action === 'drag' || req.params?.action === 'type' || req.params?.action === 'upload'))
       || (req.method === 'navigate' && !!(req.params?.wait || req.params?.read || req.params?.screenshot));
     const timer = setTimeout(() => {
       agentRequests.delete(id);
@@ -599,7 +600,7 @@ function createWindow() {
   // Strip X-Frame-Options and CSP frame-ancestors so <webview> guests can
   // load sites like YouTube that block embedding by default.
   const { session } = require('electron');
-  session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
+  session.defaultSession.webRequest.onHeadersReceived({ urls: ['*://*/*'], types: ['mainFrame', 'subFrame'] }, (details, callback) => {
     const headers = details.responseHeaders;
     if (headers['x-frame-options']) delete headers['x-frame-options'];
     if (headers['X-Frame-Options']) delete headers['X-Frame-Options'];
@@ -2348,18 +2349,16 @@ ipcMain.on('window:focus', (e) => {
 const bviews = new Map(); // id -> WebContentsView
 const bviewOwner = new WeakMap(); // guest webContents -> id
 ipcMain.handle('browser:read', async (event, id, options = {}) => {
-  if (!mainWindow || event.sender !== mainWindow.webContents) throw new Error('Unauthorized browser reader');
-  const guest = bviews.get(id)?.webContents;
-  if (!guest || guest.isDestroyed()) throw new Error('Browser page is not ready');
+  const guest = execGuestView(event, id);
   const snapshot = require('../browser-snapshot');
   const src = snapshot._tvSrc || (snapshot._tvSrc = snapshot.toString());
   const payload = JSON.stringify(options);
   const key = '__tvSnap2';
   if (guest._tvSnapReady) {
-    const hit = await guest.executeJavaScript(`(p=>{const r=window.${key};return r?r(document,p):{__tvInit:1}})(${payload})`);
+    const hit = await execGuest(guest, `(p=>{try{const r=window.${key};return r?Promise.resolve().then(()=>r(document,p)).catch(e=>({__tvError:String(e&&e.stack||e)})):{__tvInit:1}}catch(e){return{__tvError:String(e&&e.stack||e)}}})(${payload})`, 30000);
     if (!hit || hit.__tvInit !== 1) return hit;
   }
-  const out = await guest.executeJavaScript(`(p=>{const f=(${src});window.${key}=f;return f(document,p)})(${payload})`);
+  const out = await execGuest(guest, `(p=>{try{const f=(${src});window.${key}=f;return Promise.resolve().then(()=>f(document,p)).catch(e=>({__tvError:String(e&&e.stack||e)}))}catch(e){return{__tvError:String(e&&e.stack||e)}}})(${payload})`, 30000);
   guest._tvSnapReady = true;
   if (!guest._tvCacheHooked) {
     guest._tvCacheHooked = true;
@@ -2370,20 +2369,18 @@ ipcMain.handle('browser:read', async (event, id, options = {}) => {
   return out;
 });
 ipcMain.handle('browser:act', async (event, id, act = {}) => {
-  if (!mainWindow || event.sender !== mainWindow.webContents) throw new Error('Unauthorized browser actor');
-  const guest = bviews.get(id)?.webContents;
-  if (!guest || guest.isDestroyed()) throw new Error('Browser page is not ready');
+  const guest = execGuestView(event, id);
   const actOnBrowserPage = require('../browser-act');
   const src = actOnBrowserPage._tvSrc || (actOnBrowserPage._tvSrc = actOnBrowserPage.toString());
   const payload = JSON.stringify(act);
   const key = '__tvAct2';
-  const gesture = ['click', 'dblclick', 'mouseDown', 'mouseUp', 'drag', 'wheel', 'press', 'keyDown', 'keyUp', 'paste', 'select', 'check'].includes(act?.action)
+  const gesture = ['click', 'dblclick', 'mouseDown', 'mouseUp', 'drag', 'wheel', 'press', 'keyDown', 'keyUp', 'paste', 'select', 'check', 'upload'].includes(act?.action)
     || (act?.action === 'type' && act?.submit === true);
   if (guest._tvActReady) {
-    const hit = await guest.executeJavaScript(`(p=>{const r=window.${key};return r?r(document,p):{__tvInit:1}})(${payload})`, gesture);
+    const hit = await execGuest(guest, `(p=>{try{const r=window.${key};return r?Promise.resolve().then(()=>r(document,p)).catch(e=>({__tvError:String(e&&e.stack||e)})):{__tvInit:1}}catch(e){return{__tvError:String(e&&e.stack||e)}}})(${payload})`, 120000, gesture);
     if (!hit || hit.__tvInit !== 1) return hit;
   }
-  const out = await guest.executeJavaScript(`(p=>{const f=(${src});window.${key}=f;return f(document,p)})(${payload})`, gesture);
+  const out = await execGuest(guest, `(p=>{try{const f=(${src});window.${key}=f;return Promise.resolve().then(()=>f(document,p)).catch(e=>({__tvError:String(e&&e.stack||e)}))}catch(e){return{__tvError:String(e&&e.stack||e)}}})(${payload})`, 120000, gesture);
   guest._tvActReady = true;
   if (!guest._tvCacheHooked) {
     guest._tvCacheHooked = true;
@@ -2392,6 +2389,40 @@ ipcMain.handle('browser:act', async (event, id, act = {}) => {
     guest.on?.('dom-ready', clear);
   }
   return out;
+});
+// Run a program in a guest with a hard timeout (a busy-looping page must fail fast with an
+// actionable error instead of hanging the RPC until the outer dispatch timeout). Declared
+// between the handlers above so slice-based tests that extract from 'browser:read' include them.
+async function execGuest(wc, program, timeoutMs = 15000, userGesture = false) {
+  if (!wc || wc.isDestroyed?.()) throw new Error('Browser page is not ready');
+  const ms = Math.max(100, Math.min(120000, Number.isFinite(timeoutMs) ? timeoutMs : 15000));
+  let timer = 0;
+  const timeout = new Promise((_, rej) => { timer = setTimeout(() => rej(new Error(`Browser evaluate timed out after ${ms}ms; the guest page may be busy or navigated away`)), ms); });
+  try {
+    return await Promise.race([wc.executeJavaScript(program, userGesture), timeout]);
+  } finally { clearTimeout(timer); }
+}
+function execGuestView(event, target) {
+  if (!mainWindow || event.sender !== mainWindow.webContents) throw new Error('Unauthorized browser actor');
+  let wc = null;
+  if (typeof target === 'string') wc = bviews.get(target)?.webContents || null;
+  else if (target && typeof target === 'object') {
+    if (typeof target.viewId === 'string') wc = bviews.get(target.viewId)?.webContents || null;
+    else if (Number.isInteger(target.webContentsId)) wc = webContents.fromId(target.webContentsId) || null;
+  }
+  if (!wc || wc.isDestroyed()) throw new Error('Browser page is not ready');
+  return wc;
+}
+ipcMain.handle('browser:evaluate', async (event, target, expression, timeoutMs) => {
+  const wc = execGuestView(event, target);
+  if (typeof expression !== 'string' || !expression.length) throw new Error('evaluate needs an expression string');
+  const actOnBrowserPage = require('../browser-act');
+  const build = actOnBrowserPage.browserEvalProgram;
+  if (typeof build !== 'function') throw new Error('The running page lacks browserEvaluate support; restart the Electron app to load the update.');
+  const res = await execGuest(wc, build(expression, true), timeoutMs === undefined ? 15000 : timeoutMs);
+  if (res && typeof res.__tvError === 'string') throw new Error(res.__tvError);
+  if (!res || res.__tvOk !== true) throw new Error('Browser evaluate returned no result');
+  return res;
 });
 // Keys pressed inside a <webview> guest never reach the renderer's keydown
 // listeners, so app shortcuts (pushed here by the renderer) are matched on the
@@ -2455,7 +2486,7 @@ ipcMain.handle('browser:capture', async (event, target, opts = {}) => {
   const wc = resolveAgentGuest(event, target);
   const format = opts?.format === 'png' ? 'png' : 'jpeg';
   const quality = Math.max(10, Math.min(100, Math.round(Number(opts?.quality)) || 65));
-  const maxWidth = Math.max(100, Math.min(2560, Math.round(Number(opts?.maxWidth)) || 1024));
+  let maxWidth = Math.max(100, Math.min(2560, Math.round(Number(opts?.maxWidth)) || 1024));
   const zoom = typeof wc.getZoomFactor === 'function' ? (wc.getZoomFactor() || 1) : 1;
   let captureRect;
   if (opts?.rect && typeof opts.rect === 'object') {
@@ -2469,28 +2500,82 @@ ipcMain.handle('browser:capture', async (event, target, opts = {}) => {
   }
   // Back/forward and fast navigations briefly race Viz surface swap (UnknownVizError /
   // unavailable display surface / empty frame); retry up to 3 times with 30ms backoff.
+  // A wedged guest makes capturePage hang forever: bound the whole capture by a deadline.
+  const timeoutMs = Math.max(1000, Math.min(60000, Number.isFinite(Number(opts?.timeoutMs)) && opts.timeoutMs !== undefined ? Number(opts.timeoutMs) : 12000));
+  let deadline = Date.now() + timeoutMs;
+  let timeoutRetried = false;
   let img;
   for (let attempt = 0; ; attempt++) {
+    const remain = deadline - Date.now();
+    if (remain <= 0) throw new Error(`Screenshot timed out after ${timeoutMs}ms`);
     try {
-      img = captureRect ? await wc.capturePage(captureRect) : await wc.capturePage();
+      img = await Promise.race([
+        captureRect ? wc.capturePage(captureRect) : wc.capturePage(),
+        new Promise((_, rej) => setTimeout(() => rej(new Error(`Screenshot timed out after ${timeoutMs}ms`)), remain)),
+      ]);
       if (!img.isEmpty() || attempt >= 3) break;
     } catch (err) {
+      // One timeout retry at half budget and reduced size: a transiently wedged
+      // surface often recovers; a truly wedged guest then fails degraded-fast
+      // instead of hanging the agent for the full budget twice over.
+      if (/Screenshot timed out/.test(err?.message || '') && !timeoutRetried) {
+        timeoutRetried = true;
+        maxWidth = Math.max(100, Math.floor(maxWidth / 2));
+        deadline = Date.now() + Math.floor(timeoutMs / 2);
+        await new Promise(r => setTimeout(r, Math.min(300, Math.max(0, deadline - Date.now()))));
+        continue;
+      }
+      if (/Screenshot timed out/.test(err?.message || '')) throw err;
       if (attempt >= 3 || !/UnknownVizError|display surface not available/i.test(err?.message || '')) throw err;
     }
-    await new Promise(r => setTimeout(r, 30));
+    await new Promise(r => setTimeout(r, Math.min([30, 150, 450][attempt] ?? 450, Math.max(0, deadline - Date.now()))));
   }
   if (img.isEmpty()) throw new Error('Browser page has no painted frame yet');
   const orig = img.getSize();
   if (orig.width > maxWidth) img = img.resize({ width: maxWidth, quality: 'good' });
   const sz = img.getSize();
   const buf = format === 'png' ? img.toPNG() : img.toJPEG(quality);
+  // Coordinate contract for the agent: image px per CSS px ("scale") must be
+  // explicit, not derivable-by-guessing. Under a clip, `viewport` stays the FULL
+  // guest viewport (asked of the guest, best-effort) and the clip is echoed in
+  // CSS px as `rect`; fall back to the capture-size derivation when unavailable.
+  let guestVp = null;
+  try {
+    if (typeof wc.executeJavaScript === 'function') {
+      const info = await Promise.race([
+        wc.executeJavaScript('({ w: window.innerWidth, h: window.innerHeight, dpr: window.devicePixelRatio || 1 })'),
+        new Promise(resolve => setTimeout(() => resolve(null), 2000)),
+      ]);
+      if (info && Number.isFinite(Number(info.w)) && Number(info.w) > 0 && Number.isFinite(Number(info.h)) && Number(info.h) > 0) {
+        guestVp = { w: Math.round(Number(info.w)), h: Math.round(Number(info.h)), dpr: Number(info.dpr) > 0 ? Number(info.dpr) : 1 };
+      }
+    }
+  } catch { guestVp = null; }
+  const viewport = guestVp ? { w: guestVp.w, h: guestVp.h } : { w: Math.round(orig.width / zoom), h: Math.round(orig.height / zoom) };
+  const rectCss = captureRect ? {
+    x: Math.round(captureRect.x / zoom), y: Math.round(captureRect.y / zoom),
+    width: Math.max(1, Math.round(captureRect.width / zoom)), height: Math.max(1, Math.round(captureRect.height / zoom)),
+  } : null;
+  const cssCaptureW = rectCss ? rectCss.width : viewport.w;
+  const scale = cssCaptureW > 0 ? Math.round((sz.width / cssCaptureW) * 10000) / 10000 : zoom;
+  const dpr = guestVp?.dpr;
   return {
     data: buf.toString('base64'),
     mimeType: format === 'png' ? 'image/png' : 'image/jpeg',
     width: sz.width, height: sz.height,
-    viewport: { w: Math.round(orig.width / zoom), h: Math.round(orig.height / zoom) },
+    viewport,
     zoom,
-    ...(captureRect ? { clipped: true } : {}),
+    scale,
+    ...(dpr ? { dpr } : {}),
+    ...(rectCss ? { clipped: true, rect: rectCss } : {}),
+    coords: {
+      viewport,
+      image: { w: sz.width, h: sz.height },
+      scale,
+      zoom,
+      ...(dpr ? { dpr } : {}),
+      ...(rectCss ? { rect: rectCss } : {}),
+    },
   };
 });
 // A browser tab's DevTools render in a native view laid over the tab's drawer
@@ -2652,48 +2737,101 @@ function destroyAllBrowserViews() {
   }
 }
 
-ipcMain.on('browser:create', (_e, id, url) => {
-  if (bviews.has(id)) return;
-  const view = new WebContentsView({ webPreferences: { contextIsolation: true, sandbox: true, nodeIntegration: false } });
+const bviewState = new Map(); // id -> { bounds, visible, url } (survives guest recreation)
+function createBrowserView(id, url) {
+  if (bviews.has(id)) return bviews.get(id);
+  const view = new WebContentsView({ webPreferences: { contextIsolation: true, sandbox: true, nodeIntegration: false, backgroundThrottling: false, disableDialogs: true } });
   view.setBackgroundColor('#ffffff');
   bviews.set(id, view);
   bviewOwner.set(view.webContents, id);
+  const st = bviewState.get(id) || { bounds: null, visible: false, url: url || '' };
+  if (url) st.url = url;
+  bviewState.set(id, st);
   const gc = view.webContents;
   gc.once('destroyed', () => { if (bviews.get(id) === view) bviews.delete(id); });
+  // Agent/user navigations must not be cancelled by a page's beforeunload prompt (Draw.io-style
+  // guards auto-cancel embedder navigations, which reads as a hang).
+  try { gc.on('will-prevent-unload', e => { e.preventDefault(); }); } catch {}
   const sendEvent = (evt, data) => {
     if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) mainWindow.webContents.send('browser:event', { id, evt, ...data });
   };
   gc.setWindowOpenHandler(({ url: u }) => { if (/^https?:\/\//i.test(u)) shell.openExternal(u).catch(() => {}); return { action: 'deny' }; });
   gc.on('did-start-loading', () => sendEvent('did-start-loading'));
   gc.on('did-stop-loading', () => sendEvent('did-stop-loading'));
-  gc.on('did-navigate', (_, u) => sendEvent('did-navigate', { url: u }));
-  gc.on('did-navigate-in-page', (_, u) => sendEvent('did-navigate-in-page', { url: u }));
+  gc.on('did-navigate', (_, u) => { st.url = u; sendEvent('did-navigate', { url: u }); });
+  gc.on('did-navigate-in-page', (_, u) => { st.url = u; sendEvent('did-navigate-in-page', { url: u }); });
   gc.on('did-fail-load', (_e2, code, desc, u) => sendEvent('did-fail-load', { code, desc, url: u }));
   gc.on('page-title-updated', (_e2, title) => sendEvent('page-title-updated', { title }));
+  if (st.bounds) { try { view.setBounds(st.bounds); } catch {} }
+  if (st.visible) { try { mainWindow.contentView.addChildView(view); } catch {} }
   if (url) gc.loadURL(url).catch(() => {}); // a failed/aborted navigation rejects: never an unhandled rejection
-});
+  return view;
+}
+// A wedged native guest (spinning main thread) never runs reload()/loadURL(): destroy and
+// recreate it at the same URL/bounds/visibility instead.
+async function recreateBrowserView(id) {
+  const old = bviews.get(id);
+  const st = bviewState.get(id) || { bounds: null, visible: false, url: '' };
+  let url = st.url || '';
+  let bounds = st.bounds || null;
+  if (old && !old.webContents.isDestroyed()) {
+    if (!url) { try { url = old.webContents.getURL() || ''; } catch {} }
+    if (!bounds) { try { const b = old.getBounds?.(); if (b) bounds = { x: Math.round(Number(b.x) || 0), y: Math.round(Number(b.y) || 0), width: Math.round(Number(b.width) || 0), height: Math.round(Number(b.height) || 0) }; } catch {} }
+  }
+  const visible = !!st.visible;
+  if (old) {
+    if (visible) { try { mainWindow.contentView.removeChildView(old); } catch {} }
+    try { old.webContents.close(); } catch {}
+    bviews.delete(id);
+  }
+  bviewState.set(id, { bounds, visible, url });
+  return createBrowserView(id, url);
+}
+ipcMain.on('browser:create', (_e, id, url) => { createBrowserView(id, url); });
 ipcMain.on('browser:resize', (_e, id, rect) => {
   const view = bviews.get(id);
-  if (view && rect) { try { view.setBounds({ x: Math.round(Number(rect.x) || 0), y: Math.round(Number(rect.y) || 0), width: Math.round(Number(rect.width) || 0), height: Math.round(Number(rect.height) || 0) }); } catch {} }
+  if (!rect) return;
+  const bounds = { x: Math.round(Number(rect.x) || 0), y: Math.round(Number(rect.y) || 0), width: Math.round(Number(rect.width) || 0), height: Math.round(Number(rect.height) || 0) };
+  let st = bviewState.get(id); if (!st) { st = { bounds: null, visible: false, url: '' }; bviewState.set(id, st); }
+  st.bounds = bounds;
+  if (view) { try { view.setBounds(bounds); } catch {} }
 });
 ipcMain.on('browser:show', (_e, id) => {
   const view = bviews.get(id);
+  let st = bviewState.get(id); if (!st) { st = { bounds: null, visible: false, url: '' }; bviewState.set(id, st); }
+  st.visible = true;
   if (view) { try { mainWindow.contentView.addChildView(view); } catch {} }
 });
 ipcMain.on('browser:hide', (_e, id) => {
   const view = bviews.get(id);
+  const st = bviewState.get(id); if (st) st.visible = false;
   if (view) { try { mainWindow.contentView.removeChildView(view); } catch {} }
 });
 ipcMain.on('browser:navigate', (_e, id, url) => {
   const view = bviews.get(id);
+  if (url) { let st = bviewState.get(id); if (!st) { st = { bounds: null, visible: false, url: '' }; bviewState.set(id, st); } st.url = url; }
   if (view && url && !view.webContents.isDestroyed()) view.webContents.loadURL(url).catch(() => {});
 });
 ipcMain.on('browser:back', (_e, id) => { const v = bviews.get(id); if (v && !v.webContents.isDestroyed() && v.webContents.canGoBack()) v.webContents.goBack(); });
 ipcMain.on('browser:forward', (_e, id) => { const v = bviews.get(id); if (v && !v.webContents.isDestroyed() && v.webContents.canGoForward()) v.webContents.goForward(); });
-ipcMain.on('browser:reload', (_e, id) => { const v = bviews.get(id); if (v && !v.webContents.isDestroyed()) v.webContents.reload(); });
+ipcMain.handle('browser:reload', async (_e, id) => {
+  const v = bviews.get(id);
+  if (!v || v.webContents.isDestroyed()) return;
+  const wc = v.webContents;
+  let wedged = false;
+  try {
+    await Promise.race([
+      wc.executeJavaScript('1'),
+      new Promise((_, rej) => setTimeout(() => rej(new Error('reload ping timed out')), 1200)),
+    ]);
+  } catch { wedged = true; }
+  if (wedged) await recreateBrowserView(id);
+  else wc.reload();
+});
 ipcMain.on('browser:zoom', (_e, id, level) => { const v = bviews.get(id); if (v && !v.webContents.isDestroyed() && Number.isFinite(Number(level))) v.webContents.setZoomLevel(Number(level)); });
 ipcMain.on('browser:destroy', (_e, id) => {
   const view = bviews.get(id);
+  bviewState.delete(id);
   if (view) {
     try { mainWindow.contentView.removeChildView(view); } catch {}
     try { view.webContents.close(); } catch {}
@@ -2814,6 +2952,8 @@ app.whenReady().then(async () => {
     });
     if (wc.getType() === 'webview') {
       browserContextMenu(wc);
+      // Agent/user navigations must not be cancelled by a page's beforeunload prompt.
+      wc.on('will-prevent-unload', e => { e.preventDefault(); });
       // Page zoom, as in Chrome: Ctrl+wheel and Ctrl+= / Ctrl+- / Ctrl+0 (level steps of 0.5, factor 1.2^level).
       // The tab's toolbar shows the level (its zoom indicator), so it hears about each change.
       const zoomBy = d => {

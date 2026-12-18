@@ -110,10 +110,12 @@ const codexCtx = home => ({ codexHome: home, env: { ...process.env, CODEX_HOME: 
     assert((init.result.instructions || '').length <= 4096, `instructions too long: ${(init.result.instructions || '').length}`);
     const listed = await call(2, 'tools/list', {});
     const names = listed.result.tools.map(t => t.name);
-    assert(names.includes('delegate_task') && names.includes('list_models') && names.includes('browser_act') && names.includes('browser_read') && names.includes('browser_navigate') && names.includes('browser_screenshot'), `tools: ${names}`);
+    assert(names.includes('delegate_task') && names.includes('list_models') && names.includes('browser_act') && names.includes('browser_read') && names.includes('browser_navigate') && names.includes('browser_screenshot') && names.includes('browser_evaluate'), `tools: ${names}`);
     const actTool = listed.result.tools.find(t => t.name === 'browser_act');
     assert.equal(actTool.inputSchema.properties.steps.maxItems, 100);
-    assert.equal(actTool.inputSchema.properties.steps.items.properties.action.enum.length, 23);
+    assert.equal(actTool.inputSchema.properties.steps.items.properties.action.enum.length, 32);
+    assert(actTool.inputSchema.properties.steps.items.properties.action.enum.includes('left_click') && actTool.inputSchema.properties.steps.items.properties.keys, 'Skydive-style primitive aliases missing from schema');
+    assert(actTool.inputSchema.properties.actions, 'browser_act actions[] alias prop missing');
     assert(actTool.inputSchema.properties.screenshot && actTool.inputSchema.properties.verbose && actTool.inputSchema.properties.ticks, 'browser_act speed/feedback schema props');
     const navTool = listed.result.tools.find(t => t.name === 'browser_navigate');
     assert(!navTool.inputSchema.required, 'browser_navigate url must be optional when action is set');

@@ -29,8 +29,8 @@
     };
     const fastText = el => {
       if (!el) return '';
-      if (el.childElementCount === 0) return (el.textContent || '').trim();
-      return el.innerText || '';
+      // textContent (no layout flush) rather than innerText; `.trim()` keeps labels compact.
+      return (el.textContent || '').replace(/\s+/g, ' ').trim();
     };
     let scopeRoot = doc;
     if (typeof options.selector === 'string' && options.selector.trim()) {
@@ -39,7 +39,7 @@
       if (!foundScope) {
         return {
           url: doc.location.href, title: doc.title, readyState: doc.readyState,
-          viewport: { w: vw, h: vh },
+          viewport: { w: vw, h: vh, dpr: win.devicePixelRatio || 1 },
           scroll: { x: Math.round(win.scrollX || 0), y: Math.round(win.scrollY || 0), w: Math.round(doc.documentElement?.scrollWidth || vw), h: Math.round(doc.documentElement?.scrollHeight || vh) },
           focused: null, text: '', offset: 0, totalChars: 0, truncated: false,
           links: [], linksTruncated: false, controls: [], controlsTruncated: false,
@@ -170,7 +170,7 @@
     win.__tvRefs = refs;
     return {
       url: doc.location.href, title: doc.title, readyState: doc.readyState,
-      viewport: { w: vw, h: vh },
+      viewport: { w: vw, h: vh, dpr: win.devicePixelRatio || 1 },
       scroll: { x: Math.round(win.scrollX || 0), y: Math.round(win.scrollY || 0), w: Math.round(de?.scrollWidth || vw), h: Math.round(de?.scrollHeight || vh) },
       focused,
       ...(inputState ? { input: inputState } : {}),
