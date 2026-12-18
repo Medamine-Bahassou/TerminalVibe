@@ -263,6 +263,30 @@ const meta = { id: 'thread-1', title: 'Fix the build', projectId: 'p1', cwd, cre
     assert.strictEqual(new Set(seg2.items.filter(x => x.agent).map(x => x.agent.toolUseId)).size, 4, 'parallel calls sharing a timestamp get distinct ids');
   }
 
+  // A background delegate_task: the call came back with a started-marker while its run goes on. The row reads
+  // running with no output yet; when the run file completes, its stored report replaces the marker.
+  {
+    const { delegateKey } = require('../electron/delegate-mcp');
+    const prompt = 'slow task', key = delegateKey('claude', prompt), runs = path.join(home, '.terminalvibe', 'subagents');
+    const t2 = Date.parse('2026-05-04T10:00:00Z'), sid3 = 'ses_bgparent001';
+    const writeBg = (status, extra = {}) => {
+      fs.writeFileSync(path.join(runs, `${key}.${t2 + 1000}.1.9.json`), JSON.stringify({ harness: 'claude', sessionId: 'claude-sess-bg1', status, pid: status === 'running' ? process.pid : 1, model: null,
+        startedAt: t2 + 1000, endedAt: status === 'running' ? null : t2 + 3000, ...extra }));
+      fs.writeFileSync(path.join(home, '.terminalvibe', 'acp', sid3 + '.jsonl'), jsonl([{ role: 'user', text: 'go bg', ts: new Date(t2).toISOString() },
+        { role: 'tool', name: 'terminalvibe_delegate_task', summary: 'Slow', detail: '{}', input: { harness: 'claude', description: 'Slow', prompt }, callId: 'bg1', ts: new Date(t2 + 900).toISOString(),
+          output: `[terminalvibe subagent ${key}.${t2 + 1000} started]\nrunning` }]));
+    };
+    const meta = { id: 'delegbg', segments: [{ harness: 'opencode', sessionId: sid3, since: 0 }] };
+    writeBg('running');
+    let [seg] = await threadHistory(meta, home);
+    let item = seg.items.find(x => x.agent);
+    assert.deepStrictEqual([item.agent.status, item.agent.sessionId, item.output ?? null], ['running', 'claude-sess-bg1', null], 'a background delegate run reads running with no output yet');
+    writeBg('completed', { report: 'slow report' });
+    [seg] = await threadHistory(meta, home);
+    item = seg.items.find(x => x.agent);
+    assert.deepStrictEqual([item.agent.status, item.output], ['completed', 'slow report'], 'the finished run\'s report replaces the started-marker');
+  }
+
   // Background commands (Claude Code's Bash with run_in_background): a running one has its latest output read live,
   // a finished one its status, and its end is an "event" (once, though Claude logs it as queued and as a turn).
   // A background subagent's row is finished by the same notification.

@@ -117,7 +117,7 @@ function clearPendingSecrets(reason = 'Secret request cancelled') {
   }
 }
 async function dispatchAgentRequest(request) {
-  if (!request || !['list', 'launch', 'read', 'send', 'focus', 'arrange', 'resize', 'place', 'navigate', 'act', 'evaluate', 'screenshot', 'secret-request', 'secret-list', 'secret-exec'].includes(request.method)) throw new Error('Unknown method');
+  if (!request || !['list', 'launch', 'read', 'send', 'focus', 'arrange', 'resize', 'place', 'navigate', 'act', 'evaluate', 'screenshot', 'closeTab', 'secret-request', 'secret-list', 'secret-exec'].includes(request.method)) throw new Error('Unknown method');
   if (request.method === 'secret-list') {
     const paneId = typeof request.params?.paneId === 'string' && request.params.paneId.trim() ? request.params.paneId.trim() : null;
     return { secrets: getSecretStore().listNames(paneId) };

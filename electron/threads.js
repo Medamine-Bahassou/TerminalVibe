@@ -872,7 +872,7 @@ async function delegatedSubagents(items, home) {
   // A finished call names its session in its result: that run. A call still running: the earliest run started
   // after it that no other call has, in the order the calls were made.
   const claimed = new Set();
-  const sessionOf = x => typeof x.output === 'string' ? /^\[[^\]\n]+ session ([^\]\n]+)\]\n/.exec(x.output)?.[1] || null : null;
+  const sessionOf = x => typeof x.output === 'string' ? /^\[[^\]\n]+ session ([^\s\]·]+)[^\]\n]*\]\n/.exec(x.output)?.[1] || null : null;
   const pick = new Map();
   for (const x of calls) {
     const sid = sessionOf(x), run = sid && runsOf.get(delegateKey(x.input.harness, x.input.prompt.trim())).find(r => !claimed.has(r) && r.sessionId === sid);
@@ -897,8 +897,21 @@ async function delegatedSubagents(items, home) {
     const { harness, prompt, description, model } = x.input;
     const run = pick.get(x) || null;
     const sid = sessionOf(x);
-    if (typeof x.output === 'string') x.output = x.output.replace(/^\[[^\]\n]+ session [^\]\n]+\]\n/, ''); // the report, without its session line
+    if (typeof x.output === 'string') x.output = x.output.replace(/^\[[^\]\n]+ session [^\]\n]+\]\n/, '').replace(/\n\[terminalvibe subagent [^\]\n]+\]\s*$/, ''); // the report, without its session line / run footer
     const runStatus = run?.status === 'running' && !alive(run.pid) ? 'stopped' : run?.status;
+    // A background delegate_task call returned at once with a started-marker: while its run goes it has no
+    // output yet, and once finished its report (or failure) is the run file's, not the marker text.
+    const bgStarted = /^\[terminalvibe subagent [^\]\n]+ started\]/.test(x.output || '');
+    if (bgStarted && run) {
+      if (runStatus === 'completed') x.output = run.report || '';
+      else if (runStatus === 'failed') x.output = `The subagent failed: ${run.error || 'failed'}`;
+      else if (runStatus === 'stopped') x.output = 'The subagent failed: Stopped';
+      else x.output = undefined;
+    } else if (run && x.output === undefined && (runStatus === 'completed' || runStatus === 'failed')) {
+      // The marker was already consumed by an earlier read of these (cached) items: a finished run's stored
+      // outcome is still the output once the call itself has none.
+      x.output = runStatus === 'completed' ? run.report || '' : `The subagent failed: ${run.error || 'failed'}`;
+    }
     // delegate_task reports a failed/stopped run as plain output text (some harnesses never flag the call error),
     // and a launch that failed before spawn leaves no run file at all: read the status out of the text.
     const failedText = /^The subagent failed:/.test(x.output || ''), stoppedText = /^The subagent failed: Stopped\b/.test(x.output || '');
@@ -907,8 +920,11 @@ async function delegatedSubagents(items, home) {
     // One id per call (a thread opened for it is found again by this id).
     const agent = x.agent = { toolUseId: idOf[n], harness, sessionId: run?.sessionId || sid || null, type: DELEGATE_NAMES[harness],
       description: String(description || ''), prompt, model: wantModel || runModel, since: run?.startedAt || Date.parse(x.ts) || null,
-      status: stoppedText || (runStatus === 'stopped' && x.output === undefined) ? 'stopped'
-        : x.error || failedText || runStatus === 'failed' || runStatus === 'stopped' ? 'failed' : x.output !== undefined || runStatus === 'completed' ? 'completed' : 'running',
+      // A matched run file is the truth while it goes (a background call's marker output must not read as done);
+      // text/error only decide when there is no run to ask.
+      status: stoppedText ? 'stopped'
+        : run ? runStatus === 'running' ? 'running' : runStatus === 'completed' ? 'completed' : runStatus === 'stopped' && x.output !== undefined && !bgStarted ? 'failed' : runStatus === 'stopped' ? 'stopped' : 'failed'
+        : x.error || failedText ? 'failed' : x.output !== undefined ? 'completed' : 'running',
       ms: run?.endedAt && run.startedAt ? run.endedAt - run.startedAt : null, last: null };
     if (!agent.sessionId) return;
     try {

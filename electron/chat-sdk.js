@@ -266,6 +266,13 @@ class ClaudeSession extends Session {
   }
   control(request) { this.write({ type: 'control_request', request_id: `tv-${++this.askSeq}`, request }); }
   onMessage(m) {
+    // Which tool started a background task (task_started carries only its tool_use_id): remember the names so a
+    // backgrounded Agent/Task can be told apart from a backgrounded command when the tray offers to open it.
+    if (m.type === 'assistant') for (const b of m.message?.content || []) {
+      if (b?.type !== 'tool_use' || !b.id) continue;
+      (this.toolNames ||= new Map()).set(b.id, String(b.name || ''));
+      if (this.toolNames.size > 512) this.toolNames.delete(this.toolNames.keys().next().value);
+    }
     if (m.type === 'system' && m.subtype === 'init' && m.session_id && m.session_id !== this.sessionId) { this.sessionId = m.session_id; this.emit('session', { sessionId: m.session_id }); }
     if (m.type === 'system' && m.subtype === 'status' && m.status === 'requesting') this.setBusy(true);
     if (m.type === 'assistant') this.setBusy(true);
@@ -287,7 +294,9 @@ class ClaudeSession extends Session {
   trackTasks(m) {
     let changed = false;
     if (m.type === 'system' && m.subtype === 'task_started' && m.is_backgrounded !== false && m.task_id) {
-      this.tasks.set(m.task_id, { id: m.task_id, description: String(m.description || 'Background task'), startedAt: Date.now(), toolUseId: m.tool_use_id || null, output: null });
+      const toolName = this.toolNames?.get(m.tool_use_id);
+      this.tasks.set(m.task_id, { id: m.task_id, description: String(m.description || 'Background task'), startedAt: Date.now(), toolUseId: m.tool_use_id || null, output: null,
+        kind: toolName === 'Agent' || toolName === 'Task' ? 'subagent' : toolName ? 'shell' : null, sessionId: this.sessionId || null });
       changed = true;
     } else if (m.type === 'user' && Array.isArray(m.message?.content) && this.tasks.size) {
       // The task's output file is only named in its tool result ("Output is being written to: <path>").
@@ -1217,8 +1226,13 @@ class OpenCodeSession extends Session {
       text: short(String(text || ''), 400), title: String(job.title || info.title || ''), command: String(job.command || info.command || '') });
   }
   emitTasks() {
-    this.emit('tasks', { tasks: [...this.jobs.values()].map(j => ({ id: j.id, description: j.title || 'Background task', startedAt: j.startedAt || Date.now(),
-      toolUseId: j.part?.id || null, output: j.file || j.part?.state?.metadata?.file || null })) });
+    this.emit('tasks', { tasks: [...this.jobs.values()].map(j => {
+      // A subagent job's id (and a task part's metadata session) is its own session: the tray opens that thread.
+      const kind = j.kind === 'subagent' || j.part?.tool === 'task' ? 'subagent' : j.kind || (j.part ? 'shell' : null);
+      return { id: j.id, description: j.title || 'Background task', startedAt: j.startedAt || Date.now(),
+        toolUseId: j.part?.id || null, output: j.file || j.part?.state?.metadata?.file || null, kind,
+        sessionId: j.part?.state?.metadata?.sessionId || j.childSessionID || (kind === 'subagent' ? j.id : null) };
+    }) });
   }
   stopTask(id) { if (this.jobs.has(id)) this.client.job?.cancel({ id }).catch(() => {}); }
   recordPart(id) {
@@ -2017,6 +2031,10 @@ if (require.main === module) {
   assert.deepStrictEqual(bgWrites.filter(w => w.request?.subtype === 'stop_task').map(w => w.request.task_id), ['b1']);
   bg.onMessage({ type: 'system', subtype: 'task_notification', task_id: 'b1', status: 'stopped' });
   assert.deepStrictEqual(bgLists.at(-1), [], 'a finished task leaves the list');
+  // A backgrounded Agent (not a command) is tagged a subagent so its tray row opens its thread.
+  bg.onMessage({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'tu9', name: 'Agent', input: {} }] } });
+  bg.onMessage({ type: 'system', subtype: 'task_started', task_id: 'b2', tool_use_id: 'tu9', description: 'Research', is_backgrounded: true });
+  assert.deepStrictEqual(bgLists.at(-1).map(t => [t.id, t.kind]), [['b2', 'subagent']], 'a backgrounded Agent is marked a subagent');
   // Stop: the turn's closing error result is the stop, not an error to show; the next turn's real error still is.
   const idles = [], stopper = new ClaudeSession('test', 'claude', (_k, e) => { if (e.type === 'idle') idles.push(e.error); });
   stopper.write = () => {};
@@ -2156,8 +2174,8 @@ if (require.main === module) {
       feed('session.tool.progress', { sessionID: 'P', id: 'c2', metadata: { shellID: 'sh_1' } });
       feed('experimental.job.updated', { info: { kind: 'shell', id: 'sh_1', sessionID: 'P', status: 'running', title: 'ping', shellID: 'sh_1', command: 'ping', time: { started: 2 } } });
       feed('session.tool.success', { sessionID: 'P', id: 'c2', content: [{ type: 'text', text: 'Command moved to the background' }], metadata: {} });
-      assert.deepStrictEqual(evs.filter(e => e.type === 'tasks').at(-1).tasks.map(t => [t.id, t.description, t.output]),
-        [['K', 'Count lines', null], ['sh_1', 'ping', '/d/opencode/shell/p1/sh_1.out']], 'both jobs are in the composer bubble');
+      assert.deepStrictEqual(evs.filter(e => e.type === 'tasks').at(-1).tasks.map(t => [t.id, t.description, t.output, t.kind, t.sessionId]),
+        [['K', 'Count lines', null, 'subagent', 'K'], ['sh_1', 'ping', '/d/opencode/shell/p1/sh_1.out', 'shell', null]], 'both jobs are in the composer bubble, the subagent tagged with the session its thread opens');
       assert.ok(recs.some(r => r.agent?.status === 'running') && !recs.some(r => r.agent?.status === 'completed'), 'the launch notice is not the subagent finishing');
       assert.strictEqual(recs.find(r => r.bg)?.bg.status, 'running');
       bj.stopTask('sh_1'); await new Promise(r => setTimeout(r, 0));

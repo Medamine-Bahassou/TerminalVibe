@@ -195,13 +195,110 @@ function currentAccess() {
   return ['full', 'read-only', 'edits'].includes(process.env.TERMINALVIBE_DELEGATE_ACCESS) ? process.env.TERMINALVIBE_DELEGATE_ACCESS : 'read-only';
 }
 const running = new Map(); // request id -> child process
+const liveRuns = new Map(); // run id -> { id, shortId, state, child, promise }: this server's delegate_task runs, kept after finishing so their result stays askable
+const shortIdOf = id => String(id || '').split('.').slice(0, 2).join('.');
+const runsDir = () => path.join(dataDir(), 'subagents');
+// Every run file (this server's and other chats'), newest first; live in-memory state wins over the file.
+function allRuns() {
+  const byId = new Map();
+  try {
+    for (const n of fs.readdirSync(runsDir())) {
+      if (!n.endsWith('.json')) continue;
+      try {
+        const state = JSON.parse(fs.readFileSync(path.join(runsDir(), n), 'utf8'));
+        if (state && state.harness) byId.set(state.id || n.slice(0, -5), { state, live: null });
+      } catch {}
+    }
+  } catch {}
+  for (const rec of liveRuns.values()) byId.set(rec.id, { state: rec.state, live: rec });
+  return [...byId.entries()].map(([id, r]) => ({ ...r, id, shortId: shortIdOf(id) }));
+}
+// A run still marked running whose process is gone was stopped (its server died with it).
+const runStatusOf = r => (r.state.status === 'running' && !r.live && r.state.pid && !pidAlive(r.state.pid) ? 'stopped' : r.state.status);
+function fmtDur(ms) {
+  const s = Math.max(0, Math.round((Number(ms) || 0) / 1000));
+  return s < 60 ? `${s}s` : s < 3600 ? `${Math.floor(s / 60)}m ${s % 60}s` : `${Math.floor(s / 3600)}h ${Math.floor(s / 60) % 60}m`;
+}
+const runLabel = r => r.state.description || r.state.promptHead || 'subagent';
+// Find one run by full/short id, id prefix, or session id (or a unique session prefix of 4+ chars).
+function findRun(query) {
+  const q = String(query || '').trim();
+  if (!q) return { error: 'id is required: pass a run id from delegate_task or list_subagents (a session id works too).' };
+  const runs = allRuns();
+  const exact = runs.filter(r => r.id === q || r.shortId === q || r.state.sessionId === q);
+  const hits = exact.length ? exact : runs.filter(r => r.id.startsWith(q) || (q.length >= 4 && r.state.sessionId?.startsWith(q)));
+  if (hits.length === 1) return { run: hits[0] };
+  if (!hits.length) return { error: `No subagent run matches "${q}". Call list_subagents for the current runs.` };
+  return { error: `"${q}" matches several subagents: ${hits.map(r => r.shortId).join(', ')}. Pass a full run id.` };
+}
+function runSummary(r) {
+  const st = r.state, status = runStatusOf(r), began = st.startedAt ? new Date(st.startedAt).toISOString() : 'unknown';
+  const timing = st.endedAt ? `started ${began}, took ${fmtDur(st.endedAt - (st.startedAt || st.endedAt))}` : `running since ${began} (${fmtDur(Date.now() - (st.startedAt || Date.now()))})`;
+  return `- ${r.shortId} · ${HARNESSES[st.harness] || st.harness}${st.model ? ` (${st.model})` : ''} · ${status} · ${timing}${st.sessionId ? ` · session ${st.sessionId}` : ''} — "${clip(runLabel(r), 120)}"`;
+}
+async function listSubagentsText({ status, limit } = {}) {
+  const want = ['running', 'completed', 'failed', 'stopped'].includes(status) ? status : null;
+  if (status && !want) return `status must be one of: running, completed, failed, stopped.`;
+  const cap = Math.min(100, Math.max(1, Number(limit) || 20));
+  const runs = allRuns()
+    .filter(r => !want || runStatusOf(r) === want)
+    .sort((a, b) => {
+      const rank = r => runStatusOf(r) === 'running' ? 0 : 1;
+      return rank(a) - rank(b) || (b.state.startedAt || 0) - (a.state.startedAt || 0);
+    })
+    .slice(0, cap);
+  if (!runs.length) return 'No subagents yet: delegate_task runs show up here while they run and after they finish.';
+  return `Subagents (run id · harness · status · timing · task). Ask about one with subagent_status, fetch its report with get_subagent_result, stop it with cancel_subagent:\n${runs.map(runSummary).join('\n')}`;
+}
+function subagentStatusText(r) {
+  const st = r.state, status = runStatusOf(r);
+  const lines = [
+    `Run ${r.id}`,
+    `Harness: ${HARNESSES[st.harness] || st.harness}${st.model ? `, model ${st.model}` : ''}`,
+    `Status: ${status}`,
+    st.startedAt ? `Started: ${new Date(st.startedAt).toISOString()}${st.endedAt ? `, ended ${new Date(st.endedAt).toISOString()} (took ${fmtDur(st.endedAt - st.startedAt)})` : ` (${fmtDur(Date.now() - st.startedAt)} so far)`}` : 'Started: unknown',
+    st.sessionId ? `Session: ${st.sessionId} (shown as a subagent thread in the chat)` : 'Session: not started yet',
+    `Task: ${runLabel(r)}`,
+  ];
+  if (st.promptHead) lines.push(`Prompt: ${st.promptHead}`);
+  if (status === 'failed' && st.error) lines.push(`Error: ${st.error}`);
+  if (r.live && status === 'running') lines.push('Live in this chat session: get_subagent_result with wait:true blocks until it finishes.');
+  return lines.join('\n');
+}
+// A finished run's report (or failure) as a tool result; a running one says so unless wait blocks for it.
+async function subagentResult(r, { wait = false, timeoutMs } = {}) {
+  const st = r.state;
+  if (r.live?.promise && st.status === 'running') {
+    if (!wait) return { text: `Subagent ${r.shortId} is still running (${fmtDur(Date.now() - (st.startedAt || Date.now()))}). Call again with wait:true to block until it finishes, or subagent_status to check progress.` };
+    const cap = Math.min(1800000, Math.max(1000, Number(timeoutMs) || 600000));
+    const done = await Promise.race([r.live.promise, new Promise(res => setTimeout(() => res(null), cap))]);
+    if (!done) return { text: `Subagent ${r.shortId} is still running after ${fmtDur(cap)}; it was not stopped. Check subagent_status, or call get_subagent_result again with wait:true.` };
+  }
+  const status = runStatusOf(r);
+  if (status === 'running') return { text: `Subagent ${r.shortId} is still running in another chat session${st.sessionId ? ` (session ${st.sessionId})` : ''}; its report lands in that chat. Its live thread is openable there.` };
+  if (status === 'failed') return { text: `The subagent failed: ${st.error || 'failed'}`, isError: true };
+  if (status === 'stopped') return { text: 'The subagent failed: Stopped', isError: true };
+  if (typeof st.report === 'string' && st.report) return { text: st.report };
+  return { text: `Subagent ${r.shortId} completed${st.sessionId ? ` (session ${st.sessionId})` : ''}, but no report was stored for it (it finished before reports were kept). Ask its own thread for the outcome.` };
+}
+async function cancelSubagent(r) {
+  const st = r.state;
+  if (st.status !== 'running' || !r.live?.child) {
+    return runStatusOf(r) === 'running'
+      ? { text: `Subagent ${r.shortId} is running in another chat session, so it cannot be cancelled from here; stop it there (its chat's Stop).`, isError: true }
+      : { text: `Subagent ${r.shortId} already finished (${runStatusOf(r)}); nothing to cancel.` };
+  }
+  r.live.child.cancel();
+  await r.live.promise.catch(() => {});
+  return { text: `Stopped subagent ${r.shortId} (${HARNESSES[st.harness] || st.harness}${st.sessionId ? `, session ${st.sessionId}` : ''}).` };
+}
 // The whole tree: npm shims and agents start their own children (Windows has no process groups to signal).
 function killTree(child) {
   if (child.exitCode !== null || child.killed) return;
   if (process.platform === 'win32') spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' }).on('error', () => {});
   else { try { process.kill(-child.pid, 'SIGTERM'); } catch { try { child.kill('SIGTERM'); } catch {} } }
 }
-async function delegate(input, requestId) {
+async function delegate(input, requestId, hooks = {}) {
   const harness = input?.harness, prompt = typeof input?.prompt === 'string' ? input.prompt.trim() : '';
   let model = typeof input?.model === 'string' && input.model.trim() ? input.model.trim() : null;
   if (!HARNESSES[harness]) return { error: `harness must be one of: ${Object.keys(HARNESSES).join(', ')}` };
@@ -220,18 +317,26 @@ async function delegate(input, requestId) {
   const dir = path.join(dataDir(), 'subagents');
   // One file per run: the same prompt delegated twice (or at once) keeps two runs, matched to their calls by time.
   const startedAt = Date.now();
-  const file = path.join(dir, `${delegateKey(harness, prompt)}.${startedAt}.${process.pid}.${requestId ?? 0}.json`);
-  const state = { harness, sessionId: null, status: 'running', model, pid: null, startedAt, endedAt: null };
+  const key = delegateKey(harness, prompt);
+  const id = `${key}.${startedAt}.${process.pid}.${requestId ?? 0}`;
+  const file = path.join(dir, `${id}.json`);
+  // description/promptHead/report/error ride along so list_subagents & co. can answer after this process is gone.
+  const state = { id, harness, sessionId: null, status: 'running', model, pid: null, startedAt, endedAt: null,
+    description: clip(String(input.description || '').trim(), 200) || null, promptHead: clip(prompt.replace(/\s+/g, ' '), 300), report: null, error: null };
   const save = () => { try { fs.mkdirSync(dir, { recursive: true }); fs.writeFileSync(file, JSON.stringify(state)); } catch {} };
   // Codex and Claude Code read the prompt from stdin: no command-line length limit, no prompt taken for a flag.
   const viaStdin = harness !== 'opencode';
   const args = childArgs(harness, { prompt: viaStdin ? null : prompt, model }, currentAccess());
-  return new Promise(resolve => {
+  let record = null;
+  const promise = new Promise(resolve => {
     let child;
     try {
       child = spawn(launch.file, [...(launch.args || []), ...args], { cwd, env, stdio: [viaStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'], windowsHide: true, detached: process.platform !== 'win32' });
     } catch (err) { resolve({ error: err.message }); return; }
     if (requestId !== undefined) running.set(requestId, child);
+    record = { id, shortId: shortIdOf(id), state, child, promise: null };
+    liveRuns.set(id, record);
+    while (liveRuns.size > 100) { const first = liveRuns.keys().next().value; if (liveRuns.get(first).state.status === 'running') break; liveRuns.delete(first); }
     state.pid = child.pid || null;
     save();
     if (viaStdin) { child.stdin.on('error', () => {}); child.stdin.end(prompt); }
@@ -255,9 +360,9 @@ async function delegate(input, requestId) {
     const finish = (error, status = error ? 'failed' : 'completed') => {
       if (done) return; done = true;
       if (requestId !== undefined) running.delete(requestId);
-      Object.assign(state, { status, endedAt: Date.now() });
+      Object.assign(state, { status, endedAt: Date.now(), error: error || null, report: error ? null : String(run.report || '(no reply)').slice(0, 64000) });
       save();
-      resolve(error ? { error, sessionId: state.sessionId } : { report: run.report || '(no reply)', sessionId: state.sessionId });
+      resolve(error ? { error, sessionId: state.sessionId, status } : { report: run.report || '(no reply)', sessionId: state.sessionId, status });
     };
     child.cancel = () => { killTree(child); finish('Stopped', 'stopped'); };
     child.on('error', err => finish(err.code === 'ENOENT' ? `${HARNESSES[harness]} was not found: ${launch.file}` : err.message));
@@ -270,6 +375,8 @@ async function delegate(input, requestId) {
         : signal ? tail || `${HARNESSES[harness]} was terminated by ${signal}` : null));
     });
   });
+  if (record) { record.promise = promise; try { hooks.onRun?.(record); } catch {} }
+  return promise;
 }
 
 const TOOL = {
@@ -277,13 +384,15 @@ const TOOL = {
   description: 'Run a subagent on a coding agent harness (Codex, Claude Code or OpenCode) in the current project folder, '
     + 'wait for it, and get its final report back. The TerminalVibe chat shows it as a subagent the user can open and continue. '
     + 'Use this whenever the user asks for a subagent, including one on a specific harness or model (for example "a codex subagent", '
-    + '"an opencode hy4 subagent"); prefer it over opening terminal tabs or panes. When the user names a model, call list_models first and pass an id from its list. The subagent sees none of this conversation: put everything it needs in the prompt.',
+    + '"an opencode hy4 subagent"); prefer it over opening terminal tabs or panes. When the user names a model, call list_models first and pass an id from its list. The subagent sees none of this conversation: put everything it needs in the prompt. '
+    + 'By default this call blocks until the subagent finishes. With background:true it returns immediately with a run id; then check progress with subagent_status/list_subagents, fetch the report with get_subagent_result (wait:true blocks until done), or stop it with cancel_subagent. Use background mode for several subagents at once or long tasks you want to keep working on in the meantime.',
   inputSchema: {
     type: 'object',
     properties: {
       harness: { type: 'string', enum: Object.keys(HARNESSES), description: 'The coding agent to run: codex, claude or opencode.' },
       description: { type: 'string', description: 'A short (3-6 word) title for the task, shown in the chat.' },
       prompt: { type: 'string', description: 'The complete task for the subagent.' },
+      background: { type: 'boolean', description: 'Optional; false (default) waits for the subagent and returns its report. true starts it and returns right away with a run id — follow it with subagent_status, get_subagent_result (wait:true), or cancel_subagent.' },
       model: { type: 'string', description: 'Optional model; leave out for the harness default. Call list_models first when the user names a model: Codex takes a model id (gpt-…), Claude Code an alias (opus, sonnet, haiku, fable) or a full claude-* id, OpenCode a provider/model id (for example opencode/hy4-flash-free; a unique bare model name is expanded to its provider). Unknown ids are rejected here with the valid list instead of failing inside the subagent.' },
     },
     required: ['harness', 'description', 'prompt'],
@@ -314,13 +423,56 @@ async function listModelsText(harness) {
   return (await one(harness)).join('\n');
 }
 
+// ── Subagent follow-up tools ──
+// delegate_task runs (foreground or background:true) stay addressable by the run id its result line carries
+// (or the subagent's session id): check status, fetch the report once done, or cancel a runaway.
+const runIdArg = { type: 'string', description: 'The subagent run id from delegate_task or list_subagents (a prefix works), or its session id.' };
+const LIST_SUBAGENTS_TOOL = {
+  name: 'list_subagents',
+  description: 'List subagent runs started with delegate_task (this chat\'s and earlier ones on this machine): run id, harness, status (running, completed, failed, stopped), timing, session id and task title. Running ones first. Call this to check what your subagents are doing instead of guessing — for example when the user asks for a status update, or before starting a duplicate of a task that is already running.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      status: { type: 'string', enum: ['running', 'completed', 'failed', 'stopped'], description: 'Optional: only runs with this status.' },
+      limit: { type: 'integer', description: 'Optional: max runs to show (default 20, max 100).' },
+    },
+  },
+  annotations: { title: 'List subagents', readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+};
+const SUBAGENT_STATUS_TOOL = {
+  name: 'subagent_status',
+  description: 'Check one delegate_task subagent by run id or session id: harness, model, status, how long it has been running / took, its session (openable as a thread in the chat), task and prompt. Use it to answer "is that subagent done yet?" without polling the report.',
+  inputSchema: { type: 'object', properties: { id: runIdArg }, required: ['id'] },
+  annotations: { title: 'Subagent status', readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+};
+const SUBAGENT_RESULT_TOOL = {
+  name: 'get_subagent_result',
+  description: 'Get a delegate_task subagent\'s final report by run id or session id. If it is still running this says so (unless wait:true, which blocks until it finishes or timeoutMs elapses). A failed or stopped subagent comes back as an error with the reason. Prefer this over re-running the task when a background subagent may already have finished the work.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      id: runIdArg,
+      wait: { type: 'boolean', description: 'Optional: block until the subagent finishes (default false).' },
+      timeoutMs: { type: 'integer', description: 'Optional with wait:true: max milliseconds to block (default 600000, max 1800000).' },
+    },
+    required: ['id'],
+  },
+  annotations: { title: 'Subagent result', readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+};
+const CANCEL_SUBAGENT_TOOL = {
+  name: 'cancel_subagent',
+  description: 'Stop a running delegate_task subagent by run id or session id (its whole process tree). Use it when a subagent is stuck, going down the wrong path, or the user asks to stop it. A subagent already finished, or one running in another chat session, is reported as such instead.',
+  inputSchema: { type: 'object', properties: { id: runIdArg }, required: ['id'] },
+  annotations: { title: 'Cancel subagent', readOnlyHint: false, destructiveHint: true, openWorldHint: false },
+};
+
 // The orchestration skill, shipped with the app: next to electron/ in dev, in resources/skills when packaged
 // (this script runs from resources/app.asar.unpacked/electron).
 const SKILL = 'terminalvibe-orchestration';
 const skillDir = () => [process.env.TERMINALVIBE_SKILL_DIR, path.join(__dirname, '..', 'skills', SKILL), path.join(__dirname, '..', '..', 'skills', SKILL)]
   .find(dir => dir && fs.existsSync(path.join(dir, 'SKILL.md')));
-const INSTRUCTIONS = 'Inside TerminalVibe: for embedded browser control (chat right panel), call browser_navigate, browser_read, browser_act, and browser_screenshot directly (batch with steps[], inline read:true, finish:true at end). '
-  + 'For panes, splits, tabs or secrets (never ask for plaintext secrets), call orchestration_guide first. For subagents, use delegate_task.';
+const INSTRUCTIONS = 'Inside TerminalVibe: for browser control, call browser_navigate/browser_read/browser_act/browser_screenshot/browser_close_tab (batch steps[], inline read:true, finish:true). For canvas drawing, screenshot, secure a blank area (new/clear/pan to empty space), then paint — never over existing content. '
+  + 'For panes/splits/tabs/secrets (never ask plaintext secrets), call orchestration_guide first. For subagents, use delegate_task (background:true; poll/fetch/cancel subagents).';
 
 // ── Persistent loopback RPC client for direct browser control (zero Node cold-start) ──
 const browserAgent = new http.Agent({ keepAlive: true, maxSockets: 4 });
@@ -450,7 +602,7 @@ const STEP_SCHEMA = {
     clickCount: { type: 'integer', description: 'Click count 1–3 (e.g. 2=double-click, 3=triple-click).' },
     modifiers: MODIFIERS_SCHEMA,
     to: { ...TARGET_SCHEMA, description: 'Drag end target (when not using points[]).' },
-    points: { type: 'array', items: TARGET_SCHEMA, minItems: 2, maxItems: 200, description: 'Drag polyline/freehand path (2–200 targets or {x,y} points). Drawing: straight edges = endpoints only (never invent intermediates), closed shapes = one stroke returning to the exact start point, curves = sparse smooth points; omit segments/durationMs so the stroke auto-compiles (closure snap is size-scaled so tiny open strokes are never folded shut). Drag results echo stroke:{count,spacing,simplified,snappedClosed,durationMs} (emittedPoints only with verbose:true).' },
+    points: { type: 'array', items: TARGET_SCHEMA, minItems: 2, maxItems: 200, description: 'Drag polyline/freehand path (2–200 targets or {x,y} points). Drawing: straight edges = endpoints only (never invent intermediates), closed shapes = one stroke returning to the exact start point, curves = sparse smooth points; omit segments/durationMs so the stroke auto-compiles (closure snap is size-scaled so tiny open strokes are never folded shut). Drag results echo stroke:{count,spacing,simplified,snappedClosed,durationMs} (emittedPoints only with verbose:true). Before drawing, verify the target area is blank (screenshot/probe) — on a fresh-draw task clear/new/pan to empty space rather than painting over existing content; see browser_act.' },
     segments: { type: 'integer', description: 'drag/move/hover: intermediate steps (1–200). Omit for drawing — drag then auto-compiles the stroke instead.' },
     durationMs: { type: 'number', description: 'drag/move/hover: total duration in ms (0–5000). Omit for drawing: drag auto-compiles (simplify + even resample + ~8ms/move pacing, capped 4500ms) so canvas pens receive every move.' },
     html5: { type: 'boolean', description: 'drag: force or disable HTML5 drag-and-drop DataTransfer events (auto-enabled on [draggable="true"]).' },
@@ -482,12 +634,12 @@ const STEP_SCHEMA = {
 const BROWSER_TOOLS = [
   {
     name: 'browser_navigate',
-    description: 'Open or navigate the embedded browser (in a chat pane, opens/uses the merged right-panel browser; tabId targets one of its browser tabs — activating it — and newTab:true opens a NEW right-panel tab, returning its tabId), or trigger back/forward/reload/stop. Pass wait:true to wait for dom-ready (or "load") and read:true to get the page snapshot in one call.',
+    description: 'Open or navigate the embedded browser (in a chat pane, opens/uses the merged right-panel browser; tabId targets one of its browser tabs — it comes forward only if the user is already on that chat — and newTab:true opens a NEW right-panel tab (in the background unless the user is on that chat), returning its tabId), or trigger back/forward/reload/stop. Pass wait:true to wait for dom-ready (or "load") and read:true to get the page snapshot in one call.',
     inputSchema: {
       type: 'object',
       properties: {
         paneId: { type: 'string', description: 'Optional; defaults to the current chat pane.' },
-        tabId: { type: 'string', description: 'Chat pane only: right-panel browser tab id ("wt1"…) from list panelBrowser.tabs. Activates that tab. Omit for the visible tab.' },
+        tabId: { type: 'string', description: 'Chat pane only: right-panel browser tab id ("wt1"…) from list panelBrowser.tabs. Comes forward only if the user is on that chat. Omit for the visible tab.' },
         newTab: { type: 'boolean', description: 'Chat pane only: open a NEW right-panel browser tab (and navigate it). The result includes its tabId.' },
         url: { type: 'string', description: 'Absolute http(s) URL (required unless action is set).' },
         action: { type: 'string', enum: ['back', 'forward', 'reload', 'stop'], description: 'History/reload navigation instead of a new URL.' },
@@ -506,7 +658,7 @@ const BROWSER_TOOLS = [
       type: 'object',
       properties: {
         paneId: { type: 'string', description: 'Optional; defaults to the current chat pane.' },
-        tabId: { type: 'string', description: 'Chat pane only: right-panel browser tab id from list panelBrowser.tabs (activates it). Omit for the visible tab.' },
+        tabId: { type: 'string', description: 'Chat pane only: right-panel browser tab id from list panelBrowser.tabs (comes forward only if the user is on that chat). Omit for the visible tab.' },
         selector: { type: 'string', description: 'Optional CSS selector to scope the snapshot to a single subtree (much faster on large pages).' },
         maxChars: { type: 'integer' }, offset: { type: 'integer' }, full: { type: 'boolean' },
         noText: { type: 'boolean' }, noRects: { type: 'boolean' }, shadow: { type: 'boolean' },
@@ -518,7 +670,7 @@ const BROWSER_TOOLS = [
   },
   {
     name: 'browser_act',
-    description: 'Drive the embedded browser with real trusted Chromium mouse & keyboard input (isTrusted:true, CSS :hover, setPointerCapture, zoom-accurate, open shadow DOM) and a live Skydive cursor. Run one action or batch 1–100 via steps[]. Mouse: click (left/right/middle, clickCount 1–3, modifiers), dblclick, hover, move, mouseDown, mouseUp, drag (target→to or points[] polyline — for canvas drawing use points[] with endpoints/corners only for straight edges, return to start to close shapes, omit segments/durationMs so strokes auto-compile, and screenshot-verify between strokes; HTML5 DnD auto on draggable), wheel (dx/dy/modifiers for canvas pan & Ctrl+wheel zoom), scroll. Keyboard: type (target optional — types at caret when focused; delayMs for per-key), paste (trusted clipboard paste without clobbering user clipboard), press (keys & chords like Ctrl+Shift+z/Mod+a, repeat, holdMs), keyDown, keyUp, release. Forms & flow: select, check, back, forward, reload, wait, waitFor (gone/enabled/urlContains), comment. Pass finish:true on the final step to release held keys/buttons and hide the cursor. Per-step results report dispatched (events sent), hit {tag,label,rect} for point/drag steps, viewport/zoom, and outOfViewport; acted:false with a reason when a point hits nothing or falls outside the viewport. For canvas apps add "probe":"<JS expression>" to a step to verify it actually changed page state (unchanged probe ⇒ acted:false/noEffect and the batch aborts), and/or "checkpoint":{read|screenshot|probe} to capture feedback mid-batch instead of only at the end — never fire long unverified batches on canvas pages. Destructive presses (Delete/Backspace) REQUIRE a probe on the same step so the deletion is verified before/after.',
+    description: 'Drive the embedded browser with real trusted Chromium mouse & keyboard input (isTrusted:true, CSS :hover, setPointerCapture, zoom-accurate, open shadow DOM) and a live Skydive cursor. Run one action or batch 1–100 via steps[]. Mouse: click (left/right/middle, clickCount 1–3, modifiers), dblclick, hover, move, mouseDown, mouseUp, drag (target→to or points[] polyline — for canvas drawing FIRST screenshot the target area and secure a blank working space before the first stroke: canvas apps often restore prior content, so if the page already has drawings/shapes and the task is a fresh creation (not annotate/edit), open a new document or clear it (its New/Clear, or select-all + Delete with a probe verifying the scene/element count reaches 0) or pan/zoom to a screenshot-proven empty region, then re-screenshot and recompute anchors; never paint over existing content to save space, and never clear when the task is to edit/add to existing work — then draw only in a verified-empty sub-area beside it. Keep the drawing clear of UI panels/toolbars occluding the canvas (dismiss the panel or shift the bounding box) and check each drag hit. Then use points[] with endpoints/corners only for straight edges, return to start to close shapes, omit segments/durationMs so strokes auto-compile, and screenshot-verify between strokes; HTML5 DnD auto on draggable), wheel (dx/dy/modifiers for canvas pan & Ctrl+wheel zoom), scroll. Keyboard: type (target optional — types at caret when focused; delayMs for per-key), paste (trusted clipboard paste without clobbering user clipboard), press (keys & chords like Ctrl+Shift+z/Mod+a, repeat, holdMs), keyDown, keyUp, release. Forms & flow: select, check, back, forward, reload, wait, waitFor (gone/enabled/urlContains), comment. Pass finish:true on the final step to release held keys/buttons and hide the cursor. Per-step results report dispatched (events sent), hit {tag,label,rect} for point/drag steps, viewport/zoom, and outOfViewport; acted:false with a reason when a point hits nothing or falls outside the viewport. For canvas apps add "probe":"<JS expression>" to a step to verify it actually changed page state (unchanged probe ⇒ acted:false/noEffect and the batch aborts), and/or "checkpoint":{read|screenshot|probe} to capture feedback mid-batch instead of only at the end — never fire long unverified batches on canvas pages. Destructive presses (Delete/Backspace) REQUIRE a probe on the same step so the deletion is verified before/after.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -526,7 +678,7 @@ const BROWSER_TOOLS = [
         ...STEP_SCHEMA.properties,
         steps: { type: 'array', items: STEP_SCHEMA, maxItems: 100, description: 'Batch 1–100 sequential actions in one fast RPC.' },
         actions: { type: 'array', items: STEP_SCHEMA, maxItems: 100, description: 'Alias for steps[]: a compact Skydive-style primitive stream, e.g. [{action:"mouse_move",x:842,y:195},{action:"left_click",x:842,y:195},{action:"type",text:"quarterly_report.pdf"},{action:"key",keys:["Return"]},{action:"done"}]. Translated to canonical actions internally; contiguous primitive steps coalesce into one main-process IPC batch.' },
-        tabId: { type: 'string', description: 'Chat pane only: right-panel browser tab id from list panelBrowser.tabs (activates it). Omit for the visible tab. Results echo tabId.' },
+        tabId: { type: 'string', description: 'Chat pane only: right-panel browser tab id from list panelBrowser.tabs (comes forward only if the user is on that chat). Omit for the visible tab. Results echo tabId.' },
         paceMs: { type: 'number', description: 'Optional delay (0–2000ms) between batched steps.' },
         read: READ_OPTS_SCHEMA,
         screenshot: SCREENSHOT_OPTS_SCHEMA,
@@ -544,7 +696,7 @@ const BROWSER_TOOLS = [
       type: 'object',
       properties: {
         paneId: { type: 'string', description: 'Optional; defaults to the current chat pane.' },
-        tabId: { type: 'string', description: 'Chat pane only: right-panel browser tab id from list panelBrowser.tabs (activates it).' },
+        tabId: { type: 'string', description: 'Chat pane only: right-panel browser tab id from list panelBrowser.tabs (comes forward only if the user is on that chat).' },
         expression: { type: 'string', description: 'JavaScript expression to evaluate.' },
         timeoutMs: { type: 'number', description: 'Timeout in ms (default 15000).' },
       },
@@ -559,7 +711,7 @@ const BROWSER_TOOLS = [
       type: 'object',
       properties: {
         paneId: { type: 'string', description: 'Optional; defaults to the current chat pane.' },
-        tabId: { type: 'string', description: 'Chat pane only: right-panel browser tab id from list panelBrowser.tabs (activates it).' },
+        tabId: { type: 'string', description: 'Chat pane only: right-panel browser tab id from list panelBrowser.tabs (comes forward only if the user is on that chat).' },
         format: { type: 'string', enum: ['jpeg', 'png'], description: 'Image format (default jpeg).' },
         quality: { type: 'integer', description: 'JPEG quality 10–100 (default 65).' },
         maxWidth: { type: 'integer', description: 'Max image width in px 100–2560 (default 1024).' },
@@ -568,8 +720,21 @@ const BROWSER_TOOLS = [
     },
     annotations: { title: 'Screenshot browser page', readOnlyHint: true, destructiveHint: false, openWorldHint: true },
   },
+  {
+    name: 'browser_close_tab',
+    description: 'Remove tab(s) from a chat pane\'s right panel (the tab strip beside the conversation): one browser tab by tabId (from list panelBrowser.tabs), the visible browser tab when tabId is omitted, or every tab in the right panel with all:true (browser, file and diff tabs, plus side-chat tabs leave the strip; the side chats themselves stay in the tray). Works in the background — it never switches the user\'s workspace or tab. Returns the closed tab ids and the tabs that remain.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        paneId: { type: 'string', description: 'Optional; defaults to the current chat pane.' },
+        tabId: { type: 'string', description: 'Chat pane only: right-panel tab id from list panelBrowser.tabs ("wt1"…), or a side-chat tab id in the strip. Omit to close the visible browser tab.' },
+        all: { type: 'boolean', description: 'Remove every tab in the right panel (browser, file, diff and side-chat strip tabs).' },
+      },
+    },
+    annotations: { title: 'Close right-panel tab', readOnlyHint: false, destructiveHint: true, openWorldHint: true },
+  },
 ];
-const BROWSER_TOOL_MAP = { browser_navigate: 'navigate', browser_read: 'read', browser_act: 'act', browser_evaluate: 'evaluate', browser_screenshot: 'screenshot' };
+const BROWSER_TOOL_MAP = { browser_navigate: 'navigate', browser_read: 'read', browser_act: 'act', browser_evaluate: 'evaluate', browser_screenshot: 'screenshot', browser_close_tab: 'closeTab' };
 const GUIDE = {
   name: 'orchestration_guide',
   description: 'How to control TerminalVibe: open agents, terminals or browser tabs in existing or new splits, navigate browser panes, '
@@ -611,6 +776,7 @@ async function handle(msg) {
   if (method === 'tools/list') {
     const readOnly = currentAccess() === 'read-only';
     return send({ id, result: { tools: [{ ...TOOL, annotations: { title: 'Run a subagent', readOnlyHint: readOnly, destructiveHint: !readOnly, openWorldHint: true } }, MODELS_TOOL,
+      LIST_SUBAGENTS_TOOL, SUBAGENT_STATUS_TOOL, SUBAGENT_RESULT_TOOL, CANCEL_SUBAGENT_TOOL,
       ...BROWSER_TOOLS, ...(skillDir() ? [GUIDE] : []), OPENUI_TOOL] } });
   }
   if (method === 'tools/call' && BROWSER_TOOL_MAP[params?.name]) {
@@ -633,6 +799,23 @@ async function handle(msg) {
     const text = await listModelsText(params.arguments?.harness);
     return send({ id, result: { content: [{ type: 'text', text: text || `harness must be one of: ${Object.keys(HARNESSES).join(', ')} (or omitted for all)` }], isError: !text } });
   }
+  if (method === 'tools/call' && [LIST_SUBAGENTS_TOOL.name, SUBAGENT_STATUS_TOOL.name, SUBAGENT_RESULT_TOOL.name, CANCEL_SUBAGENT_TOOL.name].includes(params?.name)) {
+    try {
+      const args = params.arguments || {};
+      let r;
+      if (params.name === LIST_SUBAGENTS_TOOL.name) r = { text: await listSubagentsText(args) };
+      else {
+        const found = findRun(args.id);
+        if (found.error) r = { text: found.error, isError: true };
+        else if (params.name === SUBAGENT_STATUS_TOOL.name) r = { text: subagentStatusText(found.run) };
+        else if (params.name === SUBAGENT_RESULT_TOOL.name) r = await subagentResult(found.run, args);
+        else r = await cancelSubagent(found.run);
+      }
+      return send({ id, result: { content: [{ type: 'text', text: r.text }], isError: !!r.isError } });
+    } catch (err) {
+      return send({ id, result: { content: [{ type: 'text', text: err.message }], isError: true } });
+    }
+  }
   if (method === 'tools/call' && params?.name === OPENUI_TOOL.name) return send({ id, result: { content: [{ type: 'text', text: OPENUI_GUIDE }] } });
   if (method === 'tools/call' && params?.name === GUIDE.name) {
     const text = guideText();
@@ -640,9 +823,28 @@ async function handle(msg) {
   }
   if (method === 'tools/call') {
     if (params?.name !== TOOL.name) return send({ id, error: { code: -32602, message: `Unknown tool: ${params?.name}` } });
-    const r = await delegate(params.arguments || {}, id);
-    const head = r.sessionId ? `[${HARNESSES[params.arguments?.harness]} session ${r.sessionId}]\n` : '';
-    return send({ id, result: { content: [{ type: 'text', text: head + (r.error ? `The subagent failed: ${r.error}` : r.report) }], isError: !!r.error } });
+    const args = params.arguments || {};
+    let record = null, resolveRecord;
+    const recordReady = new Promise(res => { resolveRecord = res; });
+    const pending = delegate(args, id, { onRun: rec => { record = rec; resolveRecord(rec); } });
+    pending.then(() => resolveRecord(null), () => resolveRecord(null));
+    // Background: answer now with the run id; the run keeps going in this server and stays askable by id.
+    // (The chat reads this started-marker + the run file to show the subagent still running, then its report.)
+    if (args.background === true) {
+      const rec = await recordReady;
+      if (rec) {
+        pending.catch(() => {});
+        const text = `[terminalvibe subagent ${rec.shortId} started]\n${HARNESSES[args.harness]} subagent ${rec.shortId} is running in the background${rec.state.sessionId ? ` (session ${rec.state.sessionId})` : ''}. Check it with subagent_status, fetch its report with get_subagent_result (wait:true blocks until done), stop it with cancel_subagent, or list every run with list_subagents.`;
+        return send({ id, result: { content: [{ type: 'text', text }], isError: false } });
+      }
+    }
+    const r = await pending;
+    // The run id rides the session line (or, with no session, a trailing footer the chat strips) so the
+    // caller can address this run later with subagent_status / get_subagent_result / cancel_subagent.
+    const shortId = record?.shortId;
+    const head = r.sessionId ? `[${HARNESSES[args.harness]} session ${r.sessionId}${shortId ? ` · run ${shortId}` : ''}]\n` : '';
+    const foot = !r.sessionId && shortId ? `\n[terminalvibe subagent ${shortId} · ${r.status || (r.error ? 'failed' : 'completed')}]` : '';
+    return send({ id, result: { content: [{ type: 'text', text: head + (r.error ? `The subagent failed: ${r.error}` : r.report) + foot }], isError: !!r.error } });
   }
   send({ id, error: { code: -32601, message: `Method not found: ${method}` } });
 }

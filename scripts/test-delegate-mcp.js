@@ -70,7 +70,8 @@ const codexCtx = home => ({ codexHome: home, env: { ...process.env, CODEX_HOME: 
     const prompt = require('fs').readFileSync(0, 'utf8');
     if (prompt.includes('FAILQUIET')) process.exit(3);
     require('fs').writeSync(1, JSON.stringify({ type: 'system', subtype: 'init', session_id: 'sess-claude-1' }) + '\\n');
-    require('fs').writeSync(1, JSON.stringify({ type: 'result', result: 'claude done' }));`);
+    if (prompt.includes('SLOW')) setTimeout(() => require('fs').writeSync(1, JSON.stringify({ type: 'result', result: 'slow done' })), 2500);
+    else require('fs').writeSync(1, JSON.stringify({ type: 'result', result: 'claude done' }));`);
   const codexFake = fake('fake-codex.js', record('codex.argv') + `
     const prompt = require('fs').readFileSync(0, 'utf8');
     if (prompt.includes('KILLME')) process.kill(process.pid, 'SIGKILL');
@@ -111,12 +112,17 @@ const codexCtx = home => ({ codexHome: home, env: { ...process.env, CODEX_HOME: 
     const listed = await call(2, 'tools/list', {});
     const names = listed.result.tools.map(t => t.name);
     assert(names.includes('delegate_task') && names.includes('list_models') && names.includes('browser_act') && names.includes('browser_read') && names.includes('browser_navigate') && names.includes('browser_screenshot') && names.includes('browser_evaluate'), `tools: ${names}`);
+    assert(names.includes('list_subagents') && names.includes('subagent_status') && names.includes('get_subagent_result') && names.includes('cancel_subagent'), `subagent tools: ${names}`);
     const actTool = listed.result.tools.find(t => t.name === 'browser_act');
     assert.equal(actTool.inputSchema.properties.steps.maxItems, 100);
     assert.equal(actTool.inputSchema.properties.steps.items.properties.action.enum.length, 32);
     assert(actTool.inputSchema.properties.steps.items.properties.action.enum.includes('left_click') && actTool.inputSchema.properties.steps.items.properties.keys, 'Skydive-style primitive aliases missing from schema');
     assert(actTool.inputSchema.properties.actions, 'browser_act actions[] alias prop missing');
     assert(actTool.inputSchema.properties.screenshot && actTool.inputSchema.properties.verbose && actTool.inputSchema.properties.ticks, 'browser_act speed/feedback schema props');
+    assert.match(actTool.description, /blank working space/, 'browser_act must require a blank area before canvas drawing');
+    assert.match(actTool.description, /never paint over existing content/, 'browser_act must forbid painting over existing canvas content');
+    assert.match(actTool.inputSchema.properties.steps.items.properties.points.description, /target area is blank/, 'points[] must require verifying the target area is blank');
+    assert.match(init.result.instructions, /blank area \(new\/clear\/pan/, 'server instructions must carry the blank-space rule');
     assert(actTool.inputSchema.properties.tabId, 'browser_act tabId prop missing');
     const navTool2 = listed.result.tools.find(t => t.name === 'browser_navigate');
     assert(navTool2.inputSchema.properties.tabId && navTool2.inputSchema.properties.newTab, 'browser_navigate tabId/newTab props missing');
@@ -173,6 +179,27 @@ const codexCtx = home => ({ codexHome: home, env: { ...process.env, CODEX_HOME: 
     const quiet = await call(12, 'tools/call', { name: 'delegate_task', arguments: { harness: 'claude', description: 't', prompt: 'FAILQUIET' } });
     assert.equal(quiet.result.isError, true);
     assert.match(textOf(quiet), /exited with code 3/);
+
+    // Background run: returns at once with a run id; status/list/result/cancel then follow it by that id.
+    const bgT0 = Date.now();
+    const bgStart = await call(13, 'tools/call', { name: 'delegate_task', arguments: { harness: 'claude', description: 'Slow task', prompt: 'SLOW please', background: true } });
+    assert.equal(bgStart.result.isError, false);
+    assert.match(textOf(bgStart), /\[terminalvibe subagent [\w.]+ started\]/);
+    assert(Date.now() - bgT0 < 2000, 'a background delegate_task returns before the child finishes');
+    const shortId = /subagent ([\w.]+) started/.exec(textOf(bgStart))?.[1];
+    assert(shortId, 'the started marker carries the run id');
+    assert.match(textOf(await call(14, 'tools/call', { name: 'subagent_status', arguments: { id: shortId } })), /Status: running/);
+    const runningListed = textOf(await call(15, 'tools/call', { name: 'list_subagents', arguments: { status: 'running' } }));
+    assert(runningListed.includes(shortId) && /running/.test(runningListed), 'list_subagents shows the running background run');
+    assert.match(textOf(await call(16, 'tools/call', { name: 'get_subagent_result', arguments: { id: shortId } })), /still running/);
+    assert.match(textOf(await call(17, 'tools/call', { name: 'cancel_subagent', arguments: { id: shortId } })), /Stopped subagent/);
+    assert.match(textOf(await call(18, 'tools/call', { name: 'subagent_status', arguments: { id: shortId } })), /Status: stopped/);
+    assert.match(textOf(await call(19, 'tools/call', { name: 'get_subagent_result', arguments: { id: shortId } })), /The subagent failed: Stopped/);
+    // A finished foreground run is addressable by the run id on its session line; its stored report comes back.
+    const fgShort = /· run ([\w.]+)\]/.exec(textOf(okClaude))?.[1];
+    assert(fgShort, 'a foreground result carries its run id');
+    assert.match(textOf(await call(20, 'tools/call', { name: 'get_subagent_result', arguments: { id: fgShort } })), /claude done/);
+    assert.equal((await call(21, 'tools/call', { name: 'subagent_status', arguments: { id: 'no-such-run' } })).result.isError, true);
   } finally {
     server.stdin.end();
     server.kill();

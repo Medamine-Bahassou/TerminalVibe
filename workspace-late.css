@@ -3599,8 +3599,11 @@ body .browser-error-page .browser-error-btn:focus-visible { outline:none; box-sh
 #sbr-thread .thr-bg-row .thr-bg-stop:hover { color:var(--ui-error); background:color-mix(in srgb,var(--ui-error) 12%,transparent); }
 #sbr-thread .thr-bg-row .thr-bg-act:disabled { opacity:.5; cursor:default; }
 #sbr-thread .thr-bg-row .thr-bg-act:focus-visible { outline:none; box-shadow:0 0 0 2px var(--bg), 0 0 0 4px color-mix(in srgb,var(--accent) 60%,transparent); }
+#sbr-thread .thr-bg-row button.thr-bg-open { background:none; border:0; padding:0; text-align:left; cursor:pointer; transition:color 140ms; }
+#sbr-thread .thr-bg-row button.thr-bg-open:hover { color:var(--accent); }
+#sbr-thread .thr-bg-row button.thr-bg-open:focus-visible { outline:none; box-shadow:0 0 0 2px var(--bg), 0 0 0 4px color-mix(in srgb,var(--accent) 60%,transparent); }
 @media (prefers-reduced-motion: reduce) {
-  #sbr-thread :is(.thr-bg-bubble, .thr-bg-row .thr-bg-act) { transition:none; }
+  #sbr-thread :is(.thr-bg-bubble, .thr-bg-row .thr-bg-act, .thr-bg-row button.thr-bg-open) { transition:none; }
 }
 
 /* Brand logo (VS Code) in context menus: same 16px slot as the Lucide icons. */

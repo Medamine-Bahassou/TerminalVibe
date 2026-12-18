@@ -372,6 +372,7 @@
     issues: { ctrl: true, shift: true, key: 'L', label: 'Ctrl+Shift+L' },
     usageLimits: { ctrl: true, shift: true, key: 'U', label: 'Ctrl+Shift+U' },
     streamerMode: { ctrl: false, shift: false, alt: false, meta: false, key: '', label: '' },
+    dictation: { ctrl: true, alt: true, key: 'M', label: 'Ctrl+Alt+M' },
   };
   // Shortcut → the button it clicks (also drives the tooltips).
   const BUTTON_SHORTCUTS = { taskManager: 'btn-servers', threads: 'btn-threads', pullRequests: 'ts-pulls', issues: 'ts-issues', usageLimits: 'ts-usage' };
@@ -388,6 +389,7 @@
     maximizeTab: 'Maximize / restore tab', profiles: 'Profiles', toggleSidebar: 'Toggle sidebar', quitApp: 'Quit application (press twice to quit)',
     taskManager: 'Task manager', threads: 'Threads sidebar', pullRequests: 'Pull requests', issues: 'Issues', usageLimits: 'Usage limits',
     streamerMode: 'Toggle streamer mode',
+    dictation: 'Toggle dictation (mic)',
   };
 
   // Alt+N → jump to the workspace at sidebar position N (top-to-bottom order,
@@ -10774,7 +10776,8 @@
     const sub = ws.chat?.subagent;
     if (sub?.status === 'running') {
       const last = sub.last;
-      const detail = last?.role === 'tool' ? `${last.name || 'Tool'} ${String(last.summary || '').replace(/\s+/g, ' ').trim()}`.trim()
+      const shownLast = last?.role === 'tool' ? toolDisplayOf(last) : null;
+      const detail = shownLast ? `${shownLast.name || 'Tool'} ${String(shownLast.summary || '').replace(/\s+/g, ' ').trim()}`.trim()
         : last?.role === 'thinking' ? 'Thinking' : String(last?.text || '').replace(/\s+/g, ' ').trim().slice(0, 80);
       return { label: detail || 'Thinking', since: sub.since || Date.now() };
     }
@@ -11776,6 +11779,20 @@
     _flowSig = '';
     syncThreadPanel(true);
   }
+  // A background task that is a subagent (the composer's tray rows): open its thread the same way its history
+  // row does. Claude's subagents live under the parent session (the Agent call id names the transcript);
+  // OpenCode's are their own session. Nothing to open for a background command — its output file is the view.
+  function openBgTaskSubagent(parent, task) {
+    const sdk = parent?._sdk || {}, harness = sdk.harness;
+    if (harness === 'claude') {
+      if (!task?.toolUseId || !sdk.sessionId) return;
+      openSubagentThread(parent, { subCall: task.toolUseId, subHarness: 'claude', subSession: sdk.sessionId, subTitle: task.description, subSince: task.startedAt, subStatus: 'running' });
+    } else if (harness === 'opencode') {
+      const sessionId = task?.sessionId || task?.id;
+      if (!sessionId) return;
+      openSubagentThread(parent, { subCall: task.toolUseId || sessionId, subHarness: 'opencode', subSession: sessionId, subTitle: task.description, subSince: task.startedAt, subStatus: 'running' });
+    }
+  }
   // "Use as context": the main thread gets the side chat with its next message. Both chats show it where it happened:
   // the side chat a line at the point it was shared (pending, sent or discarded), the main thread a line with
   // Discard while it waits, then a line before the message that carried it (chat.contextNotes).
@@ -11912,7 +11929,7 @@
     if (e.target.closest('.thr-context-discard')) { const c = curChat(); if (c) settleBringBack(c, 'discarded'); }
   });
   let observeThreadPage = () => {};
-  let _curChat = null, _preferChat = null, _warmChatSlot = null, stopDictation = () => {}, stopDictationAndRun = null, syncDictationLabel = () => {}, syncDictationLock = () => {};
+  let _curChat = null, _preferChat = null, _warmChatSlot = null, stopDictation = () => {}, stopDictationAndRun = null, syncDictationLabel = () => {}, syncDictationLock = () => {}, toggleDictation = () => false;
   // Safety net (startup restores and starts tabs in an order that can miss the move): a Chat tab in view
   // that doesn't hold the page gets it. The common, consistent case is checked with cheap state only;
   // reading offsetParent on every chat twice a second forced a layout between switches and caused jank.
@@ -11998,7 +12015,8 @@
     if (page.parentElement !== tab.el) tab.el.appendChild(page);
     // Each chat keeps its own unsent draft and attachments.
     if (prev !== tab) {
-      stopDictation(); // a live dictation finishes in the background; its text lands in the chat it was for
+      // A live dictation keeps recording in the background (its text lands in its own chat's draft);
+      // switching chats must not stop the mic. syncDictationLock below stops it only if that chat closed.
       thrInput.value = (tab._draft ?? tab.chat?.draft) || ''; _chatFiles = tab._files || tab.chat?.draftFiles || [];
     }
     _curChat = tab;
@@ -12080,10 +12098,10 @@
   function syncThreadSelection() {
     const ws = activeWs();
     const tabs = ws ? getWorkspaceTerminals(ws) : [];
-    if (ws && document.hasFocus()) {
+    if (ws) {
       let changed = false;
       for (const tab of tabs) {
-        if (!(tab.chat?.unseenCompletion || tab.chat?.unseenError) || !isTermEntered(ws, tab.id)) continue;
+        if (!(tab.chat?.unseenCompletion || tab.chat?.unseenError) || !hasFocusFor(tab) || !isTabSeen(ws, tab)) continue;
         delete tab.chat.unseenCompletion;
         delete tab.chat.unseenError;
         syncTabAgentIcon(tab);
@@ -13479,10 +13497,11 @@
       syncThreadComposer(chat);
       return;
     }
-    const bgAct = e.target.closest('.thr-bg-act');
+    const bgAct = e.target.closest('.thr-bg-act, .thr-bg-open');
     if (chat && bgAct) {
       const task = (chat._sdk?.bgTasks || []).find(x => x.id === bgAct.dataset.task);
       if (!task) return;
+      if (bgAct.dataset.act === 'open') { chat._bgOpen = false; openBgTaskSubagent(chat, task); return; }
       if (bgAct.dataset.act === 'stop') { bgAct.disabled = true; window.electronAPI?.chatSdkStopTask?.(chat.id, task.id).catch(() => {}); }
       else if (task.output) openChatFileLink(chat, task.output, 0, true);
       return;
@@ -15230,13 +15249,14 @@
     const mic = thrChip('mic'), editor = threadPart(thrPage, 'input-links');
     let voskLib = null, loaded = null, run = null, idle = 0;
     if (mic && window.electronAPI?.sttModel) mic.hidden = false;
+    if (mic) mic.title = withKey('Dictate (right-click to change model)', 'dictation');
     if (!window.electronAPI?.sttModel) document.getElementById('set-thread-dictation-manage')?.closest('.settings-row')?.remove(); // dictation is desktop-only
     const setMic = state => {
       const wasLive = mic.dataset.state === 'live';
       if (state === 'live' && !wasLive && notificationSound) playNotifySound('dictation-ready.wav'); // recorder is listening
       mic.dataset.state = state;
       mic.setAttribute('aria-pressed', String(state === 'live'));
-      mic.title = state === 'live' ? 'Stop dictation' : state === 'loading' ? 'Starting dictation…' : 'Dictate (right-click to change model)';
+      mic.title = state === 'live' ? withKey('Stop dictation', 'dictation') : state === 'loading' ? 'Starting dictation…' : withKey('Dictate (right-click to change model)', 'dictation');
       mic.setAttribute('aria-label', mic.title);
       const micIcon = mic.querySelector(':scope > i');
       if (micIcon) micIcon.className = 'ph ' + (state === 'live' ? 'ph-stop' : state === 'loading' ? 'ph-circle-notch' : 'ph-microphone');
@@ -15534,8 +15554,7 @@
     }
     // Writes the words heard so far in place of the text dictated since start (at the caret where it began).
     function write(partial = '') {
-      const here = curChat() === run.tab;
-      if (!here && !run.stopping) { stop(false); return; }
+      const here = curChat() === run.tab; // not here = recording in the background for run.tab (see the draft write below)
       let text = [run.done, partial].filter(Boolean).join(' ');
       if (/(^|[.!?\n]\s*)$/.test(run.before)) text = text.charAt(0).toUpperCase() + text.slice(1);
       const lead = run.before && text && !/\s$/.test(run.before) ? ' ' : '';
@@ -15687,7 +15706,15 @@
       });
       syncSendBtn();
     }
-    syncDictationLock = () => setComposerTranscribing(!!run?.stopping);
+    syncDictationLock = () => {
+      if (run?.tab?._closePending) stop(false); // the dictating chat closed under the recording
+      setComposerTranscribing(!!run?.stopping);
+      // A live dictation keeps recording while another chat is shown, but only its own chat swaps
+      // the text area for the wave strip; other chats stay usable (the mic button still stops it).
+      const here = !!run && !run.stopping && curChat() === run.tab;
+      mic?.closest('.thr-composer')?.classList.toggle('recording', here);
+      if (micStrip) micStrip.hidden = !here;
+    };
     // keepTail: wait for the last segment's transcription. Typing or sending stops at once, so nothing lands after.
     function stop(keepTail = true) {
       if (!run || run.stopping) return;
@@ -15728,6 +15755,17 @@
       run.timer = setTimeout(finish, 30000); // safety net only: a long dictation can leave seconds of backlog
     }
     stopDictation = stop;
+    // Keyboard shortcut toggle (same as clicking the mic): starts in the showing chat, stops
+    // (keeping the final transcript) anywhere. Returns false when it must not swallow the keys
+    // (no dictation here: browser mode, no chat shown, or a terminal view is up).
+    toggleDictation = () => {
+      if (!mic || mic.hidden || !window.electronAPI?.sttModel) return false;
+      if (run) { stop(); return true; }
+      if (!curChat() || curChat()._cliView) return false;
+      if (mic.dataset.state === 'loading') return true;
+      void start();
+      return true;
+    };
     stopDictationAndRun = cb => {
       if (!run) return false;
       run.onFinish = cb;
@@ -15764,7 +15802,7 @@
         });
       });
       editor?.addEventListener('keydown', e => {
-        if (!run || ['Shift', 'Control', 'Alt', 'Meta'].includes(e.key)) return;
+        if (!run || curChat() !== run.tab || ['Shift', 'Control', 'Alt', 'Meta'].includes(e.key)) return; // typing in another chat doesn't stop a background dictation
         if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); stop(); return; }
         if (e.key === 'Enter' && !e.shiftKey) return; // Enter submits via stopDictationAndRun (keeps & sends transcript)
         if (e.key.startsWith('Arrow') || ['Home', 'End', 'PageUp', 'PageDown'].includes(e.key)) return; // navigation keys don't end dictation
@@ -16383,13 +16421,17 @@
     syncCfpTabsHidden(panel);
     const pages = [...panel.querySelectorAll(':scope > .cfp-page')];
     if (pages.length > CFP_MAX_TABS) closeChatPanelTab(owner, pages.find(p => p !== page));
-    activateChatPanelTab(page);
+    // Created while the user is elsewhere (e.g. an agent's browser tool): the page opens in the
+    // background — its strip tab appears, the current inner tab and focus stay where the user left them.
+    const ownerShown = typeof panelHostSeen !== 'function' || panelHostSeen(owner);
+    if (ownerShown) activateChatPanelTab(page);
+    else { page.hidden = true; tab.setAttribute('aria-selected', 'false'); tab.tabIndex = -1; }
     // The right panel shows this file now, not a side chat; its side chats join the strip.
     owner._rightHidden = false;
     const wsp = wsOf(owner);
-    if (wsp && owner._panelGuest) { owner._panelGuest = null; activateTerminal(wsp.id, owner.id); }
+    if (wsp && owner._panelGuest && ownerShown) { owner._panelGuest = null; activateTerminal(wsp.id, owner.id); }
     else if (wsp) syncChatPanels(wsp);
-    page.querySelector('.cfp-body')?.focus({ preventScroll: true });
+    if (ownerShown) page.querySelector('.cfp-body')?.focus({ preventScroll: true });
     // A link to a line (#L12, :12): that line, marked and centered.
     const target = line > 0 && page.querySelectorAll('.cfp-row')[line - 1];
     if (target) {
@@ -16408,10 +16450,11 @@
     if (!root || !window.electronAPI?.listDir) return;
     const existing = owner._filePanel?.isConnected && owner._filePanel.querySelector(':scope > .cfp-page[data-key="files"]');
     if (existing?._cfxNav) {
-      activateChatPanelTab(existing);
+      const ownerShown = typeof panelHostSeen !== 'function' || panelHostSeen(owner);
+      if (ownerShown) activateChatPanelTab(existing);
       owner._rightHidden = false;
       const wsp = wsOf(owner);
-      if (wsp && owner._panelGuest) { owner._panelGuest = null; activateTerminal(wsp.id, owner.id); }
+      if (wsp && owner._panelGuest && ownerShown) { owner._panelGuest = null; activateTerminal(wsp.id, owner.id); }
       else if (wsp) syncChatPanels(wsp);
       if (openFile?.path) void existing._cfxNav.showFile(openFile.path, openFile.line || 0, openFile.attachment ?? true);
       else void existing._cfxNav.showDir(initialDir);
@@ -16803,17 +16846,15 @@
       + `<div class="browser-agent-notes"></div>`
       + `<div class="browser-agent-cursor"><span class="browser-agent-cursor-lift"><span class="browser-agent-cursor-glyph"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3L4 20l8-5 8 5Z"/></svg></span></span><span class="browser-agent-cursor-label"></span></div>`;
     container.appendChild(agentLayer);
-    // Agent status over the working area: while an act executes (agentBusy) a
-    // plain-text status ("Agent is using this browser", top-left, no pill
-    // container) plus a "Take control" button show WITHOUT blocking the page
-    // (pointer-events:none except the button; normal cursor; guest not blurred),
-    // so the user can keep interacting cooperatively. Take control releases
-    // held inputs and latches host._tvTakeover — acts then refuse until the
-    // user hands control back via the takeover text/button.
+    // Agent status over the working area: while an act executes (agentBusy) the page is LOCKED
+    // against user input by default (dimmed cover + blurred guest; bar always visible) so the
+    // agent drives it undisturbed. "Unlock to interact" lets the user click/type cooperatively
+    // without pausing the agent ("Lock page" re-blocks). "Take control" releases held inputs
+    // and latches host._tvTakeover — acts then refuse until the user hands control back.
     const agentLockEl = document.createElement('div');
     agentLockEl.className = 'browser-agent-lock';
     agentLockEl.hidden = true;
-    agentLockEl.innerHTML = '<div class="browser-agent-lock-bar"><span class="browser-agent-lock-badge"><i class="ph ph-lock" aria-hidden="true"></i>Agent is using this browser</span><button type="button" class="browser-agent-lock-btn">Take control</button></div>';
+    agentLockEl.innerHTML = '<div class="browser-agent-lock-bar"><span class="browser-agent-lock-badge"><i class="ph ph-lock" aria-hidden="true"></i>Agent is using this browser</span><span class="browser-agent-lock-actions"><button type="button" class="browser-agent-lock-btn tv-unlock-btn" aria-pressed="false">Unlock to interact</button><button type="button" class="browser-agent-lock-btn tv-take-btn">Take control</button></span></div>';
     const agentTakeoverEl = document.createElement('div');
     agentTakeoverEl.className = 'browser-agent-takeover';
     agentTakeoverEl.hidden = true;
@@ -16821,7 +16862,8 @@
     container.appendChild(agentLockEl);
     container.appendChild(agentTakeoverEl);
     // Hover-gated status (design A note): the text/button bar shows only while
-    // the pointer is over this tab's working area or its strip tab. Tracked on
+    // the pointer is over this tab's working area or its strip tab (always
+    // while locked, via .tv-agent-locked). Tracked on
     // document mousemove (rAF-throttled) because host :hover does not reliably
     // fire over the native <webview> surface; CSS :hover/:focus-within on the
     // container covers the same cases visually as a fallback.
@@ -16847,17 +16889,30 @@
         }, 32);
       }
     }, { passive: true });
+    let lockBlocked = false;
+    const guestSurface = () => container.querySelector('webview.browser-surface, iframe.browser-surface, .cfp-webview');
     const refreshAgentLock = () => {
-      // Cooperative, not a hard switch: the status text/button overlay never
-      // blocks the page (pointer-events:none except the button), the guest is
-      // never blurred, and the user's own cursor stays normal. The user can
-      // click/type in the page at any time while the agent works; "Take
-      // control" only pauses the AGENT (latch + releaseAll) for exclusive use.
-      const locked = !!agentBusy && !host._tvTakeover;
-      agentLockEl.hidden = !locked;
+      // Locked while the agent works unless the user unlocked this page: the cover blocks
+      // mouse/wheel (pointer-events) and the guest is blurred so keys can't reach it either.
+      // Unlocking is cooperative — the agent keeps working; only "Take control" pauses acts.
+      const busy = !!agentBusy && !host._tvTakeover;
+      const blocked = busy && !host._tvUserUnlocked;
+      agentLockEl.hidden = !busy;
+      agentLockEl.classList.toggle('is-blocking', blocked);
+      container.classList.toggle('tv-agent-locked', blocked);
+      const toggleBtn = agentLockEl.querySelector('.tv-unlock-btn');
+      if (toggleBtn) { toggleBtn.textContent = host._tvUserUnlocked ? 'Lock page' : 'Unlock to interact'; toggleBtn.setAttribute('aria-pressed', String(!!host._tvUserUnlocked)); }
+      if (blocked && !lockBlocked) { try { guestSurface()?.blur?.(); } catch {} }
+      lockBlocked = blocked;
       agentTakeoverEl.hidden = !host._tvTakeover;
     };
-    agentLockEl.querySelector('.browser-agent-lock-btn').addEventListener('click', e => {
+    agentLockEl.querySelector('.tv-unlock-btn')?.addEventListener('click', e => {
+      e.stopPropagation();
+      host._tvUserUnlocked = !host._tvUserUnlocked;
+      refreshAgentLock();
+      if (host._tvUserUnlocked) { try { guestSurface()?.focus?.({ preventScroll: true }); } catch {} }
+    });
+    agentLockEl.querySelector('.tv-take-btn').addEventListener('click', e => {
       e.stopPropagation();
       host._tvTakeover = true;
       interruptMotion();
@@ -17668,7 +17723,7 @@
     if (tabId) {
       const byId = pages.find(p => agentWebTabId(p) === String(tabId));
       if (!byId) return null;
-      if (byId.hidden && typeof activateChatPanelTab === 'function') activateChatPanelTab(byId);
+      if (byId.hidden && typeof activateChatPanelTab === 'function' && (typeof panelHostSeen !== 'function' || panelHostSeen(owner))) activateChatPanelTab(byId);
       return byId;
     }
     return pages.find(p => !p.hidden) || pages[0];
@@ -17712,8 +17767,15 @@
     // Its shadow iframe must stretch on both axes, or the guest stays 150px tall (as the browser tab's pinIframe).
     const pin = () => { const f = wv.shadowRoot?.querySelector('iframe'); if (f) f.style.cssText = 'display:block;flex:1 1 auto;width:100%;height:100%;min-width:0;min-height:0;border:0'; return !!f; };
     if (!pin()) { const mo = new MutationObserver(() => { if (pin()) mo.disconnect(); }); mo.observe(wv, { childList: true, subtree: true }); }
+    // Clicking inside the guest never reaches host DOM, so no mousedown marks the owner focused,
+    // and host hasFocus() is false while the guest has focus. Track it on the panel's owner (like
+    // the browser-tab webview handler) so a reply finishing beside this panel counts as seen.
+    const webFocus = () => { const panelOwner = page.parentElement?._owner || owner; if (!panelOwner) return; panelOwner._webPanelFocus = true; focusSlot(panelOwner); };
+    const webBlur = () => { const panelOwner = page.parentElement?._owner || owner; if (panelOwner) panelOwner._webPanelFocus = false; };
+    wv.addEventListener('focus', webFocus);
+    wv.addEventListener('blur', webBlur);
     wv.addEventListener('dom-ready', () => { page._webReady = true; pin(); });
-    if (!url) { input.placeholder = 'Search or enter URL…'; setTimeout(() => input.focus(), 0); }
+    if (!url) { input.placeholder = 'Search or enter URL…'; if (typeof panelHostSeen !== 'function' || panelHostSeen(owner)) setTimeout(() => input.focus(), 0); }
     const name = text => {
       page._tab.querySelector('.cfp-tab-name').textContent = text; page._tab.title = input.value; page.setAttribute('aria-label', text);
       refreshChatPanelStrips(owner); // the side chat's copy of the strip
@@ -17805,6 +17867,8 @@
       wv = fresh;
       const pinFresh = () => { const f = fresh.shadowRoot?.querySelector('iframe'); if (f) f.style.cssText = 'display:block;flex:1 1 auto;width:100%;height:100%;min-width:0;min-height:0;border:0'; return !!f; };
       if (!pinFresh()) { const mo = new MutationObserver(() => { if (pinFresh()) mo.disconnect(); }); mo.observe(fresh, { childList: true, subtree: true }); }
+      fresh.addEventListener('focus', webFocus);
+      fresh.addEventListener('blur', webBlur);
       fresh.addEventListener('dom-ready', () => { page._webReady = true; pinFresh(); });
       fresh.addEventListener('did-navigate', sync);
       fresh.addEventListener('did-navigate-in-page', e => { if (e.isMainFrame) sync(e); });
@@ -21136,9 +21200,84 @@
     }
     return rendered;
   }
-  const toolIcon = n => /view_?image|image_?view|screenshot/i.test(n) ? 'ph-eye' : /bash|shell|exec|command|terminal/i.test(n) ? 'ph-terminal' : /read|view|cat/i.test(n) ? 'ph-file-text'
+  const toolIcon = n => /view_?image|image_?view|screenshot/i.test(n) ? 'ph-eye' : /browser/i.test(n) ? 'ph-globe' : /bash|shell|exec|command|terminal/i.test(n) ? 'ph-terminal' : /read|view|cat/i.test(n) ? 'ph-file-text'
     : /\bapply_patch$/i.test(n) ? 'ph-note-pencil' : /edit|write|patch|update|create/i.test(n) ? 'ph-note-pencil' : /grep|glob|search|find|list/i.test(n) ? 'ph-magnifying-glass'
     : /web|fetch|url|browser/i.test(n) ? 'ph-globe' : /task|agent/i.test(n) ? 'ph-robot' : 'ph-wrench';
+  // An execute call whose code drives the browser (`tools.terminalvibe.browser_*`): the row should
+  // name that browser call, not clip raw JS. Returns {name, summary} or null. Works on the plain
+  // code (a summary) and on a detail (JSON {"code": …} or the code itself).
+  const browserCallOf = text => {
+    let src = String(text || '');
+    if (!src.includes('browser_')) return null;
+    try { const j = JSON.parse(src); if (j && typeof j === 'object') src = typeof j.code === 'string' ? j.code : JSON.stringify(j); } catch {}
+    // A match inside a string or comment is not a call (code often quotes the pattern).
+    const masked = new Uint8Array(src.length);
+    let quote = null, esc = false, line = false, block = false;
+    for (let i = 0; i < src.length; i++) {
+      const c = src[i], n = src[i + 1];
+      if (line) { masked[i] = 1; if (c === '\n') line = false; continue; }
+      if (block) { masked[i] = 1; if (c === '*' && n === '/') { masked[i + 1] = 1; i++; block = false; } continue; }
+      if (quote) { masked[i] = 1; if (esc) esc = false; else if (c === '\\') esc = true; else if (c === quote) quote = null; continue; }
+      if (c === '/' && n === '/') { line = true; masked[i] = 1; continue; }
+      if (c === '/' && n === '*') { block = true; masked[i] = 1; continue; }
+      if (c === '"' || c === "'" || c === '`') { quote = c; masked[i] = 1; }
+    }
+    const CALL = /tools\.terminalvibe(?:\.(browser_\w+)|\[\s*["'`](browser_\w+)["'`]\s*\])\s*(?:\?\.)?\s*\(/g;
+    let m = null, mm;
+    while ((mm = CALL.exec(src))) if (!masked[mm.index]) { m = mm; break; }
+    if (!m && src.includes('terminalvibe')) { // aliased receiver: const t = tools.terminalvibe; t.browser_act(…)
+      const BARE = /\b(browser_\w+)\s*(?:\?\.)?\s*\(/g;
+      while ((mm = BARE.exec(src))) if (!masked[mm.index]) { m = mm; break; }
+    }
+    if (!m) return null;
+    const name = m[1] || m[2];
+    const open = src.indexOf('(', m.index);
+    let depth = 0, q = null, e2 = false, end = -1;
+    for (let i = open; i < src.length; i++) {
+      const c = src[i];
+      if (q) { if (e2) e2 = false; else if (c === '\\') e2 = true; else if (c === q) q = null; continue; }
+      if (c === '"' || c === "'" || c === '`') { q = c; continue; }
+      if (c === '(') depth++;
+      else if (c === ')' && --depth === 0) { end = i; break; }
+    }
+    const args = end > 0 ? src.slice(open + 1, end) : src.slice(open + 1);
+    const strArg = key => {
+      const km = args.match(new RegExp(key + '\\s*:\\s*(["\'`])'));
+      if (!km) return '';
+      const qq = km[1];
+      let out = '';
+      for (let i = km.index + km[0].length; i < args.length; i++) {
+        const c = args[i];
+        if (c === '\\') { out += args[++i] || ''; continue; }
+        if (c === qq) break;
+        out += c;
+      }
+      return out;
+    };
+    let summary = '';
+    if (name === 'browser_navigate') summary = strArg('url') || args;
+    else if (name === 'browser_act') {
+      const act = (args.match(/action\s*:\s*["'](\w+)["']/) || [])[1] || '';
+      const xy = args.match(/\bx\s*:\s*(\d+)\s*,\s*y\s*:\s*(\d+)/);
+      const txt = strArg('text');
+      summary = [act, xy ? `${xy[1]}, ${xy[2]}` : '', txt ? `"${txt}"` : ''].filter(Boolean).join(' ') || args;
+    }
+    else if (name === 'browser_evaluate') summary = strArg('expression') || strArg('expr') || strArg('code') || strArg('script') || args;
+    else summary = args;
+    summary = summary.replace(/\s+/g, ' ').trim();
+    if (summary.length > 72) summary = summary.slice(0, 71) + '…';
+    let extra = 0;
+    CALL.lastIndex = 0;
+    while ((mm = CALL.exec(src))) if (!masked[mm.index] && mm.index !== m.index) extra++;
+    if (extra > 0) summary = (summary ? summary + ' · ' : '') + `+${extra} more`;
+    return { name, summary };
+  };
+  // The row as shown: an execute/browser-X call read as its browser call; anything else unchanged.
+  const toolDisplayOf = x => {
+    if (!x || /^browser_/i.test(x.name || '')) return x;
+    const bc = browserCallOf(x.detail) || browserCallOf(x.summary);
+    return bc ? { ...x, name: bc.name, summary: bc.summary } : x;
+  };
   // A tool that looks at an image (Codex view_image, Claude's Read of a .png…): its expanded row shows the image
   // with a viewer and copy action alongside the path.
   const toolImageHtml = x => {
@@ -21488,7 +21627,7 @@
     }
     _flowSig = '';
     const ws = findTermById(tab.id)?.ws;
-    if (!(document.hasFocus() && ws && isTermEntered(ws, tab.id))) tab.chat.unseenError = true;
+    if (!(ws && hasFocusFor(tab) && isTabSeen(ws, tab))) tab.chat.unseenError = true;
     tab.chat.lastFailed = true; // the tab keeps its red badge, seen or not, until the next turn starts
     syncTabAgentIcon(tab);
     const surface = curChat() === tab ? thrPage : tab.el?.querySelector('.thr-snapshot');
@@ -22288,8 +22427,9 @@
       if (res.trimmed && !res.previewOffset) html += `<div class="thr-note" data-from="${Date.parse(res.items[0]?.ts) || 0}">${res.trimmed} earlier items not shown</div>`;
       // A run of tool calls opens to every call and its full command or arguments.
       const toolsHtml = (tools, key, completed, changedFiles) => {
-        const last = tools[tools.length - 1];
-        const commands = tools.filter(x => /(?:^|[._])(?:bash|shell|exec(?:_command)?|run_command|terminal)(?:$|[._])/i.test(x.name)).length;
+        const shown = tools.map(toolDisplayOf);
+        const last = shown[shown.length - 1];
+        const commands = shown.filter(x => /(?:^|[._])(?:bash|shell|exec(?:_command)?|run_command|terminal)(?:$|[._])/i.test(x.name)).length;
         const other = tools.length - commands;
         const files = new Set((changedFiles || tools.flatMap(x => x.files || [])).map(f => f.path)).size;
         const failed = tools.filter(x => x.error).length;
@@ -22304,8 +22444,8 @@
           + `<span class="thr-tools-text">${title}</span>${failed ? '<i class="ph ph-warning-circle thr-tool-err" role="img" aria-label="Failed"></i>' : ''}${!completed && tools.length > 1 ? `<span class="thr-tools-count">+${tools.length - 1}</span>` : ''}`
           + `${completed ? '' : `<span class="thr-tools-time">${clockTime(last.ts)}</span>`}<i class="ph ph-caret-right thr-tools-caret" aria-hidden="true"></i></summary><template><div class="thr-tool-list">`
           // Each call expands to its command, arguments, or recorded file changes.
-          + tools.map((x, n) => `<details class="thr-tool" data-key="${key}:${n}"><summary><i class="ph ${toolIcon(x.name)}" aria-hidden="true"></i><span class="thr-tool-name">${escHtml(x.name)}</span><span class="thr-tool-sum">${escHtml(x.summary)}</span>${toolTimestampHtml(x.ts)}${x.bg ? bgIconHtml(x.bg) : ''}${x.error ? '<i class="ph ph-warning-circle thr-tool-err" aria-label="Failed"></i>' : ''}<i class="ph ph-caret-right thr-tool-caret" aria-hidden="true"></i></summary>`
-            + lazyBody(`${key}:${n}`, () => toolDetailsHtml(x)) + '</details>').join('')
+          + tools.map((x, n) => { const d = shown[n]; return `<details class="thr-tool" data-key="${key}:${n}"><summary><i class="ph ${toolIcon(d.name)}" aria-hidden="true"></i><span class="thr-tool-name">${escHtml(d.name)}</span><span class="thr-tool-sum">${escHtml(d.summary)}</span>${toolTimestampHtml(x.ts)}${x.bg ? bgIconHtml(x.bg) : ''}${x.error ? '<i class="ph ph-warning-circle thr-tool-err" aria-label="Failed"></i>' : ''}<i class="ph ph-caret-right thr-tool-caret" aria-hidden="true"></i></summary>`
+            + lazyBody(`${key}:${n}`, () => toolDetailsHtml(x)) + '</details>'; }).join('')
           + '</div></template></details>';
       };
       const msgHtml = (m, key, showActions = true, extra = '') => {
@@ -22357,7 +22497,8 @@
         + `<i class="ph ${SUB_ICON[state]} thr-sub-badge" aria-label="${label}"></i></span>`;
       const subHtml = (m, key, done) => {
         const a = m.agent, state = subState(a, done), last = a.last;
-        const detail = state === 'running' ? (last?.role === 'tool' ? `${last.name} ${last.summary}` : last?.role === 'thinking' ? 'Thinking' : oneLine(last?.text) || 'Starting')
+        const shownLast = last?.role === 'tool' ? toolDisplayOf(last) : null;
+        const detail = state === 'running' ? (shownLast ? `${shownLast.name} ${shownLast.summary}`.trim() : last?.role === 'thinking' ? 'Thinking' : oneLine(last?.text) || 'Starting')
           : state === 'stopped' ? 'Stopped' : oneLine(m.output) || oneLine(last?.role === 'assistant' ? last.text : '') || (state === 'failed' ? 'Failed' : 'Done');
         // Opens the subagent's own thread (openSubagentThread), with every step it took. A delegated subagent that
         // never started a session (not installed, failed at launch) has no thread to open.
@@ -23171,7 +23312,7 @@
         bringBack: w.chat?.bringBack ? { title: w.chat.bringBack.title } : null,
         subagent: w.chat?.subagent ? { parentId: w.chat.subagent.parentId, parentTitle: findThreadByKey(w.chat.subagent.parentId)?.chat?.title || 'Main thread' } : null,
         // Background tasks (Claude's run_in_background) and processes still running from the chat (the composer's bubbles).
-        tasks: (w._sdk?.alive ? w._sdk.bgTasks || [] : []).map(x => ({ id: x.id, description: x.description, startedAt: x.startedAt })),
+        tasks: (w._sdk?.alive ? w._sdk.bgTasks || [] : []).map(x => ({ id: x.id, description: x.description, startedAt: x.startedAt, kind: x.kind || null, sessionId: x.sessionId || null, toolUseId: x.toolUseId || null })),
         procs: (_chatProcs.get(w.id)?.procs || []).map(p => ({ pid: p.pid, command: p.command, urls: p.urls || [] })),
         segments: hist.map(s => ({ harness: s.harness, sessionId: s.sessionId || '', trimmed: s.trimmed || 0, items: s.items.map(m => m.output?.length > 4000 ? { ...m, output: m.output.slice(0, 4000) + '…' } : m) })),
       };
@@ -23899,23 +24040,31 @@
     return { bubble, tray };
   }
 
-  // Background tasks the chat's agent started (Claude's run_in_background): one row each on the composer's edge with
-  // its elapsed time, the output and Stop. The agent picks up by itself when one ends, so nothing to click to resume.
+  // Background tasks the chat's agent started (Claude's run_in_background, OpenCode's background jobs): one row
+  // each on the composer's edge with its elapsed time, the output and Stop. A subagent row opens its own thread
+  // (what it is working on, live), like its history row does. The agent picks up by itself when one ends.
   function bgElapsed(since) { const s = Math.max(0, Math.floor((Date.now() - since) / 1000)); return s < 60 ? `${s}s` : s < 3600 ? `${Math.floor(s / 60)}m ${s % 60}s` : `${Math.floor(s / 3600)}h ${Math.floor(s / 60) % 60}m`; }
   // Collapsed: a bubble (spinner, count, the oldest one's time) beside the processes bubble. Open: the side-chats tray.
   function bgTasksHtml(ws) {
-    const tasks = ws?._sdk?.alive ? ws._sdk.bgTasks || [] : [];
+    const sdk = ws?._sdk || {}, tasks = sdk.alive ? sdk.bgTasks || [] : [];
     if (!tasks.length) { if (ws) ws._bgOpen = false; return { bubble: '', tray: '' }; }
     const label = `${tasks.length} background task${tasks.length === 1 ? '' : 's'}`, since = Math.min(...tasks.map(x => x.startedAt));
     const bubble = `<button type="button" class="thr-sides-toggle thr-sides-bubble thr-bg-bubble" aria-expanded="false" aria-label="Show ${label}" data-tip="Background tasks">`
       + `<i class="ph ph-terminal thr-shimmer" aria-hidden="true"></i><span class="thr-sides-count">${tasks.length}</span><span class="thr-bg-time" data-since="${since}"></span>`
       + `<i class="ph ph-caret-up" aria-hidden="true"></i></button>`;
     if (!ws._bgOpen) return { bubble, tray: '' };
-    const rows = tasks.map((x, i) => `<div class="thr-side-row thr-bg-row" style="--i:${i}"><i class="ph ph-terminal thr-bg-icon" aria-hidden="true"></i>`
-      + `<span class="thr-bg-desc" title="${escHtml(x.description)}">${escHtml(x.description)}</span>`
-      + `<span class="thr-bg-time" data-since="${x.startedAt}"></span>`
-      + (x.output ? `<button type="button" class="thr-bg-act" data-act="details" data-task="${escHtml(x.id)}" aria-label="Show output" data-tip="Show output"><i class="ph ph-file-text" aria-hidden="true"></i></button>` : '')
-      + `<button type="button" class="thr-bg-act thr-bg-stop" data-act="stop" data-task="${escHtml(x.id)}" aria-label="Stop task" data-tip="Stop task"><i class="ph ph-stop-circle" aria-hidden="true"></i></button></div>`).join('');
+    const rows = tasks.map((x, i) => {
+      const sub = x.kind === 'subagent';
+      const openable = sub && (sdk.harness === 'claude' ? x.toolUseId && sdk.sessionId : x.sessionId || x.id);
+      const desc = openable
+        ? `<button type="button" class="thr-bg-desc thr-bg-open" data-act="open" data-task="${escHtml(x.id)}" title="Open subagent" aria-label="Open subagent ${escHtml(x.description)}">${escHtml(x.description)}</button>`
+        : `<span class="thr-bg-desc" title="${escHtml(x.description)}">${escHtml(x.description)}</span>`;
+      return `<div class="thr-side-row thr-bg-row" style="--i:${i}"><i class="ph ${sub ? 'ph-robot' : 'ph-terminal'} thr-bg-icon" aria-hidden="true"></i>`
+        + desc
+        + `<span class="thr-bg-time" data-since="${x.startedAt}"></span>`
+        + (x.output ? `<button type="button" class="thr-bg-act" data-act="details" data-task="${escHtml(x.id)}" aria-label="Show output" data-tip="Show output"><i class="ph ph-file-text" aria-hidden="true"></i></button>` : '')
+        + `<button type="button" class="thr-bg-act thr-bg-stop" data-act="stop" data-task="${escHtml(x.id)}" aria-label="Stop task" data-tip="Stop task"><i class="ph ph-stop-circle" aria-hidden="true"></i></button></div>`;
+    }).join('');
     const tray = `<span class="thr-sides-label thr-bg-label"><i class="ph ph-terminal thr-shimmer" aria-hidden="true"></i><span class="thr-shimmer">Background tasks</span></span>${rows}`
       + `<button type="button" class="thr-sides-toggle thr-bg-bubble" aria-expanded="true" aria-label="Hide ${label}"><i class="ph ph-caret-down" aria-hidden="true"></i></button>`;
     return { bubble, tray };
@@ -25298,6 +25447,35 @@
     if (group?.terminals.find(t => t.id === termId)?.float) return true;
     return !!group && group.activeTermId === termId && (!ws._maximizedGroupId || ws._maximizedGroupId === group.id);
   }
+  // Seen also when the transcript is on screen beside the focused slot: a host/guest pair sharing one
+  // pane (chat-panel-on), or a chat beside its open Files/Web right panel (the owner stays its
+  // group's active tab). Hidden chat slots keep a clipped layout box, so an inline display:none
+  // slot (the clip rule's) is not on screen however visible its box looks to checkVisibility.
+  function isTabSeen(ws, tab) {
+    if (!ws || !tab || ws.id !== activeWsId) return false;
+    if (isTermEntered(ws, tab.id)) return true;
+    const el = tab.el;
+    if (!el?.isConnected || !el.offsetParent) return false;
+    if (el.style.display === 'none' && !el.classList.contains('chat-panel-on')) return false;
+    if (el.classList.contains('chat-panel-on')) return true;
+    const panelOpen = el.classList.contains('chat-file-open') || (tab._filePanel?.isConnected && !tab._rightHidden);
+    return !!panelOpen && isTermOnScreen(ws, tab.id);
+  }
+  // Host focus while a right-panel web page's guest has focus: clicks inside the guest never reach
+  // host DOM and document.hasFocus() is false then, so the panel tracks it (openChatBrowserPanel).
+  const hasFocusFor = tab => document.hasFocus() || !!tab?._webPanelFocus;
+  // Agent browser work may bring its page forward (inner panel tab) only while the user is already
+  // in the concerned chat's pane (it is the active tab, or its side-chat guest is); from any other
+  // tab — even with this chat visible in a split — it works in the background and never moves the user.
+  function panelHostSeen(owner) {
+    const host = (typeof chatRightPanelHost === 'function' ? chatRightPanelHost(owner) : owner) || owner;
+    const ws = host && wsOf(host);
+    if (!ws || ws.id !== activeWsId) return false;
+    if (isTermEntered(ws, host.id)) return true;
+    const active = ws.activeTermId && typeof findTermById === 'function' ? findTermById(ws.activeTermId)?.term : null;
+    if (!active || active === host || typeof chatPanelHost !== 'function') return false;
+    return !!(host.el?.isConnected && host.el.offsetParent && chatPanelHost(active, findGroupContainingTerm(ws.layout, active.id)) === host);
+  }
   window.addEventListener('focus', syncThreadSelection);
   // The PTY backend sends this the moment an agent CLI exits and its shell takes over. Waiting for the
   // 1.5s foreground-process poll left the tab icon and the thread's card highlighted as if it still ran.
@@ -25320,7 +25498,7 @@
     if (kind === 'agent') hideAgentCursorsForPane(found.term);
     const slot = document.getElementById('slot-' + id);
     // Hidden chat slots keep a layout box (visibility:hidden, workspace.css), so test real visibility, not client rects.
-    if (document.hasFocus() && (isTermEntered(found.ws, id) || (!!slot && slot.checkVisibility({ visibilityProperty: true })))) return;
+    if (hasFocusFor(found.term) && (isTabSeen(found.ws, found.term) || (!!slot && slot.checkVisibility({ visibilityProperty: true })))) return;
     if (completed && found.term.threadHistory && found.term.chat && !found.term.chat.unseenCompletion) {
       found.term.chat.unseenCompletion = true;
       delete found.term.chat.unseenError;
@@ -28770,6 +28948,11 @@
   // Capture-phase — intercepts before xterm.js
   document.addEventListener('keydown', e => {
     if (shortcutsSuppressed(e)) return;
+    // Dictation toggle — capture phase so the combo never reaches the editor's typing-stop or xterm.
+    if (matchShortcut(e, 'dictation') && typeof toggleDictation === 'function' && toggleDictation()) {
+      e.preventDefault(); e.stopPropagation();
+      return;
+    }
     // Escape clears multi-select mode (skip when settings is open)
     if (e.key === 'Escape' && isInMultiMode() && !settingsOverlay.classList.contains('open')) {
       e.preventDefault(); e.stopPropagation();
@@ -29900,7 +30083,7 @@
           bounds: rect ? { x: rect.x, y: rect.y, width: rect.width, height: rect.height } : null };
       }) });
     if (method === 'list') return {
-      capabilities: { launchAsTab: true, launchIntoWorkspace: true, launchBesidePane: true, paneSizing: true, panePlacement: true, compactPanes: true, browserRead: true, browserLaunch: true, browserNavigate: true, browserAct: true, browserBatch: true, browserNativeInput: true, browserScreenshot: true, browserEvaluate: true, browserUpload: true, secretRequest: true },
+      capabilities: { launchAsTab: true, launchIntoWorkspace: true, launchBesidePane: true, paneSizing: true, panePlacement: true, compactPanes: true, browserRead: true, browserLaunch: true, browserNavigate: true, browserAct: true, browserBatch: true, browserNativeInput: true, browserScreenshot: true, browserEvaluate: true, browserCloseTab: true, browserUpload: true, secretRequest: true },
       minimumPaneSize: { width: SPLIT_MIN_PX, height: SPLIT_MIN_PX },
       activeWorkspaceId: activeWsId,
       activePaneId: findWs(activeWsId)?.activeTermId || null,
@@ -30013,7 +30196,7 @@
       saveState();
       return describe(wsp);
     }
-    const found = findTermById(p.paneId);
+    const found = p.paneId ? findTermById(p.paneId) : (curChat() ? { term: curChat() } : null); // omitted paneId = current chat, so browser tools default to its right panel first
     if (!found) throw new Error('Unknown paneId');
     const t = found.term;
     const wsp = workspaces.find(w => getWorkspaceTerminals(w).some(entry => entry.id === t.id));
@@ -30063,6 +30246,48 @@
       activateTerminal(wsp.id, t.id);
       return { paneId: t.id };
     }
+    if (method === 'closeTab') {
+      // Remove right-panel tab(s) at an agent's request ("remove all tabs in the right panel"):
+      // works in the background — never switches the user's workspace, tab, or inner panel tab to do it.
+      if (t.type === 'browser' || !t.threadHistory) throw new Error('closeTab needs a chat pane (its right-panel tabs close there)');
+      if (p.tabId !== undefined && (typeof p.tabId !== 'string' || !p.tabId.trim() || p.tabId.length > 64)) throw new Error('closeTab tabId must be a tab id string from list panelBrowser.tabs (e.g. "wt1")');
+      if (p.all !== undefined && typeof p.all !== 'boolean') throw new Error('closeTab all must be boolean (true removes every tab in the right panel)');
+      const host = (typeof chatRightPanelHost === 'function' ? chatRightPanelHost(t) : t) || t;
+      const panel = host._filePanel?.isConnected ? host._filePanel : null;
+      const panelPages = () => panel?.isConnected ? [...panel.querySelectorAll(':scope > .cfp-page')] : [];
+      const floatingPages = () => host.el ? [...host.el.querySelectorAll(':scope > .cfp-floating .cfp-page')] : [];
+      const allPages = () => [...panelPages(), ...floatingPages()];
+      const webIdOf = pg => typeof agentWebTabId === 'function' && pg.querySelector(':scope .cfp-webview') ? agentWebTabId(pg) : null;
+      const closed = [];
+      const closePage = pg => {
+        closed.push(webIdOf(pg) || pg.dataset.key || 'tab');
+        if (pg.parentElement?.classList.contains('cfp-floating')) pg.parentElement.remove();
+        else { pg._tab?.remove(); pg.remove(); }
+      };
+      const closeSide = id => { closed.push(id); host._sideOpen?.delete(id); if (host._panelGuest === id) host._panelGuest = null; };
+      if (p.all === true) {
+        for (const pg of allPages()) closePage(pg);
+        for (const id of [...(host._sideOpen || [])]) closeSide(id);
+      } else if (p.tabId) {
+        const pg = allPages().find(x => webIdOf(x) === String(p.tabId));
+        if (pg) closePage(pg);
+        else if (host._sideOpen?.has(p.tabId)) closeSide(p.tabId);
+        else throw new Error(`No right-panel tab "${p.tabId}" on this chat pane (see list panelBrowser.tabs)`);
+      } else {
+        const pg = allPages().find(x => !x.hidden && x.querySelector(':scope .cfp-webview')) || allPages().find(x => x.querySelector(':scope .cfp-webview'));
+        if (!pg) throw new Error('Chat pane has no open right-panel browser tab to close (see list panelBrowser.tabs)');
+        closePage(pg);
+      }
+      const remaining = panelPages();
+      if (panel?.isConnected) {
+        if (typeof syncCfpTabsHidden === 'function') syncCfpTabsHidden(panel);
+        if (!remaining.length && !host._panelGuest) closeChatFilePanel(host);
+        else if (remaining.length && !remaining.some(x => !x.hidden) && typeof activateChatPanelTab === 'function') activateChatPanelTab(remaining[0]);
+      }
+      if (typeof syncChatPanels === 'function') syncChatPanels(wsp);
+      saveState();
+      return { paneId: t.id, type: 'chat', via: 'chat-panel', closed, remainingTabs: typeof panelBrowserTabs === 'function' ? panelBrowserTabs(host) : [] };
+    }
     if (method === 'navigate') {
       const navAction = p.action !== undefined ? String(p.action).toLowerCase() : null;
       if (navAction !== null && !['back', 'forward', 'reload', 'stop'].includes(navAction)) throw new Error('navigate action must be "back", "forward", "reload", or "stop"');
@@ -30073,10 +30298,8 @@
       const readOpts = p.read === true ? { maxChars: 4000 } : (p.read || null);
       if (readOpts) parseSnapshotOptions(readOpts);
       const shotOpts = parseScreenshotOptions(p.screenshot);
-      const focusPane = () => {
-        if (typeof activeWsId === 'undefined' || activeWsId !== wsp.id) activateWorkspace(wsp.id);
-        if (wsp.activeTermId !== t.id) activateTerminal(wsp.id, t.id);
-      };
+      // Agent navigation never moves the user: no workspace/terminal activation here. Its page
+      // comes forward only when the user is already on this chat (panelHostSeen gates below).
       const runHistory = (wv, viewId) => {
         if (wv?.tagName?.toLowerCase() === 'webview') {
           if (navAction === 'back') { if (!wv.canGoBack?.()) return { navigated: false, reason: 'No previous page in history' }; wv.goBack(); }
@@ -30131,7 +30354,6 @@
             hist = runHistory(wv, null);
           }
           if (!hist.navigated) return { paneId: t.id, type: 'chat', via: 'chat-panel', ...tabMetaOf(page), action: navAction, navigated: false, reason: hist.reason, url: chatPanelWebUrl?.(t) || '' };
-          focusPane();
           const navState = waitPromise ? await waitPromise : null;
           const [snapshot, screenshot] = await Promise.all([
             readOpts ? readBrowserSurface(t, page, readOpts) : null,
@@ -30147,12 +30369,11 @@
           _agentGuestReady.delete(wv);
           if (wantWait) waitPromise = waitWebviewNav(wv, p.wait, p.timeoutMs);
           try { if (page._webReady && wv.loadURL) wv.loadURL(url)?.catch(() => {}); else wv.src = url; } catch { try { wv.src = url; } catch {} }
-          if (page.hidden !== false && typeof activateChatPanelTab === 'function') activateChatPanelTab(page);
+          if (page.hidden !== false && typeof activateChatPanelTab === 'function' && (typeof panelHostSeen !== 'function' || panelHostSeen(t))) activateChatPanelTab(page);
         } else {
           page = openChatBrowserPanel(t, url) || chatPanelWebPage(t);
           if (wantWait && page) waitPromise = waitWebviewNav(page.querySelector('.cfp-webview'), p.wait, p.timeoutMs);
         }
-        focusPane();
         saveState();
         const navState = waitPromise ? await waitPromise : null;
         const [snapshot, screenshot] = await Promise.all([
@@ -30366,10 +30587,9 @@
       const rawSteps = isBatch ? (p.steps || p.actions) : [p];
       const steps = rawSteps.map(validateStep);
       if (typeof actOnBrowserPage !== 'function') return { paneId: t.id, ...(isBatch ? { ok: false, results: [] } : { action: steps[0].action, acted: false }), reason: 'The running page lacks browserAct support; refresh the page or restart Electron to load the update.' };
-      // Live preview: bring the tab (or the chat, panel page up) forward only when not already active.
-      if (typeof activeWsId === 'undefined' || activeWsId !== wsp.id) activateWorkspace(wsp.id);
-      if (wsp.activeTermId !== t.id) activateTerminal(wsp.id, t.id);
-      if (panelPage && panelPage.hidden !== false && typeof activateChatPanelTab === 'function') activateChatPanelTab(panelPage);
+      // Background by default: agent browser work never switches the user's workspace or tab.
+      // The live preview comes forward only when the user is already on the concerned chat.
+      if (panelPage && panelPage.hidden !== false && typeof activateChatPanelTab === 'function' && (typeof panelHostSeen !== 'function' || panelHostSeen(t))) activateChatPanelTab(panelPage);
       const cursorHost = panelPage || t;
       if (cursorHost) cursorHost._agentCursorWsId = wsp.id;
       const hasLiveCursor = () => typeof window !== 'undefined' && typeof window.electronAPI?.onBrowserCursorEvent === 'function' && typeof cursorHost._liveAgentCursor === 'function';
