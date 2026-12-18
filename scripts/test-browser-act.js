@@ -546,11 +546,13 @@ app.whenReady().then(async () => {
     const endPos = posOf();
     if (!endPos || Math.hypot(endPos[0] - 180, endPos[1] - 120) > 2) throw new Error('Wrong end pos: ' + JSON.stringify(endPos));
     if (!core.getAttribute('d').includes('180.0 120.0')) throw new Error('Trail missing dragEnd point: ' + core.getAttribute('d'));
-    // Agent lock: busy shows the lock bar; Take control latches takeover and
-    // swaps to the pill; Hand back clears it; not-busy hides the lock.
+    // Agent lock: busy shows the lock bar (blocking); Take control latches takeover and
+    // swaps to the pill; Hand back restores the lock; busy=false between act calls
+    // keeps it (workflow persists first step -> finish); finish/force-hide clears it.
     host._setAgentBusy(true);
     const lockEl = box.querySelector('.browser-agent-lock');
     if (!lockEl || lockEl.hidden) throw new Error('Agent lock not shown while busy');
+    if (!lockEl.classList.contains('is-blocking')) throw new Error('Agent lock not blocking while busy');
     if (!box.classList.contains('tv-agent-host')) throw new Error('container not marked tv-agent-host');
     document.body.dispatchEvent(new MouseEvent('mousemove', { clientX: 10, clientY: 10, bubbles: true }));
     await new Promise(r => setTimeout(r, 80));
@@ -558,15 +560,21 @@ app.whenReady().then(async () => {
     document.body.dispatchEvent(new MouseEvent('mousemove', { clientX: 9999, clientY: 9999, bubbles: true }));
     await new Promise(r => setTimeout(r, 80));
     if (box.classList.contains('tv-agent-hover')) throw new Error('hover class stuck outside working area');
-    lockEl.querySelector('.browser-agent-lock-btn').click();
+    lockEl.querySelector('.tv-take-btn').click();
     if (!host._tvTakeover) throw new Error('Take control did not latch takeover');
     if (!lockEl.hidden) throw new Error('Lock still visible after takeover');
     const takeoverEl = box.querySelector('.browser-agent-takeover');
     if (!takeoverEl || takeoverEl.hidden) throw new Error('Takeover pill not shown');
     takeoverEl.querySelector('.browser-agent-lock-btn').click();
     if (host._tvTakeover) throw new Error('Hand back did not clear takeover');
+    if (lockEl.hidden) throw new Error('Lock not restored after hand back');
     host._setAgentBusy(false);
-    if (!lockEl.hidden) throw new Error('Lock visible while not busy');
+    if (lockEl.hidden) throw new Error('Lock disappeared between workflow steps (busy=false)');
+    if (!lockEl.classList.contains('is-blocking')) throw new Error('Lock not blocking between workflow steps');
+    if (!host._tvAgentWorkflow || host._tvAgentExecuting) throw new Error('Workflow/executing flags wrong between steps');
+    host._hideAgentCursor(true, { force: true });
+    if (!lockEl.hidden) throw new Error('Lock still visible after workflow finish');
+    if (host._tvAgentWorkflow) throw new Error('Workflow flag stuck after finish');
     // Start a rAF animation then immediately force-hide (turn end): must stay hidden forever.
     host._animateAgentCursor({ x: 300, y: 200, viewport: { w: 400, h: 300 }, label: 'Click', durationMs: 300 });
     host._hideAgentCursor(true, { force: true });

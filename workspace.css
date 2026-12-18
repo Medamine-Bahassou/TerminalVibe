@@ -1174,21 +1174,39 @@ body.low-cpu :is(#close-confirm-overlay, #chat-schedule, #agent-updates, #prov-a
    glides in a fixed pointer pose along a tapered gradient trail, triggers a
    dual-ring burst on click, and stays alive until finish:true (trail fades at
    3s, tooltip at 5s). No target ring container, no top-left badge chrome. ── */
-.browser-agent-layer { position:absolute; inset:0; z-index:6; overflow:hidden; pointer-events:none; opacity:0; transition:opacity 110ms ease-out; box-shadow:inset 0 0 0 1.5px color-mix(in srgb, var(--accent) 30%, transparent); }
+.browser-agent-layer { position:absolute; inset:0; z-index:6; overflow:hidden; pointer-events:none; opacity:0; transition:opacity 110ms ease-out; }
 .browser-agent-layer.show { opacity:1; }
 .browser-agent-layer[hidden] { display:none; }
-/* Agent status over the working area while an act executes (design A): plain
-   text top-left + plain text button top-right, NO pill/container/scrim. The bar
+/* Agent status over the working area for the whole workflow, first act step
+   until finish:true (design A): plain text top-left + plain text button
+   top-right, NO pill/container/scrim. The bar
    appears only while hovering the tab/working area (container :hover, a JS
-   .tv-agent-hover class from document mousemove, or keyboard focus inside);
-   the accent inset border frame stays visible the whole time the agent is
-   using the browser. While locked (the default) the cover blocks the page
-   (dimmed, pointer-events:auto, not-allowed cursor; guest blurred for keys)
+   .tv-agent-hover class from document mousemove, or keyboard focus inside)
+   unless locked; the accent border frame stays visible the whole time
+   the agent is using the browser — border only, the page content itself is
+   never tinted. While locked (the default) the cover blocks the page
+   (pointer-events:auto, not-allowed cursor; guest blurred for keys)
    and the bar is always visible; "Unlock to interact" makes it cooperative
    again (agent keeps working), "Lock page" re-blocks. Taking control swaps
    the text to "You have control" + Hand back (no frame). */
-.browser-agent-lock { position:absolute; inset:0; z-index:7; pointer-events:none; box-shadow:inset 0 0 0 2px color-mix(in srgb, var(--accent) 55%, transparent); animation:browser-agent-lock-in 140ms ease-out; }
-.browser-agent-lock.is-blocking { pointer-events:auto; background:color-mix(in srgb, var(--bg) 38%, transparent); cursor:not-allowed; }
+.browser-agent-lock { position:absolute; inset:0; z-index:7; pointer-events:none; animation:browser-agent-lock-in 140ms ease-out; }
+.browser-agent-lock.is-blocking { pointer-events:auto; cursor:not-allowed; }
+/* Shimmering border: a 2px ring (masked ::before, no fill) whose conic
+   gradient bright band travels around the perimeter while the agent works.
+   The ring lives inside the lock cover, so hiding the cover at workflow end
+   (finish:true / turn end) or on takeover stops the shimmer with it. */
+@property --tv-agent-shimmer { syntax:"<angle>"; inherits:false; initial-value:0deg; }
+.browser-agent-lock::before { content:''; position:absolute; inset:0; padding:2px; pointer-events:none;
+  background:conic-gradient(from var(--tv-agent-shimmer),
+    color-mix(in srgb, var(--accent) 45%, transparent) 0deg,
+    color-mix(in srgb, var(--accent) 45%, transparent) 110deg,
+    color-mix(in srgb, var(--accent) 65%, var(--fg)) 165deg,
+    color-mix(in srgb, var(--accent) 45%, transparent) 230deg,
+    color-mix(in srgb, var(--accent) 45%, transparent) 360deg);
+  -webkit-mask:linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0); -webkit-mask-composite:xor;
+  mask:linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0); mask-composite:exclude;
+  animation:tv-agent-border-shimmer 2.6s linear infinite; }
+@keyframes tv-agent-border-shimmer { to { --tv-agent-shimmer:360deg; } }
 .browser-agent-lock[hidden], .browser-agent-takeover[hidden] { display:none; }
 @keyframes browser-agent-lock-in { from { opacity:0; } to { opacity:1; } }
 .browser-agent-lock-bar { position:absolute; top:10px; left:12px; right:12px; display:flex; align-items:center; justify-content:space-between; gap:10px; pointer-events:none; opacity:0; visibility:hidden; transition:opacity 140ms ease-out, visibility 0s linear 140ms; }
@@ -1204,7 +1222,8 @@ body.low-cpu :is(#close-confirm-overlay, #chat-schedule, #agent-updates, #prov-a
 .browser-agent-takeover { position:absolute; top:10px; left:50%; transform:translateX(-50%); z-index:7; pointer-events:none; animation:browser-agent-lock-in 140ms ease-out; }
 .browser-agent-takeover .browser-agent-lock-bar { position:static; }
 .browser-agent-takeover .browser-agent-lock-btn { color:var(--fg); }
-@media (prefers-reduced-motion: reduce) { .browser-agent-lock, .browser-agent-takeover, .browser-agent-lock-bar { animation:none; transition:none; } }
+@media (prefers-reduced-motion: reduce) { .browser-agent-lock, .browser-agent-takeover, .browser-agent-lock-bar, .browser-agent-lock::before { animation:none; transition:none; }
+  .browser-agent-lock::before { background:color-mix(in srgb, var(--accent) 55%, transparent); } }
 .browser-agent-trail { position:absolute; inset:0; width:100%; height:100%; overflow:visible; color:var(--accent); }
 .browser-agent-trail-active { opacity:1; transition:opacity 220ms ease-out; }
 .browser-agent-trail-core { fill:none; stroke-width:2.2; stroke-linecap:round; stroke-linejoin:round; }

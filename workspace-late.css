@@ -949,9 +949,6 @@ body :is(#sidebar, #threads-sidebar) .sb-foot-btns > button { display:grid; plac
 
 #sidebar:not(.expanded) .sidebar-actions { flex-direction:column; gap:2px; }
 
-/* Chat zoom (Ctrl+wheel over a chat): messages and composer scale together. */
-html.chat-zoomed #sbr-thread :is(.thr-flow > *, .thr-composer-wrap > *) { zoom:var(--thr-zoom, 1); }
-
 /* Workspace card: an agent CLI's logo keeps its brand color (set per row as --agent-color). */
 body #sidebar .ws-btn .ws-proc.ws-proc-agent .ws-proc-icon { color:var(--agent-color); }
 

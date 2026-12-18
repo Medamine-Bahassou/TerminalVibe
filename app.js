@@ -11474,6 +11474,7 @@
       host._panelGuest = null;
       activateTerminal(ws.id, host.id);
       syncChatPanels(ws);
+      saveChatPanelTabs(host);
       return;
     }
     host._rightHidden = false;
@@ -11484,6 +11485,7 @@
     if (back) showSideChatTab(host, back.id);
     else if (host._filePanel?.isConnected) syncChatPanels(ws);
     else { openChatPanelStart(host); syncChatPanels(ws); }
+    saveChatPanelTabs(host);
   }
   // Ctrl+Alt+B with nothing in the right panel: a "New tab" page listing what it can hold. Picking one replaces it.
   function openChatPanelStart(host) {
@@ -11984,6 +11986,7 @@
     }
     const paired = syncChatPanels(ws); // a thread and its side chat panel are both shown
     const shown = chats.filter(t => !t._closePending && (paired.has(t) || findGroupContainingTerm(ws.layout, t.id)?.activeTermId === t.id));
+    for (const t of shown) void restoreChatPanelTabs(t); // first show after a restart: rebuild saved web/file panel tabs
     const tab = shown.find(t => t === _preferChat) || shown.find(t => t.id === ws.activeTermId) || shown.find(t => t === _curChat) || shown[0];
     _preferChat = null;
     const prev = _curChat;
@@ -16439,6 +16442,7 @@
       const body = target.closest('.cfp-body'), tr = target.getBoundingClientRect(), br = body.getBoundingClientRect();
       body.scrollTop += tr.top - br.top - (body.clientHeight - tr.height) / 2; // only the panel scrolls, never the chat
     }
+    saveChatPanelTabs(owner);
     return page;
   }
   // Files: page-based folder explorer + in-place file viewer in one Files tab, with back navigation,
@@ -16846,8 +16850,9 @@
       + `<div class="browser-agent-notes"></div>`
       + `<div class="browser-agent-cursor"><span class="browser-agent-cursor-lift"><span class="browser-agent-cursor-glyph"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3L4 20l8-5 8 5Z"/></svg></span></span><span class="browser-agent-cursor-label"></span></div>`;
     container.appendChild(agentLayer);
-    // Agent status over the working area: while an act executes (agentBusy) the page is LOCKED
-    // against user input by default (dimmed cover + blurred guest; bar always visible) so the
+    // Agent status over the working area: for the whole workflow (first act step until
+    // finish:true) the page is LOCKED against user input by default (shimmering
+    // border only, content untinted + blurred guest; bar always visible) so the
     // agent drives it undisturbed. "Unlock to interact" lets the user click/type cooperatively
     // without pausing the agent ("Lock page" re-blocks). "Take control" releases held inputs
     // and latches host._tvTakeover — acts then refuse until the user hands control back.
@@ -16892,10 +16897,18 @@
     let lockBlocked = false;
     const guestSurface = () => container.querySelector('webview.browser-surface, iframe.browser-surface, .cfp-webview');
     const refreshAgentLock = () => {
-      // Locked while the agent works unless the user unlocked this page: the cover blocks
-      // mouse/wheel (pointer-events) and the guest is blurred so keys can't reach it either.
-      // Unlocking is cooperative — the agent keeps working; only "Take control" pauses acts.
-      const busy = !!agentBusy && !host._tvTakeover;
+      // Locked for the whole workflow (first act step until finish:true / turn end),
+      // not just while one act call executes: agentBusy drops between calls while the
+      // agent is still driving the page, and the "cannot interact" cover + bar must
+      // stay up across those gaps. agentWorkflow latches on the first busy step and
+      // clears only in hideAgentCursorNow. Locked unless the user unlocked this page:
+      // the cover blocks mouse/wheel (pointer-events) and the guest is blurred so
+      // keys can't reach it either. Unlocking is cooperative — the agent keeps
+      // working; only "Take control" pauses acts.
+      const workflow = !!agentBusy || agentWorkflow;
+      host._tvAgentWorkflow = workflow;
+      host._tvAgentExecuting = !!agentBusy;
+      const busy = workflow && !host._tvTakeover;
       const blocked = busy && !host._tvUserUnlocked;
       agentLockEl.hidden = !busy;
       agentLockEl.classList.toggle('is-blocking', blocked);
@@ -17165,7 +17178,7 @@
     };
     // Single-in-flight adaptive follow-along: polls at ~24ms while scrolling/resizing
     // and backs off to 300ms while stationary, measuring cursor + all comments in one call.
-    let agentFollow = null, agentFollowBatch = null, agentFollowTimer = 0, agentFollowBusy = false, agentFollowSeq = 0, agentBusy = false, agentFollowIdle = 0;
+    let agentFollow = null, agentFollowBatch = null, agentFollowTimer = 0, agentFollowBusy = false, agentFollowSeq = 0, agentBusy = false, agentFollowIdle = 0, agentWorkflow = false;
     const stopAgentFollow = () => {
       agentFollowSeq++;
       clearTimeout(agentFollowTimer);
@@ -17323,6 +17336,8 @@
       if (agentRaf) { cancelAnimationFrame(agentRaf); agentRaf = 0; }
       stopAgentFollow();
       host._clearAgentAnnotations?.();
+      agentWorkflow = false;
+      host._tvUserUnlocked = false; // the next workflow starts locked again
       activeAgentCursorHosts.delete(host);
       const seq = agentShowSeq;
       agentCursorEl.classList.remove('is-idle', 'is-pressed');
@@ -17685,6 +17700,7 @@
       const next = !!busy;
       const wasBusy = agentBusy;
       agentBusy = next;
+      if (next) { agentWorkflow = true; activeAgentCursorHosts.add(host); }
       refreshAgentLock();
       if (wasBusy && !next && !agentLayer.hidden && (agentFollowBatch || agentFollow || agentAnnotations.size)) {
         scheduleFollow(16, agentFollowSeq);
@@ -17780,7 +17796,7 @@
       page._tab.querySelector('.cfp-tab-name').textContent = text; page._tab.title = input.value; page.setAttribute('aria-label', text);
       refreshChatPanelStrips(owner); // the side chat's copy of the strip
     };
-    const sync = e => { if (e.url === 'about:blank') return; if (document.activeElement !== input) input.value = e.url; name(host(e.url)); };
+    const sync = e => { if (e.url === 'about:blank') return; if (document.activeElement !== input) input.value = e.url; name(host(e.url)); const panelOwner = page.parentElement?._owner || owner; if (panelOwner) saveChatPanelTabs(panelOwner); };
     wv.addEventListener('did-navigate', sync);
     wv.addEventListener('did-navigate-in-page', e => { if (e.isMainFrame) sync(e); });
     wv.addEventListener('page-title-updated', e => name(e.title || host(input.value)));
@@ -17848,7 +17864,7 @@
         }
       } catch {} // the webview API throws before its page is attached
       if (act === 'float') floatChatBrowser(page);
-      else if (act === 'tab') { const ws = wsOf(owner); if (ws) { addBrowserTab(ws.id, null, urlNow()); closeChatPanelTab(owner, page); } }
+      else if (act === 'tab') detachChatPanelPageToTab(owner, page);
     });
     // A wedged guest (spinning main thread) never runs reload(): swap in a fresh guest at the
     // same address. Page handlers above read `wv` by variable, so they follow the new element;
@@ -17945,9 +17961,10 @@
     win.addEventListener('contextmenu', e => e.stopPropagation());
     win.addEventListener('click', e => {
       if (e.target.closest('.cfp-float-dock')) dockChatBrowser(win);
-      else if (e.target.closest('.cfp-float-close')) win.remove(); // the page goes with it
+      else if (e.target.closest('.cfp-float-close')) { win.remove(); saveChatPanelTabs(owner); } // the page goes with it
     });
     bindChatBrowserFloat(win);
+    saveChatPanelTabs(owner);
   }
   function dockChatBrowser(win) {
     const owner = win._owner, page = win.querySelector(':scope > .cfp-page');
@@ -17963,6 +17980,7 @@
     const ws = wsOf(owner);
     if (ws && owner._panelGuest) { owner._panelGuest = null; activateTerminal(ws.id, owner.id); }
     else if (ws) syncChatPanels(ws);
+    saveChatPanelTabs(owner);
   }
   // Also drives floating tabs (their own box, saved when a move ends).
   function bindChatBrowserFloat(win, b = _cfpFloatBox, place = placeChatBrowserFloat, done = null, onStart = null) {
@@ -18212,12 +18230,38 @@
       p._tab.tabIndex = p === page ? 0 : -1;
     }
     page._tab.scrollIntoView({ block: 'nearest', inline: 'nearest', container: 'nearest' });
+    const host = page.parentElement?._owner;
+    if (host) saveChatPanelTabs(host);
+  }
+  // Separate a right-panel tab into a normal pane tab (right-click → Open in tab, or the web
+  // bar's button): a web page becomes a full browser tab in the owner's group, a file page
+  // opens there as a file:// tab. Closing the panel page first keeps the new tab active last
+  // (closing the last page may otherwise pull a side chat forward in the pane).
+  function detachChatPanelPageToTab(owner, page) {
+    if (!page) return;
+    const panel = page.parentElement, host = panel?._owner || owner;
+    const ws = host && wsOf(host);
+    if (!ws) return;
+    let url = '';
+    if (page.classList.contains('cfp-web')) {
+      const wv = page.querySelector('.cfp-webview');
+      try { url = wv?.getURL?.() || ''; } catch {}
+      url ||= page.querySelector('.cfp-web-url')?.value || '';
+    } else if (page.dataset.path) {
+      const p = page.dataset.path.replace(/\\/g, '/');
+      url = 'file://' + (p.startsWith('/') ? '' : '/') + p.split('/').map(seg => /^[A-Za-z]:$/.test(seg) ? seg : encodeURIComponent(seg)).join('/');
+    }
+    if (!url) return;
+    const title = page._tab?.querySelector('.cfp-tab-name')?.textContent || undefined;
+    const group = findGroupContainingTerm(ws.layout, host.id);
+    closeChatPanelTab(host, page);
+    addBrowserTab(ws.id, group?.id, url, title);
   }
   // A page always closes against the panel it is in (panel._owner), whichever strip copy the click came from.
   function closeChatPanelTab(owner, page) {
     const panel = page?.parentElement;
     if (!panel) return;
-    if (panel.classList.contains('cfp-floating')) { panel.remove(); return; } // a floating browser is its own window
+    if (panel.classList.contains('cfp-floating')) { panel.remove(); saveChatPanelTabs(panel._owner || owner); return; } // a floating browser is its own window
     owner = panel._owner || owner;
     const all = [...panel.querySelectorAll(':scope > .cfp-page')];
     if (all.length < 2) {
@@ -18226,6 +18270,7 @@
       const ws = wsOf(owner), group = ws && findGroupContainingTerm(ws.layout, owner.id);
       const next = group && !owner._panelGuest && chatPanelSides(owner, group)[0];
       if (next) showSideChatTab(owner, next.id);
+      saveChatPanelTabs(owner);
       return;
     }
     const i = all.indexOf(page);
@@ -18233,12 +18278,74 @@
     syncCfpTabsHidden(panel);
     if (!page.hidden) activateChatPanelTab(all[i + 1] || all[i - 1]);
     refreshChatPanelStrips(owner);
+    saveChatPanelTabs(owner);
   }
   function closeChatFilePanel(owner) {
     owner._filePanel?.remove();
     owner._filePanel = null;
     owner.el?.classList.remove('chat-file-open');
     refreshChatPanelStrips(owner);
+    saveChatPanelTabs(owner);
+  }
+  // Persisted right-panel tabs (web + file kinds only), cached into the host chat on every
+  // panel change so closing and reopening the app brings them back with the same active tab
+  // and hidden/shown state. Diffs, the Files explorer and side-chat strip state are
+  // session-only by design (not captured here).
+  function panelTabDescriptors(host) {
+    const panel = host?._filePanel?.isConnected ? host._filePanel : null;
+    const pages = [];
+    if (panel) pages.push(...panel.querySelectorAll(':scope > .cfp-page'));
+    if (host?.el) for (const pg of host.el.querySelectorAll(':scope > .cfp-floating .cfp-page')) if (!pages.includes(pg)) pages.push(pg);
+    const tabs = [], pageOf = [];
+    for (const pg of pages) {
+      if (pg.classList.contains('cfp-web')) {
+        const wv = pg.querySelector('.cfp-webview');
+        let url = ''; try { url = wv?.getURL?.() || ''; } catch {}
+        url ||= pg.querySelector('.cfp-web-url')?.value || '';
+        if (url && url !== 'about:blank') { tabs.push({ kind: 'web', url }); pageOf.push(pg); }
+      } else if (pg.dataset.path && !pg.classList.contains('cfp-diff') && (pg.querySelector('.cfp-code, .cfp-office, .cfp-image, .cfp-pdf, .cfp-media') || pg.dataset.key !== 'files')) {
+        const target = pg.querySelector('.cfp-target');
+        const rows = target ? [...pg.querySelectorAll('.cfp-row')] : [];
+        const line = target && rows.indexOf(target) >= 0 ? rows.indexOf(target) + 1 : 0;
+        tabs.push({ kind: 'file', path: pg.dataset.path, ...(line ? { line } : {}) }); pageOf.push(pg);
+      }
+    }
+    if (!tabs.length) return null;
+    const shownIdx = pageOf.findIndex(pg => !pg.hidden);
+    const prevActive = host.chat?.panelTabs?.active;
+    const active = shownIdx >= 0 ? shownIdx : (Number.isInteger(prevActive) && prevActive < tabs.length ? prevActive : 0);
+    return { v: 1, hidden: !!host._rightHidden && !host._panelGuest, active, tabs };
+  }
+  function saveChatPanelTabs(host) {
+    if (!host?.threadHistory) return;
+    host.chat ||= { createdAt: Date.now() };
+    const desc = panelTabDescriptors(host);
+    if (desc) host.chat.panelTabs = desc; else delete host.chat.panelTabs;
+    saveState();
+  }
+  async function restoreChatPanelTabs(host) {
+    if (!host?.threadHistory || host._panelTabsRestored) return;
+    host._panelTabsRestored = true;
+    const desc = host.chat?.panelTabs;
+    if (!desc?.tabs?.length || host._filePanel?.isConnected) return;
+    const created = [];
+    for (const tab of desc.tabs) {
+      try {
+        if (tab.kind === 'web' && tab.url) {
+          const pg = openChatBrowserPanel(host, tab.url);
+          if (pg) created.push(pg);
+        } else if (tab.kind === 'file' && tab.path) {
+          const pg = openChatPanel(host, { key: tab.path, title: tab.path.split(/[\\/]/).pop(), path: tab.path, sub: tab.path.split(/[\\/]/).slice(-2).join('/'), icon: 'ph-file-text', rows: '' });
+          if (pg) { created.push(pg); void openChatFileLink(host, tab.path, tab.line || 0, false, pg); }
+        }
+      } catch {}
+    }
+    if (desc.hidden) host._rightHidden = true;
+    const target = created[Math.min(Math.max(desc.active || 0, 0), created.length - 1)];
+    if (target?.isConnected && !target.parentElement?.classList.contains('cfp-floating')) activateChatPanelTab(target);
+    const ws = wsOf(host);
+    if (ws) syncChatPanels(ws);
+    saveChatPanelTabs(host);
   }
   // The side chat's copy of the strip lists the file tabs too: redraw it after one closes.
   function refreshChatPanelStrips(owner) {
@@ -18338,31 +18445,16 @@
     e.preventDefault(); e.stopPropagation();
     addChatFiles([...e.dataTransfer.files]);
   });
-  // ── Chat zoom: Ctrl+wheel over a chat scales its messages and composer (70–160%, remembered).
-  // Caught before the pane's own Ctrl+wheel, which would resize the terminal under the chat. ──
-  let _chatZoom = 1;
-  try { _chatZoom = Math.max(0.7, Math.min(1.6, +localStorage.getItem('tv-chat-zoom') || 1)); } catch {}
-  // At 100% the CSS zoom rule stays off entirely (html.chat-zoomed gates it):
-  // a zoom factor on every chat message forces layout/paint work for nothing.
-  const applyChatZoom = () => {
-    const r = document.documentElement;
-    if (_chatZoom === 1) { r.classList.remove('chat-zoomed'); r.style.removeProperty('--thr-zoom'); }
-    else { r.classList.add('chat-zoomed'); r.style.setProperty('--thr-zoom', String(_chatZoom)); }
-  };
-  applyChatZoom();
+  // ── Chat zoom is removed: clear any zoom remembered by the old Ctrl+wheel feature, and
+  // swallow Ctrl+wheel over a chat so it can't fall through to the terminal font zoom under
+  // the chat (or window zoom) — over a chat it simply does nothing. ──
+  try { localStorage.removeItem('tv-chat-zoom'); } catch {}
+  document.documentElement.classList.remove('chat-zoomed');
+  document.documentElement.style.removeProperty('--thr-zoom');
   document.addEventListener('wheel', e => {
     if (!e.ctrlKey || !e.deltaY) return;
-    const page = e.target.closest?.('#sbr-thread, .thr-snapshot');
-    if (!page) return;
+    if (!e.target.closest?.('#sbr-thread, .thr-snapshot')) return;
     e.preventDefault(); e.stopPropagation();
-    const next = Math.round(Math.max(0.7, Math.min(1.6, _chatZoom + (e.deltaY < 0 ? 0.05 : -0.05))) * 20) / 20;
-    if (next === _chatZoom) return;
-    const flow = page.querySelector('.thr-flow'), atBottom = flow && flow.scrollHeight - flow.scrollTop - flow.clientHeight <= 1;
-    _chatZoom = next;
-    applyChatZoom();
-    try { localStorage.setItem('tv-chat-zoom', String(_chatZoom)); } catch {}
-    if (atBottom) flow.scrollTop = flow.scrollHeight; // keep the latest message in view
-    zoomBadge(`Chat ${Math.round(_chatZoom * 100)}%`, { id: 'zoom', duration: 800 });
   }, { capture: true, passive: false });
   // ── Cite: select text in the chat, a "Cite" button appears; it adds the passage to the next message ──
   let _citationFlash = null;
@@ -24496,8 +24588,11 @@
     } else if (type === 'chat-file-tab') {
       const { owner, page } = data, pages = [...page.parentElement.querySelectorAll(':scope > .cfp-page')], i = pages.indexOf(page), path = page.dataset.path;
       if (page.classList.contains('cfp-web')) {
+        item('<i class="ph ph-arrow-square-out"></i>', 'Open in tab', '', () => detachChatPanelPageToTab(owner, page));
         item('<i class="ph ph-picture-in-picture"></i>', 'Float', '', () => floatChatBrowser(page));
         sep();
+      } else if (path && !page.classList.contains('cfp-diff')) {
+        item('<i class="ph ph-arrow-square-out"></i>', 'Open in tab', '', () => detachChatPanelPageToTab(owner, page));
       }
       item('<i class="ph ph-x"></i>', 'Close tab', 'Ctrl+W', () => closeChatPanelTab(owner, page));
       const others = item('<i class="ph ph-x-circle"></i>', 'Close other tabs', '', () => pages.filter(p => p !== page).forEach(p => closeChatPanelTab(owner, p)));
@@ -24533,7 +24628,7 @@
         const floating = panel.classList.contains('cfp-floating');
         item(`<i class="ph ${floating ? 'ph-sidebar-right' : 'ph-picture-in-picture'}"></i>`, floating ? 'Dock' : 'Float', '', () => floating ? dockChatBrowser(panel) : floatChatBrowser(page));
         // Floating, the bar has no Open as tab button (more room for the address): it's here instead.
-        if (floating) item('<i class="ph ph-arrow-square-out"></i>', 'Open as tab', '', () => page.querySelector('[data-web="tab"]')?.click());
+        if (floating) item('<i class="ph ph-arrow-square-out"></i>', 'Open as tab', '', () => detachChatPanelPageToTab(panel?._owner, page));
         sep();
       }
       // Page zoom, in Chromium's level steps (factor 1.2^level). Ctrl+wheel and Ctrl+= / - / 0 in the page do the same (main.js).
@@ -24786,7 +24881,15 @@
   document.addEventListener('click', e => { if (!ctxEl.contains(e.target) && !ctxEl._owner?.contains(e.target)) hideCtxMenu(); });
   // Clicks inside a browser pane (webview / iframe / native view) never reach
   // this document: close when focus moves into one or the window loses focus.
-  document.addEventListener('focusin', e => { if (e.target.matches?.('webview, iframe') && ctxEl.classList.contains('open')) hideCtxMenu(); });
+  // Exception: focus the agent itself moves into a guest while it executes an act
+  // (native clicks / ensureFocus) must not dismiss a menu the user opened elsewhere
+  // in the app — only a user click into the pane (which the lock cover blocks while
+  // a workflow runs) closes it that way.
+  document.addEventListener('focusin', e => {
+    if (!e.target.matches?.('webview, iframe') || !ctxEl.classList.contains('open')) return;
+    if ([...activeAgentCursorHosts].some(h => h?._tvAgentExecuting)) return;
+    hideCtxMenu();
+  });
   window.addEventListener('blur', () => { if (ctxEl.classList.contains('open')) hideCtxMenu(); });
   document.addEventListener('keydown', e => {
     if (!ctxEl.classList.contains('open')) return;
@@ -30285,6 +30388,7 @@
         else if (remaining.length && !remaining.some(x => !x.hidden) && typeof activateChatPanelTab === 'function') activateChatPanelTab(remaining[0]);
       }
       if (typeof syncChatPanels === 'function') syncChatPanels(wsp);
+      saveChatPanelTabs(host);
       saveState();
       return { paneId: t.id, type: 'chat', via: 'chat-panel', closed, remainingTabs: typeof panelBrowserTabs === 'function' ? panelBrowserTabs(host) : [] };
     }
