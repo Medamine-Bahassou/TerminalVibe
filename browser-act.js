@@ -1162,7 +1162,7 @@
       const detail = Math.max(1, Math.min(3, Math.round(Number(act.clickCount)) || 1));
       const hit = movePointerTo(x, y, mods, inp.buttons, el);
       if (!hit) return { found: false, acted: false, reason: 'No element at the target point', ...state() };
-      await sleep(12);
+      if (!act.fast) await sleep(12);
       inp.buttons |= bMask;
       pointerEv(hit, 'pointerdown', x, y, bNum, inp.buttons, mods);
       const ok = mouseEv(hit, 'mousedown', x, y, bNum, inp.buttons, mods, detail);
@@ -1245,26 +1245,30 @@
       // Explicit timing and HTML5 DnD keep the legacy interpolation exactly.
       let compiledDurationMs = null;
       let compiledStrokeInfo = null;
-      if (!useHtml5 && act.segments === undefined && act.durationMs === undefined && pts.length >= 2) {
+      if (!useHtml5 && !act.fast && act.segments === undefined && act.durationMs === undefined && pts.length >= 2) {
         const compiled = compileStrokeTV(pts);
         if (compiled.points.length >= 2) {
           pts = compiled.points; compiledDurationMs = compiled.durationMs;
           compiledStrokeInfo = { count: compiled.points.length, snappedClosed: compiled.snappedClosed === true, durationMs: compiled.durationMs, emittedPoints: compiled.points };
         }
       }
-      const totalSegs = compiledDurationMs !== null
+      const totalSegs = act.fast
         ? pts.length - 1
-        : Math.max(1, Math.min(200, Math.round(Number(act.segments)) || (pts.length === 2 ? 12 : pts.length - 1)));
-      const durationMs = compiledDurationMs !== null
-        ? compiledDurationMs
-        : Math.max(0, Math.min(5000, Number(act.durationMs) || 0));
+        : compiledDurationMs !== null
+          ? pts.length - 1
+          : Math.max(1, Math.min(200, Math.round(Number(act.segments)) || (pts.length === 2 ? 12 : pts.length - 1)));
+      const durationMs = act.fast
+        ? 0
+        : compiledDurationMs !== null
+          ? compiledDurationMs
+          : Math.max(0, Math.min(5000, Number(act.durationMs) || 0));
       const legs = pts.length - 1;
       const segsPerLeg = pts.length === 2 ? totalSegs : Math.max(1, Math.round(totalSegs / legs));
       const totalSteps = segsPerLeg * legs;
       const delay = totalSteps > 0 ? durationMs / totalSteps : 0;
       const downButtons = inp.buttons | bMask;
       movePointerTo(p0.x, p0.y, mods, inp.buttons, startEl);
-      await sleep(16);
+      if (!act.fast) await sleep(16);
       pointerEv(startEl, 'pointerdown', p0.x, p0.y, bNum, downButtons, mods);
       mouseEv(startEl, 'mousedown', p0.x, p0.y, bNum, downButtons, mods, 1);
       if (useHtml5 && typeof win.DragEvent === 'function') {
@@ -1328,7 +1332,7 @@
       pointerEv(endEl, 'pointerup', pEnd.x, pEnd.y, bNum, inp.buttons, mods);
       mouseEv(endEl, 'mouseup', pEnd.x, pEnd.y, bNum, inp.buttons, mods, 1);
       if (bNum === 2) mouseEv(endEl, 'contextmenu', pEnd.x, pEnd.y, 2, inp.buttons, mods, 0);
-      return { found: true, acted: true, hit: hitOf(startEl), dragFrom: { x: Math.round(p0.x), y: Math.round(p0.y) }, dragTo: { x: Math.round(pEnd.x), y: Math.round(pEnd.y) }, points: pts, segments: totalSteps, stroke: compiledStrokeInfo || { count: pts.length, segments: totalSteps, legacy: true }, ...base, x: p0.x, y: p0.y, ...state() };
+      return { found: true, acted: true, hit: hitOf(startEl), dragFrom: { x: Math.round(p0.x), y: Math.round(p0.y) }, dragTo: { x: Math.round(pEnd.x), y: Math.round(pEnd.y) }, points: pts, segments: totalSteps, stroke: compiledStrokeInfo || { count: pts.length, segments: totalSteps, legacy: true, ...(act.fast ? { fast: true } : {}) }, ...base, x: p0.x, y: p0.y, ...state() };
     }
     if (action === 'wheel') {
       const mods = mergeMods(inp.mods, parseMods(act.modifiers));
