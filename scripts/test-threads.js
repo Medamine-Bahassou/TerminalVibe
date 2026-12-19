@@ -95,6 +95,42 @@ const meta = { id: 'thread-1', title: 'Fix the build', projectId: 'p1', cwd, cre
   assert.strictEqual(oc.sessionId, 'ses_terminal1');
   assert.deepStrictEqual(oc.items.map(i => i.role), ['user', 'assistant', 'tool']);
   assert(oc.items[2].error && oc.items[2].summary === 'ls');
+  // An OpenCode subagent recorded from its first prompt: that prompt is in the DB (stamped just before
+  // chat-sdk recorded it, with OpenCode's subagent prefix) and in the ACP recording alike — shown once.
+  // A terminal session continued in the chat keeps its pre-recording DB history whole.
+  {
+    const tSub = Date.parse('2026-05-05T10:00:00Z'), at = ms => new Date(tSub + ms).toISOString();
+    const db2 = new (require('node:sqlite').DatabaseSync)(path.join(ocDir, 'opencode.db'));
+    const addMsg = db2.prepare('INSERT INTO session_message VALUES (?, ?, ?, ?, ?)');
+    const metaRow = id => db2.prepare('INSERT INTO session_v2 VALUES (?, ?, NULL, ?)').run(id, cwd, tSub);
+    const prompt = 'Audit the thing in repo X with these focus points listed.';
+    metaRow('ses_subagent1'); metaRow('ses_pre0000001');
+    addMsg.run('ses_subagent1', 'user', 1, tSub, JSON.stringify({ text: 'You are a subagent spawned by another session.\n' + prompt }));
+    addMsg.run('ses_subagent1', 'assistant', 2, tSub + 2000, JSON.stringify({ content: [{ type: 'text', text: 'auditing' }] }));
+    addMsg.run('ses_pre0000001', 'user', 1, tSub, JSON.stringify({ text: 'first terminal prompt about the build' }));
+    addMsg.run('ses_pre0000001', 'assistant', 2, tSub + 10, JSON.stringify({ content: [{ type: 'text', text: 'old reply' }] }));
+    addMsg.run('ses_pre0000001', 'user', 3, tSub + 60000, JSON.stringify({ text: 'continued prompt in the chat' }));
+    db2.close();
+    const acpDir = path.join(home, '.terminalvibe', 'acp');
+    fs.mkdirSync(acpDir, { recursive: true });
+    fs.writeFileSync(path.join(acpDir, 'ses_subagent1.jsonl'), jsonl([
+      { role: 'user', text: prompt, ts: at(57) }, { role: 'assistant', text: 'auditing', ts: at(2000) }]));
+    fs.writeFileSync(path.join(acpDir, 'ses_pre0000001.jsonl'), jsonl([
+      { role: 'user', text: 'continued prompt in the chat', ts: at(60057) }, { role: 'assistant', text: 'new reply', ts: at(61000) }]));
+    const segOf = id => ({ harness: 'opencode', sessionId: id, cwd, since: tSub - 1000 });
+    const [sub] = await syncThread({ id: 'sub-dup', segments: [segOf('ses_subagent1')] }, home);
+    assert.deepStrictEqual(sub.items.map(i => [i.role, i.text]), [['user', prompt], ['assistant', 'auditing']], 'a subagent prompt shared by DB and recording shows once, without the DB prefix');
+    const [pre] = await syncThread({ id: 'pre-hist', segments: [segOf('ses_pre0000001')] }, home);
+    assert.deepStrictEqual(pre.items.map(i => [i.role, i.text]), [['user', 'first terminal prompt about the build'], ['assistant', 'old reply'], ['user', 'continued prompt in the chat'], ['assistant', 'new reply']], 'pre-recording DB history is kept whole');
+    // A history saved before the dedupe (sources without v, stamps still fresh): the next read re-reads.
+    const histFile = path.join(home, '.terminalvibe', 'threads', 'sub-dup', 'history.json');
+    const saved = JSON.parse(fs.readFileSync(histFile, 'utf8'));
+    saved.segments[0].items.unshift({ role: 'user', ts: at(0), text: 'You are a subagent spawned by another session.\n' + prompt });
+    for (const s of Object.values(saved.sources)) delete s.v;
+    fs.writeFileSync(histFile, JSON.stringify(saved));
+    const [again] = await threadHistory({ id: 'sub-dup', segments: [segOf('ses_subagent1')] }, home);
+    assert.deepStrictEqual(again.items.map(i => i.text), [prompt, 'auditing'], 'a stale saved duplicate is re-read clean');
+  }
   // Pasted images are saved in the thread folder and shown by path, not as base64.
   const [img] = claude.items[0].images;
   assert(img.startsWith(path.join(dir, 'images')) && fs.readFileSync(img).equals(Buffer.from(PNG, 'base64')), 'claude image saved');

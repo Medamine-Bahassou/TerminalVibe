@@ -1104,8 +1104,10 @@ class OpenCodeSession extends Session {
   }
   onEvent(event) {
     const p = event?.properties || {};
-    // A subagent's session only adds its messages and steps (never ends the turn or asks).
-    if (p.sessionID && p.sessionID !== this.sessionId && !(this.children.has(p.sessionID) && /^message\.(updated|part\.updated)$/.test(event.type))) return;
+    // A subagent's session only adds its messages and steps (never ends the turn). Its permission/question
+    // asks do pass: the subagent cannot ask anyone, so they must be answered here (by the access pick, or the
+    // parent's tray) — dropped, they leave the subagent's tool waiting forever and the chat paused on it.
+    if (p.sessionID && p.sessionID !== this.sessionId && !(this.children.has(p.sessionID) && /^(message\.(updated|part\.updated)|permission\.(asked|replied)|question\.(asked|replied|rejected))$/.test(event.type))) return;
     if (event.type === 'message.updated') {
       if (p.info?.role === 'user') this.userMsgs.add(p.info.id);
       // The assistant message is complete after its last text delta — flush before the UI reads the transcript.
@@ -1299,7 +1301,9 @@ class OpenCodeSession extends Session {
       : state.status === 'completed' && state.output !== undefined ? threads.toolOutput(state.output) : undefined;
     const report = agent.agent && output ? (/<task_result>\n?([\s\S]*?)\n?<\/task_result>/.exec(output)?.[1] ?? output).trim() : output;
     const files = state.status === 'completed' ? threads.openCodeFiles(part.tool, input, meta, this.cwd) : null; // the changed-files card
-    this.record({ role: 'tool', name: String(part.tool || 'tool'), ...(files ? { files } : {}),
+    // callId on every row: a turn-end flush records a still-running call (a subagent's step), and its real
+    // result lands later — same id, so the transcript merges them into one row instead of showing both.
+    this.record({ role: 'tool', callId: part.id, name: String(part.tool || 'tool'), ...(files ? { files } : {}),
       summary: short(state.title || toolSummaryOf(input), 200), detail: short(detail, ACP_TOOL_DETAIL), ...agent, ...bg,
       ...(DELEGATE_TOOL.test(part.tool || '') ? { input: delegateInputOf(input), callId: part.id } : {}), // a delegated subagent (threads.js delegatedSubagents)
       ...(!started && report !== undefined ? { output: report } : {}),
@@ -2192,6 +2196,29 @@ if (require.main === module) {
       assert.deepStrictEqual(items.filter(x => x.agent).map(x => [x.agent.status, x.output]), [['completed', '3']], 'one row per subagent, its report from the result');
       assert.deepStrictEqual(items.filter(x => x.bg).map(x => [x.bg.status, x.bg.file, x.output]), [['stopped', '/d/opencode/shell/p1/sh_1.out', 'bye']]);
       assert.deepStrictEqual(items.filter(x => x.role === 'event').map(x => [x.kind, x.status, x.title, !!x.inTurn]), [['agent', 'completed', 'Count lines', false], ['bg', 'stopped', 'ping', false]]);
+    }
+    // A subagent's permission ask: nobody there can answer it but this chat — dropped, its tool waits forever
+    // ("interrupted before it started") and the whole chat sits paused on a running job that cannot move.
+    {
+      const tr = require('./opencode-v2').translator(), recs = [], evs = [], replies = [];
+      const kid = new OpenCodeSession('test', 'opencode', (_k, e) => evs.push(e));
+      Object.assign(kid, { sessionId: 'P', cwd: '/w', options: { access: 'full' }, alive: true, waiting: 0, parts: new Map(), tools: new Map(), recordedTools: new Set(), recordedParts: new Set(),
+        userMsgs: new Set(), children: new Set(['K']), startedCalls: new Set(), record: r => recs.push(r),
+        client: { permission: { reply: async a => replies.push(a) } } });
+      const feed = (type, data) => tr({ type, data }).forEach(e => kid.onEvent(e));
+      feed('permission.asked', { id: 'perm1', sessionID: 'K', action: 'shell', resources: ['wc -l app.js'], save: [] });
+      assert.deepStrictEqual(replies, [{ requestID: 'perm1', reply: 'once' }], 'a subagent shell ask is auto-answered by the access pick, not dropped');
+      kid.options = {};
+      feed('permission.asked', { id: 'perm2', sessionID: 'K', action: 'edit', resources: ['a.txt'], save: [] });
+      const askEv = evs.filter(e => e.type === 'ask').at(-1);
+      assert.ok(askEv?.ask?.question.includes('Allow edit'), 'a subagent ask the pick does not decide shows in the parent');
+      kid.respond(askEv.ask.id, { index: 0 });
+      assert.deepStrictEqual(replies.at(-1), { requestID: 'perm2', reply: 'once' }, 'answering it replies to the subagent request');
+      // The same tool recorded running (a turn-end flush) and completed merges to one row by callId.
+      const part = status => ({ id: 'sh1', tool: 'shell', sessionID: 'K', state: { status, input: { command: 'wc -l app.js' }, ...(status === 'completed' ? { output: '42' } : {}) } });
+      kid.recordTool(part('running')); kid.recordTool(part('completed'));
+      const items = require('./threads').parseAcp(recs.map((r, i) => ({ ...r, ts: new Date(1e12 + i).toISOString() })));
+      assert.deepStrictEqual(items.filter(x => x.role === 'tool').map(x => [x.name, x.output ?? null]), [['shell', '42']], 'flush + result is one row, not two');
     }
     // A clean SSE end (server closing an idle connection) must resubscribe, not fail the turn.
     const subs = [], sse = new OpenCodeSession('test', 'opencode', () => {});

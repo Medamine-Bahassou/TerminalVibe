@@ -804,7 +804,7 @@ async function acpSegment(seg, home) {
     fileStamp(file),
   ]);
   const agyCtx = agyStamp && agyStamp.size >= 0 ? await parseFile(agyFile, parseAgyContext, isAgyContextRow).catch(() => null) : null;
-  const src = { files: [acpStamp, ...(agyStamp ? [agyStamp] : [])], ...(own?._db ? { db: own._db } : {}) };
+  const src = { v: 2, files: [acpStamp, ...(agyStamp ? [agyStamp] : [])], ...(own?._db ? { db: own._db } : {}) };
   if (acpStamp.size < 0) return { sessionId, items: own?.items || [], ...(agyCtx ? { ctx: agyCtx, ...(agyCtx.model ? { model: agyCtx.model } : {}) } : {}), _src: src };
   let items = await parseFile(file, parseAcp);
   const acpCtx = items.ctx || null, acpMax = items.ctxMax || 0;
@@ -812,8 +812,22 @@ async function acpSegment(seg, home) {
   await backgroundTails(items);
   src.files.push(...await Promise.all(items.filter(x => x.bg?.status === 'running' && x.bg.file).map(x => fileStamp(x.bg.file))));
   // A terminal session continued in the chat: what was said before the chat started recording comes first.
+  // A session recorded from its first prompt (an OpenCode subagent) has that prompt in both places — the DB
+  // row is stamped just before chat-sdk records the same message, prefix ("You are a subagent…") and all — so
+  // the copies the recording starts with are dropped from the DB side instead of showing twice.
   const from = Date.parse(items[0]?.ts);
-  if (own && from) items = [...own.items.filter(x => Date.parse(x.ts) < from), ...items];
+  if (own && from) {
+    const pre = own.items.filter(x => Date.parse(x.ts) < from);
+    const sameMsg = (a, b) => {
+      if (a.role !== b.role || typeof a.text !== 'string' || typeof b.text !== 'string') return false;
+      const [ta, tb] = [a.text.trim(), b.text.trim()];
+      return ta === tb || (Math.min(ta.length, tb.length) >= 20 && (ta.includes(tb) || tb.includes(ta)));
+    };
+    let overlap = 0;
+    for (let k = Math.min(pre.length, items.length, 25); k > 0 && !overlap; k--)
+      if (pre.slice(-k).every((x, i) => sameMsg(x, items[i]))) overlap = k;
+    items = [...pre.slice(0, pre.length - overlap), ...items];
+  }
   // A subagent (OpenCode's task tool) has its own session transcript: the row shows its latest step.
   await Promise.all(items.filter(x => x.agent?.sessionId && /^[\w-]{8,64}$/.test(x.agent.sessionId)).map(async ({ agent }) => {
     try {
@@ -1048,6 +1062,7 @@ async function sourceFresh(src, old) {
   if (src.db) {
     const cur = await openCodeDbStamp(src.db.path);
     if (cur !== src.db.stamp) return false;
+    if (src.v !== 2) return false; // saved before the DB+ACP merge dropped their shared prompt: re-read once
   }
   return true;
 }
