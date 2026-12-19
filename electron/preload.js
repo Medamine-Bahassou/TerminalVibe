@@ -237,6 +237,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   browserAct: (id, act) => ipcRenderer.invoke('browser:act', id, act),
   browserEvaluate: (target, expression, timeoutMs) => ipcRenderer.invoke('browser:evaluate', target, expression, timeoutMs),
   browserInput: (target, op) => ipcRenderer.invoke('browser:input', target, op),
+  browserAgentLock: (target, blocked) => ipcRenderer.send('browser:agent-lock', target, blocked),
   onBrowserCursorEvent: (cb) => {
     const l = (_e, data) => cb(data);
     ipcRenderer.on('browser:cursor-event', l);

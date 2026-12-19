@@ -38,6 +38,7 @@ app.whenReady().then(async () => {
     const activateTerminal = (_, id) => { group.activeTermId = id; syncChatPanels(ws); };
     const syncThreadPanel = () => syncChatPanels(ws);
     const chatPanelSash = () => document.createElement('div'), focusSlot = () => {}, showCtxMenu = () => {};
+    const SETTINGS_ONLY = false, saveState = () => {};
     let badge = ''; const zoomBadge = m => { badge = m; };
     const escHtml = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
     ${helpers}
@@ -56,6 +57,16 @@ app.whenReady().then(async () => {
     // 2. Closing the only diff tab closes the panel.
     host._filePanel.querySelector('.cfp-tab:not(.cmb-side) .cfp-tab-x').click();
     check(!host._filePanel && !page.isConnected && !host.el.classList.contains('chat-file-open'), 'last diff tab did not close');
+
+    // 2b. A stale panel guest (its side chat closed or moved away) holds no panel open.
+    activateTerminal('ws', 'host');
+    host._panelGuest = 'gone'; syncChatPanels(ws);
+    check(!host._panelGuest, 'stale panel guest was not cleared: guest=' + host._panelGuest);
+    check(!host.el.classList.contains('chat-panel-host'), 'stale panel guest was not cleared: host class left');
+    toggleChatRightPanel(host);
+    check(host._panelGuest === 'side' && side.el.classList.contains('cmb-on'), 'toggle did not open the panel past a stale guest');
+    toggleChatRightPanel(host);
+    check(!host._panelGuest && group.activeTermId === 'host', 'toggle did not hide the panel again');
 
     // 3. Hide / show with only a diff open.
     curOwner = host; diff();

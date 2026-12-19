@@ -11467,7 +11467,8 @@
   function toggleChatRightPanel(t) {
     const host = chatRightPanelHost(t), ws = host && wsOf(host);
     if (!ws) return;
-    const shown = !!host._panelGuest || (!!host._filePanel?.isConnected && !host._rightHidden);
+    const grp = findGroupContainingTerm(ws.layout, host.id);
+    const shown = !!(host._panelGuest && grp?.terminals.some(g => g.id === host._panelGuest && chatPanelHost(g, grp) === host)) || (!!host._filePanel?.isConnected && !host._rightHidden);
     if (shown) {
       host._rightHidden = true;
       host._lastGuest = host._panelGuest; // a file tab on show: null
@@ -11674,6 +11675,7 @@
       if (activeHost) { activeHost._panelGuest = active.id; activeHost._rightHidden = false; (activeHost._sideOpen ||= new Set()).add(active.id); } // shown: a tab in the strip
       const host = activeHost || active;
       const guest = host?.threadHistory && group.terminals.find(g => g.id === host._panelGuest && chatPanelHost(g, group) === host);
+      if (host?.threadHistory && host._panelGuest && !guest) host._panelGuest = null; // its side chat was closed or moved out: no panel is shown for it
       for (const t of group.terminals) {
         const pair = !!guest && (t === host || t === guest);
         t.el?.classList.toggle('chat-panel-on', pair);
@@ -11691,7 +11693,7 @@
       if (host?.threadHistory) syncCombinedPanel(host, guest, group, ws);
       // The header's side panel button shows close while the right panel is open.
       const sideIcon = groupEl?.querySelector('.tg-side-panel i');
-      const panelOpen = !!(host?.threadHistory && (host._panelGuest || (host._filePanel?.isConnected && !host._rightHidden)));
+      const panelOpen = !!(guest || (host?.threadHistory && host._filePanel?.isConnected && !host._rightHidden)); // the panel actually shown, never a stale guest id
       if (sideIcon) sideIcon.className = 'ph ' + (panelOpen ? 'ph-panel-right-close' : 'ph-panel-right-open');
       groupEl?.querySelector('.tg-float')?.classList.toggle('panel-open', panelOpen); // sits left of the open panel
     };
@@ -16896,6 +16898,41 @@
     }, { passive: true });
     let lockBlocked = false;
     const guestSurface = () => container.querySelector('webview.browser-surface, iframe.browser-surface, .cfp-webview');
+    // Keyboard-focus separation while the agent owns this page: injected agent
+    // clicks grab the guest's OS focus (host activeElement becomes the webview),
+    // so the user's physical typing would land in the page, merged with the
+    // agent's input. Push the blocked state to main (its before-input-event
+    // guard forwards physical keys to the host), and after each act blur the
+    // surface + refocus the pane element the user was last in. Blur is the
+    // primitive that flips hasFocus back (host.focus() alone does not, for
+    // <webview> guests — verified empirically).
+    let lockPushed = null; // last blocked value sent to main; null = never sent
+    let hostFocusEl = null; // last focused host element outside the guest surface
+    document.addEventListener('focusin', e => {
+      const t = e.target;
+      if (!t || t === guestSurface() || t.tagName?.toLowerCase() === 'webview') return;
+      hostFocusEl = t;
+    }, true);
+    const pushAgentBlock = blocked => {
+      if (!window.electronAPI?.browserAgentLock || lockPushed === blocked) return;
+      let target = host._agentCursorNativeTarget || null;
+      const surf = guestSurface();
+      if (!target && surf?.tagName?.toLowerCase() === 'webview') {
+        try { const id = typeof surf.getWebContentsId === 'function' ? surf.getWebContentsId() : null; if (Number.isInteger(id)) target = { webContentsId: id }; } catch {}
+      }
+      if (!target && host._viewCreated && host.id) target = { viewId: host.id };
+      if (!target) return; // surface not attached yet; next refresh retries
+      lockPushed = blocked;
+      try { window.electronAPI.browserAgentLock(target, blocked); } catch {}
+    };
+    const restoreFocusAfterAgent = () => {
+      try { guestSurface()?.blur?.(); } catch {}
+      const el = hostFocusEl;
+      if (el && el.isConnected && el !== guestSurface() && (!el.checkVisibility || el.checkVisibility())) {
+        try { el.focus({ preventScroll: true }); } catch { try { el.focus(); } catch {} }
+      }
+    };
+    host._restoreFocusAfterAgent = restoreFocusAfterAgent;
     const refreshAgentLock = () => {
       // Locked for the whole workflow (first act step until finish:true / turn end),
       // not just while one act call executes: agentBusy drops between calls while the
@@ -16917,7 +16954,9 @@
       if (toggleBtn) { toggleBtn.textContent = host._tvUserUnlocked ? 'Lock page' : 'Unlock to interact'; toggleBtn.setAttribute('aria-pressed', String(!!host._tvUserUnlocked)); }
       if (blocked && !lockBlocked) { try { guestSurface()?.blur?.(); } catch {} }
       lockBlocked = blocked;
+      pushAgentBlock(blocked);
       agentTakeoverEl.hidden = !host._tvTakeover;
+      return blocked;
     };
     agentLockEl.querySelector('.tv-unlock-btn')?.addEventListener('click', e => {
       e.stopPropagation();
@@ -17324,6 +17363,7 @@
     // the agent pauses. Only the trail line (3s) and the action tooltip (5s) time out
     // after arriving (scheduleAgentFade below).
     const hideAgentCursorNow = () => {
+      const wasBlocked = (!!agentBusy || agentWorkflow) && !host._tvTakeover && !host._tvUserUnlocked;
       agentShowSeq++;
       agentPendingHide = false;
       agentPendingPulse = null;
@@ -17343,6 +17383,7 @@
       agentCursorEl.classList.remove('is-idle', 'is-pressed');
       agentLayer.classList.remove('show');
       refreshAgentLock();
+      if (wasBlocked) restoreFocusAfterAgent();
       setTrailPath('');
       setTimeout(() => { if (seq === agentShowSeq) agentLayer.hidden = true; }, 130);
     };
@@ -17700,8 +17741,11 @@
       const next = !!busy;
       const wasBusy = agentBusy;
       agentBusy = next;
-      if (next) { agentWorkflow = true; activeAgentCursorHosts.add(host); }
-      refreshAgentLock();
+      if (next) { agentWorkflow = true; activeAgentCursorHosts.add(host); lockPushed = null; }
+      const blockedNow = refreshAgentLock();
+      // Act finished but the workflow is still locked: hand keyboard focus back
+      // to the user's pane so their typing never merges into the agent's page.
+      if (!next && wasBusy && blockedNow) restoreFocusAfterAgent();
       if (wasBusy && !next && !agentLayer.hidden && (agentFollowBatch || agentFollow || agentAnnotations.size)) {
         scheduleFollow(16, agentFollowSeq);
       }

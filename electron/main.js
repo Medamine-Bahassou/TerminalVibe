@@ -2429,6 +2429,65 @@ ipcMain.handle('browser:evaluate', async (event, target, expression, timeoutMs) 
 // guest and replayed in the main window.
 let browserShortcuts = [];
 ipcMain.on('browser:shortcuts', (_e, list) => { browserShortcuts = Array.isArray(list) ? list : []; });
+// While an agent workflow owns a browser page (renderer-pushed blocked state), the
+// user's physical keys must never reach the guest: injected agent clicks grab the
+// guest's OS focus, which would merge the user's typing into the agent's page.
+// The guest before-input-event guards below swallow such keys from the guest and
+// deliver them to the host renderer (the user's own pane) instead; the agent's
+// synthetic keys (browser-input.js send sentinel) pass through untouched.
+// Forwarded keys are delivered on setImmediate, NOT synchronously inside the
+// guest's before-input-event: reentrant sendInputEvent during the guest's input
+// dispatch corrupts the forwarded event in the host (spurious Alt/ArrowLeft
+// keydowns — verified empirically). Queued FIFO, copied fields (Electron may
+// reuse the Input object after the handler returns).
+const guestKeyForwardQueue = [];
+let guestKeyForwardScheduled = false;
+function forwardGuestKeyToHost(wc, input) {
+  guestKeyForwardQueue.push({
+    wc,
+    input: {
+      type: input.type, key: input.key, code: input.code, keyCode: input.keyCode,
+      modifiers: input.modifiers ? [...input.modifiers] : [],
+      control: input.control, alt: input.alt, meta: input.meta, shift: input.shift,
+    },
+  });
+  if (guestKeyForwardScheduled) return;
+  guestKeyForwardScheduled = true;
+  setImmediate(() => {
+    guestKeyForwardScheduled = false;
+    const batch = guestKeyForwardQueue.splice(0, guestKeyForwardQueue.length);
+    for (const item of batch) deliverForwardedGuestKey(item.wc, item.input);
+  });
+}
+function deliverForwardedGuestKey(wc, input) {
+  let host = wc?.hostWebContents;
+  if (!host || host.isDestroyed()) { try { host = BrowserWindow.fromWebContents(wc)?.webContents; } catch {} }
+  if (!host || host.isDestroyed()) return;
+  // No host.focus() here either: focus is restored by the renderer's surface
+  // blur + refocus (and focusing during guest input dispatch retargets keys).
+  const mods = input.modifiers || [];
+  // before-input-event's Input carries key/code but no keyCode, and sendInputEvent
+  // without one mis-maps (verified: 'z' arrived as Alt). Translate via
+  // browser-input's resolveKey, the same mapping agent keys use.
+  let keyCode = input.keyCode, text = null;
+  try { const rk = browserInputMod().resolveKey(input.key || ''); keyCode = rk.keyCode || keyCode; text = rk.text; } catch {}
+  try { host.sendInputEvent({ type: input.type, keyCode, key: input.key, code: input.code, modifiers: mods }); } catch { return; }
+  // keyDown alone inserts no text; mirror browser-input's char synthesis so host
+  // text fields receive the character (xterm drives off keyDown either way).
+  if (input.type === 'keyDown' && text && !input.control && !input.meta && !input.alt) {
+    try { host.sendInputEvent({ type: 'char', keyCode: text, modifiers: mods }); } catch {}
+  }
+}
+function blockedGuestKeyGuard(wc, event, input) {
+  const mod = _browserInputMod;
+  if (mod?.isSyntheticDispatch?.(wc)) return false; // agent's own keys: pass
+  if (mod?.isAgentBlocked?.(wc) && (input.type === 'keyDown' || input.type === 'keyUp')) {
+    event.preventDefault();
+    forwardGuestKeyToHost(wc, input);
+    return true;
+  }
+  return false;
+}
 let _browserInputMod = null;
 const browserInputMod = () => _browserInputMod ??= require('./browser-input');
 function resolveAgentGuest(event, target) {
@@ -2481,6 +2540,13 @@ ipcMain.handle('browser:input', async (event, target, op) => {
     if (pending) sendNow(pending);
     else if (flushTimer) { clearTimeout(flushTimer); flushTimer = 0; }
   }
+});
+// Renderer pushes the agent-lock blocked state per guest (see attachAgentCursor).
+ipcMain.on('browser:agent-lock', (event, target, blocked) => {
+  try {
+    const wc = resolveAgentGuest(event, target);
+    browserInputMod().setAgentBlocked(wc, blocked === true);
+  } catch {}
 });
 ipcMain.handle('browser:capture', async (event, target, opts = {}) => {
   const wc = resolveAgentGuest(event, target);
@@ -2752,6 +2818,9 @@ function createBrowserView(id, url) {
   // Agent/user navigations must not be cancelled by a page's beforeunload prompt (Draw.io-style
   // guards auto-cancel embedder navigations, which reads as a hang).
   try { gc.on('will-prevent-unload', e => { e.preventDefault(); }); } catch {}
+  // Blocked agent workflow: physical keys go to the host pane, never the guest
+  // (view guests have no other before-input-event handler).
+  gc.on('before-input-event', (event, input) => { blockedGuestKeyGuard(gc, event, input); });
   const sendEvent = (evt, data) => {
     if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) mainWindow.webContents.send('browser:event', { id, evt, ...data });
   };
@@ -2964,6 +3033,7 @@ app.whenReady().then(async () => {
       };
       wc.on('zoom-changed', (_e, dir) => zoomBy(dir === 'in' ? 0.5 : -0.5));
       wc.on('before-input-event', (event, input) => {
+        if (blockedGuestKeyGuard(wc, event, input)) return;
         if (_browserInputMod?.isAgentInputActive(wc)) return;
         const zoomKey = input.type === 'keyDown' && (input.control || input.meta) && !input.alt
           ? { '=': 0.5, '+': 0.5, '-': -0.5, '0': 0 }[input.key] : undefined;

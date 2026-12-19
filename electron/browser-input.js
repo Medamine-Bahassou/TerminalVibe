@@ -4,7 +4,7 @@
 // isTrusted: true, CSS :hover/:active, setPointerCapture, Tab focus traversal,
 // native editing, zoom-accurate coordinates, and cross-origin iframe targeting.
 
-const { clipboard } = require('electron');
+const { clipboard, BrowserWindow } = require('electron');
 const { compileStroke } = require('./draw-path');
 
 const IS_MAC = process.platform === 'darwin';
@@ -54,7 +54,7 @@ const guestStates = new WeakMap(); // webContents -> { x, y, buttons: Set, mods:
 function getState(wc) {
   let st = guestStates.get(wc);
   if (!st) {
-    st = { x: 0, y: 0, moved: false, buttons: new Set(), mods: new Set(), keys: new Set(), activeCount: 0, suppressUntil: 0 };
+    st = { x: 0, y: 0, moved: false, buttons: new Set(), mods: new Set(), keys: new Set(), activeCount: 0, suppressUntil: 0, agentBlocked: false, syntheticDepth: 0 };
     guestStates.set(wc, st);
     wc.once?.('destroyed', () => guestStates.delete(wc));
   }
@@ -64,6 +64,29 @@ function getState(wc) {
 function isAgentInputActive(wc) {
   const st = wc && guestStates.get(wc);
   return !!(st && (st.activeCount > 0 || st.suppressUntil > Date.now()));
+}
+
+// True only synchronously inside our own sendInputEvent call. The main process's
+// before-input-event guard uses this to tell the agent's synthetic keys apart
+// from the user's physical keys (indistinguishable by isAgentInputActive alone,
+// which also spans the sleeps between synthetic events).
+function isSyntheticDispatch(wc) {
+  const st = wc && guestStates.get(wc);
+  return !!(st && st.syntheticDepth > 0);
+}
+
+// Blocked workflow (agent driving, user locked out of the page) as pushed by the
+// renderer. While blocked, the user's physical keyboard must never reach the
+// guest and agent input must not keep the guest's OS focus (injected clicks grab
+// it, merging the user's typing into the page). See main.js before-input-event.
+function isAgentBlocked(wc) {
+  const st = wc && guestStates.get(wc);
+  return !!(st && st.agentBlocked);
+}
+
+function setAgentBlocked(wc, blocked) {
+  if (!wc || wc.isDestroyed?.()) return;
+  getState(wc).agentBlocked = !!blocked;
 }
 
 function normalizeButton(raw) {
@@ -226,7 +249,9 @@ function withClipboardPaste(text, fn) {
 
 function send(wc, event) {
   if (!wc || wc.isDestroyed?.()) throw new Error('Browser page was closed during input');
-  wc.sendInputEvent(event);
+  const st = getState(wc);
+  st.syntheticDepth++;
+  try { wc.sendInputEvent(event); } finally { st.syntheticDepth--; }
 }
 
 async function moveAlong(wc, st, fromX, fromY, toX, toY, segments, durationMs, extraMods, z, emit, label) {
@@ -336,6 +361,11 @@ async function releaseAll(wc) {
   }
 }
 
+// Only paste needs the guest's real WebContents focus (wc.paste() acts on the
+// focused element). sendInputEvent keys and wc.insertText() land in the guest's
+// active element without it — verified empirically — so keyboard ops must NOT
+// call this: focusing the guest steals OS focus from the user's own pane and
+// routes their physical typing into the page, merged with the agent's input.
 function ensureFocus(wc, op) {
   if (op.focus === false) return;
   try { if (typeof wc.isFocused === 'function' && wc.isFocused()) return; } catch {}
@@ -539,7 +569,6 @@ async function execSingleOp(wc, st, op, z, onEvent) {
     return { ok: true, x: st.x, y: st.y };
   }
   if (kind === 'keyDown') {
-    ensureFocus(wc, op);
     const spec = parseKeySpec(op.key, op.modifiers);
     if (emit) emit({ kind: 'key', action: 'keyDown', key: op.key, x: op.x, y: op.y, zoom: z, label: op.label });
     if (spec.modName) {
@@ -581,7 +610,6 @@ async function execSingleOp(wc, st, op, z, onEvent) {
     return { ok: true, keyCode: spec.keyCode, heldMods: [...st.mods], heldKeys: [...st.keys] };
   }
   if (kind === 'press') {
-    ensureFocus(wc, op);
     const spec = parseKeySpec(op.key, op.modifiers);
     const repeat = Math.max(1, Math.min(50, Math.round(Number(op.repeat)) || 1));
     const holdMs = Math.max(0, Math.min(5000, Number(op.holdMs) || 0));
@@ -593,7 +621,6 @@ async function execSingleOp(wc, st, op, z, onEvent) {
     return { ok: true, keyCode: spec.keyCode, repeat };
   }
   if (kind === 'type') {
-    ensureFocus(wc, op);
     const text = String(op.text ?? '');
     const clear = op.clear === true;
     const delayMs = Math.max(0, Math.min(200, Number(op.delayMs) || 0));
@@ -688,7 +715,18 @@ async function runBrowserInputNow(wc, op, onEvent) {
   } finally {
     st.activeCount = Math.max(0, st.activeCount - 1);
     st.suppressUntil = Math.max(st.suppressUntil, Date.now() + 80);
+    // Blocked workflow: injected clicks/paste grab the guest's OS focus, which
+    // would route the user's physical typing into the page. Hand focus back to
+    // the host renderer after every op (the renderer's surface blur + refocus
+    // is the stronger half for <webview> guests; this covers view guests).
+    if (st.agentBlocked && !wc.isDestroyed?.()) {
+      try {
+        const host = wc.hostWebContents && !wc.hostWebContents.isDestroyed() ? wc.hostWebContents : null;
+        if (host) host.focus();
+        else BrowserWindow?.fromWebContents?.(wc)?.webContents?.focus?.();
+      } catch {}
+    }
   }
 }
 
-module.exports = { runBrowserInput, releaseAll, isAgentInputActive, parseKeySpec, resolveKey };
+module.exports = { runBrowserInput, releaseAll, isAgentInputActive, isSyntheticDispatch, isAgentBlocked, setAgentBlocked, parseKeySpec, resolveKey };
