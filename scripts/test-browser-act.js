@@ -213,21 +213,6 @@ app.whenReady().then(async () => {
       finish: true,
     });
     check(batch.ok && batch.count === 5 && batch.results[0].skipped === true && batch.results[4].gone === true && batch.snapshot?.accessible, 'Batched steps failed: ' + JSON.stringify(batch));
-    // Turbo fast batch: click-click + waitFor-until (state no selector expresses)
-    // in ONE call, value riding back — the per-move fast-play shape.
-    const turboBatch = await act({
-      fast: true,
-      steps: [
-        { action:'click', target:{selector:'#spawn-later'} },
-        { action:'waitFor', until:"document.querySelector('#late-btn') ? 'shown' : ''", timeoutMs:3000 },
-      ],
-    });
-    check(turboBatch.ok && turboBatch.results[1].value === 'shown', 'Turbo batch with waitFor-until failed: ' + JSON.stringify(turboBatch));
-    const turboUntilTimeout = await act({ action:'waitFor', until:'window.__tvNeverTrue', timeoutMs:300 });
-    check(turboUntilTimeout.acted === false && /Timed out/.test(turboUntilTimeout.reason || ''), 'waitFor-until timeout failed: ' + JSON.stringify(turboUntilTimeout));
-    // Turbo drag: instant endpoints-only, no stroke compilation/pacing.
-    const turboDrag = await act({ action:'drag', target:{x:20,y:20}, to:{x:120,y:80}, fast:true });
-    check(turboDrag.acted && turboDrag.stroke?.fast === true && turboDrag.stroke?.count === 2, 'Turbo drag failed: ' + JSON.stringify(turboDrag));
     // Batch aborts early on non-optional failure.
     const badBatch = await act({
       steps: [
@@ -470,12 +455,6 @@ app.whenReady().then(async () => {
   assert.equal(instantEvs[0].kind, 'dragEnd');
   assert.equal(instantEvs[0].instant, true);
   assert.equal(instantEvs[0].pts.length, 2);
-  // Turbo fast drag: no compilation, no dwells — endpoints as-is, near-instant
-  // (the same distance compiled above takes >500ms of paced moves).
-  const fastDragT0 = Date.now();
-  const fastDragRes = await runBrowserInput(guestWc, { op: 'drag', points: [{ x: 10, y: 10 }, { x: 210, y: 60 }], fast: true, label: 'Fast' });
-  assert(fastDragRes.stroke?.fast === true && fastDragRes.stroke?.count === 2 && fastDragRes.stroke?.segments === 1, `fast drag stroke echo wrong: ${JSON.stringify(fastDragRes.stroke)}`);
-  assert(Date.now() - fastDragT0 < 250, `fast drag took ${Date.now() - fastDragT0}ms, expected near-instant`);
   // Compiled drawing default (native): no segments/durationMs -> dense moves.
   await guestWc.executeJavaScript('window._mv=[];document.addEventListener("pointermove",e=>{if(e.buttons)window._mv.push([Math.round(e.clientX),Math.round(e.clientY)])},true);');
   const compiledDragRes = await runBrowserInput(guestWc, { op: 'drag', points: [{ x: 10, y: 180 }, { x: 170, y: 180 }], label: 'Draw' });

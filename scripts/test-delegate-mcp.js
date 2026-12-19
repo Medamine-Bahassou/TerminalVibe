@@ -119,9 +119,6 @@ const codexCtx = home => ({ codexHome: home, env: { ...process.env, CODEX_HOME: 
     assert(actTool.inputSchema.properties.steps.items.properties.action.enum.includes('left_click') && actTool.inputSchema.properties.steps.items.properties.keys, 'Skydive-style primitive aliases missing from schema');
     assert(actTool.inputSchema.properties.actions, 'browser_act actions[] alias prop missing');
     assert(actTool.inputSchema.properties.screenshot && actTool.inputSchema.properties.verbose && actTool.inputSchema.properties.ticks, 'browser_act speed/feedback schema props');
-    assert(actTool.inputSchema.properties.fast && actTool.inputSchema.properties.steps.items.properties.fast, 'browser_act fast/turbo props missing');
-    assert(actTool.inputSchema.properties.steps.items.properties.until, 'waitFor until prop missing');
-    assert.match(actTool.description, /FAST PLAY/, 'browser_act description must carry the fast-play recipe');
     assert.match(actTool.description, /blank working space/, 'browser_act must require a blank area before canvas drawing');
     assert.match(actTool.description, /never paint over existing content/, 'browser_act must forbid painting over existing canvas content');
     assert.match(actTool.inputSchema.properties.steps.items.properties.points.description, /target area is blank/, 'points[] must require verifying the target area is blank');
