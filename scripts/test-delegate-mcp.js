@@ -124,6 +124,18 @@ const codexCtx = home => ({ codexHome: home, env: { ...process.env, CODEX_HOME: 
     assert.match(actTool.inputSchema.properties.steps.items.properties.points.description, /target area is blank/, 'points[] must require verifying the target area is blank');
     assert.match(init.result.instructions, /blank area \(new\/clear\/pan/, 'server instructions must carry the blank-space rule');
     assert(actTool.inputSchema.properties.tabId, 'browser_act tabId prop missing');
+    // Turbo mode + in-guest waitFor.until schema surface (top-level via STEP_SCHEMA spread, and per-step).
+    for (const scope of ['top', 'step']) {
+      const props = scope === 'top' ? actTool.inputSchema.properties : actTool.inputSchema.properties.steps.items.properties;
+      assert.equal(props.fast?.type, 'boolean', `${scope} fast prop missing`);
+      assert.equal(props.turbo?.type, 'boolean', `${scope} turbo prop missing`);
+      assert.equal(props.until?.type, 'string', `${scope} until prop missing`);
+      assert.match(props.until.description, /~8ms/, `${scope} until must document in-guest ~8ms polling`);
+      assert.match(props.until.description, /result\.value/, `${scope} until must document result.value`);
+      assert.match(props.fast.description, /hit-test/, `${scope} fast must document skipped hit-test`);
+    }
+    assert.match(actTool.description, /TURBO/, 'browser_act description must carry the turbo recipe');
+    assert.match(actTool.description, /until:/, 'browser_act description must document waitFor until');
     const navTool2 = listed.result.tools.find(t => t.name === 'browser_navigate');
     assert(navTool2.inputSchema.properties.tabId && navTool2.inputSchema.properties.newTab, 'browser_navigate tabId/newTab props missing');
     assert(listed.result.tools.find(t => t.name === 'browser_read').inputSchema.properties.tabId, 'browser_read tabId prop missing');

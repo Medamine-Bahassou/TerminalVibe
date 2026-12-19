@@ -26,6 +26,22 @@ const PROVIDERS = path.join(require('os').homedir(), '.terminalvibe', 'providers
 // The chat finds a call's subagent by this key (threads.js delegatedSubagents computes the same one).
 // ponytail: two calls with the same harness + prompt share a key, the latest run wins; add a call id if that matters.
 const delegateKey = (harness, prompt) => crypto.createHash('sha1').update(`${harness}\0${prompt}`).digest('hex').slice(0, 20);
+const IMG_EXTS = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/gif': 'gif', 'image/webp': 'webp' };
+// A screenshot also lands on disk (the chat thread's images folder, where pasted images live) so the
+// chat can show the saved file under the tool call, not just hand the pixels to the model. Best-effort:
+// a failed save never fails the screenshot itself.
+function saveScreenshotImage(data, mimeType, paneId) {
+  try {
+    const ext = IMG_EXTS[mimeType] || 'png';
+    const name = `screenshot-${new Date().toISOString().replace(/[:.]/g, '-')}-${crypto.randomBytes(3).toString('hex')}.${ext}`;
+    const dir = /^[\w-]{1,64}$/.test(paneId || '') ? path.join(dataDir(), 'threads', paneId, 'images')
+      : path.join(dataDir(), 'images');
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, name);
+    fs.writeFileSync(file, Buffer.from(String(data), 'base64'));
+    return file;
+  } catch { return null; }
+}
 
 function childArgs(harness, { prompt, model }, access) {
   if (harness === 'codex') {
@@ -63,7 +79,7 @@ function onChildEvent(harness, ev, run) {
       const s = part.state, input = s.input || {};
       run.record({ role: 'tool', name: String(part.tool || 'tool'), summary: clip(s.title || input.command || input.filePath || input.path || input.pattern || input.url || input.description || ''),
         detail: clip(typeof input === 'string' ? input : JSON.stringify(input, null, 2), 4000),
-        ...(s.status === 'error' ? { error: true, output: String(s.error || '') } : { output: clip(String(s.output ?? ''), 64000) }) });
+        ...(s.status === 'error' ? { error: true, output: String(s.error || '') } : { output: clip(String(s.output ?? (Array.isArray(s.content) ? s.content.map(c => c?.text || '').filter(Boolean).join('\n') : '')), 64000) }) });
     } else if (ev.type === 'error') run.error = ev.error?.data?.message || ev.error?.message || ev.error?.name || 'OpenCode failed';
   } else {
     if (ev.type === 'system' && ev.subtype === 'init' && ev.session_id) run.session(ev.session_id);
@@ -471,7 +487,7 @@ const CANCEL_SUBAGENT_TOOL = {
 const SKILL = 'terminalvibe-orchestration';
 const skillDir = () => [process.env.TERMINALVIBE_SKILL_DIR, path.join(__dirname, '..', 'skills', SKILL), path.join(__dirname, '..', '..', 'skills', SKILL)]
   .find(dir => dir && fs.existsSync(path.join(dir, 'SKILL.md')));
-const INSTRUCTIONS = 'Inside TerminalVibe: for browser control, call browser_navigate/browser_read/browser_act/browser_screenshot/browser_close_tab (batch steps[], inline read:true, finish:true). For canvas drawing, screenshot, secure a blank area (new/clear/pan to empty space), then paint — never over existing content. '
+const INSTRUCTIONS = 'Inside TerminalVibe: for browser control, call browser_navigate/browser_read/browser_act/browser_screenshot/browser_close_tab (batch steps[], inline read:true, finish:true). browser_screenshot saves (savedTo, shown in chat). For canvas drawing, screenshot, secure a blank area (new/clear/pan to empty space), then paint — never over existing content. '
   + 'For panes/splits/tabs/secrets (never ask plaintext secrets), call orchestration_guide first. For subagents, use delegate_task (background:true; poll/fetch/cancel subagents).';
 
 // ── Persistent loopback RPC client for direct browser control (zero Node cold-start) ──
@@ -586,7 +602,7 @@ const RECT_SCHEMA = {
 };
 const SCREENSHOT_OPTS_SCHEMA = {
   type: ['boolean', 'object'],
-  description: 'Pass true or {format:"jpeg"|"png",quality:10-100,maxWidth:100-2560,rect:{x,y,width,height}} to capture a screenshot inline (runs in parallel with read when both are passed).',
+  description: 'Pass true or {format:"jpeg"|"png",quality:10-100,maxWidth:100-2560,rect:{x,y,width,height},save:true} to capture a screenshot inline (runs in parallel with read when both are passed). Inline screenshots are model feedback only; save:true also writes a copy to disk and returns screenshot.savedTo, which the chat shows.',
 };
 const MODIFIERS_SCHEMA = {
   type: 'array', items: { type: 'string' }, maxItems: 8,
@@ -621,6 +637,9 @@ const STEP_SCHEMA = {
     steps: { type: 'integer', description: 'wheel (inside steps[] batch): alias for ticks (1–40, default 1).' },
     ms: { type: 'integer' }, gone: { type: 'boolean' }, enabled: { type: 'boolean' },
     urlContains: { type: 'string', description: 'waitFor: substring that document.location.href must contain.' },
+    until: { type: 'string', description: 'waitFor: JS expression polled INSIDE the guest (~8ms, one injected CSP-safe program — no host round-trips, no page eval) until truthy or timeoutMs (0–15000, default 5000). The truthy value returns as result.value (serialized, truncated at 2000 chars). Expression may be a value, a function, or a promise (a never-settling promise still ends at the deadline). Cannot combine with target/urlContains/gone/enabled. Use for page state no selector expresses, e.g. until:"window.__ready && document.querySelectorAll(\'[data-ready]\').length".' },
+    fast: { type: 'boolean', description: 'Turbo mode for this step (or top-level for the whole call): skip the hit-test pre-flight guest round-trip, cursor animation/follow, drag stroke compilation+pacing, hover/move interpolation (single discrete event), click/wheel/press inter-event dwells, and type per-character delayMs. Trusted native events are still dispatched in order — only the human-looking pacing is dropped (same-tick wheel ticks may coalesce into one DOM event; total delta is preserved). Step-level fast/turbo inherits from top-level fast/turbo; for canvas drawing prefer the compiled path (fast drags emit only your polyline vertices).' },
+    turbo: { type: 'boolean', description: 'Alias for fast (turbo mode).' },
     timeoutMs: { type: 'number' },
     wait: { type: ['boolean', 'string'], description: 'back/forward/reload: wait for load (default true).' },
     optional: { type: 'boolean', description: 'If true, skip without aborting when the target is not found.' },
@@ -670,7 +689,7 @@ const BROWSER_TOOLS = [
   },
   {
     name: 'browser_act',
-    description: 'Drive the embedded browser with real trusted Chromium mouse & keyboard input (isTrusted:true, CSS :hover, setPointerCapture, zoom-accurate, open shadow DOM) and a live Skydive cursor. Run one action or batch 1–100 via steps[]. Mouse: click (left/right/middle, clickCount 1–3, modifiers), dblclick, hover, move, mouseDown, mouseUp, drag (target→to or points[] polyline — for canvas drawing FIRST screenshot the target area and secure a blank working space before the first stroke: canvas apps often restore prior content, so if the page already has drawings/shapes and the task is a fresh creation (not annotate/edit), open a new document or clear it (its New/Clear, or select-all + Delete with a probe verifying the scene/element count reaches 0) or pan/zoom to a screenshot-proven empty region, then re-screenshot and recompute anchors; never paint over existing content to save space, and never clear when the task is to edit/add to existing work — then draw only in a verified-empty sub-area beside it. Keep the drawing clear of UI panels/toolbars occluding the canvas (dismiss the panel or shift the bounding box) and check each drag hit. Then use points[] with endpoints/corners only for straight edges, return to start to close shapes, omit segments/durationMs so strokes auto-compile, and screenshot-verify between strokes; HTML5 DnD auto on draggable), wheel (dx/dy/modifiers for canvas pan & Ctrl+wheel zoom), scroll. Keyboard: type (target optional — types at caret when focused; delayMs for per-key), paste (trusted clipboard paste without clobbering user clipboard), press (keys & chords like Ctrl+Shift+z/Mod+a, repeat, holdMs), keyDown, keyUp, release. Forms & flow: select, check, back, forward, reload, wait, waitFor (gone/enabled/urlContains), comment. Pass finish:true on the final step to release held keys/buttons and hide the cursor. Per-step results report dispatched (events sent), hit {tag,label,rect} for point/drag steps, viewport/zoom, and outOfViewport; acted:false with a reason when a point hits nothing or falls outside the viewport. For canvas apps add "probe":"<JS expression>" to a step to verify it actually changed page state (unchanged probe ⇒ acted:false/noEffect and the batch aborts), and/or "checkpoint":{read|screenshot|probe} to capture feedback mid-batch instead of only at the end — never fire long unverified batches on canvas pages. Destructive presses (Delete/Backspace) REQUIRE a probe on the same step so the deletion is verified before/after.',
+    description: 'Drive the embedded browser with real trusted Chromium mouse & keyboard input (isTrusted:true, CSS :hover, setPointerCapture, zoom-accurate, open shadow DOM) and a live Skydive cursor. Run one action or batch 1–100 via steps[]. Mouse: click (left/right/middle, clickCount 1–3, modifiers), dblclick, hover, move, mouseDown, mouseUp, drag (target→to or points[] polyline — for canvas drawing FIRST screenshot the target area and secure a blank working space before the first stroke: canvas apps often restore prior content, so if the page already has drawings/shapes and the task is a fresh creation (not annotate/edit), open a new document or clear it (its New/Clear, or select-all + Delete with a probe verifying the scene/element count reaches 0) or pan/zoom to a screenshot-proven empty region, then re-screenshot and recompute anchors; never paint over existing content to save space, and never clear when the task is to edit/add to existing work — then draw only in a verified-empty sub-area beside it. Keep the drawing clear of UI panels/toolbars occluding the canvas (dismiss the panel or shift the bounding box) and check each drag hit. Then use points[] with endpoints/corners only for straight edges, return to start to close shapes, omit segments/durationMs so strokes auto-compile, and screenshot-verify between strokes; HTML5 DnD auto on draggable), wheel (dx/dy/modifiers for canvas pan & Ctrl+wheel zoom), scroll. Keyboard: type (target optional — types at caret when focused; delayMs for per-key), paste (trusted clipboard paste without clobbering user clipboard), press (keys & chords like Ctrl+Shift+z/Mod+a, repeat, holdMs), keyDown, keyUp, release. Forms & flow: select, check, back, forward, reload, wait, waitFor (target/gone/enabled/urlContains, or until:"<JS expression polled in the guest ~8ms until truthy; truthy value returns as result.value>"), comment. TURBO: pass fast:true (alias turbo:true) top-level (whole call) or per-step to skip the hit-test pre-flight round-trip, cursor animation, drag pacing/compilation, and hover/input dwells — trusted events still fire in order, just without human pacing; ideal for long deterministic native batches (form fills, board-game moves, repeated clicks) and for waitFor until polls. Pass finish:true on the final step to release held keys/buttons and hide the cursor. Per-step results report dispatched (events sent), hit {tag,label,rect} for point/drag steps, viewport/zoom, and outOfViewport; acted:false with a reason when a point hits nothing or falls outside the viewport. For canvas apps add "probe":"<JS expression>" to a step to verify it actually changed page state (unchanged probe ⇒ acted:false/noEffect and the batch aborts), and/or "checkpoint":{read|screenshot|probe} to capture feedback mid-batch instead of only at the end — never fire long unverified batches on canvas pages. Destructive presses (Delete/Backspace) REQUIRE a probe on the same step so the deletion is verified before/after.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -706,7 +725,7 @@ const BROWSER_TOOLS = [
   },
   {
     name: 'browser_screenshot',
-    description: 'Capture a screenshot image of the embedded browser page (great for inspecting canvases, diagrams, icons, and layouts). Returns an image block plus coords metadata {viewport (full CSS size), image {w,h}, scale (image px per CSS px — divide image pixels by scale to get act CSS coordinates), zoom, dpr?, rect? (CSS clip when clipped)}.',
+    description: 'Capture a screenshot image of the embedded browser page (great for inspecting canvases, diagrams, icons, and layouts). Also saves a copy to disk and returns its path as savedTo, which the chat shows under the call — so to show the user a screenshot ("take/show a screenshot"), just call this standalone. Returns an image block plus coords metadata {viewport (full CSS size), image {w,h}, scale (image px per CSS px — divide image pixels by scale to get act CSS coordinates), zoom, dpr?, rect? (CSS clip when clipped), savedTo?}.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -716,6 +735,7 @@ const BROWSER_TOOLS = [
         quality: { type: 'integer', description: 'JPEG quality 10–100 (default 65).' },
         maxWidth: { type: 'integer', description: 'Max image width in px 100–2560 (default 1024).' },
         rect: RECT_SCHEMA,
+        save: { type: 'boolean', description: 'Save a copy to disk and return savedTo (default true; the chat shows the saved file).' },
       },
     },
     annotations: { title: 'Screenshot browser page', readOnlyHint: true, destructiveHint: false, openWorldHint: true },
@@ -784,11 +804,15 @@ async function handle(msg) {
       const res = await callBrowserRpc(BROWSER_TOOL_MAP[params.name], params.arguments || {});
       if (params.name === 'browser_screenshot' && res && typeof res.data === 'string' && typeof res.mimeType === 'string') {
         const { data, mimeType, ...meta } = res;
-        return send({ id, result: { content: [{ type: 'image', data, mimeType }, { type: 'text', text: JSON.stringify(meta) }], isError: false } });
+        const savedTo = params.arguments?.save === false ? null : saveScreenshotImage(data, mimeType, res.paneId || params.arguments?.paneId);
+        return send({ id, result: { content: [{ type: 'image', data, mimeType }, { type: 'text', text: JSON.stringify({ ...meta, ...(savedTo ? { savedTo } : {}) }) }], isError: false } });
       }
       if ((params.name === 'browser_act' || params.name === 'browser_navigate') && res?.screenshot && typeof res.screenshot.data === 'string' && typeof res.screenshot.mimeType === 'string') {
         const { data, mimeType, ...shotMeta } = res.screenshot;
-        return send({ id, result: { content: [{ type: 'image', data, mimeType }, { type: 'text', text: JSON.stringify({ ...res, screenshot: shotMeta }) }], isError: false } });
+        const shotOpts = params.arguments?.screenshot;
+        const savedTo = shotOpts && typeof shotOpts === 'object' && shotOpts.save === true
+          ? saveScreenshotImage(data, mimeType, res.paneId || params.arguments?.paneId) : null;
+        return send({ id, result: { content: [{ type: 'image', data, mimeType }, { type: 'text', text: JSON.stringify({ ...res, screenshot: { ...shotMeta, ...(savedTo ? { savedTo } : {}) } }) }], isError: false } });
       }
       return send({ id, result: { content: [{ type: 'text', text: JSON.stringify(res) }], isError: false } });
     } catch (err) {
@@ -875,4 +899,4 @@ if (require.main === module) {
   process.on('SIGINT', quit);
 }
 
-module.exports = { delegateKey, childArgs, listModels, normalizeModel, OPENUI_BRIEF, ORCHESTRATION_INSTRUCTIONS: INSTRUCTIONS };
+module.exports = { delegateKey, childArgs, listModels, normalizeModel, OPENUI_BRIEF, ORCHESTRATION_INSTRUCTIONS: INSTRUCTIONS, saveScreenshotImage };

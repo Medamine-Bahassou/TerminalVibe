@@ -99,6 +99,42 @@ async function mainHandlerTests() {
     assert.ok(Date.now() - t0 < 8000, 'main evaluate timeout took too long');
     console.log(' - main execGuest/evaluate: unwrap __tvError + timeout ok');
   }
+  // browser:act waitUntil (WebContentsView path): builds the in-guest polling
+  // program, validates the expression, unwraps __tvError.
+  {
+    const handlers = {};
+    let lastProgram = '';
+    let mode2 = 'ok';
+    const fakeWc = {
+      isDestroyed: () => false, on: () => {},
+      executeJavaScript: async program => {
+        lastProgram = String(program);
+        if (lastProgram.includes('BOOMWAIT')) return { __tvError: 'Error: boom-wait\n    at guest (x.js:1:1)' };
+        return mode2 === 'missing' ? { __tvOk: true, found: true, value: 'mv-ok' } : { __tvOk: true, found: false, timedOut: true };
+      },
+    };
+    const bviews = new Map([['v1', { webContents: fakeWc }]]);
+    const loadActSlice = req => {
+      for (const k of Object.keys(handlers)) delete handlers[k];
+      loadSlice("ipcMain.handle('browser:act'", "// Keys pressed inside a <webview>", {
+        ipcMain: { handle: (n, f) => { handlers[n] = f; } },
+        mainWindow: { webContents: senderWc }, bviews, webContents: { fromId: () => null },
+        require: req, setTimeout, clearTimeout, console,
+      });
+    };
+    loadActSlice(() => actMod);
+    const actHandler = handlers['browser:act'];
+    assert.equal(typeof actHandler, 'function', 'browser:act handler missing (slice)');
+    const wres = await actHandler({ sender: senderWc }, 'v1', { phase: 'waitUntil', until: 'window.__ready && "mv-ok"', timeoutMs: 2000 });
+    assert.deepEqual(wres, { __tvOk: true, found: false, timedOut: true });
+    assert.ok(lastProgram.includes('window.__ready'), 'waitUntil program must inline the expression');
+    assert.ok(lastProgram.includes('setTimeout'), 'waitUntil program must poll in-guest');
+    await assert.rejects(() => actHandler({ sender: senderWc }, 'v1', { phase: 'waitUntil', until: '   ', timeoutMs: 100 }), /until expression/, 'waitUntil must validate the expression');
+    await assert.rejects(() => actHandler({ sender: senderWc }, 'v1', { phase: 'waitUntil', until: 'BOOMWAIT', timeoutMs: 100 }), /boom-wait/, 'waitUntil must unwrap __tvError');
+    loadActSlice(() => ({}));
+    await assert.rejects(() => handlers['browser:act']({ sender: senderWc }, 'v1', { phase: 'waitUntil', until: 'true', timeoutMs: 100 }), /lacks waitFor until support/, 'waitUntil must name the missing builder');
+    console.log(' - main browser:act waitUntil: program build + validation + __tvError unwrap ok');
+  }
   // browser:capture timeout + UnknownViz retry + empty-frame rejection
   {
     const handlers = {};
@@ -118,7 +154,7 @@ async function mainHandlerTests() {
     };
     const bviews = new Map([['v1', { webContents: fakeWc }]]);
     loadSlice('function resolveAgentGuest', "// A browser tab's DevTools render", {
-      ipcMain: { handle: (n, f) => { handlers[n] = f; } },
+      ipcMain: { handle: (n, f) => { handlers[n] = f; }, on: () => {} },
       mainWindow: { webContents: senderWc }, bviews, webContents: { fromId: () => null },
       setTimeout, clearTimeout, console,
     });
@@ -254,6 +290,7 @@ app.whenReady().then(async () => {
     const snapshotBrowserPage = ${snapshot.toString()};
     const actOnBrowserPage = ${actOnBrowserPage.toString()};
     const browserEvalProgram = ${browserEvalProgram.toString()};
+    const browserWaitUntilProgram = ${actMod.browserWaitUntilProgram.toString()};
     const surface = document.createElement('webview');
     surface.className = 'browser-surface';
     surface.style.cssText = 'display:flex;width:1000px;height:620px';
@@ -320,6 +357,14 @@ app.whenReady().then(async () => {
     check((await ev({ expression:'document.title' })).value === 'CSPPage', 'CSP evaluate title failed');
     check((await ev({ expression:'(()=>{window.__ev=7;return 7})()' })).value === 7, 'CSP evaluate program failed');
     check((await act({ action:'click', target:{ selector:'#go2' } })).acted && (await guest('window.n2')) === 1, 'CSP act failed');
+    // waitFor until + turbo fast click under no-'unsafe-eval' CSP: the injected
+    // program is interpolated once (no page eval), polled in-guest.
+    const cspUntil = await act({ action:'waitFor', until:'window.n2 === 1 && "csp-ready"', timeoutMs:2000 });
+    check(cspUntil.acted && cspUntil.value === 'csp-ready', 'CSP waitFor until failed: ' + JSON.stringify(cspUntil));
+    const cspUntilTimeout = await act({ action:'waitFor', until:'false', timeoutMs:200, optional:true });
+    check(!cspUntilTimeout.acted && cspUntilTimeout.skipped === true, 'CSP until timeout/optional wrong: ' + JSON.stringify(cspUntilTimeout));
+    const cspFast = await act({ action:'click', target:{ selector:'#go2' }, fast:true });
+    check(cspFast.acted && (await guest('window.n2')) === 2, 'CSP turbo click failed: ' + JSON.stringify(cspFast));
     let nestedEval = 'value';
     try { const r = await ev({ expression:'eval("1+1")' }); check(r.value === 2, 'nested eval value wrong'); }
     catch (e) { nestedEval = /EvalError|Content Security|unsafe-eval|eval/i.test(String(e.message || e)) ? 'page-CSP-blocked (recorded)' : 'OTHER: ' + e.message; check(nestedEval.startsWith('page-CSP'), 'nested eval failed unexpectedly: ' + e.message); }

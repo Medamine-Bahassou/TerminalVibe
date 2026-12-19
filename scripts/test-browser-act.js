@@ -60,6 +60,7 @@ app.whenReady().then(async () => {
     const snapshotBrowserPage = ${snapshot.toString()};
     const actOnBrowserPage = ${actOnBrowserPage.toString()};
     const browserEvalProgram = ${actOnBrowserPage.browserEvalProgram.toString()};
+    const browserWaitUntilProgram = ${actOnBrowserPage.browserWaitUntilProgram.toString()};
     const surface = document.createElement('webview');
     surface.style.cssText = 'display:flex;width:600px;height:400px';
     surface.src = 'data:text/html,' + encodeURIComponent(${JSON.stringify(fixture)});
@@ -382,6 +383,126 @@ app.whenReady().then(async () => {
     // waitFor enabled:true.
     await guest('setTimeout(()=>document.getElementById("dis-btn").disabled=false, 40)');
     check((await act({action:'waitFor', target:{selector:'#dis-btn'}, enabled:true, timeoutMs:2000})).acted, 'waitFor enabled failed');
+    // === Turbo (fast/turbo) + waitFor.until mega-block ===
+    // Cursor suppression: a fast step must not animate/pulse the cursor.
+    await guest('window.scrollTo(0, 0)');
+    entry._aim = null; entry._pulse = null;
+    const counterTurbo0 = await guest('window.counter');
+    const turboClick = await act({action:'click', target:{selector:'#go'}, fast:true});
+    check(turboClick.acted && (await guest('window.counter')) === counterTurbo0 + 1, 'turbo click failed: ' + JSON.stringify(turboClick));
+    check(entry._aim === null && entry._pulse === null, 'turbo click still animated/pulsed the cursor: aim=' + JSON.stringify(entry._aim) + ' pulse=' + entry._pulse);
+    // Non-fast click still animates (preservation).
+    entry._aim = null; entry._pulse = null;
+    check((await act({action:'click', target:{selector:'#go'}})).acted && entry._aim && entry._pulse === 'click', 'non-fast click lost cursor animation');
+    // Per-step turbo alias.
+    entry._aim = null; entry._pulse = null;
+    const counterTurbo1 = await guest('window.counter');
+    check((await act({action:'click', target:{selector:'#go'}, turbo:true})).acted && (await guest('window.counter')) === counterTurbo1 + 1, 'step turbo:true alias click failed');
+    check(entry._aim === null && entry._pulse === null, 'turbo alias step animated the cursor');
+    // Fast hover ignores segments/durationMs (single discrete move); normal hover still paces.
+    let tFastHover = Date.now();
+    check((await act({action:'hover', target:{selector:'#go'}, segments:40, durationMs:1000, fast:true})).acted, 'turbo hover failed');
+    const fastHoverMs = Date.now() - tFastHover;
+    check(fastHoverMs < 400, 'turbo hover still paced: ' + fastHoverMs + 'ms');
+    let tNormHover = Date.now();
+    check((await act({action:'hover', target:{selector:'#go'}, segments:5, durationMs:150})).acted, 'normal hover failed');
+    check(Date.now() - tNormHover >= 100, 'normal hover lost its duration pacing: ' + (Date.now() - tNormHover) + 'ms');
+    // Fast drag: no stroke compilation/pacing; stroke echoes fast + legacy vertex count.
+    await guest('window.scrollTo(0, 0); window.dragLog.length = 0;');
+    let tFastDrag = Date.now();
+    const turboDrag = await act({action:'drag', points:[{x:20,y:150},{x:180,y:150}], fast:true});
+    const fastDragMs = Date.now() - tFastDrag;
+    check(turboDrag.acted && turboDrag.stroke?.fast === true && turboDrag.stroke?.segments === 1, 'turbo drag stroke echo wrong: ' + JSON.stringify(turboDrag.stroke));
+    check(fastDragMs < 400, 'turbo drag still paced: ' + fastDragMs + 'ms');
+    const turboDragLog = await guest('window.dragLog.join(" ")');
+    check(/pointerdown:1:20,150/.test(turboDragLog) && /mousemove:1:180,150/.test(turboDragLog) && /mouseup:0:180,150/.test(turboDragLog), 'turbo drag event sequence wrong: ' + turboDragLog);
+    // Fast type ignores delayMs/DOM per-char pacing; normal type still honors it.
+    let tFastType = Date.now();
+    const turboType = await act({action:'type', target:{label:'Search'}, text:'fasttype', delayMs:25, fast:true});
+    const fastTypeMs = Date.now() - tFastType;
+    check(turboType.acted && (await guest('document.querySelector("input").value')) === 'fasttype', 'turbo type failed: ' + JSON.stringify(turboType));
+    check(fastTypeMs < 200, 'turbo type still honored delayMs: ' + fastTypeMs + 'ms');
+    let tNormType = Date.now();
+    check((await act({action:'type', target:{label:'Search'}, text:'normaltype', delayMs:25})).acted, 'normal delayed type failed');
+    check(Date.now() - tNormType >= 180, 'normal type lost delayMs pacing: ' + (Date.now() - tNormType) + 'ms');
+    // Global turbo batch + per-step inheritance inside one call.
+    await guest('window.scrollTo(0, 0)');
+    const counterTurbo2 = await guest('window.counter');
+    const turboBatch = await act({turbo:true, steps:[{action:'click', target:{selector:'#go'}}, {action:'type', target:{label:'Search'}, text:'zz'}, {action:'press', key:'Escape'}]});
+    check(turboBatch.ok && (await guest('window.counter')) === counterTurbo2 + 1 && (await guest('document.querySelector("input").value')) === 'zz', 'global turbo batch failed: ' + JSON.stringify(turboBatch));
+    // Fast HTML5 drag-and-drop still delivers DataTransfer payload.
+    check((await act({action:'drag', target:{selector:'#dnd-src'}, to:{selector:'#dnd-dst'}, fast:true})).acted && (await guest('window.dndData')) === 'card-1', 'turbo HTML5 DnD failed');
+    // Fast click remains physical: a covering overlay intercepts it (no click-through).
+    await guest('window.__ovl = 0; (() => { const d = document.createElement("div"); const r = document.getElementById("go").getBoundingClientRect(); d.id = "ovl"; d.style.cssText = "position:fixed;left:" + r.left + "px;top:" + r.top + "px;width:" + r.width + "px;height:" + r.height + "px;background:red"; d.onclick = () => { window.__ovl = 1; }; document.body.append(d); })()');
+    const counterCover0 = await guest('window.counter');
+    const coveredFast = await act({action:'click', target:{selector:'#go'}, fast:true});
+    check(coveredFast.acted && coveredFast.hit?.tag === 'div' && (await guest('window.counter')) === counterCover0 && (await guest('window.__ovl')) === 1, 'turbo click clicked through overlay: ' + JSON.stringify(coveredFast));
+    await guest('document.getElementById("ovl").remove()');
+    // waitFor.until: immediate truthy value rides back as result.value.
+    const counterU0 = await guest('window.counter');
+    const uNow = await act({action:'waitFor', until:'window.counter', timeoutMs:2000});
+    check(uNow.acted && uNow.value === counterU0, 'until immediate value wrong: ' + JSON.stringify(uNow));
+    // Delayed truthy: in-guest ~8ms polling resolves shortly after the flag flips.
+    await guest('window.__u = ""; setTimeout(() => { window.__u = "ready"; }, 150)');
+    let tUntil = Date.now();
+    const uDelayed = await act({action:'waitFor', until:'window.__u', timeoutMs:3000});
+    const untilDelayedMs = Date.now() - tUntil;
+    check(uDelayed.acted && uDelayed.value === 'ready', 'until delayed failed: ' + JSON.stringify(uDelayed));
+    check(untilDelayedMs >= 100 && untilDelayedMs < 600, 'until delayed poll latency wrong: ' + untilDelayedMs + 'ms');
+    // Function form is invoked; promise form is awaited.
+    const uFn = await act({action:'waitFor', until:'() => window.counter > 0 && "fn-ok"', timeoutMs:2000});
+    check(uFn.acted && uFn.value === 'fn-ok', 'until function form failed: ' + JSON.stringify(uFn));
+    const uProm = await act({action:'waitFor', until:'new Promise(r => setTimeout(() => r("prom-ok"), 60))', timeoutMs:2000});
+    check(uProm.acted && uProm.value === 'prom-ok', 'until promise form failed: ' + JSON.stringify(uProm));
+    // Throwing expression keeps polling and can still succeed; error is not fatal.
+    await guest('window.__uc = 0');
+    const uRecover = await act({action:'waitFor', until:'(() => { if (window.__uc < 3) { window.__uc++; throw new Error("not yet"); } return "recovered"; })()', timeoutMs:3000});
+    check(uRecover.acted && uRecover.value === 'recovered', 'until throw-then-ok failed: ' + JSON.stringify(uRecover));
+    // Trailing line comment in the expression must not break the program.
+    const uComment = await act({action:'waitFor', until:'window.counter // trailing comment', timeoutMs:2000});
+    check(uComment.acted && typeof uComment.value === 'number', 'until trailing-comment expression failed: ' + JSON.stringify(uComment));
+    // DOM node value serializes tagged.
+    const uNode = await act({action:'waitFor', until:'document.getElementById("go")', timeoutMs:2000});
+    check(uNode.acted && uNode.value?.__node === 'button', 'until node value wrong: ' + JSON.stringify(uNode.value));
+    // Long string value truncates at ~2000 chars with marker.
+    await guest('window.__long = "x".repeat(5000)');
+    const uLong = await act({action:'waitFor', until:'window.__long', timeoutMs:2000});
+    check(uLong.acted && typeof uLong.value === 'string' && uLong.value.length <= 2100 && uLong.value.includes('[truncated]'), 'until long value not truncated: len=' + String(uLong.value).length);
+    // Never-settling promise ends at the in-guest deadline (not the outer reply timeout).
+    let tNever = Date.now();
+    const uNever = await act({action:'waitFor', until:'new Promise(() => {})', timeoutMs:300});
+    const neverMs = Date.now() - tNever;
+    check(!uNever.acted && /Timed out after 300ms/.test(uNever.reason || ''), 'until never-settling promise wrong result: ' + JSON.stringify(uNever));
+    check(neverMs < 2000, 'until never-settling promise ignored deadline: ' + neverMs + 'ms');
+    // Timeout: acted:false with reason; optional:true skips; batch continues/aborts correctly.
+    const uTimeout = await act({action:'waitFor', until:'false', timeoutMs:200});
+    check(!uTimeout.acted && /Timed out after 200ms/.test(uTimeout.reason || ''), 'until timeout result wrong: ' + JSON.stringify(uTimeout));
+    const uOpt = await act({action:'waitFor', until:'false', timeoutMs:150, optional:true});
+    check(!uOpt.acted && uOpt.skipped === true, 'until optional skip wrong: ' + JSON.stringify(uOpt));
+    const counterU1 = await guest('window.counter');
+    const uBatchOk = await act({steps:[{action:'waitFor', until:'false', timeoutMs:150, optional:true}, {action:'click', target:{selector:'#go'}}]});
+    check(uBatchOk.ok && (await guest('window.counter')) === counterU1 + 1, 'until optional batch did not continue: ' + JSON.stringify(uBatchOk));
+    const uBatchAbort = await act({steps:[{action:'waitFor', until:'false', timeoutMs:150}, {action:'click', target:{selector:'#go'}}]});
+    check(uBatchAbort.ok === false && uBatchAbort.failedIndex === 0 && (await guest('window.counter')) === counterU1 + 1, 'until timeout batch did not abort: ' + JSON.stringify(uBatchAbort));
+    // until value surfaces in compact batch results.
+    const uBatchVal = await act({steps:[{action:'waitFor', until:'"batch-val"', timeoutMs:1000}]});
+    check(uBatchVal.ok && uBatchVal.results[0].value === 'batch-val', 'until batch value missing: ' + JSON.stringify(uBatchVal));
+    // Turbo validation: non-boolean fast/turbo and malformed until combinations reject.
+    for (const bad of [
+      {action:'click', target:{selector:'#go'}, fast:'yes'},
+      {action:'click', target:{selector:'#go'}, turbo:1},
+      {steps:[{action:'click', target:{selector:'#go'}, fast:'x'}]},
+      {action:'waitFor', until:''},
+      {action:'waitFor', until:42},
+      {action:'waitFor', until:'true', target:{selector:'#go'}},
+      {action:'waitFor', until:'true', urlContains:'shop'},
+      {action:'waitFor', until:'true', gone:true},
+      {action:'waitFor', until:'true', enabled:true},
+    ]) {
+      let rejected = false;
+      try { await act(bad); } catch { rejected = true; }
+      check(rejected, 'turbo/until validation accepted: ' + JSON.stringify(bad));
+    }
     // Invalid modifier rejected.
     let badMod = false;
     try { await act({action:'click', target:{selector:'#go'}, modifiers:['bogus']}); } catch { badMod = true; }
@@ -484,6 +605,59 @@ app.whenReady().then(async () => {
   await new Promise(r => setTimeout(r, 80));
   const holdDiffNative = await guestWc.executeJavaScript('window._downT && window._upT ? Math.round(window._upT - window._downT) : -1');
   assert(holdRes.ok && holdDiffNative >= 100, `native click holdMs dwell missing: ${holdDiffNative}ms`);
+  // Turbo native ops: fast skips pacing/compilation/dwells; non-fast preserves them.
+  const fastMoveT0 = Date.now();
+  await runBrowserInput(guestWc, { op: 'move', x: 200, y: 180, segments: 100, durationMs: 2000, fast: true, label: 'fast move' });
+  const fastMoveMs = Date.now() - fastMoveT0;
+  assert(fastMoveMs < 400, `native turbo move still paced: ${fastMoveMs}ms`);
+  const normMoveT0 = Date.now();
+  await runBrowserInput(guestWc, { op: 'move', x: 60, y: 180, segments: 5, durationMs: 120, label: 'normal move' });
+  assert(Date.now() - normMoveT0 >= 80, `native normal move lost pacing: ${Date.now() - normMoveT0}ms`);
+  const fastDragT0 = Date.now();
+  const fastDragRes = await runBrowserInput(guestWc, { op: 'drag', points: [{ x: 10, y: 180 }, { x: 170, y: 180 }], segments: 50, durationMs: 2000, fast: true, label: 'fast drag' });
+  const fastDragMs = Date.now() - fastDragT0;
+  assert(fastDragRes.stroke?.fast === true && fastDragRes.stroke?.segments === 1 && fastDragRes.stroke?.legacy === true, `native turbo drag stroke echo wrong: ${JSON.stringify(fastDragRes.stroke)}`);
+  assert(fastDragMs < 400, `native turbo drag still paced: ${fastDragMs}ms`);
+  await guestWc.executeJavaScript('document.body.insertAdjacentHTML("beforeend","<div style=\\"height:3000px\\">tall</div>");window._fw=[];document.addEventListener("wheel",e=>window._fw.push(Math.round(e.deltaY)),{passive:true});1');
+  guestWc.focus(); // an unfocused guest drops wheel events entirely (pre-existing, both paths)
+  await runBrowserInput(guestWc, { op: 'wheel', x: 30, y: 180, dy: 300, steps: 3, fast: true, label: 'fast wheel' });
+  let fastWheelDeltas = [];
+  const pollWheel = async () => {
+    for (let i = 0; i < 40; i++) {
+      await new Promise(r => setTimeout(r, 50));
+      fastWheelDeltas = await guestWc.executeJavaScript('window._fw');
+      if (Math.abs(fastWheelDeltas.reduce((a, b) => a + b, 0)) === 300) return true;
+    }
+    return false;
+  };
+  // Hidden-window wheel delivery is occasionally dropped entirely (both paths,
+  // verified by isolated probes); retry the op once before declaring delta lost.
+  if (!await pollWheel()) {
+    await guestWc.executeJavaScript('window._fw = []; window.scrollTo(0, 0)');
+    guestWc.focus();
+    await runBrowserInput(guestWc, { op: 'wheel', x: 30, y: 180, dy: 300, steps: 3, fast: true, label: 'fast wheel retry' });
+    await pollWheel();
+  }
+  // Same-tick turbo ticks may coalesce into fewer DOM wheel events; the total delta must survive.
+  const wheelDiag = await guestWc.executeJavaScript('JSON.stringify({h: document.documentElement.scrollHeight, y: scrollY, focus: document.hasFocus(), at: document.elementFromPoint(30, 180)?.tagName})');
+  assert(Math.abs(fastWheelDeltas.reduce((a, b) => a + b, 0)) === 300 && fastWheelDeltas.length >= 1, `native turbo wheel delta lost: ${JSON.stringify(fastWheelDeltas)} diag=${wheelDiag}`);
+  await guestWc.executeJavaScript('window._fk=[];document.addEventListener("keydown",e=>{if(e.key==="a")window._fk.push(e.key)});document.getElementById("i").focus()');
+  await runBrowserInput(guestWc, { op: 'press', key: 'a', repeat: 3, fast: true, label: 'fast press' });
+  assert.equal((await guestWc.executeJavaScript('window._fk.length')), 3, 'native turbo press repeat must still fire every repeat');
+  await guestWc.executeJavaScript('document.getElementById("i").focus()');
+  const fastTypeT0 = Date.now();
+  await runBrowserInput(guestWc, { op: 'type', text: 'turbo', clear: true, delayMs: 40, fast: true });
+  const fastTypeMs = Date.now() - fastTypeT0;
+  await new Promise(r => setTimeout(r, 30));
+  assert.equal(await guestWc.executeJavaScript('document.getElementById("i").value'), 'turbo');
+  assert(fastTypeMs < 200, `native turbo type still honored delayMs/clear dwells: ${fastTypeMs}ms`);
+  await guestWc.executeJavaScript('document.getElementById("i").focus()');
+  const normTypeT0 = Date.now();
+  await runBrowserInput(guestWc, { op: 'type', text: 'slowpoke', clear: true, delayMs: 40 });
+  const normTypeMs = Date.now() - normTypeT0;
+  await new Promise(r => setTimeout(r, 30));
+  assert.equal(await guestWc.executeJavaScript('document.getElementById("i").value'), 'slowpoke');
+  assert(normTypeMs >= 250, `native normal type lost delayMs pacing: ${normTypeMs}ms`);
   const batchEvs = [];
   await runBrowserInput(guestWc, { op: 'batch', ops: [
     { op: 'click', x: 15, y: 15, label: 'Click' },

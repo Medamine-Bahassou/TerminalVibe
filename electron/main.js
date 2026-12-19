@@ -2371,6 +2371,17 @@ ipcMain.handle('browser:read', async (event, id, options = {}) => {
 ipcMain.handle('browser:act', async (event, id, act = {}) => {
   const guest = execGuestView(event, id);
   const actOnBrowserPage = require('../browser-act');
+  if (act?.phase === 'waitUntil') {
+    // waitFor.until: evaluate an expression in the guest until truthy or timeout,
+    // polled inside one injected program (~8ms) instead of repeated host polls.
+    const build = actOnBrowserPage.browserWaitUntilProgram;
+    if (typeof build !== 'function') throw new Error('The running page lacks waitFor until support; restart the Electron app to load the update.');
+    if (typeof act.until !== 'string' || !act.until.trim() || act.until.length > 10000) throw new Error('waitUntil needs an until expression (max 10000 chars)');
+    const ms = Math.max(0, Math.min(15000, Number.isFinite(act.timeoutMs) ? act.timeoutMs : 5000));
+    const res = await execGuest(guest, build(act.until, ms), Math.max(1000, ms + 5000));
+    if (res && typeof res.__tvError === 'string') throw new Error(res.__tvError);
+    return res;
+  }
   const src = actOnBrowserPage._tvSrc || (actOnBrowserPage._tvSrc = actOnBrowserPage.toString());
   const payload = JSON.stringify(act);
   const key = '__tvAct2';

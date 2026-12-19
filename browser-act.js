@@ -1139,8 +1139,8 @@
 
     if (action === 'hover' || action === 'move') {
       const mods = mergeMods(inp.mods, parseMods(act.modifiers));
-      const segments = Math.max(1, Math.min(200, Math.round(Number(act.segments)) || 1));
-      const durationMs = Math.max(0, Math.min(5000, Number(act.durationMs) || 0));
+      const segments = act.fast ? 1 : Math.max(1, Math.min(200, Math.round(Number(act.segments)) || 1));
+      const durationMs = act.fast ? 0 : Math.max(0, Math.min(5000, Number(act.durationMs) || 0));
       const sx = inp.x, sy = inp.y;
       const moveStart = nowMs();
       let hit = null;
@@ -1162,7 +1162,7 @@
       const detail = Math.max(1, Math.min(3, Math.round(Number(act.clickCount)) || 1));
       const hit = movePointerTo(x, y, mods, inp.buttons, el);
       if (!hit) return { found: false, acted: false, reason: 'No element at the target point', ...state() };
-      await sleep(12);
+      if (!act.fast) await sleep(12);
       inp.buttons |= bMask;
       pointerEv(hit, 'pointerdown', x, y, bNum, inp.buttons, mods);
       const ok = mouseEv(hit, 'mousedown', x, y, bNum, inp.buttons, mods, detail);
@@ -1245,26 +1245,30 @@
       // Explicit timing and HTML5 DnD keep the legacy interpolation exactly.
       let compiledDurationMs = null;
       let compiledStrokeInfo = null;
-      if (!useHtml5 && act.segments === undefined && act.durationMs === undefined && pts.length >= 2) {
+      if (!useHtml5 && !act.fast && act.segments === undefined && act.durationMs === undefined && pts.length >= 2) {
         const compiled = compileStrokeTV(pts);
         if (compiled.points.length >= 2) {
           pts = compiled.points; compiledDurationMs = compiled.durationMs;
           compiledStrokeInfo = { count: compiled.points.length, snappedClosed: compiled.snappedClosed === true, durationMs: compiled.durationMs, emittedPoints: compiled.points };
         }
       }
-      const totalSegs = compiledDurationMs !== null
+      const totalSegs = act.fast
         ? pts.length - 1
-        : Math.max(1, Math.min(200, Math.round(Number(act.segments)) || (pts.length === 2 ? 12 : pts.length - 1)));
-      const durationMs = compiledDurationMs !== null
-        ? compiledDurationMs
-        : Math.max(0, Math.min(5000, Number(act.durationMs) || 0));
+        : compiledDurationMs !== null
+          ? pts.length - 1
+          : Math.max(1, Math.min(200, Math.round(Number(act.segments)) || (pts.length === 2 ? 12 : pts.length - 1)));
+      const durationMs = act.fast
+        ? 0
+        : compiledDurationMs !== null
+          ? compiledDurationMs
+          : Math.max(0, Math.min(5000, Number(act.durationMs) || 0));
       const legs = pts.length - 1;
       const segsPerLeg = pts.length === 2 ? totalSegs : Math.max(1, Math.round(totalSegs / legs));
       const totalSteps = segsPerLeg * legs;
       const delay = totalSteps > 0 ? durationMs / totalSteps : 0;
       const downButtons = inp.buttons | bMask;
       movePointerTo(p0.x, p0.y, mods, inp.buttons, startEl);
-      await sleep(16);
+      if (!act.fast) await sleep(16);
       pointerEv(startEl, 'pointerdown', p0.x, p0.y, bNum, downButtons, mods);
       mouseEv(startEl, 'mousedown', p0.x, p0.y, bNum, downButtons, mods, 1);
       if (useHtml5 && typeof win.DragEvent === 'function') {
@@ -1328,7 +1332,7 @@
       pointerEv(endEl, 'pointerup', pEnd.x, pEnd.y, bNum, inp.buttons, mods);
       mouseEv(endEl, 'mouseup', pEnd.x, pEnd.y, bNum, inp.buttons, mods, 1);
       if (bNum === 2) mouseEv(endEl, 'contextmenu', pEnd.x, pEnd.y, 2, inp.buttons, mods, 0);
-      return { found: true, acted: true, hit: hitOf(startEl), dragFrom: { x: Math.round(p0.x), y: Math.round(p0.y) }, dragTo: { x: Math.round(pEnd.x), y: Math.round(pEnd.y) }, points: pts, segments: totalSteps, stroke: compiledStrokeInfo || { count: pts.length, segments: totalSteps, legacy: true }, ...base, x: p0.x, y: p0.y, ...state() };
+      return { found: true, acted: true, hit: hitOf(startEl), dragFrom: { x: Math.round(p0.x), y: Math.round(p0.y) }, dragTo: { x: Math.round(pEnd.x), y: Math.round(pEnd.y) }, points: pts, segments: totalSteps, stroke: compiledStrokeInfo || { count: pts.length, segments: totalSteps, legacy: true, ...(act.fast ? { fast: true } : {}) }, ...base, x: p0.x, y: p0.y, ...state() };
     }
     if (action === 'wheel') {
       const mods = mergeMods(inp.mods, parseMods(act.modifiers));
@@ -1345,7 +1349,7 @@
           clientX: x, clientY: y, ...screenOf(x, y), view: win, ...modInit(mods),
         }));
         if (!ok) anyPrevented = true;
-        if (i < steps - 1) await sleep(12);
+        if (!act.fast && i < steps - 1) await sleep(12);
       }
       if (!anyPrevented && !mods.ctrl && !mods.meta && (dx || dy)) {
         const scroller = findScrollable(aim, dx, dy);
@@ -1421,7 +1425,8 @@
       if (el) aim.focus();
       const text = String(act.text ?? '');
       const clear = act.clear !== undefined ? act.clear === true : !!el;
-      const delayMs = Math.max(0, Math.min(200, Number(act.delayMs) || 0));
+      // Turbo (fast) typing ignores per-character delayMs: one atomic insert.
+      const delayMs = act.fast ? 0 : Math.max(0, Math.min(200, Number(act.delayMs) || 0));
       const atCaret = !el && !clear;
       if (delayMs > 0 && !usesDomValueSetter(aim)) {
         if (clear) insertTextDom(aim, '', true);
@@ -1541,7 +1546,7 @@
           const [key, code, keyCode] = MOD_TO_DOM[added[j]];
           keyEv(aim, 'keyup', { key, code, keyCode }, inp.mods);
         }
-        if (i < repeat - 1) await sleep(10);
+        if (!act.fast && i < repeat - 1) await sleep(10);
       }
       return { found: true, acted: true, repeat, ...base, ...state() };
     }
@@ -1608,6 +1613,68 @@
   // arrays capped at 50, bigint/non-finite -> strings, Date/Map/Set/RegExp/Error/DOM nodes
   // tagged, undefined -> value null with valueType 'undefined'. Guest throws return
   // {__tvError: stack} as a VALUE (never a page-level uncaught error).
+  // Single-round-trip, CSP-safe wait: the expression is interpolated into the
+  // injected program (so no eval/new Function inside the page) and polled in
+  // the guest until truthy or timeout. Returns {__tvOk, found, value, ...}.
+  function browserWaitUntilProgram(expression, timeoutMs = 5000, intervalMs = 8) {
+    function __tvSer(v, d, seen) {
+      if (v === null) return null;
+      const t = typeof v;
+      if (t === 'undefined') return null;
+      if (t === 'number') return Number.isFinite(v) ? v : String(v);
+      if (t === 'bigint') return v.toString();
+      if (t === 'string' || t === 'boolean') return v;
+      if (t === 'symbol') return String(v);
+      if (t === 'function') return { __function: v.name || 'anonymous' };
+      if (v instanceof Date) return { __date: isNaN(v.getTime()) ? null : v.toISOString() };
+      if (v instanceof RegExp) return { __regexp: String(v) };
+      if (v instanceof Error) return { __error: v.message, stack: String(v.stack || '').slice(0, 2000) };
+      if (typeof Node !== 'undefined' && v instanceof Node) {
+        return v.nodeType === 1
+          ? { __node: v.tagName.toLowerCase(), id: v.id || '', text: String(v.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 200) }
+          : { __node: String(v.nodeName || '').toLowerCase() };
+      }
+      if (d >= 5) return '[max-depth]';
+      if (seen.has(v)) return '[circular]';
+      seen.add(v);
+      try {
+        if (Array.isArray(v)) return v.slice(0, 50).map(x => __tvSer(x, d + 1, seen));
+        if (v instanceof Map) return { __map: [...v.entries()].slice(0, 50).map(([k, val]) => [__tvSer(k, d + 1, seen), __tvSer(val, d + 1, seen)]) };
+        if (v instanceof Set) return { __set: [...v].slice(0, 50).map(x => __tvSer(x, d + 1, seen)) };
+        const out = {};
+        const keys = Object.keys(v).slice(0, 100);
+        for (let i = 0; i < keys.length; i++) out[keys[i]] = __tvSer(v[keys[i]], d + 1, seen);
+        return out;
+      } catch (e) { return '[unserializable: ' + String(e && e.message || e).slice(0, 100) + ']'; }
+      finally { seen.delete(v); }
+    }
+    const expr = String(expression ?? '').replace(/;\s*$/, '');
+    const ms = Math.max(0, Math.min(15000, Number.isFinite(timeoutMs) ? timeoutMs : 5000));
+    const iv = Math.max(4, Math.min(100, Number.isFinite(intervalMs) ? intervalMs : 8));
+    return '(async()=>{try{'
+      + 'const __ser=(' + __tvSer.toString() + ');'
+      + 'const __tvTO={};'
+      + 'const __expr=()=>(\n' + expr + '\n);'
+      + 'const __deadline=Date.now()+' + ms + ';'
+      + 'let __err="";'
+      + 'for(;;){'
+      + 'let __v,__threw=false;'
+      + 'try{__v=__expr();if(typeof __v==="function")__v=__v();'
+      + 'if(__v&&(typeof __v==="object"||typeof __v==="function")&&typeof __v.then==="function"){'
+      + 'let __t=0;const __w=Promise.resolve(__v).then(v=>({ok:true,v}),e=>({ok:false,e}));'
+      + 'const __r=await Promise.race([__w,new Promise(r=>{__t=setTimeout(()=>r(__tvTO),Math.max(0,__deadline-Date.now()));})]);clearTimeout(__t);'
+      + 'if(__r===__tvTO)__v=undefined;'
+      + 'else if(!__r.ok){__threw=true;__err=String(__r.e&&__r.e.message||__r.e);__v=undefined;}'
+      + 'else __v=__r.v;'
+      + '}'
+      + '}catch(e){__threw=true;__err=String(e&&e.message||e);}'
+      + 'if(!__threw&&__v)return{__tvOk:true,found:true,value:__ser(__v,0,new WeakSet()),valueType:typeof __v};'
+      + 'if(Date.now()>=__deadline)return{__tvOk:true,found:false,timedOut:true,...(__err?{error:__err}:{})};'
+      + 'await new Promise(r=>setTimeout(r,' + iv + '));'
+      + '}'
+      + '}catch(e){return{__tvError:String(e&&e.stack||e)};}})()';
+  }
+
   function browserEvalProgram(expression, awaitPromise = true) {
     function __tvSer(v, d, seen) {
       if (v === null) return null;
@@ -1710,6 +1777,7 @@
 
   actOnBrowserPage.pickPageElement = pickPageElement;
   actOnBrowserPage.browserEvalProgram = browserEvalProgram;
+  actOnBrowserPage.browserWaitUntilProgram = browserWaitUntilProgram;
   if (typeof module !== 'undefined' && module.exports) module.exports = actOnBrowserPage;
-  else { globalThis.actOnBrowserPage = actOnBrowserPage; globalThis.pickPageElement = pickPageElement; globalThis.browserEvalProgram = browserEvalProgram; }
+  else { globalThis.actOnBrowserPage = actOnBrowserPage; globalThis.pickPageElement = pickPageElement; globalThis.browserEvalProgram = browserEvalProgram; globalThis.browserWaitUntilProgram = browserWaitUntilProgram; }
 })();

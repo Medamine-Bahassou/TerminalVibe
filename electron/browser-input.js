@@ -390,8 +390,8 @@ async function execSingleOp(wc, st, op, z, onEvent) {
     const hasFrom = Number.isFinite(op.fromX) && Number.isFinite(op.fromY);
     const sx = hasFrom ? op.fromX : st.x;
     const sy = hasFrom ? op.fromY : st.y;
-    const segs = Number.isFinite(op.segments) ? op.segments : 1;
-    const dur = Number.isFinite(op.durationMs) ? op.durationMs : 0;
+    const segs = op.fast ? 1 : (Number.isFinite(op.segments) ? op.segments : 1);
+    const dur = op.fast ? 0 : (Number.isFinite(op.durationMs) ? op.durationMs : 0);
     const mods = normalizeMods(op.modifiers);
     await moveAlong(wc, st, sx, sy, op.x, op.y, segs, dur, mods, z, emit, op.label);
     st.moved = true;
@@ -405,7 +405,7 @@ async function execSingleOp(wc, st, op, z, onEvent) {
     // Always hover first (even at the cached position): the page may have
     // scrolled or lost hover state since the last move.
     send(wc, { type: 'mouseMove', x, y, modifiers: buildModifiers(st, mods) });
-    await sleep(12);
+    if (!op.fast) await sleep(12);
     st.buttons.add(button);
     send(wc, { type: 'mouseDown', x, y, button, clickCount, modifiers: buildModifiers(st, mods) });
     if (emit) emit({ kind: 'mouseDown', x: st.x, y: st.y, zoom: z, button, label: op.label });
@@ -458,7 +458,7 @@ async function execSingleOp(wc, st, op, z, onEvent) {
     // segments/durationMs keep the legacy interpolation exactly.
     let compiledDurationMs = null;
     let compiledStrokeInfo = null;
-    if (op.segments === undefined && op.durationMs === undefined) {
+    if (op.segments === undefined && op.durationMs === undefined && !op.fast) {
       const compiled = compileStroke(points);
       if (compiled.points.length >= 2) {
         points = compiled.points; compiledDurationMs = compiled.durationMs;
@@ -468,14 +468,18 @@ async function execSingleOp(wc, st, op, z, onEvent) {
         };
       }
     }
-    const totalSegs = compiledDurationMs !== null
+    const totalSegs = op.fast
       ? points.length - 1
-      : Math.max(1, Math.min(200, Math.round(Number(op.segments)) || (points.length === 2 ? 12 : points.length - 1)));
-    const durationMs = compiledDurationMs !== null
-      ? compiledDurationMs
-      : op.durationMs === undefined && points.length > 2
-        ? Math.min(280, (points.length - 1) * 18)
-        : Math.max(0, Math.min(5000, Number(op.durationMs) || 0));
+      : compiledDurationMs !== null
+        ? points.length - 1
+        : Math.max(1, Math.min(200, Math.round(Number(op.segments)) || (points.length === 2 ? 12 : points.length - 1)));
+    const durationMs = op.fast
+      ? 0
+      : compiledDurationMs !== null
+        ? compiledDurationMs
+        : op.durationMs === undefined && points.length > 2
+          ? Math.min(280, (points.length - 1) * 18)
+          : Math.max(0, Math.min(5000, Number(op.durationMs) || 0));
     const legs = points.length - 1;
     const segsPerLeg = points.length === 2 ? totalSegs : Math.max(1, Math.round(totalSegs / legs));
     const totalSteps = segsPerLeg * legs;
@@ -486,7 +490,9 @@ async function execSingleOp(wc, st, op, z, onEvent) {
       send(wc, { type: 'mouseMove', x: start.x, y: start.y, modifiers: buildModifiers(st) });
       // Hover dwell: tools that activate on hover/focus (and a just-switched
       // tool awaiting its first pointerdown) miss same-tick down+move drags.
-      await sleep(16);
+      // Turbo (fast) drags skip it: discrete down/move/up events are enough
+      // (e.g. chess/board pieces, where click-click is preferred anyway).
+      if (!op.fast) await sleep(16);
       st.buttons.add(button);
       send(wc, { type: 'mouseDown', x: start.x, y: start.y, button, clickCount: 1, modifiers: buildModifiers(st) });
       let lastEmit = 0, pendingPts = [];
@@ -540,7 +546,7 @@ async function execSingleOp(wc, st, op, z, onEvent) {
     if (button === 'right') st.suppressUntil = Math.max(st.suppressUntil, Date.now() + 500);
     return {
       ok: true, x: st.x, y: st.y, button,
-      stroke: compiledStrokeInfo || { count: points.length, segments: totalSteps, legacy: true },
+      stroke: compiledStrokeInfo || { count: points.length, segments: totalSteps, legacy: true, ...(op.fast ? { fast: true } : {}) },
     };
   }
   if (kind === 'wheel') {
@@ -563,7 +569,7 @@ async function execSingleOp(wc, st, op, z, onEvent) {
           canScroll: true, hasPreciseScrollingDeltas: true,
           modifiers: activeMods,
         });
-        if (i < steps - 1) await sleep(12);
+        if (!op.fast && i < steps - 1) await sleep(12);
       }
     });
     return { ok: true, x: st.x, y: st.y };
@@ -616,14 +622,16 @@ async function execSingleOp(wc, st, op, z, onEvent) {
     if (emit) emit({ kind: 'key', action: 'press', key: op.key, x: op.x, y: op.y, zoom: z, label: op.label });
     for (let i = 0; i < repeat; i++) {
       await sendSingleKey(wc, st, spec, holdMs);
-      if (holdMs > 0 && i < repeat - 1) await sleep(2);
+      if (!op.fast && holdMs > 0 && i < repeat - 1) await sleep(2);
     }
     return { ok: true, keyCode: spec.keyCode, repeat };
   }
   if (kind === 'type') {
     const text = String(op.text ?? '');
     const clear = op.clear === true;
-    const delayMs = Math.max(0, Math.min(200, Number(op.delayMs) || 0));
+    // Turbo (fast) typing is instant: per-character delayMs and the
+    // select-all settle dwells are skipped (insertText path is atomic).
+    const delayMs = op.fast ? 0 : Math.max(0, Math.min(200, Number(op.delayMs) || 0));
     let preSelected = !!op.preSelected;
     if (!op.preChecked || (clear && !preSelected)) {
       const info = await inspectActiveField(wc, clear && !preSelected);
@@ -634,12 +642,12 @@ async function execSingleOp(wc, st, op, z, onEvent) {
     if (clear) {
       if (!preSelected) {
         await sendSingleKey(wc, st, { keyCode: 'a', text: 'a', shifted: false, modName: null, unicode: false, mods: new Set([IS_MAC ? 'meta' : 'control']) }, 0);
-        await sleep(14);
+        if (!op.fast) await sleep(14);
       }
       if (text.length === 0) {
         send(wc, { type: 'keyDown', keyCode: 'Backspace', modifiers: buildModifiers(st) });
         send(wc, { type: 'keyUp', keyCode: 'Backspace', modifiers: buildModifiers(st) });
-        await sleep(10);
+        if (!op.fast) await sleep(10);
       }
     }
     if (text.length > 0) {

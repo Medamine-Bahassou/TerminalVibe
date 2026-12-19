@@ -105,7 +105,14 @@ app.whenReady().then(async () => {
     ]) {
       await load(url);
       await installRecorders();
-      const read1 = await handleAgentRequest({method:'read', params:{paneId:entry.id, maxChars:2000}});
+      // The editor UI boots async after dom-ready (splash screen first): poll
+      // until controls appear instead of trusting a fixed post-load sleep.
+      let read1 = null;
+      for (let i = 0; i < 40; i++) {
+        read1 = await handleAgentRequest({method:'read', params:{paneId:entry.id, maxChars:2000}});
+        if (read1.accessible && read1.controls.length > 5) break;
+        await sleep(500);
+      }
       check(read1.accessible && /draw\\.io|Diagram/i.test(read1.title || ''), label + ' read#1 failed: ' + JSON.stringify(read1).slice(0, 300));
       check(read1.controls.length > 5, label + ' read#1 has too few controls: ' + read1.controls.length);
       const read2 = await handleAgentRequest({method:'read', params:{paneId:entry.id, noText:true}});

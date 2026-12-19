@@ -1298,7 +1298,10 @@ class OpenCodeSession extends Session {
       ...(jobEnd ? { endedAt: new Date().toISOString() } : {}) }, callId: part.id } : {};
     // A task's output wraps its report in <task …><task_result>: the report itself. A job's result is its report / output.
     const output = jobEnd?.text != null ? threads.toolOutput(jobEnd.text)
-      : state.status === 'completed' && state.output !== undefined ? threads.toolOutput(state.output) : undefined;
+      : state.status === 'completed' && state.output !== undefined ? threads.toolOutput(state.output)
+      // execute/Code-Mode tools carry their result as content blocks (text + file parts), not state.output:
+      // the text is the result the chat shows (a screenshot's savedTo path rides in it).
+      : state.status === 'completed' && Array.isArray(state.content) ? threads.toolOutput(state.content.map(c => c?.text || '').filter(Boolean).join('\n')) : undefined;
     const report = agent.agent && output ? (/<task_result>\n?([\s\S]*?)\n?<\/task_result>/.exec(output)?.[1] ?? output).trim() : output;
     const files = state.status === 'completed' ? threads.openCodeFiles(part.tool, input, meta, this.cwd) : null; // the changed-files card
     // callId on every row: a turn-end flush records a still-running call (a subagent's step), and its real

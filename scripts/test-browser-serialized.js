@@ -34,6 +34,7 @@ assert.equal(typeof snapshot, 'function');
 assert.equal(typeof actOnBrowserPage, 'function');
 assert.equal(typeof actMod.pickPageElement, 'function');
 assert.equal(typeof actMod.browserEvalProgram, 'function');
+assert.equal(typeof actMod.browserWaitUntilProgram, 'function');
 let win;
 const timer = setTimeout(() => { console.error('Browser serialized test timed out'); app.exit(1); }, 90000);
 const errOf = 'e=>({__tvError:String(e&&e.stack||e).slice(0,4000)})';
@@ -84,6 +85,24 @@ app.whenReady().then(async () => {
     ev = await guest(build('(()=>{throw new Error("boom-serialized")})()', true));
     check(ev && typeof ev.__tvError === 'string' && /boom-serialized/.test(ev.__tvError), 'dist evaluate throw not captured: ' + JSON.stringify(ev));
     await noErrs('dist evaluate');
+    // 5b) browserWaitUntilProgram (dist builder): truthy value, delayed poll,
+    //     function form, deadline-bounded never-settling promise, timeout shape.
+    const waitProgSrc = ${JSON.stringify(actMod.browserWaitUntilProgram.toString())};
+    const buildWait = new Function('return (' + waitProgSrc + ')')();
+    let wu = await guest(buildWait('document.title', 1000));
+    check(wu && wu.__tvOk && wu.found && wu.value === 'Serialized', 'dist waitUntil immediate failed: ' + JSON.stringify(wu));
+    wu = await guest(buildWait('window.n === 2 && "two"', 1000));
+    check(wu && wu.found && wu.value === 'two', 'dist waitUntil value failed: ' + JSON.stringify(wu));
+    const wuT0 = Date.now();
+    wu = await guest(buildWait('new Promise(() => {})', 250));
+    check(wu && wu.__tvOk && wu.timedOut === true && Date.now() - wuT0 < 3000, 'dist waitUntil deadline failed: ' + JSON.stringify(wu) + ' after ' + (Date.now() - wuT0) + 'ms');
+    wu = await guest(buildWait('() => "fn-form"', 1000));
+    check(wu && wu.found && wu.value === 'fn-form', 'dist waitUntil function form failed: ' + JSON.stringify(wu));
+    await noErrs('dist waitUntil');
+    // 5c) Turbo fast act via dist function: discrete click still lands.
+    r = await guest('(p=>{try{const f=window.__tvAct2;return Promise.resolve().then(()=>f(document,p)).catch(' + ${JSON.stringify(errOf)} + ')}catch(e){return{__tvError:String(e&&e.stack||e)}}})({action:"click",phase:"run",target:{selector:"#go"},fast:true})');
+    check(r && r.acted && !r.__tvError && (await guest('window.n')) === 3, 'dist turbo click failed: ' + JSON.stringify(r));
+    await noErrs('dist turbo act');
     // 6) upload via dist act: file input + dropzone.
     r = await guest('(p=>{try{const f=window.__tvAct2;return Promise.resolve().then(()=>f(document,p)).catch(' + ${JSON.stringify(errOf)} + ')}catch(e){return{__tvError:String(e&&e.stack||e)}}})({action:"upload",phase:"run",target:{selector:"#up"},files:[{name:"a.txt",type:"text/plain",text:"héllo"}]})');
     check(r && r.acted && r.mode === 'input' && (await guest('window.upInfo')) === 'a.txt:6', 'dist upload input failed: ' + JSON.stringify(r) + ' info=' + (await guest('window.upInfo')));

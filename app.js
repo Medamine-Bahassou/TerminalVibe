@@ -21417,8 +21417,12 @@
   // A tool that looks at an image (Codex view_image, Claude's Read of a .png…): its expanded row shows the image
   // with a viewer and copy action alongside the path.
   const toolImageHtml = x => {
-    if (!/image|^read$|read_?file|view|screenshot/i.test(x.name || '')) return '';
-    const m = `${x.summary || ''}\n${x.detail || ''}`.match(/(?:^|["'\s])((?:[A-Za-z]:)?[^\s"'<>]*\.(?:png|jpe?g|gif|webp|bmp))(?=$|["'\s,}])/im);
+    // A saved screenshot's path rides in the result text (savedTo), so search the output too, not just
+    // the call arguments; an execute-wrapped browser call names the browser tool in its code text.
+    const hay = `${x.summary || ''}\n${x.detail || ''}\n${x.output || ''}`;
+    const m = hay.match(/(?:^|["'\s])((?:[A-Za-z]:)?[^\s"'<>]*\.(?:png|jpe?g|gif|webp|bmp))(?=$|["'\s,}])/im);
+    if (!m) return '';
+    if (!/image|^read$|read_?file|view|screenshot/i.test(x.name || '') && !/browser_(screenshot|act|navigate)/.test(hay) && !/"savedTo"\s*:/.test(hay)) return '';
     if (!m) return '';
     return `<div class="thr-tool-image" data-path="${escHtml(m[1])}"><span class="thr-img-wrap thr-md-img thr-img-loading"><img class="thr-img" data-path="${escHtml(chatLinkPath(m[1]).path)}" alt="">`
       + '<span class="thr-img-actions"><button type="button" data-act="copy" title="Copy image" aria-label="Copy image"><i class="ph ph-copy" aria-hidden="true"></i></button></span></span></div>';
@@ -30576,6 +30580,9 @@
       if (p.actions !== undefined && (!Array.isArray(p.actions) || p.actions.length < 1 || p.actions.length > 100)) throw new Error('actions must be an array of 1–100 action objects (alias for steps)');
       const paceMs = p.paceMs === undefined ? 0 : p.paceMs;
       if (!Number.isFinite(paceMs) || paceMs < 0 || paceMs > 2000) throw new Error('paceMs must be 0–2000');
+      if (p.fast !== undefined && typeof p.fast !== 'boolean') throw new Error('fast must be boolean (true = turbo: skip hit-test pre-flight, cursor animation/follow, drag stroke pacing, and hover dwells)');
+      if (p.turbo !== undefined && typeof p.turbo !== 'boolean') throw new Error('turbo must be boolean (alias for fast)');
+      const fastGlobal = p.fast === true || p.turbo === true;
       const readOpts = p.read === true ? { maxChars: 4000 } : (p.read || null);
       if (readOpts) parseSnapshotOptions(readOpts);
       const shotOpts = parseScreenshotOptions(p.screenshot);
@@ -30639,14 +30646,16 @@
         if (['click', 'dblclick', 'hover', 'move', 'comment', 'select', 'check', 'upload'].includes(action) && !hasTarget) {
           throw new Error(`${action} needs a target: {ref} from a browser read, {selector}, {role}, {text}, {label}, or {x, y} in page coordinates`);
         }
-        if (action === 'waitFor' && !hasTarget && !(typeof s.urlContains === 'string' && s.urlContains.length)) {
-          throw new Error('waitFor needs a target or urlContains');
+        if (action === 'waitFor' && !hasTarget && !(typeof s.urlContains === 'string' && s.urlContains.length) && !(typeof s.until === 'string' && s.until.trim().length)) {
+          throw new Error('waitFor needs a target, urlContains, or an until expression');
         }
         checkTargetFields(target, 'target');
         checkModifiers(s.modifiers);
         checkButton(s.button);
         if (s.clickCount !== undefined && (!Number.isInteger(s.clickCount) || s.clickCount < 1 || s.clickCount > 3)) throw new Error('clickCount must be an integer 1–3');
         if (s.holdMs !== undefined && (!Number.isFinite(s.holdMs) || s.holdMs < 0 || s.holdMs > 5000)) throw new Error('holdMs must be 0–5000');
+        if (s.fast !== undefined && typeof s.fast !== 'boolean') throw new Error('fast must be boolean');
+        if (s.turbo !== undefined && typeof s.turbo !== 'boolean') throw new Error('turbo must be boolean (alias for fast)');
         if (action === 'type') {
           if (typeof s.text !== 'string' || s.text.length > 10000) throw new Error('type needs text (max 10000 chars)');
           if (s.delayMs !== undefined && (!Number.isFinite(s.delayMs) || s.delayMs < 0 || s.delayMs > 200)) throw new Error('type delayMs must be 0–200');
@@ -30729,6 +30738,8 @@
           if (s.timeoutMs !== undefined && (!Number.isFinite(s.timeoutMs) || s.timeoutMs < 0 || s.timeoutMs > 15000)) throw new Error('waitFor timeoutMs must be 0–15000');
           if (s.enabled !== undefined && typeof s.enabled !== 'boolean') throw new Error('waitFor enabled must be boolean');
           if (s.urlContains !== undefined && (typeof s.urlContains !== 'string' || !s.urlContains.length || s.urlContains.length > 500)) throw new Error('waitFor urlContains must be a non-empty string (max 500 chars)');
+          if (s.until !== undefined && (typeof s.until !== 'string' || !s.until.trim() || s.until.length > 10000)) throw new Error('waitFor until must be a non-empty JS expression string (max 10000 chars), evaluated in the page until truthy');
+          if (s.until !== undefined && (hasTarget || s.urlContains !== undefined || s.gone !== undefined || s.enabled !== undefined)) throw new Error('waitFor until cannot be combined with target, urlContains, gone, or enabled');
         }
         return { s, action, target, hasTarget, waitMs };
       };
@@ -30772,6 +30783,26 @@
           const doc = surface.contentDocument;
           if (!doc) throw new Error('Cross-origin iframe content is inaccessible');
           return actOnBrowserPage(doc, params);
+        }
+        throw new Error('Browser page has not been opened or loaded');
+      };
+      const runWaitUntil = async (expression, timeoutMs) => {
+        const surface = getSurface();
+        const build = typeof browserWaitUntilProgram === 'function' ? browserWaitUntilProgram : actOnBrowserPage?.browserWaitUntilProgram;
+        if (typeof build !== 'function') throw new Error('The running page lacks waitFor until support; refresh the page or restart Electron to load the update.');
+        if (surface?.tagName?.toLowerCase() === 'webview') {
+          const program = build(expression, timeoutMs);
+          const ms = Math.max(500, Math.min(17000, timeoutMs + 3000));
+          let timer = 0;
+          const timeout = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`waitFor until got no reply after ${ms}ms`)), ms); });
+          try { return await Promise.race([surface.executeJavaScript(program), timeout]); }
+          finally { clearTimeout(timer); }
+        } else if (t._viewCreated && window.electronAPI?.browserAct) {
+          return window.electronAPI.browserAct(t.id, { phase: 'waitUntil', until: expression, timeoutMs });
+        } else if (surface) {
+          const doc = surface.contentDocument;
+          if (!doc) throw new Error('Cross-origin iframe content is inaccessible');
+          return await doc.defaultView.eval(build(expression, timeoutMs));
         }
         throw new Error('Browser page has not been opened or loaded');
       };
@@ -30823,6 +30854,7 @@
         && obj.ref === undefined && obj.selector === undefined && obj.role === undefined
         && obj.text === undefined && obj.label === undefined && obj.offset === undefined);
       const hasZoomModifier = mods => Array.isArray(mods) && mods.some(m => ['ctrl', 'control', 'ctl', 'meta', 'cmd', 'command', 'super', 'mod', 'cmdorctrl', 'commandorcontrol'].includes(String(m).trim().toLowerCase()));
+      const stepFast = st => fastGlobal || st.s.fast === true || st.s.turbo === true;
       const canFastNative = ({ s, action, target, hasTarget }) => {
         if (p.awaitAnimation === true || s.awaitAnimation === true) return false;
         // Probe/checkpoint steps need before/after guest round-trips around dispatch.
@@ -30870,22 +30902,26 @@
         const { s, action, target, hasTarget, waitMs } = step;
         const btn = (s.button || 'left').toLowerCase();
         const label = verbOf(step);
+        const turbo = stepFast(step) ? { fast: true, silentCursor: true } : {};
         if (action === 'wait') return { op: 'sleep', ms: waitMs, label };
         if (action === 'release') return { op: 'releaseAll', label };
-        if (action === 'click' || action === 'dblclick') return { op: 'click', x: target.x, y: target.y, button: btn, clickCount: s.clickCount || (action === 'dblclick' ? 2 : 1), holdMs: s.holdMs, modifiers: s.modifiers, label };
-        if (action === 'hover' || action === 'move') return { op: 'move', x: target.x, y: target.y, segments: s.segments, durationMs: s.durationMs, modifiers: s.modifiers, label };
-        if (action === 'mouseDown' || action === 'mouseUp') return { op: action, x: hasTarget ? target.x : undefined, y: hasTarget ? target.y : undefined, button: btn, clickCount: s.clickCount, modifiers: s.modifiers, label };
+        if (action === 'click' || action === 'dblclick') return { op: 'click', x: target.x, y: target.y, button: btn, clickCount: s.clickCount || (action === 'dblclick' ? 2 : 1), holdMs: s.holdMs, modifiers: s.modifiers, label, ...turbo };
+        if (action === 'hover' || action === 'move') return { op: 'move', x: target.x, y: target.y, segments: s.segments, durationMs: s.durationMs, modifiers: s.modifiers, label, ...turbo };
+        if (action === 'mouseDown' || action === 'mouseUp') return { op: action, x: hasTarget ? target.x : undefined, y: hasTarget ? target.y : undefined, button: btn, clickCount: s.clickCount, modifiers: s.modifiers, label, ...turbo };
         if (action === 'drag') {
           const pts = Array.isArray(s.points) ? s.points.map(pt => ({ x: pt.x, y: pt.y })) : [{ x: target.x, y: target.y }, { x: s.to.x, y: s.to.y }];
-          return { op: 'drag', points: pts, button: btn, modifiers: s.modifiers, segments: s.segments, durationMs: s.durationMs, label };
+          return { op: 'drag', points: pts, button: btn, modifiers: s.modifiers, segments: s.segments, durationMs: s.durationMs, label, ...turbo };
         }
-        if (action === 'wheel') return { op: 'wheel', x: hasTarget ? target.x : undefined, y: hasTarget ? target.y : undefined, dx: s.dx ?? 0, dy: s.dy ?? 0, steps: s.ticks ?? s.steps, modifiers: s.modifiers, label };
-        if (action === 'press') return { op: 'press', key: s.key, modifiers: s.modifiers, repeat: s.repeat, holdMs: s.holdMs, label };
-        return { op: action, key: s.key, modifiers: s.modifiers, label };
+        if (action === 'wheel') return { op: 'wheel', x: hasTarget ? target.x : undefined, y: hasTarget ? target.y : undefined, dx: s.dx ?? 0, dy: s.dy ?? 0, steps: s.ticks ?? s.steps, modifiers: s.modifiers, label, ...turbo };
+        if (action === 'press') return { op: 'press', key: s.key, modifiers: s.modifiers, repeat: s.repeat, holdMs: s.holdMs, label, ...turbo };
+        return { op: action, key: s.key, modifiers: s.modifiers, label, ...turbo };
       };
       const runFastNativeRun = async (runSteps, nativeTarget) => {
         const live = hasLiveCursor();
-        if (live && typeof registerLiveAgentCursor === 'function') registerLiveAgentCursor(nativeTarget, cursorHost, wsp.id);
+        // Turbo run: every step opted into fast — skip the pre-flight hit-test
+        // guest round-trip and all cursor animation (instant discrete events).
+        const allFast = runSteps.every(stepFast);
+        if (live && !allFast && typeof registerLiveAgentCursor === 'function') registerLiveAgentCursor(nativeTarget, cursorHost, wsp.id);
         const ops = [], opToStep = [];
         for (let k = 0; k < runSteps.length; k++) {
           ops.push(toFastNativeOp(runSteps[k]));
@@ -30905,9 +30941,9 @@
           else if (st.action === 'mouseUp' || st.action === 'release') pressedState = false;
           if (['click', 'dblclick', 'hover', 'move', 'drag', 'mouseDown', 'mouseUp', 'wheel'].includes(st.action)) lastVisual = st;
         }
-        if (live && lastVisual) cursorHost._followAgentTarget?.(null);
+        if (live && !allFast && lastVisual) cursorHost._followAgentTarget?.(null);
         const vis = lastVisual || runSteps[runSteps.length - 1];
-        const canPreAnimate = !live && vis && vis.action !== 'release' && (vis.action === 'drag' || vis.hasTarget) && (lastViewport || lastZoom === 1);
+        const canPreAnimate = !allFast && !live && vis && vis.action !== 'release' && (vis.action === 'drag' || vis.hasTarget) && (lastViewport || lastZoom === 1);
         if (canPreAnimate) {
           if (pressedState !== null) cursorHost._setAgentCursorPressed?.(pressedState);
           const isDrag = vis.action === 'drag';
@@ -30927,7 +30963,7 @@
         };
         const runPoints = runSteps.map(stepPoint);
         let runHits = null;
-        if (runPoints.some(Boolean)) {
+        if (runPoints.some(Boolean) && !allFast) {
           try {
             await flushIfDirty();
             const ht = await runGuest({ phase: 'hitTest', points: runPoints }, false);
@@ -30958,7 +30994,7 @@
           runGuest({ phase: 'releaseAll' }, false).catch(() => {});
           if (runSteps[runSteps.length - 1].action === 'release') nativeDirty = false;
         }
-        if (!live && (!canPreAnimate || zoomChanged)) {
+        if (!allFast && !live && (!canPreAnimate || zoomChanged)) {
           const vp = getFastViewport();
           if (pressedState !== null) cursorHost._setAgentCursorPressed?.(pressedState);
           if (vis && vis.action !== 'release') {
@@ -31031,15 +31067,18 @@
       const executeStep = async (step) => {
         const { s, action, target, hasTarget, waitMs } = step;
         const optional = s.optional === true;
-        const awaitAnim = s.awaitAnimation === true || p.awaitAnimation === true;
+        const fastStep = stepFast(step);
+        const awaitAnim = !fastStep && (s.awaitAnimation === true || p.awaitAnimation === true);
         const btn = (s.button || 'left').toLowerCase();
         const verb = verbOf(step);
         if (action === 'wait') {
-          const wrap = panelPage ? panelPage.querySelector('.cfp-web-body') : t.browserContainer?.querySelector('.browser-content');
-          const anim = cursorHost._animateAgentCursor?.({ x: wrap?.clientWidth ? wrap.clientWidth / 2 : 0, y: wrap?.clientHeight ? wrap.clientHeight / 2 : 0, rect: null, viewport: { w: wrap?.clientWidth || 1, h: wrap?.clientHeight || 1 }, label: verb, stay: true });
-          if (awaitAnim) await anim?.catch(() => {});
-          else anim?.catch(() => {});
-          cursorHost._agentCursorPulse?.('wait');
+          if (!fastStep) {
+            const wrap = panelPage ? panelPage.querySelector('.cfp-web-body') : t.browserContainer?.querySelector('.browser-content');
+            const anim = cursorHost._animateAgentCursor?.({ x: wrap?.clientWidth ? wrap.clientWidth / 2 : 0, y: wrap?.clientHeight ? wrap.clientHeight / 2 : 0, rect: null, viewport: { w: wrap?.clientWidth || 1, h: wrap?.clientHeight || 1 }, label: verb, stay: true });
+            if (awaitAnim) await anim?.catch(() => {});
+            else anim?.catch(() => {});
+            cursorHost._agentCursorPulse?.('wait');
+          }
           if (waitMs > 0) await new Promise(resolve => setTimeout(resolve, waitMs));
           return { paneId: t.id, action, acted: true, waitedMs: waitMs, ...via, url: aimUrl() };
         }
@@ -31051,6 +31090,7 @@
         }
         const clearFlag = s.clear !== undefined ? s.clear === true : hasTarget;
         const guestParams = { action,
+          ...(fastStep ? { fast: true } : {}),
           ...(hasTarget ? { target } : {}),
           ...(s.button !== undefined ? { button: btn } : {}),
           ...(s.clickCount !== undefined ? { clickCount: s.clickCount } : {}),
@@ -31068,6 +31108,28 @@
           ...(action === 'upload' ? { files: s.files } : {}) };
         if (action === 'waitFor') {
           await flushIfDirty();
+          // `until`: a JS expression polled in the guest (~8ms, one injected
+          // program — CSP-safe, no eval) until truthy. Waits for page state no
+          // element selector expresses inside the SAME act call; the truthy
+          // value rides back as result.value.
+          if (typeof s.until === 'string' && s.until.trim()) {
+            const untilTimeoutMs = Math.max(0, Math.min(15000, Number.isFinite(s.timeoutMs) ? s.timeoutMs : 5000));
+            let res;
+            try {
+              res = await runWaitUntil(s.until, untilTimeoutMs);
+            } catch (error) {
+              return { paneId: t.id, action, acted: false, ...(optional ? { skipped: true } : {}), reason: `waitFor until failed: ${error.message}`, ...via, url: aimUrl() };
+            }
+            if (res?.__tvError) {
+              return { paneId: t.id, action, acted: false, ...(optional ? { skipped: true } : {}), reason: `waitFor until failed: ${res.__tvError}`, ...via, url: aimUrl() };
+            }
+            if (res?.found) {
+              let v = res.value;
+              try { const j = JSON.stringify(v); if (j && j.length > 2000) v = j.slice(0, 2000) + '…[truncated]'; } catch {}
+              return { paneId: t.id, action, acted: true, value: v, ...via, url: aimUrl() };
+            }
+            return { paneId: t.id, action, acted: false, ...(optional ? { skipped: true } : {}), reason: `Timed out after ${untilTimeoutMs}ms waiting for until${res?.error ? ` (last error: ${res.error})` : ''}`, ...via, url: aimUrl() };
+          }
           const res = await runGuest({ ...guestParams, phase: 'run' }, false);
           if (!res?.acted) {
             return { paneId: t.id, action, acted: false, ...(optional ? { skipped: true } : {}), reason: res?.reason || 'Target not found', ...via, url: res?.url || aimUrl() };
@@ -31153,8 +31215,8 @@
               ? (prep.points || [{ x: prep.x, y: prep.y }, prep.to])
               : null;
             if (awaitAnim) await animateForAction(action, s, prep, verb, hasTarget, dragPoints, true)?.catch(() => {});
-            else if (!live) animateForAction(action, s, prep, verb, hasTarget, dragPoints, false);
-            const silentCursor = awaitAnim && action !== 'drag';
+            else if (!live && !fastStep) animateForAction(action, s, prep, verb, hasTarget, dragPoints, false);
+            const silentCursor = fastStep || (awaitAnim && action !== 'drag');
             let nativeOp;
             if (action === 'click' || action === 'dblclick') {
               nativeOp = { op: 'click', x: prep.x, y: prep.y, button: btn, clickCount: s.clickCount || (action === 'dblclick' ? 2 : 1), holdMs: s.holdMs, modifiers: s.modifiers, label: verb, silentCursor };
@@ -31175,9 +31237,10 @@
             } else if (action === 'paste') {
               nativeOp = { op: 'paste', text: s.text, preChecked: true, x: hasTarget ? prep.x : undefined, y: hasTarget ? prep.y : undefined, label: verb, silentCursor };
             }
+            if (fastStep && nativeOp) nativeOp.fast = true;
             if (hasTarget && (action === 'type' || action === 'paste' || action === 'press') && !isElementTarget) {
               // Coordinate target on type/paste/press: click there first so the page focuses it.
-              await runNative({ op: 'click', x: prep.x, y: prep.y, button: 'left', clickCount: 1, silentCursor: true });
+              await runNative({ op: 'click', x: prep.x, y: prep.y, button: 'left', clickCount: 1, silentCursor: true, ...(fastStep ? { fast: true } : {}) });
               nativeDirty = true;
             }
             let extra = {};
@@ -31214,7 +31277,7 @@
               }
               extra.note = `Action dispatched; the page navigated during it (${error.message}).`;
             }
-            if (isElementTarget) {
+            if (isElementTarget && !fastStep) {
               wireFollowBatch();
               cursorHost._followAgentTarget?.(async () => {
                 const next = await runGuest({ ...guestParams, phase: 'resolve', measureOnly: true }, false).catch(() => null);
@@ -31237,7 +31300,7 @@
               target: prep.label || prep.tag ? { tag: prep.tag || '', label: prep.label || '' } : undefined,
             };
           }
-          if (prepForDom && !awaitAnim && action === 'drag' && prepForDom.viewport) {
+          if (prepForDom && !awaitAnim && !fastStep && action === 'drag' && prepForDom.viewport) {
             const dragPoints = prepForDom.points || [{ x: prepForDom.x, y: prepForDom.y }, prepForDom.to];
             animateForAction(action, s, prepForDom, verb, hasTarget, dragPoints, false);
             step._domPreAnimated = true;
@@ -31260,7 +31323,7 @@
           }
         } else {
           let domPreAnimated = !!step._domPreAnimated;
-          if (!domPreAnimated && action === 'drag') {
+          if (!domPreAnimated && action === 'drag' && !fastStep) {
             const purePts = Array.isArray(s.points)
               ? (s.points.every(isPurePoint) ? s.points : null)
               : (isPurePoint(target) && isPurePoint(s.to) ? [target, s.to] : null);
@@ -31278,12 +31341,12 @@
             aim = performed;
           }
           if (!performed?.found) return { paneId: t.id, action, acted: false, ...(optional ? { skipped: true } : {}), reason: performed?.reason || 'Target not found', ...via, url: performed?.url || aimUrl() };
-          if (!domPreAnimated && performed.viewport) {
+          if (!domPreAnimated && performed.viewport && !fastStep) {
             const dragPoints = action === 'drag' ? performed.points : null;
             animateForAction(action, s, performed, verb, hasTarget, dragPoints, false);
           }
         }
-        if (isElementTarget && performed?.acted) {
+        if (isElementTarget && performed?.acted && !fastStep) {
           wireFollowBatch();
           cursorHost._followAgentTarget?.(async () => {
             const next = await runGuest({ ...guestParams, phase: 'resolve', measureOnly: true }, false).catch(() => null);
@@ -31388,7 +31451,7 @@
       const compactStepResult = (item, prevUrl, prevTitle) => {
         if (p.verbose === true) return item;
         const out = { action: item.action, acted: item.acted };
-        for (const k of ['skipped', 'gone', 'trusted', 'dispatched', 'hit', 'outOfViewport', 'viewportChanged', 'noEffect', 'probe', 'checkpoint', 'stroke', 'screenshotError', 'readError', 'viewport', 'zoom', 'html5', 'reason', 'note', 'waitedMs', 'valueLength', 'dragFrom', 'dragTo', 'selected', 'checked', 'changed', 'scrollX', 'scrollY', 'prevented', 'mode', 'files']) {
+        for (const k of ['skipped', 'gone', 'trusted', 'dispatched', 'hit', 'outOfViewport', 'viewportChanged', 'noEffect', 'probe', 'checkpoint', 'stroke', 'screenshotError', 'readError', 'viewport', 'zoom', 'html5', 'reason', 'note', 'waitedMs', 'value', 'valueLength', 'dragFrom', 'dragTo', 'selected', 'checked', 'changed', 'scrollX', 'scrollY', 'prevented', 'mode', 'files']) {
           if (item[k] !== undefined) out[k] = item[k];
         }
         if (out.stroke?.emittedPoints && p.verbose !== true) delete out.stroke.emittedPoints;

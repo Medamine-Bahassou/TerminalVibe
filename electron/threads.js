@@ -203,14 +203,19 @@ function toolOutput(value, depth = 0) {
   if (depth > 100) return '';
   let text = '';
   if (typeof value === 'string') {
-    try { const parsed = JSON.parse(value); if (parsed && typeof parsed === 'object') return toolOutput(parsed, depth + 1); } catch {}
+    // Only unwrap JSON that carries a result (text/output/content…): a plain result object (e.g. a
+    // screenshot's coords + savedTo path) stays as its JSON text instead of collapsing to ''.
+    try { const parsed = JSON.parse(value); if (parsed && typeof parsed === 'object' && (Array.isArray(parsed) || parsed.output !== undefined || parsed.stdout !== undefined || parsed.stderr !== undefined || parsed.text !== undefined || parsed.content !== undefined)) return toolOutput(parsed, depth + 1); } catch {}
     text = value;
   } else if (Array.isArray(value)) text = value.map(v => toolOutput(v, depth + 1)).filter(Boolean).join('\n');
   else if (value && typeof value === 'object') {
+    // Image/file blocks (base64 pixels) are for the model, not the transcript text.
+    if (value.type === 'image' || value.source?.type === 'base64' || /^data:image\//.test(value.uri || '') || /^data:image\//.test(value.url || '')) return '';
     if (value.output !== undefined) return toolOutput(value.output, depth + 1);
     if (value.stdout !== undefined || value.stderr !== undefined) text = [value.stdout, value.stderr].filter(v => v != null && v !== '').map(v => toolOutput(v, depth + 1)).join('\n');
     else if (value.text !== undefined) return toolOutput(value.text, depth + 1);
     else if (value.content !== undefined) return toolOutput(value.content, depth + 1);
+    else { try { text = JSON.stringify(value); } catch { text = ''; } }
   }
   return text.length > 64000 ? text.slice(0, 64000) + '\n… output truncated' : text;
 }
@@ -384,7 +389,8 @@ function parseCodex(list) {
         const name = `${it.server || 'mcp'}.${it.tool || 'tool'}`;
         items.push({ role: 'tool', name, summary: toolSummary(it.arguments), detail: toolDetail(it.arguments), ts,
           ...(it.status === 'failed' || it.error ? { error: true } : {}),
-          ...(isDelegate(name) ? { input: jsonInput(it.arguments), ...(it.result ? { output: toolOutput(it.result.content ?? it.result) } : {}) } : {}) });
+          ...(isDelegate(name) ? { input: jsonInput(it.arguments), ...(it.result ? { output: toolOutput(it.result.content ?? it.result) } : {}) } : {}),
+          ...(/screenshot/i.test(name) && it.result ? { output: toolOutput(it.result.content ?? it.result) } : {}) });
       } else if (it.type === 'ImageView' && it.path) {
         const file = String(it.path).replace(/^file:\/\//, '');
         items.push({ role: 'tool', name: 'view_image', summary: clip(file), detail: file, ts });
