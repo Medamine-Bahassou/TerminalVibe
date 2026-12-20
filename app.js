@@ -6328,7 +6328,13 @@
     if (!page?._tab) return;
     syncTabAudioIcon(page._tab, on);
     const owner = page.parentElement?._owner;
-    if (owner) refreshChatPanelStrips(owner); // the side chat's copy of the strip
+    if (!owner) return;
+    refreshChatPanelStrips(owner); // the side chat's copy of the strip
+    syncChatTabAudio(owner);
+  }
+  // A chat's own tab shows the speaker while any web page in its panel (or floating over it) makes sound.
+  function syncChatTabAudio(chat, tab = document.querySelector(`.tg-tab[data-termid="${chat.id}"]`)) {
+    if (tab) syncTabAudioIcon(tab, chatPanelWebPages(chat).some(p => p._tab?.querySelector('.tab-audio')));
   }
   function setBrowserTabFavicon(entry, favicons) {
     entry._favicon = (Array.isArray(favicons) ? favicons : []).find(url =>
@@ -7999,6 +8005,7 @@
         if (t.threadHistory) tab.dataset.tipWrap = '';
         if (t.type === 'browser') syncBrowserTabIcon(t, tab);
         syncTabAgentIcon(t, tab);
+        if (t.threadHistory) syncChatTabAudio(t, tab);
         applyTabColor(tab, t.color);
 
         tab.addEventListener('mousedown', e => { if (e.button === 1) { e.preventDefault(); e.stopPropagation(); removeTerminal(wsp.id, t.id); } });
@@ -18546,6 +18553,7 @@
   }
   function saveChatPanelTabs(host) {
     if (!host?.threadHistory) return;
+    syncChatTabAudio(host); // a page that was making sound may be gone
     host.chat ||= { createdAt: Date.now() };
     const desc = panelTabDescriptors(host);
     if (desc) host.chat.panelTabs = desc; else delete host.chat.panelTabs;

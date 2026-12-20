@@ -91,6 +91,21 @@ app.whenReady().then(async () => {
     assert.equal(await presses(), n + 1);
     assert.deepEqual(await state(), { focus: true, at: 'fx', seen: [] });
   });
+  await check('the page stays focused for the agent while the user is in the app', async () => {
+    const onPage = `document.hasFocus() && document.activeElement.matches('input') && document.querySelector('input').matches(':focus')`;
+    for (const reload of [false, true]) { // a navigation must not lose it
+      if (reload) await request('navigate', { paneId: pane, url: `http://localhost:${page.address().port}/?again`, wait: 'load' });
+      await enter();
+      await act({ action: 'click', target: { label: 'Field' } });
+      await guest.executeJavaScript(`window.lost = []; addEventListener('blur', () => lost.push('window')); document.querySelector('input').addEventListener('blur', () => lost.push('field')); 0`);
+      await act({ action: 'click', target: { label: 'Field' } }); await quiet();
+      assert.deepEqual([await guest.executeJavaScript(onPage), await guest.executeJavaScript('lost')], [true, []], 'the page lost focus, reload: ' + reload);
+      assert.deepEqual(await state(), { focus: true, at: 'fx', seen: [] });
+    }
+    await press({ finish: true });
+    await until('the page is unfocused once the agent is done', () => guest.executeJavaScript('!document.hasFocus()'), 2000);
+    await press();
+  });
   await check('a right-click menu stays open', async () => {
     await enter(); await openMenu(); await ev('seen.length = 0');
     await press(); await press(); await quiet();
@@ -252,6 +267,7 @@ app.whenReady().then(async () => {
     const extra = await openTab('Extra', pane);
     await pick(extra); await pick(term); await quiet(); await onlyFocused(term);
     await clickAt(`.tg-tab[data-termid="${extra}"] .tg-tab-close`);
+    await until('the dialog opens', () => ev(`document.getElementById('close-confirm-overlay').open`));
     await ev(`document.getElementById('cc-close').click()`); // "Close browser tab?"
     await until('the tab is gone', async () => !(await panes()).some(p => p.id === extra)); await quiet();
     await onlyFocused(term);

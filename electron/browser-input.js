@@ -87,6 +87,21 @@ function isAgentBlocked(wc) {
 function setAgentBlocked(wc, blocked) {
   if (!wc || wc.isDestroyed?.()) return;
   getState(wc).agentBlocked = !!blocked;
+  keepPageFocused(wc, !!blocked);
+}
+
+// The keyboard stays with the user while the agent works, so the page really is unfocused: its menus would close
+// and its fields blur after every agent click. Chromium's focus emulation lets the page believe it has the focus.
+// It lasts as long as the debugger is attached, navigations included.
+function keepPageFocused(wc, on) {
+  const st = getState(wc), dbg = wc.debugger;
+  if (!dbg || !!st.focusKept === on) return;
+  st.focusKept = on;
+  try {
+    if (on && !dbg.isAttached()) dbg.attach('1.3');
+    if (on) dbg.sendCommand('Emulation.setFocusEmulationEnabled', { enabled: true }).catch(() => { st.focusKept = false; });
+    else if (dbg.isAttached()) dbg.detach();
+  } catch { st.focusKept = false; } // the page works as before, without the emulation
 }
 
 function normalizeButton(raw) {

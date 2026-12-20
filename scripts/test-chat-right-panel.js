@@ -21,6 +21,7 @@ app.whenReady().then(async () => {
     + slice(source, '  async function openChatFileLink(', '  // Right-click in the chat')
     + slice(source, '  function chatLinkPath(', '  const thrInput =')
     + slice(source, '  function openChatFilePanel(', "  // A turn's changed files")
+    + slice(source, "  // The speaker after a tab's name", '  function setBrowserTabFavicon(')
     + slice(source, "  // The panel on the right of a chat's tab", '  function openChatSkills() {');
   const trayClick = slice(source, "  thrChip('sides')?.addEventListener('click'", '  // Mode chip:');
   const shortcut = slice(source, '  // Ctrl+Alt+B:', '  // An agent finished its turn:');
@@ -45,6 +46,28 @@ app.whenReady().then(async () => {
     const diff = () => openChatPanel(curOwner, { key: 'diff:1', title: '1 changed file', sub: '+4 -3', icon: 'ph-file-diff', rows: '', diff: true });
     const visible = () => !!host._filePanel?.isConnected && !host._filePanel.hidden && host.el.classList.contains('chat-file-open');
     let curOwner;
+
+    // A web page making sound shows the speaker on the chat's own tab too, until the last such page is silent or closed.
+    const browserTabOfPage = () => null;
+    const chatTab = document.createElement('div'); chatTab.className = 'tg-tab'; chatTab.dataset.termid = 'host';
+    chatTab.innerHTML = '<span class="tg-tab-name">Chat</span>'; document.body.append(chatTab);
+    const webPage = id => {
+      const p = openChatPanel(host, { key: 'web:' + id, title: 'Page ' + id, rows: '' }), wv = document.createElement('webview');
+      wv.className = 'cfp-webview'; wv.getWebContentsId = () => id; wv.getURL = () => 'https://example.test/' + id; p.append(wv);
+      return p;
+    };
+    const one = webPage(1), two = webPage(2), speakers = () => chatTab.querySelectorAll('.tab-audio').length;
+    setPageAudible(1, true); setPageAudible(2, true);
+    check(speakers() === 1, 'The chat tab must show one speaker');
+    setPageAudible(1, false);
+    check(speakers() === 1, 'The speaker left while another page still plays');
+    const redrawn = chatTab.cloneNode(true); redrawn.querySelector('.tab-audio').remove(); syncChatTabAudio(host, redrawn);
+    check(redrawn.querySelector('.tab-audio'), 'A redrawn chat tab lost its speaker');
+    closeChatPanelTab(host, two);
+    check(speakers() === 0, 'Closing the playing page kept the speaker');
+    setPageAudible(1, true); setPageAudible(1, false);
+    check(speakers() === 0, 'A silent page kept the speaker');
+    closeChatFilePanel(host); chatTab.remove();
 
     // 1. A diff opened from the side chat goes to the thread's panel (not a second panel inside the side chat).
     host._panelGuest = 'side'; activateTerminal('ws', 'side');
