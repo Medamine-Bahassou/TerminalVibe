@@ -43,7 +43,6 @@
     if (!_tickerTimer) _tickerTimer = setInterval(tickPollers, 1000);
   }
   function tickPollers() {
-    try { _syncBrowserFocusPoll(); } catch { }
     if (document.hidden) return;
     const now = Date.now();
     for (const p of _pollers) {
@@ -59,33 +58,23 @@
     }
   }
 
-  // Browser focus tracker (100ms): the poll exists only while a browser tab
-  // exists. Synced every ticker tick, on browser-tab creation, and at boot;
-  // the poll also stops itself if the last browser tab was closed.
-  let _lastActiveIframe = null, _browserFocusTimer = null;
-  function _browserTabExists() { return workspaces.some(ws => getWorkspaceTerminals(ws).some(t => t.type === 'browser')); }
-  function _syncBrowserFocusPoll() {
-    if (!_browserTabExists()) {
-      if (_browserFocusTimer) { clearInterval(_browserFocusTimer); _browserFocusTimer = null; _lastActiveIframe = null; }
-      return;
-    }
-    if (_browserFocusTimer) return;
-    _browserFocusTimer = setInterval(() => {
-      if (document.hidden) return;
-      if (!_browserTabExists()) { _syncBrowserFocusPoll(); return; }
-      const ae = document.activeElement;
-      if (agentLockedGuest(ae)) return; // an agent click, not the user entering the page
-      if (ae && (ae.tagName === 'IFRAME' || ae.tagName === 'WEBVIEW')) {
-        if (ae !== _lastActiveIframe) {
-          _lastActiveIframe = ae;
-          const bc = ae.closest('.browser-slot');
-          if (bc) bc.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
-        }
-      } else {
-        _lastActiveIframe = null;
+  // Browser focus tracker: focus moving into a page's frame (including from
+  // one page straight into another, where the window doesn't blur again)
+  // fires focusin on its <iframe>/<webview>; mark that slot focused. Was a
+  // 100ms poll of document.activeElement.
+  let _lastActiveIframe = null;
+  document.addEventListener('focusin', () => {
+    const ae = document.activeElement;
+    if (agentLockedGuest(ae)) return; // an agent click, not the user entering the page
+    if (ae && (ae.tagName === 'IFRAME' || ae.tagName === 'WEBVIEW')) {
+      if (ae !== _lastActiveIframe) {
+        _lastActiveIframe = ae;
+        ae.closest('.browser-slot')?.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
       }
-    }, 100);
-  }
+    } else {
+      _lastActiveIframe = null;
+    }
+  }, true);
 
   // A browser page only the agent can be focusing: the user is locked out of it (attachAgentCursor), was until a
   // moment ago, or unlocked it and then went to another tab.
@@ -6480,7 +6469,6 @@
 
     renderSidebar();
     saveState();
-    _syncBrowserFocusPoll(); // first browser tab: start the 100ms focus poll now (ticker syncs the rest)
     return entry;
   }
 
@@ -10268,6 +10256,9 @@
   const fmtLeft = ms => { const m = Math.max(0, Math.round(ms / 60000)), d = Math.floor(m / 1440), h = Math.floor(m % 1440 / 60); return d ? `${d}d ${h}h` : h ? `${h}h ${m % 60}m` : `${m}m`; };
   const usageCacheKey = 'tv-usage-limits';
   let _usageAt = 0, _usageLimits = null, _usageRequestId = 0;
+  // Each refresh spawns every agent CLI (claude -p, agy -p /usage, codex app-server): ~40% CPU each for 1-2s.
+  // Background refreshes are rare; opening the usage panel or its refresh button still fetches right away.
+  const USAGE_TTL = 10 * 60000;
   function readUsageCache() {
     try {
       const cached = JSON.parse(localStorage.getItem(usageCacheKey));
@@ -10282,7 +10273,7 @@
   }
   async function refreshUsageLimits(force = false, fresh = false) {
     const api = window.electronAPI;
-    if (!api?.usageLimits || SETTINGS_ONLY || (!force && Date.now() - _usageAt < 60000)) return _usageLimits;
+    if (!api?.usageLimits || SETTINGS_ONLY || (!force && Date.now() - _usageAt < USAGE_TTL)) return _usageLimits;
     const requestId = ++_usageRequestId;
     const limits = await api.usageLimits(fresh).catch(() => null);
     if (requestId !== _usageRequestId) return _usageLimits;
@@ -10715,10 +10706,10 @@
     _usageLimits = readUsageCache();
     if (usageButton) usageButton.parentElement.hidden = false;
     setInterval(() => {
-      if (!document.hidden && (!_usageAt || Date.now() - _usageAt >= 55000)) void refreshUsageLimits(true, true);
+      if (!document.hidden && (!_usageAt || Date.now() - _usageAt >= USAGE_TTL - 5000)) void refreshUsageLimits(true, true);
     }, 60000);
     document.addEventListener('visibilitychange', () => {
-      if (!document.hidden && (!_usageAt || Date.now() - _usageAt >= 60000)) void refreshUsageLimits(true, true);
+      if (!document.hidden && (!_usageAt || Date.now() - _usageAt >= USAGE_TTL)) void refreshUsageLimits(true, true);
     });
   }
 
@@ -11241,7 +11232,7 @@
   // An agent finished its turn: update the chat now, not on the next poll.
   function chatAgentIdle(entry) {
     hideAgentCursorsForPane(entry);
-    void refreshUsageLimits(true, true);
+    if (Date.now() - _usageAt > 2 * 60000) void refreshUsageLimits(true, true); // a turn used quota; at most every 2 min
     if (curChat() !== entry || !thrPage.offsetParent) return;
     _flowSig = '';
     refreshThreadFlow(entry);
@@ -12079,6 +12070,7 @@
   // Safety net (startup restores and starts tabs in an order that can miss the move): a Chat tab in view
   // that doesn't hold the page gets it. The common, consistent case is checked with cheap state only;
   // reading offsetParent on every chat twice a second forced a layout between switches and caused jank.
+  // Every 1.5s: a missed move is a rare startup race, not worth a 2/s wakeup.
   setInterval(() => {
     const ws = activeWs();
     if (!ws?.layout || SETTINGS_ONLY || document.hidden) return;
@@ -12089,9 +12081,10 @@
     if (dock) dock.hidden = true; // same for its "Show beside the thread" corner button
     if (_curChat && thrPage.parentElement === _curChat.el && _curChat.el.style.display !== 'none' &&
         findGroupContainingTerm(ws.layout, _curChat.id)?.activeTermId === _curChat.id) return;
-    const shown = getWorkspaceTerminals(ws).find(t => t.threadHistory && t.el?.offsetParent && findGroupContainingTerm(ws.layout, t.id)?.activeTermId === t.id);
+    // offsetParent forces a layout: read it last, only on chat tabs that are their group's active tab.
+    const shown = getWorkspaceTerminals(ws).find(t => t.threadHistory && findGroupContainingTerm(ws.layout, t.id)?.activeTermId === t.id && t.el?.offsetParent);
     if (shown && thrPage.parentElement !== shown.el && !(_curChat && thrPage.parentElement === _curChat.el && _curChat.el.style.display !== 'none' && _curChat.el.offsetParent)) { _preferChat = shown; syncThreadPanel(); }
-  }, 500);
+  }, 1500);
   const curChat = () => _curChat;
   // Retained snapshots (full transcript DOM + its _lastSegments) for hidden chats are pure RAM
   // retention: keep at most the 2 most recently shown hidden ones; older ones refetch on return.
@@ -12977,7 +12970,9 @@
   // Display names: "Opus" for the chip, "Claude Opus" in the list.
   const modelName = (o, short, ws) => {
     const m = chatModels(o.harness, ws).find(x => x.id === o.model);
-    const raw = m && o.model !== 'default' ? m.name : o.harness === 'opencode' && o.model !== 'default' ? o.model : harnessOf(o.harness).name;
+    let raw = m && o.model !== 'default' ? m.name : o.harness === 'opencode' && o.model !== 'default' ? o.model : harnessOf(o.harness).name;
+    // "Model · Provider" (OpenCode, ZCode): the chip shows the model only.
+    if (short && raw.lastIndexOf(' · ') > 0) raw = raw.slice(0, raw.lastIndexOf(' · '));
     if (short && o.harness === 'claude' && o.model !== 'default') return raw.replace(/^Claude /, '');
     if (o.model !== 'default' && (harnessOf(o.harness)?.acp || raw.includes('/'))) return cleanModelLabel(raw, short);
     return raw;
@@ -21988,7 +21983,7 @@
     const el = threadPart(surface, 'ctx');
     if (!el) return;
     const opts = chatOpts(ws), h = harnessOf(opts.harness), u = h && _usageLimits?.[h.id];
-    if (window.electronAPI?.usageLimits && h && usageProviderIds.includes(h.id) && Date.now() - _usageRingAskAt > 60000) {
+    if (window.electronAPI?.usageLimits && h && usageProviderIds.includes(h.id) && Date.now() - _usageRingAskAt > USAGE_TTL) {
       _usageRingAskAt = Date.now();
       void refreshUsageLimits();
     }
@@ -24309,7 +24304,7 @@
   // Shown as a bubble on the composer's edge (next to the side-chats bubble) that opens a dropdown; see
   // procsHtml in syncThreadComposer. Only the open chat is polled.
   let _bgProcsBusy = false;
-  let _bgProcsLastAt = 0, _bgProcsWorking = true; // idle polls re-check every 5s; a turn in any polled chat keeps the 1s cadence
+  let _bgProcsLastAt = 0, _bgProcsWorking = true; // a turn in any polled chat re-checks every 2s, idle every 5s
   const _chatProcs = new Map(); // chat id → { sig, procs }
   // Polls the open chat plus any chat with processes still running, so a stop is seen even while you're elsewhere.
   // The open chat's conversation running in another app (a second TerminalVibe, a terminal's --resume) would collide
@@ -24327,7 +24322,7 @@
     const chats = new Set([curChat(), ...[..._chatProcs.keys()].map(findChatThread)].filter(t => t?.chat));
     if (!chats.size) return;
     const now = Date.now();
-    if (!_bgProcsWorking && now - _bgProcsLastAt < 5000) return; // idle: the 1s pollers re-call us; re-check every 5s
+    if (now - _bgProcsLastAt < (_bgProcsWorking ? 2000 : 5000)) return; // a /proc scan each: every 2s in a turn, 5s idle
     _bgProcsLastAt = now;
     _bgProcsBusy = true;
     let working = false;
@@ -33408,10 +33403,7 @@
     // Robust Cross-Origin & Local Asset Iframe Focus Tracker. Also watches the
     // <webview> tag: its guest holds focus while clicking a browser tab, so
     // the slot must be highlighted even though the host DOM sees no mousedown.
-    // The 100ms poll (_syncBrowserFocusPoll, top of file) runs only while a
-    // browser tab exists; start/stop is synced here, on the 1s ticker, and
-    // in addBrowserTab.
-    _syncBrowserFocusPoll();
+    // Frame-to-frame moves: the focusin tracker at the top of the file.
 
     // Keep blur for instant reaction and Electron native child webviews
     window.addEventListener('blur', () => {

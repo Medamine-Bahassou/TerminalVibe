@@ -26,8 +26,8 @@ const isHarnessServer = p => {
 const isBareShell = p => /^-?(ba|z|da|fi|k)?sh$/.test(path.basename(p.args?.[0] || p.comm)) && (p.args?.length || 1) <= 1;
 
 // The renderer polls chat:bg-procs and chat:busy-elsewhere back to back every second while a chat is open; one
-// scan serves both (750ms). Reads are async: the sync version blocked the main thread ~30ms per poll, which is
-// exactly when the user is typing in the open chat.
+// scan serves both (750ms). `stat` is read sync (~7ms for ~300 pids; async reads cost ~100ms of CPU in libuv's
+// threadpool); environ/cmdline/cwd stay async and are read once per process (see _procMemo).
 let _scanCache = null; // { key, at, all }
 let _scanInFlight = null; // { key, promise }
 let _bootTimeMs = 0;
@@ -36,47 +36,61 @@ async function linuxBootTimeMs(fsp) {
   try { _bootTimeMs = Number(/^btime (\d+)/m.exec(await fsp.readFile('/proc/stat', 'utf8'))?.[1]) * 1000 || 0; } catch {}
   return _bootTimeMs;
 }
-async function scanLinux(paneId, ids = []) {
-  const key = `${paneId}\0${ids.join(',')}`;
+async function scanLinux(paneId) {
+  const key = paneId;
   if (_scanCache?.key === key && Date.now() - _scanCache.at < 750) return _scanCache.all;
   if (_scanInFlight?.key === key) return _scanInFlight.promise;
-  const promise = scanLinuxFresh(paneId, ids).then(all => { _scanCache = { key, at: Date.now(), all }; return all; }).finally(() => { if (_scanInFlight?.promise === promise) _scanInFlight = null; });
+  const promise = scanLinuxFresh(paneId).then(all => { _scanCache = { key, at: Date.now(), all }; return all; }).finally(() => { if (_scanInFlight?.promise === promise) _scanInFlight = null; });
   _scanInFlight = { key, promise };
   return promise;
 }
-async function scanLinuxFresh(paneId, ids = []) {
+// A process's pane id (from its environ) and command line, per pid. Valid while the pid keeps its start time and
+// name (an exec renames it), so each scan reads only `stat` for known processes instead of every environ.
+let _procMemo = new Map(); // pid -> { key, pane, args }
+const PANE_KEY = Buffer.from('TERMINALVIBE_PANE_ID=');
+function paneOfEnv(env) {
+  for (let i = env.indexOf(PANE_KEY); i >= 0; i = env.indexOf(PANE_KEY, i + 1)) {
+    if (i && env[i - 1] !== 0) continue; // part of another variable's value
+    const end = env.indexOf(0, i);
+    return env.toString('utf8', i + PANE_KEY.length, end < 0 ? env.length : end);
+  }
+  return null;
+}
+async function scanLinuxFresh(paneId) {
   const fsp = fs.promises;
-  const needle = Buffer.from(`\0TERMINALVIBE_PANE_ID=${paneId}\0`), first = Buffer.from(`TERMINALVIBE_PANE_ID=${paneId}\0`);
   const ticks = 100; // USER_HZ on every Linux build Node targets
   const boot = await linuxBootTimeMs(fsp);
   const all = new Map(); // pid -> { ppid, match, ... }
-  const names = (await fsp.readdir('/proc').catch(() => [])).filter(n => /^\d+$/.test(n));
+  const memo = new Map();
+  let names = [];
+  try { names = fs.readdirSync('/proc').filter(n => /^\d+$/.test(n)); } catch { }
+  const readArgs = async dir => { try { return (await fsp.readFile(path.join(dir, 'cmdline'), 'utf8')).split('\0').filter(Boolean); } catch { return []; } };
   const readP = async name => {
     const pid = Number(name), dir = path.join('/proc', name);
     let stat;
-    try { stat = await fsp.readFile(path.join(dir, 'stat'), 'utf8'); } catch { return; }
+    try { stat = fs.readFileSync(path.join(dir, 'stat'), 'utf8'); } catch { return; }
     const close = stat.lastIndexOf(')'), comm = stat.slice(stat.indexOf('(') + 1, close), f = stat.slice(close + 2).split(' ');
     const p = { pid, ppid: Number(f[1]), comm, match: false, ticks: Number(f[11]) + Number(f[12]) }; // CPU time used (utime + stime)
     all.set(pid, p);
     // Kernel threads (kthreadd pid 2 and all its children) never have cmdline or environ.
     if (pid === 2 || p.ppid === 2) return;
-    const jobs = [];
-    if (ids.length) jobs.push((async () => { // a process with the session id as an argument (--resume <id>, --session-id=<id>) has the conversation open
-      try { p.args = (await fsp.readFile(path.join(dir, 'cmdline'), 'utf8')).split('\0').filter(Boolean); } catch { p.args = []; }
-      p.hasSession = p.args.some(x => ids.some(id => x === id || x.endsWith('=' + id)));
-    })());
-    jobs.push((async () => {
-      let env;
-      try { env = await fsp.readFile(path.join(dir, 'environ')); } catch { return; } // another user's process
-      if (!(env.indexOf(needle) >= 0 || env.subarray(0, first.length).equals(first))) return;
+    const key = f[19] + '\0' + comm;
+    let m = _procMemo.get(pid);
+    if (m?.key !== key) {
+      m = { key, pane: null, args: null };
+      try { m.pane = paneOfEnv(await fsp.readFile(path.join(dir, 'environ'))); } catch { } // another user's process
+    }
+    memo.set(pid, m);
+    p.args = m.args ??= await readArgs(dir); // memoized: read once per process
+    if (m.pane === paneId) {
       p.match = true;
-      if (!p.args?.length) { try { p.args = (await fsp.readFile(path.join(dir, 'cmdline'), 'utf8')).split('\0').filter(Boolean); } catch { p.args = [comm]; } }
+      if (!p.args.length) p.args = [comm];
       try { p.cwd = await fsp.readlink(path.join(dir, 'cwd')); } catch { p.cwd = null; }
       p.startedAt = boot ? boot + Number(f[19]) / ticks * 1000 : null; // field 22: start time, in ticks since boot
-    })());
-    await Promise.all(jobs);
+    }
   };
   for (let i = 0; i < names.length; i += 64) await Promise.all(names.slice(i, i + 64).map(readP));
+  _procMemo = memo; // drops exited pids
   return all;
 }
 
@@ -177,6 +191,8 @@ async function agentProcesses(paneId, roots = [], listeners = [], serversOnly = 
   const settled = p => !p.startedAt || Date.now() - p.startedAt >= MIN_AGE_MS;
   const rows = new Map(kept.filter(p => !keptIds.has(p.ppid) && !isBareShell(p) && settled(p)).map(p => [p.pid, { pid: p.pid, command: (p.args || [p.comm]).join(' '), cwd: p.cwd, startedAt: p.startedAt, urls: [], pids: [p.pid] }]));
   for (const p of kept) if (rows.has(top(p.pid)) && p.pid !== top(p.pid)) rows.get(top(p.pid)).pids.push(p.pid);
+  // listeners may be a loader: `ss` is a spawn, worth it only when something was left running.
+  if (typeof listeners === 'function') listeners = rows.size ? await listeners() : [];
   for (const l of listeners) {
     if (!keptIds.has(l.pid)) continue;
     const row = rows.get(top(l.pid));
@@ -193,7 +209,9 @@ const BUSY_MS = 4000, BUSY_TICKS = 3; // 3 ticks = 30ms of CPU between two polls
 async function sessionElsewhere(paneId, sessionIds = []) {
   if (process.platform !== 'linux' || !/^[\w-]{1,128}$/.test(paneId || '')) return [];
   const ids = sessionIds.filter(id => /^[\w-]{8,128}$/.test(id || ''));
-  const all = await scanLinux(paneId, ids);
+  const all = await scanLinux(paneId);
+  // A process with the session id as an argument (--resume <id>, --session-id=<id>) has the conversation open.
+  if (ids.length) for (const p of all.values()) p.hasSession = (p.args || []).some(x => ids.some(id => x === id || x.endsWith('=' + id)));
   const foreign = foreignOf(all);
   const ours = pid => { for (let p = pid, hops = 0; p && hops < 128; p = all.get(p)?.ppid, hops++) if (p === process.pid) return true; return false; };
   // Another instance's shell or dev server for the same tab isn't the conversation: only an agent binary counts.

@@ -4,9 +4,9 @@ const { app, BaseWindow, BrowserWindow, WebContentsView, ipcMain, shell, clipboa
 // No --disable-gpu-rasterization: it saved ~10 MB in the GPU process but moved
 // tile rasterization into the renderer, which then often settled ~90 MB higher
 // (measured: renderer 204-229 MB in most runs with it, 110-114 MB without).
-// Collapse Chromium processes on Linux (verified on Electron 43): running the GPU
-// and network services inside the browser process removes the gpu-process and the
-// utility (network.mojom.NetworkService) processes. Measured saving is modest
+// Collapse Chromium processes on Linux (verified on Electron 43): running the
+// network service inside the browser process removes the utility
+// (network.mojom.NetworkService) process. Measured saving is modest
 // (the browser process absorbs most of their private memory) and a GPU/network
 // crash now takes down the whole app instead of restarting in isolation.
 // NetworkServiceInProcess is a no-op on this Chromium; NetworkServiceInProcess2
@@ -14,8 +14,9 @@ const { app, BaseWindow, BrowserWindow, WebContentsView, ipcMain, shell, clipboa
 // working). Not enabled on Windows/macOS: untested there.
 // (A GPU-off "Low memory mode" saved another ~10% but made the whole UI lag:
 // every hover and transition was painted in software. Removed.)
+// No in-process-gpu: it put all compositing (~40% CPU while a chat streams) on
+// the main thread that also moves PTY data and IPC. The GPU process costs ~30 MB.
 if (process.platform === 'linux') {
-  app.commandLine.appendSwitch('in-process-gpu');
   app.commandLine.appendSwitch('enable-features', 'NetworkServiceInProcess,NetworkServiceInProcess2');
 }
 // Weak machines (renderer-side twin: _detectLowPerf in app.js): the spellcheck
@@ -861,8 +862,7 @@ ipcMain.handle('tasks:end', (_e, pid) => require('./tasks').endTask(pid, taskRoo
 const chatRoots = id => [chatSdk?.sessionPid(id) || null, ptys.get(id)?.pid || null];
 ipcMain.handle('chat:bg-procs', async (_e, id, working) => {
   if (typeof id !== 'string') return [];
-  let listeners = [];
-  try { listeners = await require('./servers').allServers(); } catch {}
+  const listeners = () => require('./servers').allServers().catch(() => []);
   return require('./agent-procs').agentProcesses(id, chatRoots(id), listeners, true, !working).catch(() => []);
 });
 ipcMain.handle('chat:busy-elsewhere', (_e, id, sessionIds) => typeof id === 'string' && Array.isArray(sessionIds) ? require('./agent-procs').sessionElsewhere(id, sessionIds.filter(x => typeof x === 'string').slice(0, 20)).catch(() => []) : []);
@@ -1990,7 +1990,7 @@ function createTerminal(_e, { id, cols, rows, cwd, argv, executable, replaceIdle
       ptyFlow.get(id)?.stop(); ptyFlow.delete(id); // don't leave the replaced PTY's stall timer counting
       ptys.delete(id);
       notifyBusy.delete(id);
-      ptyIO.delete(id);
+      ptyIO.delete(id); _fgMemo.delete(id);
     }
     let spawnCwd = processWorkingDirectory(ptys.get(inheritFromId)?.pid) || cwd || undefined;
     const homeDir = require('os').homedir();
@@ -2083,7 +2083,7 @@ function createTerminal(_e, { id, cols, rows, cwd, argv, executable, replaceIdle
       if (outBuf && ptys.get(id) === t) sendToRenderer('terminal:data', { id, data: outBuf });
       outBuf = '';
       if (ptys.get(id) !== t) return;
-      notifyBusy.delete(id); ptyIO.delete(id);
+      notifyBusy.delete(id); ptyIO.delete(id); _fgMemo.delete(id);
       ptys.delete(id);
       // Only natural agent exit returns to a shell. Close/replacement removes
       // this PTY from the map, so its stale exit callback cannot resurrect it.
@@ -2199,7 +2199,7 @@ ipcMain.on('terminal:ack', (_e, opts) => { const { id, n } = opts || {}; ptyFlow
 ipcMain.on('terminal:close', (_e, id) => {
   _secretStore?.revokePane(id);
   chatSdk?.stop(id); // a Chat tab's agent session goes with its tab (no-op until chat is first used)
-  notifyBusy.delete(id); ptyIO.delete(id);
+  notifyBusy.delete(id); ptyIO.delete(id); _fgMemo.delete(id);
   const t = ptys.get(id);
   if (t) { try { t.kill(); } catch {} ptys.delete(id); }
   ptyFlow.get(id)?.stop(); ptyFlow.delete(id);
@@ -2223,9 +2223,18 @@ ipcMain.handle('terminal:agent-settings', (_e, id, harness) => {
   const t = ptys.get(id);
   return t ? require('./agent-settings').ptyAgentSettings(harness, t.pid) : {};
 });
+// The renderer asks for every tab every 1-1.5s. A pane's foreground process only changes around input or output
+// (a command starts on Enter, its exit redraws the prompt), so a quiet pane gets its last answer (re-read every 10s).
+const _fgMemo = new Map(); // termId -> { t, io, at, info }
 ipcMain.handle('terminal:hasRunningProcess', (_e, id, fresh) => {
   const t = ptys.get(id);
-  return t ? (fresh ? runningProcessInfoFresh(t.pid, t.tvWsl) : runningProcessInfo(t.pid, { memo: true })) : { running: false, name: null };
+  if (!t) { _fgMemo.delete(id); return { running: false, name: null }; }
+  if (fresh) return runningProcessInfoFresh(t.pid, t.tvWsl);
+  const io = ptyIO.get(id) || {}, ioKey = `${io.in}|${io.out}|${io.seq}`, m = _fgMemo.get(id), now = Date.now();
+  if (m && m.t === t && m.io === ioKey && now - m.at < 10000) return m.info;
+  const info = runningProcessInfo(t.pid, { memo: true });
+  _fgMemo.set(id, { t, io: ioKey, at: now, info });
+  return info;
 });
 // Chat tabs' Claude Code / Codex sessions, driven through their structured protocols (chat-sdk.js).
 // chat-sdk (+ delegate-mcp/openui-prompt it pulls) loads on first chat use only: thin handlers for
