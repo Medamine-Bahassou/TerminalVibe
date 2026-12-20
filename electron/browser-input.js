@@ -54,7 +54,7 @@ const guestStates = new WeakMap(); // webContents -> { x, y, buttons: Set, mods:
 function getState(wc) {
   let st = guestStates.get(wc);
   if (!st) {
-    st = { x: 0, y: 0, moved: false, buttons: new Set(), mods: new Set(), keys: new Set(), activeCount: 0, suppressUntil: 0, agentBlocked: false, syntheticDepth: 0, abortAt: 0, ups: 0, lastType: '' };
+    st = { x: 0, y: 0, moved: false, buttons: new Set(), mods: new Set(), keys: new Set(), activeCount: 0, suppressUntil: 0, agentBlocked: false, syntheticDepth: 0, abortAt: 0, ups: 0, lastType: '', foreign: null, foreignSent: [], frameSessions: null, frameHolds: 0 };
     guestStates.set(wc, st);
     wc.once?.('destroyed', () => guestStates.delete(wc));
   }
@@ -86,9 +86,20 @@ function isAgentBlocked(wc) {
 
 function setAgentBlocked(wc, blocked) {
   if (!wc || wc.isDestroyed?.()) return;
-  getState(wc).agentBlocked = !!blocked;
-  keepPageFocused(wc, !!blocked);
+  const st = getState(wc);
+  st.agentBlocked = !!blocked;
+  keepPageFocused(wc, st.agentBlocked || !!st.focusHeld);
 }
+
+// A browser_run script needs the page to feel focused for as long as it plays, locked or not.
+function holdPageFocus(wc, on) {
+  if (!wc || wc.isDestroyed?.()) return;
+  const st = getState(wc);
+  st.focusHeld = !!on;
+  keepPageFocused(wc, st.agentBlocked || st.focusHeld);
+}
+
+const abortedSince = (wc, time) => (guestStates.get(wc)?.abortAt || 0) > time;
 
 // The keyboard stays with the user while the agent works, so the page really is unfocused: its menus would close
 // and its fields blur after every agent click. Chromium's focus emulation lets the page believe it has the focus.
@@ -159,6 +170,8 @@ function parseKeySpec(rawKey, extraMods) {
     else held.push(heldKey(p, `key "${s}"`));
   }
   let main = resolveKey(mainRaw);
+  // Sent anyway, an unknown name presses nothing and still looks like a success.
+  if (!main.text && !main.modName && !KNOWN_KEY.test(main.keyCode)) throw new Error(`Unknown key "${mainRaw}" (use names like Enter, ArrowLeft, Space, F2, or the character itself)`);
   if (main.modName && held.length) { mods.add(main.modName); main = held.pop(); } // "w+Shift" is "Shift+w"
   return { ...main, mods, held };
 }
@@ -170,8 +183,11 @@ function splitHeld(list) {
   return { mods, held: held.map(k => heldKey(k, 'modifiers')) };
 }
 
+const KNOWN_KEY = new RegExp(`^(${[...new Set(Object.values(SPECIAL_KEYS))].map(k => k.replace(/\W/g, '\\$&')).join('|')}|F\\d+|num(\\d|add|sub|mult|div|dec)|volume(up|down|mute)|media\\w+)$`, 'i');
+
 function resolveKey(raw) {
-  const key = String(raw);
+  // KeyboardEvent.code names ("KeyZ", "Digit1") mean the key itself.
+  const key = String(raw).replace(/^(?:Key([A-Z])|Digit(\d))$/, (_, letter, digit) => letter ? letter.toLowerCase() : digit);
   const low = key.toLowerCase();
   if (SPECIAL_KEYS[low]) {
     const keyCode = SPECIAL_KEYS[low];
@@ -224,10 +240,147 @@ function pt(wc, st, rawX, rawY, z) {
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
+// ── Frames from another site ──
+// sendInputEvent only reaches the page's own process. A consent banner, card form or embedded login from another
+// site runs in a process of its own: clicks and keys meant for it were lost without a trace, and insertText never
+// returned. Such a frame gets its input through its own DevTools session instead, trusted just the same, and also
+// while the pane is off screen (where Chromium's hit test no longer finds it).
+function foreignFrames(wc) {
+  try { const main = wc.mainFrame; return main.framesInSubtree.filter(f => f.processId !== main.processId); } catch { return []; }
+}
+// The foreign frame that has the keyboard, if one does.
+function foreignFocus(wc) {
+  if (!foreignFrames(wc).length) return null;
+  try { const f = wc.focusedFrame; return f && f.processId !== wc.mainFrame.processId ? f : null; } catch { return null; }
+}
+// The topmost frame of the process a frame runs in: the one with a session.
+function processRoot(frame) {
+  while (frame.parent && frame.parent.processId === frame.processId) frame = frame.parent;
+  return frame;
+}
+// Goes down through the frames under a point. null = the page itself (or a frame that lives in its process).
+async function foreignFrameAt(wc, x, y) {
+  if (!Number.isFinite(x) || !Number.isFinite(y) || !foreignFrames(wc).length) return null;
+  const ask = (frame, code) => { let timer; return Promise.race([frame.executeJavaScript(code), new Promise(resolve => { timer = setTimeout(resolve, 300, null); })]).finally(() => clearTimeout(timer)); };
+  let frame = wc.mainFrame, root = null, dx = 0, dy = 0;
+  try {
+    for (let depth = 0; depth < 6; depth++) {
+      const at = await ask(frame, `((x, y) => {
+        let el = document.elementFromPoint(x, y);
+        for (let n; el && el.shadowRoot && (n = el.shadowRoot.elementFromPoint(x, y)) && n !== el; ) el = n;
+        if (!el || el.tagName !== 'IFRAME') return null;
+        const r = el.getBoundingClientRect();
+        return { index: Array.prototype.indexOf.call(window, el.contentWindow), x: r.left + el.clientLeft, y: r.top + el.clientTop };
+      })(${x - dx}, ${y - dy})`);
+      const child = at && frame.frames[at.index];
+      if (!child) break;
+      dx += at.x; dy += at.y;
+      if (child.processId !== frame.processId) root = { frame: child, dx, dy };
+      frame = child;
+    }
+  } catch { return null; }
+  return root && root.frame.processId !== wc.mainFrame.processId ? { ...root, inner: frame } : null;
+}
+const AUTO_ATTACH = { autoAttach: true, waitForDebuggerOnStart: false, flatten: true, filter: [{ type: 'iframe' }] };
+async function frameSession(wc, st, frame) {
+  const dbg = wc.debugger;
+  if (!dbg.isAttached()) dbg.attach('1.3');
+  if (!st.frameSessions) {
+    const sessions = st.frameSessions = new Map(); // session id -> the frame's key, once known
+    const onMessage = (_e, method, params) => {
+      if (method === 'Target.attachedToTarget') { sessions.set(params.sessionId, null); dbg.sendCommand('Target.setAutoAttach', AUTO_ATTACH, params.sessionId).catch(() => {}); }
+      else if (method === 'Target.detachedFromTarget') sessions.delete(params.sessionId);
+    };
+    dbg.on('message', onMessage);
+    dbg.once('detach', () => { dbg.off('message', onMessage); if (st.frameSessions === sessions) st.frameSessions = null; });
+    await dbg.sendCommand('Target.setAutoAttach', AUTO_ATTACH);
+  }
+  const key = `${frame.processId}:${frame.routingId}`;
+  // A session doesn't say which frame it is: leave a mark in the frame and see which session finds it.
+  const mark = 'tv' + Math.random().toString(36).slice(2);
+  let marked = false;
+  for (const end = Date.now() + 3000; Date.now() < end && st.frameSessions; await sleep(10)) {
+    for (const [id, known] of st.frameSessions) if (known === key) return id;
+    if (!marked) { await frame.executeJavaScript(`window.__tvFrameMark=${JSON.stringify(mark)};0`); marked = true; }
+    for (const [id, known] of [...st.frameSessions]) {
+      if (known) continue;
+      const res = await dbg.sendCommand('Runtime.evaluate', { expression: 'window.__tvFrameMark', returnByValue: true }, id).catch(() => null);
+      if (res?.result?.value === mark) { st.frameSessions.set(id, key); frame.executeJavaScript('delete window.__tvFrameMark;0').catch(() => {}); return id; }
+    }
+  }
+  return null;
+}
+// Chromium drops input to a cross-site frame that appeared or moved in the last half second (against clickjacking),
+// and still reports it as sent. Nudge the pointer until the frame says it feels it, then do the real thing.
+async function frameFeels(wc, route, x, y) {
+  let felt = false;
+  const listening = route.inner.executeJavaScript(`new Promise(resolve => {
+    const end = v => { removeEventListener('pointermove', on, true); clearTimeout(timer); resolve(v); }, on = () => end(true), timer = setTimeout(end, 4000, false);
+    addEventListener('pointermove', on, true);
+  })`).catch(() => false).then(v => { felt = v === true; return 'over'; });
+  for (let over = ''; !over; over = await Promise.race([listening, sleep(12)])) {
+    await wc.debugger.sendCommand('Input.dispatchMouseEvent', { type: 'mouseMoved', x: x - route.dx, y: y - route.dy }, route.session).catch(() => {});
+  }
+  return felt;
+}
+// Where the next events of this op go. Keys follow the focus, pointer events what is under the point.
+async function routeOp(wc, st, op) {
+  const kind = op.op;
+  let route = null;
+  if (['press', 'keyDown', 'keyUp', 'type', 'paste'].includes(kind)) {
+    const focus = foreignFocus(wc);
+    if (focus) route = { frame: processRoot(focus), dx: 0, dy: 0 };
+  } else if (['move', 'click', 'mouseDown', 'drag', 'wheel'].includes(kind)) {
+    if (st.buttons.size) return; // a held button keeps its frame
+    const p = kind === 'drag' ? (op.points?.[0] || { x: op.fromX, y: op.fromY }) : op;
+    const x = Number.isFinite(p.x) ? p.x : st.x, y = Number.isFinite(p.y) ? p.y : st.y;
+    route = await foreignFrameAt(wc, x, y);
+    if (route) route.at = { x, y };
+  } else return;
+  st.foreign = null;
+  if (!route) return;
+  // Better an error than input that goes nowhere and reads as done.
+  try { route.session = await frameSession(wc, st, route.frame); } catch {}
+  if (!route.session || (route.at && !await frameFeels(wc, route, route.at.x, route.at.y))) throw new Error('The frame under this point takes no input yet (it may still be loading); wait a moment and retry');
+  st.foreign = route;
+}
+const CDP_KEYS = { Return: ['Enter', 'Enter', 13], Escape: ['Escape', 'Escape', 27], Tab: ['Tab', 'Tab', 9], Backspace: ['Backspace', 'Backspace', 8],
+  Delete: ['Delete', 'Delete', 46], Insert: ['Insert', 'Insert', 45], Space: [' ', 'Space', 32], Up: ['ArrowUp', 'ArrowUp', 38], Down: ['ArrowDown', 'ArrowDown', 40],
+  Left: ['ArrowLeft', 'ArrowLeft', 37], Right: ['ArrowRight', 'ArrowRight', 39], Home: ['Home', 'Home', 36], End: ['End', 'End', 35],
+  PageUp: ['PageUp', 'PageUp', 33], PageDown: ['PageDown', 'PageDown', 34], Control: ['Control', 'ControlLeft', 17], Shift: ['Shift', 'ShiftLeft', 16],
+  Alt: ['Alt', 'AltLeft', 18], Meta: ['Meta', 'MetaLeft', 91] };
+const CDP_PUNCT = { '-': ['Minus', 189], '=': ['Equal', 187], '[': ['BracketLeft', 219], ']': ['BracketRight', 221], '\\': ['Backslash', 220],
+  ';': ['Semicolon', 186], "'": ['Quote', 222], ',': ['Comma', 188], '.': ['Period', 190], '/': ['Slash', 191], '`': ['Backquote', 192] };
+const SHIFTED = Object.fromEntries(Object.entries(SHIFT_BASE).map(([ch, base]) => [base, ch]));
+// The sendInputEvent shape as a DevTools command. DevTools takes CSS pixels: the page zoom comes off again.
+function cdpEvent(e, zoom, { dx, dy }) {
+  const has = m => (e.modifiers || []).includes(m);
+  const modifiers = (has('alt') ? 1 : 0) | (has('control') ? 2 : 0) | (has('meta') ? 4 : 0) | (has('shift') ? 8 : 0);
+  if (/^mouse/.test(e.type)) {
+    const buttons = (has('leftButtonDown') ? 1 : 0) | (has('rightButtonDown') ? 2 : 0) | (has('middleButtonDown') ? 4 : 0);
+    const held = buttons & 1 ? 'left' : buttons & 2 ? 'right' : buttons & 4 ? 'middle' : 'none';
+    return ['Input.dispatchMouseEvent', { x: e.x / zoom - dx, y: e.y / zoom - dy, modifiers, buttons, ...(
+      e.type === 'mouseWheel' ? { type: 'mouseWheel', deltaX: -e.deltaX, deltaY: -e.deltaY }
+        : e.type === 'mouseMove' ? { type: 'mouseMoved', button: held }
+          : { type: e.type === 'mouseDown' ? 'mousePressed' : 'mouseReleased', button: e.button, clickCount: e.clickCount }) }];
+  }
+  if (e.type === 'char') return ['Input.dispatchKeyEvent', { type: 'char', modifiers, text: e.keyCode === 'Return' ? '\r' : has('shift') ? SHIFTED[e.keyCode] || e.keyCode.toUpperCase() : e.keyCode }];
+  const k = e.keyCode, shift = has('shift');
+  const [key, code, vk] = CDP_KEYS[k] || (/^[a-z]$/i.test(k) ? [shift ? k.toUpperCase() : k.toLowerCase(), 'Key' + k.toUpperCase(), k.toUpperCase().charCodeAt(0)]
+    : /^\d$/.test(k) ? [shift ? SHIFTED[k] : k, 'Digit' + k, k.charCodeAt(0)] : /^F\d+$/.test(k) ? [k, k, 111 + Number(k.slice(1))]
+      : CDP_PUNCT[k] ? [shift ? SHIFTED[k] : k, ...CDP_PUNCT[k]] : [k, '', 0]);
+  return ['Input.dispatchKeyEvent', { type: e.type === 'keyDown' ? 'rawKeyDown' : 'keyUp', modifiers, key, code, windowsVirtualKeyCode: vk, ...(has('isAutoRepeat') ? { autoRepeat: true } : {}) }];
+}
+async function insertText(wc, text) {
+  const st = getState(wc);
+  if (st.foreign) return wc.debugger.sendCommand('Input.insertText', { text }, st.foreign.session);
+  return wc.insertText(text);
+}
+
 async function inspectActiveField(wc, selectAll = false) {
   if (typeof wc.executeJavaScript !== 'function') return { password: false, selected: false };
   try {
-    return await wc.executeJavaScript(`(() => {
+    return await (foreignFocus(wc) || wc).executeJavaScript(`(() => {
       let el = document.activeElement;
       while (el && el.shadowRoot && el.shadowRoot.activeElement) el = el.shadowRoot.activeElement;
       const password = !!(el && el.tagName === 'INPUT' && el.type === 'password');
@@ -243,7 +396,7 @@ async function inspectActiveField(wc, selectAll = false) {
 // event. wc.paste() would need the guest to hold the keyboard focus; without it, it pastes into whatever the user
 // has focused in TerminalVibe, and it goes through the user's clipboard.
 async function pasteText(wc, text) {
-  const handled = await wc.executeJavaScript(`(() => {
+  const handled = await (foreignFocus(wc) || wc).executeJavaScript(`(() => {
     let el = document.activeElement;
     for (let next; (next = el?.shadowRoot?.activeElement || (el?.tagName === 'IFRAME' && el.contentDocument?.activeElement)); ) el = next;
     if (!el) return false;
@@ -251,12 +404,18 @@ async function pasteText(wc, text) {
     data.setData('text/plain', ${JSON.stringify(text)});
     return !el.dispatchEvent(new win.ClipboardEvent('paste', { bubbles: true, cancelable: true, composed: true, clipboardData: data }));
   })()`);
-  if (!handled && text) await wc.insertText(text);
+  if (!handled && text) await insertText(wc, text);
 }
 
 function send(wc, event) {
   if (!wc || wc.isDestroyed?.()) throw new Error('Browser page was closed during input');
   const st = getState(wc);
+  if (st.foreign) {
+    // In order, and answered once the frame has handled it (so nothing is left for the page to settle).
+    const [method, params] = cdpEvent(event, zoomOf(wc), st.foreign);
+    st.foreignSent.push(wc.debugger.sendCommand(method, params, st.foreign.session).catch(() => {}));
+    return;
+  }
   st.syntheticDepth++;
   st.lastType = event.type;
   if (event.type === 'mouseUp' || event.type === 'keyUp') st.ups++;
@@ -393,7 +552,7 @@ async function withHeldKeys(wc, st, keys, fn) {
 
 async function sendSingleKey(wc, st, spec, holdMs = 0) {
   if (spec.unicode && !spec.mods.size) {
-    await wc.insertText(spec.text);
+    await insertText(wc, spec.text);
     return;
   }
   const combinedMods = new Set(spec.mods);
@@ -438,17 +597,32 @@ async function releaseAll(wc) {
 
 // Chromium drops a page nobody sees to about 5 frames a second, so a stroke would reach it as two or
 // three moves. It doesn't do that to a page whose frames are being captured: capture during the stroke.
+function holdFrames(wc, on) {
+  if (wc.isDestroyed?.()) return;
+  const st = getState(wc), was = st.frameHolds;
+  st.frameHolds = Math.max(0, was + (on ? 1 : -1));
+  try {
+    if (!was && st.frameHolds) wc.beginFrameSubscription(false, () => {});
+    else if (was && !st.frameHolds) wc.endFrameSubscription();
+  } catch {}
+}
 async function withFrames(wc, fn) {
-  try { wc.beginFrameSubscription(false, () => {}); } catch { return fn(); }
-  try { return await fn(); } finally { if (!wc.isDestroyed()) wc.endFrameSubscription(); }
+  holdFrames(wc, true);
+  try { return await fn(); } finally { holdFrames(wc, false); }
 }
 
 async function execSingleOp(wc, st, op, z, onEvent) {
-  if (op.op === 'drag' && op.unseen) return withFrames(wc, () => execSingleOp(wc, st, { ...op, unseen: false }, z, onEvent));
+  await routeOp(wc, st, op || {});
+  try { return await execRoutedOp(wc, st, op, z, onEvent); }
+  finally { if (st.foreignSent.length) await Promise.race([Promise.all(st.foreignSent.splice(0)), sleep(1000)]); }
+}
+
+async function execRoutedOp(wc, st, op, z, onEvent) {
+  if (op.op === 'drag' && op.unseen) return withFrames(wc, () => execRoutedOp(wc, st, { ...op, unseen: false }, z, onEvent));
   const kind = op?.op;
   if (Array.isArray(op?.modifiers) && !['press', 'keyDown', 'keyUp'].includes(kind)) {
     const { mods, held } = splitHeld(op.modifiers);
-    if (held.length) return withTempMods(wc, st, normalizeMods(mods), () => withHeldKeys(wc, st, held, () => execSingleOp(wc, st, { ...op, modifiers: undefined }, z, onEvent)));
+    if (held.length) return withTempMods(wc, st, normalizeMods(mods), () => withHeldKeys(wc, st, held, () => execRoutedOp(wc, st, { ...op, modifiers: undefined }, z, onEvent)));
   }
   // Mid-op abort checks (drag segments, type chars, press repeats, moves):
   // an actAbort stamped after this run started stops at the next iteration.
@@ -723,7 +897,7 @@ async function execSingleOp(wc, st, op, z, onEvent) {
     // select-all settle dwells are skipped (insertText path is atomic).
     const delayMs = op.fast ? 0 : Math.max(0, Math.min(200, Number(op.delayMs) || 0));
     let preSelected = !!op.preSelected;
-    if (!op.preChecked || (clear && !preSelected)) {
+    if (!op.preChecked || st.foreign || (clear && !preSelected)) {
       const info = await inspectActiveField(wc, clear && !preSelected);
       if (info.password) throw new Error('Refusing to type into a password field; the user enters credentials themselves');
       if (info.selected) preSelected = true;
@@ -752,7 +926,7 @@ async function execSingleOp(wc, st, op, z, onEvent) {
           if (i < chars.length - 1) await sleep(delayMs);
         }
       } else {
-        await wc.insertText(text);
+        await insertText(wc, text);
       }
     }
     if (op.submit) {
@@ -761,7 +935,7 @@ async function execSingleOp(wc, st, op, z, onEvent) {
     return { ok: true, usedInputRouter: clear && (!preSelected || text.length === 0 || delayMs > 0) || delayMs > 0 || !!op.submit };
   }
   if (kind === 'paste') {
-    if (!op.preChecked && (await inspectActiveField(wc, false)).password) {
+    if ((!op.preChecked || st.foreign) && (await inspectActiveField(wc, false)).password) {
       throw new Error('Refusing to paste into a password field; the user enters credentials themselves');
     }
     if (emit) emit({ kind: 'type', action: 'paste', x: op.x, y: op.y, zoom: z, label: op.label });
@@ -791,6 +965,16 @@ async function runBrowserInput(wc, op, onEvent) {
 // DeskDive-style instant stop at the input layer: flag + release held inputs
 // NOW; the running batch checks the flag between ops and stops. Timestamped so
 // an abort racing just ahead of a batch start doesn't kill the next batch.
+// Page code that loops without ever awaiting freezes the page for good: nothing answers, not even a stop request.
+// Ends it and says so. A page that still answers within `ms` is left alone.
+// ponytail: needs the debugger attached before the freeze (it is while the agent has the page); attaching later hangs too.
+async function unfreeze(wc, ms = 1500) {
+  if (!wc || wc.isDestroyed?.() || !wc.debugger?.isAttached?.()) return false;
+  const within = (p, t) => { let timer; return Promise.race([p.then(() => true, () => true), new Promise(r => { timer = setTimeout(r, t, false); })]).finally(() => clearTimeout(timer)); };
+  if (await within(wc.executeJavaScript('0'), ms)) return false;
+  if (wc.isDestroyed?.() || !wc.debugger.isAttached()) return false;
+  return within(wc.debugger.sendCommand('Runtime.terminateExecution'), 2000);
+}
 function abortInput(wc) {
   if (!wc || wc.isDestroyed?.()) return;
   const st = getState(wc);
@@ -842,4 +1026,4 @@ async function runBrowserInputNow(wc, op, onEvent) {
   }
 }
 
-module.exports = { runBrowserInput, sharesAppZoom, releaseAll, abortInput, isAgentInputActive, isSyntheticDispatch, isAgentBlocked, setAgentBlocked, parseKeySpec, resolveKey };
+module.exports = { unfreeze, runBrowserInput, sharesAppZoom, releaseAll, abortInput, holdPageFocus, holdFrames, abortedSince, isAgentInputActive, isSyntheticDispatch, isAgentBlocked, setAgentBlocked, parseKeySpec, resolveKey };

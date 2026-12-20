@@ -16934,8 +16934,14 @@
       host._agentCursorNativeTarget = nativeTarget;
     }
   }
+  // A browser_run script plays on its own: it ends with the agent's turn, with finish:true and when the user takes over.
+  function stopBrowserRun(host, reason) {
+    const nt = host?._agentCursorNativeTarget;
+    if (nt) window.electronAPI?.browserRun?.(nt, { stopAny: true, reason })?.catch(() => {});
+  }
   function releaseAndHideCursorHost(host) {
     if (!host) return;
+    stopBrowserRun(host, 'The agent’s turn ended');
     if (host._agentCursorNativeTarget && window.electronAPI?.browserInput) {
       window.electronAPI.browserInput(host._agentCursorNativeTarget, { op: 'releaseAll', silentCursor: true }).catch(() => {});
     }
@@ -16976,6 +16982,7 @@
     if (!host || (host instanceof Node && !host.isConnected)) return;
     if (host._tvTakeover) return;
     host._tvTakeover = true;
+    stopBrowserRun(host, 'The user took control of the page');
     try {
       const nt = host._agentCursorNativeTarget;
       if (nt && window.electronAPI?.browserInput) window.electronAPI.browserInput(nt, { op: 'releaseAll', silentCursor: true }).catch(() => {});
@@ -17134,6 +17141,7 @@
     agentLockEl.querySelector('.tv-take-btn').addEventListener('click', e => {
       e.stopPropagation();
       host._tvTakeover = true;
+      if (typeof stopBrowserRun === 'function') stopBrowserRun(host, 'The user took control of the page');
       interruptMotion();
       agentCursorEl.classList.remove('is-pressed');
       agentCursorLift.style.transform = '';
@@ -21590,7 +21598,7 @@
       const txt = strArg('text');
       summary = [act, xy ? `${xy[1]}, ${xy[2]}` : '', txt ? `"${txt}"` : ''].filter(Boolean).join(' ') || args;
     }
-    else if (name === 'browser_evaluate') summary = strArg('expression') || strArg('expr') || strArg('code') || strArg('script') || args;
+    else if (name === 'browser_evaluate' || name === 'browser_run') summary = strArg('expression') || strArg('expr') || strArg('code') || strArg('script') || args;
     else summary = args;
     summary = summary.replace(/\s+/g, ' ').trim();
     if (summary.length > 72) summary = summary.slice(0, 71) + '…';
@@ -30406,10 +30414,11 @@
       if (!t || !snapshot || snapshot.__tvError) return;
       if (!Array.isArray(snapshot.links) && !Array.isArray(snapshot.controls)) return;
       const refs = {};
-      for (const item of [...(snapshot.links || []), ...(snapshot.controls || [])]) {
+      const framed = (snapshot.frames || []).flatMap(f => [...f.links, ...f.controls].filter(c => !c.redacted).map(c => ({ ...c, frame: true })));
+      for (const item of [...(snapshot.links || []), ...(snapshot.controls || []), ...framed]) {
         const r = item?.rect;
         if (!item?.ref || !Array.isArray(r) || r.length < 4 || !(r[2] > 0) || !(r[3] > 0)) continue;
-        refs[item.ref] = { x: Math.round(r[0] + r[2] / 2), y: Math.round(r[1] + r[3] / 2), name: item.label || item.text || '' };
+        refs[item.ref] = { x: Math.round(r[0] + r[2] / 2), y: Math.round(r[1] + r[3] / 2), name: item.label || item.text || '', ...(item.frame ? { frame: true } : {}) };
       }
       // Per-surface storage: chat panel tabs share a pane but not a guest, so
       // refs/revision live on the panel page host when there is one.
@@ -30417,6 +30426,18 @@
       store._tvRefsCache = { at: Date.now(), url: snapshot.url || '',
         viewport: snapshot.viewport?.w > 0 ? { w: snapshot.viewport.w, h: snapshot.viewport.h } : null, refs };
       if (Number.isInteger(snapshot.revision)) store._tvRev = snapshot.revision;
+    } catch {}
+  }
+
+  // Frames from other sites are invisible to the page's own snapshot. Their controls get refs too (f0c1, f0l2):
+  // points in the page's coordinates, which is all a click needs.
+  async function addFrames(snapshot, surface, t) {
+    if (!snapshot?.iframes) return;
+    delete snapshot.iframes;
+    try {
+      const target = surface?.tagName?.toLowerCase() === 'webview' ? { webContentsId: surface.getWebContentsId() } : t._viewCreated ? { viewId: t.id } : null;
+      const frames = target && await window.electronAPI?.browserFrames?.(target);
+      if (frames?.length) snapshot.frames = frames.map((f, i) => ({ ...f, ...Object.fromEntries(['controls', 'links'].map(k => [k, f[k].map(c => ({ ...c, ref: `f${i}${c.ref}` }))])) }));
     } catch {}
   }
 
@@ -30429,6 +30450,7 @@
         if (!wv) throw new Error('Browser page has not been opened or loaded');
         const snapshot = await execGuestCached(wv, '__tvSnap2', snapshotBrowserPage, options, false);
         if (snapshot?.__tvError) throw new Error(snapshot.__tvError);
+        await addFrames(snapshot, wv, t);
         cacheSnapshotRefs(t, snapshot, panelPage);
         return { ...metadata, accessible: true, ...snapshot };
       } catch (error) {
@@ -30450,6 +30472,7 @@
         snapshot = snapshotBrowserPage(doc, options);
       } else throw new Error('Browser page has not been opened or loaded');
       if (snapshot?.__tvError) throw new Error(snapshot.__tvError);
+      await addFrames(snapshot, surface, t);
       try { if (snapshot?.viewport?.w > 0) t._tvVp = { w: snapshot.viewport.w, h: snapshot.viewport.h, zoom: t._tvVp?.zoom || 1 }; } catch {}
       cacheSnapshotRefs(t, snapshot);
       return { ...metadata, accessible: true, ...snapshot };
@@ -30475,6 +30498,7 @@
       rect = { x: r.x, y: r.y, width: r.width, height: r.height };
     }
     return { format: o.format, quality: o.quality, maxWidth: o.maxWidth, ...(rect ? { rect } : {}),
+      ...(o.grid !== undefined ? { grid: o.grid } : {}),
       ...(typeof o.sinceHash === 'string' && o.sinceHash && o.sinceHash.length <= 64 ? { sinceHash: o.sinceHash } : {}),
       ...(o.maxBytes !== undefined && Number.isInteger(o.maxBytes) && o.maxBytes >= 1024 && o.maxBytes <= 10485760 ? { maxBytes: o.maxBytes } : {}) };
   }
@@ -30517,10 +30541,10 @@
           bounds: rect ? { x: rect.x, y: rect.y, width: rect.width, height: rect.height } : null };
       }) });
     if (method === 'list' && p.capsOnly === true) return {
-      capabilities: { launchAsTab: true, launchIntoWorkspace: true, launchBesidePane: true, paneSizing: true, panePlacement: true, compactPanes: true, browserRead: true, browserLaunch: true, browserNavigate: true, browserAct: true, browserBatch: true, browserNativeInput: true, browserScreenshot: true, browserEvaluate: true, browserCloseTab: true, browserUpload: true, secretRequest: true },
+      capabilities: { launchAsTab: true, launchIntoWorkspace: true, launchBesidePane: true, paneSizing: true, panePlacement: true, compactPanes: true, browserRead: true, browserLaunch: true, browserNavigate: true, browserAct: true, browserBatch: true, browserNativeInput: true, browserScreenshot: true, browserEvaluate: true, browserRun: true, browserCloseTab: true, browserUpload: true, secretRequest: true },
     };
     if (method === 'list') return {
-      capabilities: { launchAsTab: true, launchIntoWorkspace: true, launchBesidePane: true, paneSizing: true, panePlacement: true, compactPanes: true, browserRead: true, browserLaunch: true, browserNavigate: true, browserAct: true, browserBatch: true, browserNativeInput: true, browserScreenshot: true, browserEvaluate: true, browserCloseTab: true, browserUpload: true, secretRequest: true },
+      capabilities: { launchAsTab: true, launchIntoWorkspace: true, launchBesidePane: true, paneSizing: true, panePlacement: true, compactPanes: true, browserRead: true, browserLaunch: true, browserNavigate: true, browserAct: true, browserBatch: true, browserNativeInput: true, browserScreenshot: true, browserEvaluate: true, browserRun: true, browserCloseTab: true, browserUpload: true, secretRequest: true },
       minimumPaneSize: { width: SPLIT_MIN_PX, height: SPLIT_MIN_PX },
       activeWorkspaceId: activeWsId,
       activePaneId: findWs(activeWsId)?.activeTermId || null,
@@ -30636,7 +30660,7 @@
     const found = p.paneId ? findTermById(p.paneId) : (curChat() ? { term: curChat() } : null); // omitted paneId = current chat, so browser tools default to its right panel first
     if (!found) throw new Error('Unknown paneId');
     const t = found.term;
-    if (t.type === 'browser' && ['act', 'read', 'evaluate', 'screenshot', 'navigate'].includes(method)) await holdBrowserForAgent(t);
+    if (t.type === 'browser' && ['act', 'read', 'evaluate', 'run', 'screenshot', 'navigate'].includes(method)) await holdBrowserForAgent(t);
     const wsp = workspaces.find(w => getWorkspaceTerminals(w).some(entry => entry.id === t.id));
     if (method === 'resize' || method === 'place') {
       const group = findGroupContainingTerm(wsp.layout, t.id);
@@ -30730,6 +30754,14 @@
     if (method === 'navigate') {
       const navAction = p.action !== undefined ? String(p.action).toLowerCase() : null;
       if (navAction !== null && !['back', 'forward', 'reload', 'stop'].includes(navAction)) throw new Error('navigate action must be "back", "forward", "reload", or "stop"');
+      // No address and no action, but feedback wanted: a look at the page as it is.
+      if (!navAction && p.url === undefined && (p.read || p.screenshot)) {
+        const page = t.threadHistory && typeof chatPanelWebPage === 'function' ? chatPanelWebPage(t, p.tabId) : null;
+        if (t.type !== 'browser' && !page) throw new Error('No browser page is open here yet; pass url to open one');
+        const shot = parseScreenshotOptions(p.screenshot);
+        const [snapshot, screenshot] = await Promise.all([p.read ? readBrowserSurface(t, page, p.read === true ? { maxChars: 4000 } : p.read) : null, shot ? captureBrowserSurface(t, page, shot) : null]);
+        return { paneId: t.id, navigated: false, ...(snapshot ? { url: snapshot.url, snapshot } : {}), ...(screenshot ? { screenshot } : {}) };
+      }
       const url = navAction ? null : agentBrowserUrl(p.url);
       if (p.wait !== undefined && p.wait !== false && p.wait !== true && p.wait !== 'dom' && p.wait !== 'load') throw new Error('wait must be true, false, "dom", or "load"');
       if (p.read !== undefined && typeof p.read !== 'boolean' && (typeof p.read !== 'object' || Array.isArray(p.read) || p.read === null)) throw new Error('read must be boolean or snapshot options object');
@@ -30913,7 +30945,7 @@
             throw new Error(`${prefix}.offset must be {x, y} finite pixel offsets (max 10000)`);
           }
         }
-        if (obj.ref !== undefined && (typeof obj.ref !== 'string' || !/^[a-z]\d+$/.test(obj.ref))) throw new Error(`${prefix}.ref must be a ref from a browser read (e.g. "c0", "l2")`);
+        if (obj.ref !== undefined && (typeof obj.ref !== 'string' || !/^(f\d)?[a-z]\d+$/.test(obj.ref))) throw new Error(`${prefix}.ref must be a ref from a browser read (e.g. "c0", "l2")`);
         if (obj.x !== undefined || obj.y !== undefined) {
           if (!Number.isFinite(obj.x) || !Number.isFinite(obj.y) || obj.x < 0 || obj.y < 0) throw new Error(`${prefix}.x and ${prefix}.y must be nonnegative page coordinates`);
         }
@@ -31176,22 +31208,26 @@
           }
         } catch {}
         if (c.viewport && (hit.x < 0 || hit.y < 0 || hit.x >= c.viewport.w || hit.y >= c.viewport.h)) return tgt;
-        return { x: hit.x, y: hit.y };
+        return { x: hit.x, y: hit.y, ...(hit.frame ? { frame: true } : { own: true }) };
       };
       const convertStepRefs = step => {
         const { s, action } = step;
-        if (!['click', 'dblclick', 'mouseDown', 'mouseUp', 'hover', 'move', 'wheel', 'drag'].includes(action)) return;
+        const intoFrame = /^f\d/.test(step.target?.ref || '') && ['type', 'paste', 'press'].includes(action);
+        if (!intoFrame && !['click', 'dblclick', 'mouseDown', 'mouseUp', 'hover', 'move', 'wheel', 'drag'].includes(action)) return;
         if (step.target?.ref) {
           const p = convertRefTarget(step.target);
-          if (p !== step.target) step.target = p;
+          if (p !== step.target) {
+            step.refKind = p.frame ? 'frame' : 'own';
+            step.target = { x: p.x, y: p.y };
+          }
         }
         if (action === 'drag') {
           if (Array.isArray(s.points)) {
-            const pts = s.points.map(convertRefTarget);
+            const pts = s.points.map(q => { const c = convertRefTarget(q); return c === q ? q : { x: c.x, y: c.y }; });
             if (pts.some((p, i) => p !== s.points[i])) s.points = pts;
           } else if (s.to?.ref) {
             const p = convertRefTarget(s.to);
-            if (p !== s.to) s.to = p;
+            if (p !== s.to) s.to = { x: p.x, y: p.y };
           }
         }
       };
@@ -31407,6 +31443,13 @@
             }
           } catch { runHits = null; }
         }
+        // The page changed since the ref was read and the click would land on something else: say so instead of sending it.
+        const first = runSteps[0], under = runHits?.[0];
+        if (under && first.refKind && first.action !== 'wheel' && (under.tag === 'iframe') !== (first.refKind === 'frame')) {
+          return [{ paneId: t.id, action: first.action, acted: false, hit: under, viewport: vpBefore, ...via, ...syncMeta(),
+            reason: first.refKind === 'own' ? 'Nothing was sent: a frame covers the target. Deal with it first: browser_read lists its controls under frames[], with refs like f0c0 to click.'
+              : 'Nothing was sent: the frame this ref was in is gone (dismissed?). Read the page again for what is there now.' }];
+        }
         const payload = ops.length === 1 ? ops[0] : { op: 'batch', ops };
         let res;
         try {
@@ -31460,6 +31503,7 @@
           let acted = true, reason = undefined;
           if (outOfView) { acted = false; reason = 'Target point outside the viewport'; }
           else if (pt0 && runHits && !hit) { acted = false; reason = 'No element at the target point'; }
+          else if (hit?.tag === 'iframe' && st.refKind === 'own') { acted = false; reason = 'A frame covers the target and got the event instead; browser_read lists its controls under frames[]'; }
           const stroke = action === 'drag' ? strokeForStep(idx) : undefined;
           return {
             paneId: t.id, action, acted, dispatched: true, trusted: true,
@@ -31690,9 +31734,14 @@
             if (prep.isPassword || (!hasTarget && prep.activeIsPassword)) {
               return { paneId: t.id, action, acted: false, reason: `Refusing to ${action} into a password field; the user enters credentials themselves`, ...via, url: prep.url || aimUrl() };
             }
-            if (action === 'type' && !prep.editable && !(!hasTarget && prep.tag === 'iframe')) {
+            if (action === 'type' && !prep.editable && !(prep.tag === 'iframe' && (!hasTarget || step.refKind === 'frame'))) {
               return { paneId: t.id, action, acted: false, reason: hasTarget ? `Target <${prep.tag || 'element'}> is not a text field` : 'No focused text field; pass a target or click an input first', ...via, url: prep.url || aimUrl() };
             }
+          }
+          // Another document is on top (a consent banner, a modal in a frame): the click would go there.
+          if (prep.coveredBy?.tag === 'iframe') {
+            return { paneId: t.id, action, acted: false, ...(optional ? { skipped: true } : {}), coveredBy: prep.coveredBy,
+              reason: `Nothing was sent: a frame covers the target (${prep.coveredBy.label || 'iframe'}). Deal with it first: browser_read lists its controls under frames[], with refs like f0c0 to click.`, ...via, url: prep.url || aimUrl() };
           }
           let prepForDom = null;
           const forceDom = (action === 'type' && prep.specialValue)
@@ -31780,7 +31829,8 @@
               ...(prep.outOfViewport ? { outOfViewport: true, reason: prep.noLayout ? 'The page has no size (its tab is not on screen), so it gets no input; focus its pane and retry' : 'Target point outside the viewport' } : {}),
               ...(vpChangedPrep ? { viewportChanged: true } : {}),
               ...(Number.isInteger(prep.revision) ? { revision: prep.revision } : {}),
-              ...(prep.tag ? { hit: { tag: prep.tag, label: prep.label || '' } } : {}),
+              ...(prep.coveredBy ? { hit: prep.coveredBy, coveredBy: prep.coveredBy, note: 'Another element covers the target and got the event instead; check the page before going on.' }
+                : prep.tag ? { hit: { tag: prep.tag, label: prep.label || '' } } : {}),
               ...(prep.viewport ? { viewport: prep.viewport } : {}),
               ...dragMeta, ...extra, ...via,
               url: extra.url || prep.url || aimUrl(), title: extra.title !== undefined ? extra.title : (prep.title || ''),
@@ -31951,7 +32001,7 @@
       const compactStepResult = (item, prevUrl, prevTitle) => {
         if (p.verbose === true) return item;
         const out = { action: item.action, acted: item.acted };
-        for (const k of ['skipped', 'gone', 'trusted', 'dispatched', 'hit', 'outOfViewport', 'viewportChanged', 'noEffect', 'probe', 'checkpoint', 'stroke', 'screenshotError', 'readError', 'viewport', 'zoom', 'html5', 'reason', 'note', 'waitedMs', 'value', 'valueLength', 'dragFrom', 'dragTo', 'selected', 'checked', 'changed', 'scrollX', 'scrollY', 'prevented', 'mode', 'files', 'inspected', 'found', 'revision', 'sceneChanged', 'staleScene', 'x', 'y', 'rect']) {
+        for (const k of ['skipped', 'gone', 'trusted', 'dispatched', 'hit', 'outOfViewport', 'coveredBy', 'viewportChanged', 'noEffect', 'probe', 'checkpoint', 'stroke', 'screenshotError', 'readError', 'viewport', 'zoom', 'html5', 'reason', 'note', 'waitedMs', 'value', 'valueLength', 'dragFrom', 'dragTo', 'selected', 'checked', 'changed', 'scrollX', 'scrollY', 'prevented', 'mode', 'files', 'inspected', 'found', 'revision', 'sceneChanged', 'staleScene', 'x', 'y', 'rect']) {
           if (item[k] !== undefined) out[k] = item[k];
         }
         if (out.stroke?.emittedPoints && p.verbose !== true) delete out.stroke.emittedPoints;
@@ -32086,7 +32136,9 @@
           convertStepRefs(steps[i]);
           if (batchNativeTarget && canFastNative(steps[i])) {
             let j = i;
-            while (j < steps.length) { convertStepRefs(steps[j]); if (!canFastNative(steps[j])) break; j++; }
+            // A click inside a frame may close it (a consent box): what it covered is only looked at once that is done.
+            const afterFrame = st => st.refKind === 'own' && steps.slice(i, j).some(x => x.refKind === 'frame');
+            while (j < steps.length) { convertStepRefs(steps[j]); if (!canFastNative(steps[j]) || afterFrame(steps[j])) break; j++; }
             const runSteps = steps.slice(i, j);
             if (runSteps.some(st => st.action !== 'wait')) {
               if (p.baseRevision !== undefined && !fenceChecked) {
@@ -32156,6 +32208,7 @@
           cursorHost._setAgentCursorPressed?.(false);
         }
         if (p.finish) {
+          if (typeof stopBrowserRun === 'function') stopBrowserRun(cursorHost, 'Stopped by finish:true');
           const nt = getNativeTarget();
           if (nt) window.electronAPI.browserInput(nt, { op: 'releaseAll', silentCursor: true }).catch(() => {});
           runGuest({ phase: 'releaseAll' }, false).catch(() => {});
@@ -32189,7 +32242,7 @@
     }
     if (method === 'evaluate') {
       const panelPage = t.type !== 'browser' && t.threadHistory && typeof chatPanelWebPage === 'function' ? chatPanelWebPage(t, p.tabId) : null;
-      if (t.type !== 'browser' && !panelPage) throw new Error('Expected a browser pane or a chat pane with an open right-panel browser');
+      if (t.type !== 'browser' && !panelPage) throw new Error('No browser page is open here (it may have been closed). Open one with browser_navigate, then retry.');
       if (typeof p.expression !== 'string' || !p.expression.length || p.expression.length > 100000) throw new Error('evaluate needs an expression string (max 100000 chars)');
       const timeoutMs = p.timeoutMs === undefined ? 15000 : p.timeoutMs;
       if (!Number.isFinite(timeoutMs) || timeoutMs < 100 || timeoutMs > 120000) throw new Error('evaluate timeoutMs must be 100–120000');
@@ -32225,9 +32278,29 @@
       return { paneId: t.id, type: panelPage ? 'chat' : 'browser', ...(panelPage ? { via: 'chat-panel' } : {}),
         value: res.value, valueType: res.valueType, ...(res.pending ? { pending: true } : {}), ...liveMeta() };
     }
+    if (method === 'run') {
+      const panelPage = t.type !== 'browser' && t.threadHistory && typeof chatPanelWebPage === 'function' ? chatPanelWebPage(t, p.tabId) : null;
+      if (t.type !== 'browser' && !panelPage) throw new Error('No browser page is open here (it may have been closed). Open one with browser_navigate, then retry.');
+      const shotOpts = parseScreenshotOptions(p.screenshot);
+      const host = panelPage || t;
+      const surface = panelPage ? panelPage.querySelector('.cfp-webview') : t.browserContainer?.querySelector('.browser-surface');
+      const target = surface?.tagName?.toLowerCase() === 'webview' ? { webContentsId: surface.getWebContentsId() } : t._viewCreated ? { viewId: t.id } : null;
+      if (!target || !window.electronAPI?.browserRun) throw new Error('browser_run needs an open page in the TerminalVibe desktop app');
+      if (!p.runId && host._tvTakeover) throw new Error('User has taken control of this browser. Ask them to hand it back ("Hand back to agent" in the browser area) before retrying.');
+      if (!p.runId) {
+        // Locks the page for the agent, like an act: the workflow then stays until finish:true or the end of the turn.
+        host._agentIconHtml = agentCardIcon(p.callerPaneId, t);
+        registerLiveAgentCursor(target, host, wsp.id);
+        host._setAgentBusy?.(true);
+        host._setAgentBusy?.(false);
+      }
+      const res = await window.electronAPI.browserRun(target, { code: p.code, maxMs: p.maxMs, waitMs: p.waitMs, runId: p.runId, stop: p.stop === true });
+      const shot = shotOpts ? await captureBrowserSurface(t, panelPage, shotOpts).then(v => ({ screenshot: v }), e => ({ screenshotError: e.message })) : {};
+      return { paneId: t.id, type: panelPage ? 'chat' : 'browser', ...(panelPage ? { via: 'chat-panel', tabId: agentWebTabId(panelPage) } : {}), ...res, ...shot };
+    }
     if (method === 'screenshot') {
       const panelPage = t.type !== 'browser' && t.threadHistory && typeof chatPanelWebPage === 'function' ? chatPanelWebPage(t, p.tabId) : null;
-      if (t.type !== 'browser' && !panelPage) throw new Error('Expected a browser pane or a chat pane with an open right-panel browser');
+      if (t.type !== 'browser' && !panelPage) throw new Error('No browser page is open here (it may have been closed). Open one with browser_navigate, then retry.');
       const opts = parseScreenshotOptions(p) || {};
       const shot = await captureBrowserSurface(t, panelPage, opts);
       return {

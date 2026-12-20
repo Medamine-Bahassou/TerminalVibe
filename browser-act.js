@@ -567,7 +567,7 @@
         const el = deepElementFromPoint(x, y);
         if (!el || el === doc.documentElement) return null;
         const tag = el.tagName?.toLowerCase() || '';
-        const label = (tag === 'body' || tag === 'html' || tag === 'canvas') ? '' : labelOf(el);
+        const label = (tag === 'body' || tag === 'html' || tag === 'canvas') ? '' : tag === 'iframe' ? String(el.title || el.src || '').slice(0, 120) : labelOf(el);
         let rect = null;
         try { const r = el.getBoundingClientRect(); rect = { x: Math.round(r.x), y: Math.round(r.y), width: Math.round(r.width), height: Math.round(r.height) }; } catch {}
         // Hit stack (topmost first): lets the agent see WHAT covers a canvas point
@@ -1021,6 +1021,15 @@
         else if (toRes.point) to = { x: toRes.point.x, y: toRes.point.y };
         else return { found: false, reason: 'drag needs a "to" target or "points" array', ...state() };
       }
+      // What would really get a pointer event aimed at this element.
+      let coveredBy = null;
+      if (el && ['click', 'dblclick', 'mouseDown', 'hover', 'drag'].includes(action) && x >= 0 && y >= 0 && x < vw && y < vh) {
+        const top = deepElementFromPoint(x, y);
+        const holds = (a, b) => { for (let n = b; n; n = n.parentNode || n.host) if (n === a) return true; return false; };
+        if (top && !holds(el, top) && !holds(top, el) && ![...(el.labels || [])].some(l => holds(l, top))) {
+          coveredBy = { tag: top.tagName.toLowerCase(), label: top.tagName === 'IFRAME' ? String(top.title || top.src || '').slice(0, 120) : labelOf(top) };
+        }
+      }
       const aimEl = el || ((action === 'type' || action === 'paste' || action === 'press') ? active : deepElementFromPoint(x, y));
       const isPassword = !!(aimEl && aimEl.tagName === 'INPUT' && aimEl.type === 'password');
       const editable = isEditable(aimEl);
@@ -1079,6 +1088,7 @@
         inputType: at?.inputType || aimEl?.type || '',
         label: at?.label || '',
         hasElement: !!el,
+        ...(coveredBy ? { coveredBy } : {}),
         isPassword, activeIsPassword, editable, specialValue, draggable, preSelected,
         ...(action === 'type' && aimEl && !isPassword ? {
           prevValueLength: aimEl.isContentEditable ? String(aimEl.textContent || '').length : String(aimEl.value || '').length,
@@ -1694,7 +1704,7 @@
       if (seen.has(v)) return '[circular]';
       seen.add(v);
       try {
-        if (Array.isArray(v)) return v.slice(0, 50).map(x => __tvSer(x, d + 1, seen));
+        if (Array.isArray(v) || ArrayBuffer.isView(v)) { const all = Array.from(v), cap = d ? 200 : 2000; return all.length > cap ? [...all.slice(0, cap).map(x => __tvSer(x, d + 1, seen)), `…[+${all.length - cap} more]`] : all.map(x => __tvSer(x, d + 1, seen)); }
         if (v instanceof Map) return { __map: [...v.entries()].slice(0, 50).map(([k, val]) => [__tvSer(k, d + 1, seen), __tvSer(val, d + 1, seen)]) };
         if (v instanceof Set) return { __set: [...v].slice(0, 50).map(x => __tvSer(x, d + 1, seen)) };
         const out = {};
@@ -1754,7 +1764,7 @@
       if (seen.has(v)) return '[circular]';
       seen.add(v);
       try {
-        if (Array.isArray(v)) return v.slice(0, 50).map(x => __tvSer(x, d + 1, seen));
+        if (Array.isArray(v) || ArrayBuffer.isView(v)) { const all = Array.from(v), cap = d ? 200 : 2000; return all.length > cap ? [...all.slice(0, cap).map(x => __tvSer(x, d + 1, seen)), `…[+${all.length - cap} more]`] : all.map(x => __tvSer(x, d + 1, seen)); }
         if (v instanceof Map) return { __map: [...v.entries()].slice(0, 50).map(([k, val]) => [__tvSer(k, d + 1, seen), __tvSer(val, d + 1, seen)]) };
         if (v instanceof Set) return { __set: [...v].slice(0, 50).map(x => __tvSer(x, d + 1, seen)) };
         const out = {};

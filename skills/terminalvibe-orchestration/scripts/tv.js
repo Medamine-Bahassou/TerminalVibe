@@ -204,7 +204,7 @@ async function main(args) {
     console.log(JSON.stringify(found, null, 2));
     return;
   }
-  if (!['context', 'pair', 'list', 'launch', 'arrange', 'read', 'send', 'focus', 'resize', 'place', 'navigate', 'act', 'screenshot', 'secret-request', 'secret-list', 'secret-exec'].includes(method)) throw new Error('Unknown method (use --help)');
+  if (!['context', 'pair', 'list', 'launch', 'arrange', 'read', 'send', 'focus', 'resize', 'place', 'navigate', 'act', 'run', 'evaluate', 'screenshot', 'secret-request', 'secret-list', 'secret-exec'].includes(method)) throw new Error('Unknown method (use --help)');
   if (index === -1) descriptor = selectInstance(found, descriptor);
   if (!descriptor) throw new Error('No live instance found. Start TerminalVibe or pass --instance FILE from the backend OS.');
   if (method === 'context' || method === 'pair') {
@@ -257,7 +257,7 @@ async function main(args) {
     (Array.isArray(node.children) && node.children.some(hasBrowser)));
   const hasSecrets = node => !!node && (Array.isArray(node.secrets) && node.secrets.length > 0 ||
     (Array.isArray(node.children) && node.children.some(hasSecrets)));
-  if (['secret-request', 'secret-list', 'secret-exec', 'act', 'navigate', 'read', 'screenshot'].includes(method) || (method === 'launch' && hasSecrets(params.layout))) {
+  if (['secret-request', 'secret-list', 'secret-exec', 'act', 'run', 'evaluate', 'navigate', 'read', 'screenshot'].includes(method) || (method === 'launch' && hasSecrets(params.layout))) {
     if (params.paneId === undefined && process.env.TERMINALVIBE_PANE_ID) params.paneId = process.env.TERMINALVIBE_PANE_ID;
   }
   if (method === 'secret-exec' && params.cwd === undefined) {
@@ -274,7 +274,7 @@ async function main(args) {
   if (preflightCap && !(await rpc(descriptor, 'list', { capsOnly: true })).capabilities?.[preflightCap]) {
     throw new Error(`The running TerminalVibe backend/page lacks ${preflightCap}. No panes were changed. Save active terminal work, restart the dev backend and refresh the tab (or restart Electron), then retry. Do not relaunch to work around this mismatch.`);
   }
-  const longBrowser = (method === 'act' && (Array.isArray(params.steps) || params.action === 'waitFor' || params.action === 'drag' || params.action === 'type'))
+  const longBrowser = method === 'run' || method === 'evaluate' || (method === 'act' && (Array.isArray(params.steps) || params.action === 'waitFor' || params.action === 'drag' || params.action === 'type'))
     || (method === 'navigate' && !!(params.wait || params.read));
   const timeoutMs = method === 'secret-request' || method === 'secret-exec' ? 310000 : longBrowser ? 95000 : 20000;
   let result;

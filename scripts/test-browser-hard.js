@@ -398,7 +398,9 @@ app.whenReady().then(async () => {
     r = await runEv('(()=>{let o={v:0};for(let i=0;i<8;i++)o={v:i,next:o};return o})()');
     check(r.__tvOk && JSON.stringify(r.value).includes('[max-depth]'), 'deep serialize failed');
     r = await runEv('Array.from({length:100},(_,i)=>i)');
-    check(r.__tvOk && r.value.length === 50 && r.value[49] === 49, 'array cap failed: len=' + (r.value && r.value.length));
+    check(r.__tvOk && r.value.length === 100 && r.value[99] === 99, 'list cut short: len=' + (r.value && r.value.length));
+    r = await runEv('Array.from({length:3000},(_,i)=>i)');
+    check(r.__tvOk && r.value.length === 2001 && r.value[2000] === '…[+1000 more]', 'a capped list must say so: ' + JSON.stringify(r.value?.slice?.(-1)));
     r = await runEv('10n'); check(r.__tvOk && r.value === '10' && r.valueType === 'bigint', 'bigint serialize failed: ' + JSON.stringify(r));
     r = await runEv('undefined'); check(r.__tvOk && r.value === null && r.valueType === 'undefined', 'undefined serialize failed');
     r = await runEv('[NaN, Infinity, -Infinity]'); check(r.__tvOk && r.value[0] === 'NaN' && r.value[1] === 'Infinity', 'non-finite serialize failed: ' + JSON.stringify(r.value));

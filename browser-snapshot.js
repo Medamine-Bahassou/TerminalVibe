@@ -280,6 +280,7 @@
       scroll: { x: Math.round(win.scrollX || 0), y: Math.round(win.scrollY || 0), w: Math.round(de?.scrollWidth || vw), h: Math.round(de?.scrollHeight || vh) },
       focused,
       ...(inputState ? { input: inputState } : {}),
+      ...(scopeRoot === doc && !offset && !noText && win.length ? { iframes: win.length } : {}),
       text: full || noText ? text : text.slice(offset, offset + maxChars), offset, totalChars: textCapped ? offset + maxChars + 1 : text.length,
       truncated: textCapped || (!full && !noText && offset + maxChars < text.length),
       links, linksTruncated: linkSet.truncated,

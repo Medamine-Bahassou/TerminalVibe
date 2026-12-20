@@ -106,6 +106,7 @@ async function dispatchWithCapabilities(request, dispatch) {
   const capability = request.method === 'navigate' ? 'browserNavigate'
     : request.method === 'act' ? 'browserAct'
     : request.method === 'evaluate' ? 'browserEvaluate'
+    : request.method === 'run' ? 'browserRun'
     : request.method === 'screenshot' ? 'browserScreenshot'
     : request.method === 'launch' && hasBrowser(request.params?.layout) ? 'browserLaunch'
     : (['secret-request', 'secret-list', 'secret-exec'].includes(request.method) || (request.method === 'launch' && hasSecrets(request.params?.layout))) ? 'secretRequest'

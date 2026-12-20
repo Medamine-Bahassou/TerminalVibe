@@ -20,7 +20,8 @@ const root = path.resolve(opt('--app', path.join(__dirname, '..')));
 const N = Number(opt('--n', 15));
 const serve = argv.includes('--serve');
 const only = opt('--only', '');
-const appArgs = opt('--debug-port') ? [`--remote-debugging-port=${opt('--debug-port')}`] : [];
+const appArgs = [...(opt('--debug-port') ? [`--remote-debugging-port=${opt('--debug-port')}`] : []),
+  ...(argv.includes('--gl') ? ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'] : [])]; // --gl: WebGL on a display without a GPU
 
 const PAGE = n => `<!doctype html><title>Bench ${n}</title><style>body{font:14px sans-serif;margin:8px}.row{padding:2px}canvas{border:1px solid #999}</style>
 <button id="go">Count</button> <button id="b2">Second</button> <a id="next" href="/page${n === 1 ? 2 : 1}">Next page</a>

@@ -32,7 +32,7 @@ let capsInflight = null; // { client, promise }
 const controlReady = startAgentControl({
   directory: path.join(os.homedir(), '.terminalvibe', 'control'),
   async dispatch(request) {
-    if (!request || !['list', 'launch', 'read', 'send', 'focus', 'arrange', 'resize', 'place', 'navigate', 'act', 'actAbort', 'evaluate', 'screenshot', 'secret-request', 'secret-list', 'secret-exec'].includes(request.method)) throw new Error('Unknown method');
+    if (!request || !['list', 'launch', 'read', 'send', 'focus', 'arrange', 'resize', 'place', 'navigate', 'act', 'actAbort', 'evaluate', 'run', 'screenshot', 'secret-request', 'secret-list', 'secret-exec'].includes(request.method)) throw new Error('Unknown method');
     if (request.method === 'secret-list') {
       const paneId = typeof request.params?.paneId === 'string' && request.params.paneId.trim() ? request.params.paneId.trim() : null;
       return { secrets: secretStore.listNames(paneId) };
@@ -53,7 +53,7 @@ const controlReady = startAgentControl({
     const sendClient = req => new Promise((resolve, reject) => {
       if (client.readyState !== client.OPEN || !agentClients.has(client) || agentClients.size !== 1) return reject(new Error('Browser connection changed; inspect list before retrying'));
       const id = randomUUID();
-      const longBrowser = req.method === 'evaluate' || req.method === 'screenshot'
+      const longBrowser = req.method === 'evaluate' || req.method === 'run' || req.method === 'screenshot'
         || (req.method === 'act' && (Array.isArray(req.params?.steps) || req.params?.action === 'waitFor' || req.params?.action === 'drag' || req.params?.action === 'type' || req.params?.action === 'upload'))
         || (req.method === 'navigate' && !!(req.params?.wait || req.params?.read || req.params?.screenshot));
       const timer = setTimeout(() => {

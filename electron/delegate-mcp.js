@@ -487,7 +487,7 @@ const CANCEL_SUBAGENT_TOOL = {
 const SKILL = 'terminalvibe-orchestration';
 const skillDir = () => [process.env.TERMINALVIBE_SKILL_DIR, path.join(__dirname, '..', 'skills', SKILL), path.join(__dirname, '..', '..', 'skills', SKILL)]
   .find(dir => dir && fs.existsSync(path.join(dir, 'SKILL.md')));
-const INSTRUCTIONS = 'Inside TerminalVibe: for browser control, call browser_navigate/browser_read/browser_act/browser_screenshot/browser_close_tab (batch steps[], inline read:true, finish:true). browser_screenshot saves (savedTo, shown in chat). Canvas: screenshot, secure a blank area (new/clear/pan), never draw over content; done only when drawing.problems is empty. '
+const INSTRUCTIONS = 'Inside TerminalVibe: browser control: browser_navigate/read/act/run/screenshot/close_tab (batch steps[], read:true, finish:true). browser_screenshot saves (shown in chat). Canvas: screenshot, secure a blank area (new/clear/pan), never draw over content; done only when drawing.problems is empty. Games/anything moving: browser_run. '
   + 'For panes/splits/tabs/secrets (never ask plaintext secrets), call orchestration_guide first. For subagents, use delegate_task (background:true; poll/fetch/cancel subagents).';
 
 // ── Persistent loopback RPC client for direct browser control (zero Node cold-start) ──
@@ -570,22 +570,25 @@ function compactSnapshot(snap) {
   const at = r => Array.isArray(r) ? ` [${r.join(',')}]` : '';
   const line = text => String(text || '').replace(/\s+/g, ' ').trim();
   const href = u => origin && origin !== 'null' && String(u).startsWith(origin + '/') ? u.slice(origin.length) : u;
-  const { links, controls, linksTruncated, controlsTruncated, limitations, storedUrl, offset, truncated, focused, readyState, via, ...rest } = snap;
+  const { links, controls, frames, linksTruncated, controlsTruncated, limitations, storedUrl, offset, truncated, focused, readyState, via, ...rest } = snap;
+  const linkLine = l => `${l.ref}${at(l.rect)} ${line(l.text)} → ${href(l.url)}`;
+  const controlLine = c => {
+    const kind = c.tag === 'input' ? (c.type || 'text') : c.tag === 'button' || !c.type || c.tag === 'textarea' || c.tag === 'select' ? c.tag : `${c.tag}:${c.type}`;
+    const label = line(c.label);
+    // A button's value is empty, and a checkbox's "on" is the HTML default: noise.
+    const value = c.value && !(c.value === 'on' && (c.type === 'checkbox' || c.type === 'radio')) ? ` value=${JSON.stringify(c.value)}` : '';
+    const options = c.options ? ` options=${JSON.stringify(c.options.map(o => o.value === o.label ? o.value : `${o.value}: ${o.label}`))}` : '';
+    return `${c.ref} ${kind}${at(c.rect)}${label ? ` ${JSON.stringify(label)}` : ''}${c.name ? ` name=${c.name}` : ''}${value}${options}${CONTROL_FLAGS.filter(f => c[f]).map(f => ` ${f}`).join('')}`;
+  };
   return {
     ...rest,
     ...(readyState && readyState !== 'complete' ? { readyState } : {}),
     ...(focused ? { focused: Object.fromEntries(Object.entries(focused).filter(([, v]) => v !== '')) } : {}),
     ...(offset ? { offset } : {}), ...(truncated ? { truncated } : {}),
-    links: links.map(l => `${l.ref}${at(l.rect)} ${line(l.text)} → ${href(l.url)}`),
+    links: links.map(linkLine),
     ...(linksTruncated ? { linksTruncated } : {}),
-    controls: controls.map(c => {
-      const kind = c.tag === 'input' ? (c.type || 'text') : c.tag === 'button' || !c.type || c.tag === 'textarea' || c.tag === 'select' ? c.tag : `${c.tag}:${c.type}`;
-      const label = line(c.label);
-      // A button's value is empty, and a checkbox's "on" is the HTML default: noise.
-      const value = c.value && !(c.value === 'on' && (c.type === 'checkbox' || c.type === 'radio')) ? ` value=${JSON.stringify(c.value)}` : '';
-      const options = c.options ? ` options=${JSON.stringify(c.options.map(o => o.value === o.label ? o.value : `${o.value}: ${o.label}`))}` : '';
-      return `${c.ref} ${kind}${at(c.rect)}${label ? ` ${JSON.stringify(label)}` : ''}${c.name ? ` name=${c.name}` : ''}${value}${options}${CONTROL_FLAGS.filter(f => c[f]).map(f => ` ${f}`).join('')}`;
-    }),
+    controls: controls.map(controlLine),
+    ...(frames?.length ? { frames: frames.map(f => ({ url: line(f.url).slice(0, 160), rect: f.rect, text: f.text, controls: f.controls.map(controlLine), ...(f.links.length ? { links: f.links.map(linkLine) } : {}) })) } : {}),
     ...(controlsTruncated ? { controlsTruncated } : {}),
   };
 }
@@ -613,18 +616,42 @@ function compactResult(method, res, verbose) {
   else if (method === 'act') return step(out, false);
   return out;
 }
+// Agents write statements (const…, loops, a last line with the value) where the page takes one expression. Like a
+// console: the value of the last expression is the result, unless the code returns one itself.
+const parses = src => { try { new (require('vm').Script)(src); return true; } catch { return false; } };
+function scriptBody(code, call = '') {
+  if (typeof code !== 'string' || !code.trim()) return code;
+  const src = code.replace(/[;\s]+$/, '');
+  if (parses(`(async(tv)=>(${src}\n))`)) return call ? `const __v=(${src}\n);return typeof __v==='function'?__v(${call}):__v` : `return (${src}\n)`;
+  if (!parses(`(async(tv)=>{${code}\n})`)) {
+    try { new (require('vm').Script)(`(async(tv)=>{\n${code}\n})`, { filename: 'code', lineOffset: -1 }); } catch (err) {
+      throw new Error(`The code does not parse: ${err.message} (${String(err.stack).split('\n').slice(0, 2).join(' → ').slice(0, 300)})`);
+    }
+  }
+  for (let i = src.length - 1, tries = 0; i >= 0 && tries < 60; i--) {
+    if (!';\n}'.includes(src[i])) continue;
+    tries++;
+    const tail = src.slice(i + 1);
+    if (tail.trim() && parses(`(async(tv)=>(${tail}\n))`) && parses(`(async(tv)=>{${src.slice(0, i + 1)}\n})`)) return `${src.slice(0, i + 1)}\nreturn (${tail}\n)`;
+  }
+  return code;
+}
+function evalExpression(code) {
+  if (typeof code !== 'string' || parses(`(async()=>(${code.replace(/;\s*$/, '')}))`)) return code;
+  return `(async()=>{${scriptBody(code)}\n})()`;
+}
 async function callBrowserRpc(method, rawArgs = {}) {
   const params = rawArgs && typeof rawArgs === 'object' ? { ...rawArgs } : {};
   if (params.paneId === undefined && process.env.TERMINALVIBE_PANE_ID) params.paneId = process.env.TERMINALVIBE_PANE_ID;
   if (!params.paneId) throw new Error('paneId is required (TERMINALVIBE_PANE_ID is not set)');
   // Whose cursor it is: the page may live in another pane than the agent's own.
-  if (['act', 'navigate'].includes(method) && process.env.TERMINALVIBE_PANE_ID) params.callerPaneId = process.env.TERMINALVIBE_PANE_ID;
+  if (['act', 'navigate', 'run'].includes(method) && process.env.TERMINALVIBE_PANE_ID) params.callerPaneId = process.env.TERMINALVIBE_PANE_ID;
   if (method === 'read') params.browser = true;
   // Standalone browser_read no longer defaults to a 20k-char snapshot (the app
   // handler default): 4k matches the inline read:true preset and keeps repeat
   // reads lean; pass maxChars/full explicitly for more.
   if (method === 'read' && params.maxChars === undefined && params.full !== true) params.maxChars = 4000;
-  const longOp = method === 'screenshot' || method === 'evaluate'
+  const longOp = method === 'screenshot' || method === 'evaluate' || method === 'run'
     || (method === 'act' && (Array.isArray(params.steps) || params.action === 'waitFor' || params.action === 'drag' || params.action === 'type' || params.action === 'upload'))
     || (method === 'navigate' && !!(params.wait || params.read || params.screenshot));
   const timeoutMs = longOp ? 95000 : 20000;
@@ -770,7 +797,7 @@ const BROWSER_TOOLS = [
   },
   {
     name: 'browser_read',
-    description: 'Read a compact live snapshot (viewport {w,h,dpr} in CSS px, scroll, focused element, text (default maxChars 4000 — pass maxChars/offset/full for more), links, controls & canvases with refs, [x,y,w,h] rects in CSS px, states, and <select> options; pierces open shadow DOM). links/controls come one per line: `ref [x,y,w,h] text → url` and `ref type [x,y,w,h] "label" name= value= flags`, with same-origin urls relative; act on them with target:{ref}. Pass noText:true, noRects:true, or viewportOnly:true for minimal payloads.',
+    description: 'Read a compact live snapshot (viewport {w,h,dpr} in CSS px, scroll, focused element, text (default maxChars 4000 — pass maxChars/offset/full for more), links, controls & canvases with refs, [x,y,w,h] rects in CSS px, states, and <select> options; pierces open shadow DOM). Frames from other sites (consent banners, card forms, embedded logins) are listed under frames[], their controls with refs like f0c1 that click/type accept. links/controls come one per line: `ref [x,y,w,h] text → url` and `ref type [x,y,w,h] "label" name= value= flags`, with same-origin urls relative; act on them with target:{ref}. Pass noText:true, noRects:true, or viewportOnly:true for minimal payloads.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -812,13 +839,13 @@ const BROWSER_TOOLS = [
   },
   {
     name: 'browser_evaluate',
-    description: 'Evaluate a JavaScript expression in the embedded browser page and return its serialized value (circular/deep values capped, bigint/non-finite as strings, Dates tagged). Guest throws surface with their stack; a busy page times out via timeoutMs.',
+    description: 'Evaluate JavaScript in the embedded browser page and return its serialized value (an expression, or statements: the last expression or a return is the value; await works). Circular/deep values capped, bigint/non-finite as strings, Dates tagged. Guest throws surface with their stack; a busy page times out via timeoutMs. It can\'t see pixels of a WebGL canvas and its events are untrusted: for canvas content use browser_screenshot (grid), and for anything that has to look and react repeatedly use browser_run.',
     inputSchema: {
       type: 'object',
       properties: {
         paneId: { type: 'string', description: 'Optional; defaults to the current chat pane.' },
         tabId: { type: 'string', description: 'Chat pane only: right-panel browser tab id from list panelBrowser.tabs (comes forward only if the user is on that chat).' },
-        expression: { type: 'string', description: 'JavaScript expression to evaluate.' },
+        expression: { type: 'string', description: 'JavaScript to evaluate.' },
         timeoutMs: { type: 'number', description: 'Timeout in ms (default 15000).' },
       },
       required: ['expression'],
@@ -826,8 +853,33 @@ const BROWSER_TOOLS = [
     annotations: { title: 'Evaluate in browser page', readOnlyHint: false, destructiveHint: false, openWorldHint: true },
   },
   {
+    name: 'browser_run',
+    description: 'Run a script INSIDE the page that can see painted pixels and send trusted keyboard/mouse input, in a loop of milliseconds instead of one tool call per move. Use it for anything that moves by itself or needs many quick reactions: games, WebGL/canvas apps, timing puzzles, live dashboards. code is the body of an async function with `tv` (page globals and DOM are available too):\n'
+      + '- await tv.frame({rect:{x,y,width,height},cols,rows}) reads the screen (any canvas, WebGL included) as a grid of colours: f.at(c,r)→[r,g,b], f.hex(c,r), f.max(c,r) brightness, f.sat(c,r) colourfulness, f.map((rgb,c,r)=>…)→rows, f.text = one string per row with one character per colour. rect is CSS px or a DOM element; without cols/rows you get one cell per pixel.\n'
+      + '- await tv.findGrid({cols,rows}) finds a board of square cells on the screen → {x,y,width,height,cell} (or null), ready for tv.frame({rect,cols,rows}). Never measure a board by hand. Boards can shift or shake: find it again when a read looks wrong.\n'
+      + '- await tv.press("ArrowLeft") or a list tv.press(["ArrowUp","ArrowLeft","Space"],{gapMs,holdMs,repeat}); tv.down(key)/tv.up(key) to hold; tv.type(text)\n'
+      + '- await tv.click(x,y,{button,count,holdMs}) (or a DOM element), tv.move, tv.drag([{x,y},…]), tv.mouseDown/mouseUp, tv.wheel(x,y,dx,dy)\n'
+      + '- await tv.sleep(ms), await tv.until(()=>cond,{timeoutMs}), tv.log(…); return a value to finish.\n'
+      + 'Input resolves once the page has handled it, and the next tv.frame shows its effect. The call answers when the script ends or after waitMs, whichever is first; a longer script keeps playing and you follow it with {runId}. New logs come with every answer.\n'
+      + 'How to win a game: (1) browser_screenshot to see it, dismiss any dialog; (2) rect = await tv.findGrid({cols,rows}) and log tv.frame({rect,cols,rows}).text until it matches the picture; (3) a short run that reads, makes one move, reads again and logs both, to prove reading and keys; (4) a full run: each turn read the board fresh, search all placements/moves in code with a real evaluation, act, then check the result. Treat a frame that no longer looks like the board as paused/over: stop and return instead of playing blind. Solve by algorithm, never by guessing move by move.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        paneId: { type: 'string', description: 'Optional; defaults to the current chat pane.' },
+        tabId: { type: 'string', description: 'Chat pane only: right-panel browser tab id from list panelBrowser.tabs.' },
+        code: { type: 'string', description: 'Body of an async function that gets `tv`. Starts a run; one at a time per page.' },
+        maxMs: { type: 'integer', description: 'Stop the script after this long (100–600000, default 60000).' },
+        waitMs: { type: 'integer', description: 'Answer after at most this long even if it is still running (0–80000, default 25000).' },
+        runId: { type: 'string', description: 'A run still going: wait for it and get its new logs, instead of starting one.' },
+        stop: { type: 'boolean', description: 'With runId: end it.' },
+        screenshot: { ...SCREENSHOT_OPTS_SCHEMA, description: 'true or browser_screenshot options: attach a screenshot taken when the call answers.' },
+      },
+    },
+    annotations: { title: 'Run a script on the page', readOnlyHint: false, destructiveHint: false, openWorldHint: true },
+  },
+  {
     name: 'browser_screenshot',
-    description: 'Capture a screenshot image of the embedded browser page (great for inspecting canvases, diagrams, icons, and layouts). Also saves a copy to disk and returns its path as savedTo, which the chat shows under the call — so to show the user a screenshot ("take/show a screenshot"), just call this standalone. Returns an image block plus coords metadata {viewport (full CSS size), image {w,h}, scale (image px per CSS px — divide image pixels by scale to get act CSS coordinates), zoom, dpr?, rect? (CSS clip when clipped), savedTo?}.',
+    description: 'Capture a screenshot image of the embedded browser page (great for inspecting canvases, diagrams, icons, and layouts). Also saves a copy to disk and returns its path as savedTo, which the chat shows under the call — so to show the user a screenshot ("take/show a screenshot"), just call this standalone. Returns an image block plus coords metadata {viewport (full CSS size), image {w,h}, scale (image px per CSS px: normally 1 for a full page; divide image pixels by it, and add rect.x/y when clipped, to get act coordinates), zoom, dpr?, rect? (CSS clip when clipped), savedTo?}.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -835,8 +887,10 @@ const BROWSER_TOOLS = [
         tabId: { type: 'string', description: 'Chat pane only: right-panel browser tab id from list panelBrowser.tabs (comes forward only if the user is on that chat).' },
         format: { type: 'string', enum: ['jpeg', 'png'], description: 'Image format (default jpeg).' },
         quality: { type: 'integer', description: 'JPEG quality 10–100 (default 65).' },
-        maxWidth: { type: 'integer', description: 'Max image width in px 100–2560 (default 1024).' },
+        maxWidth: { type: 'integer', description: 'Max image width in px 100–2560. Default: one image pixel per CSS pixel (up to 1440 wide), so a position in the picture is the position to click.' },
         rect: RECT_SCHEMA,
+        grid: { type: 'object', description: 'Read the page (or rect) as cols×rows cells and return text instead of an image: grid.rows has one character per cell ("." = most common colour) and grid.palette the colour of each character. Exact where a picture is guesswork: game boards, pixel art, heatmaps.',
+          properties: { cols: { type: 'integer' }, rows: { type: 'integer' }, rect: RECT_SCHEMA, tolerance: { type: 'integer', description: 'Colours this close (0–255, default 28) share a character.' }, sample: { type: 'number', description: 'Share of each cell that is averaged, from its middle (0.05–1, default 0.5).' } }, required: ['cols', 'rows'] },
         sinceHash: { type: 'string', description: 'Hash from the previous screenshot of this page; when the new frame is byte-identical, returns {unchanged:true,hash} with no image payload instead of re-sending pixels.' },
         maxBytes: { type: 'integer', description: 'Optional JPEG byte budget (1024–10485760): when exceeded, re-encode at 3/4 size (max 3 rounds) until under budget. Coordinates/scale always describe the returned image.' },
         save: { type: 'boolean', description: 'Save a copy to disk and return savedTo (default true; the chat shows the saved file).' },
@@ -858,7 +912,7 @@ const BROWSER_TOOLS = [
     annotations: { title: 'Close right-panel tab', readOnlyHint: false, destructiveHint: true, openWorldHint: true },
   },
 ];
-const BROWSER_TOOL_MAP = { browser_navigate: 'navigate', browser_read: 'read', browser_act: 'act', browser_evaluate: 'evaluate', browser_screenshot: 'screenshot', browser_close_tab: 'closeTab' };
+const BROWSER_TOOL_MAP = { browser_navigate: 'navigate', browser_read: 'read', browser_act: 'act', browser_evaluate: 'evaluate', browser_run: 'run', browser_screenshot: 'screenshot', browser_close_tab: 'closeTab' };
 const GUIDE = {
   name: 'orchestration_guide',
   description: 'How to control TerminalVibe: open agents, terminals or browser tabs in existing or new splits, navigate browser panes, '
@@ -917,12 +971,14 @@ async function handle(msg) {
     // Instant stop wiring: a notifications/cancelled for this request id while
     // a browser_act is in flight forwards actAbort to the pane (DeskDive-style:
     // stop releases held inputs instead of finishing the batch).
-    const actPaneId = params.name === 'browser_act'
+    const actPaneId = ['browser_act', 'browser_run'].includes(params.name)
       ? (params.arguments?.paneId || process.env.TERMINALVIBE_PANE_ID) : null;
     if (actPaneId) inFlightBrowserActs.set(id, actPaneId);
     try {
       const tool = BROWSER_TOOL_MAP[params.name];
-      const args = params.arguments || {};
+      let args = params.arguments || {};
+      if (tool === 'evaluate') args = { ...args, expression: evalExpression(args.expression) };
+      if (tool === 'run' && args.code !== undefined) args = { ...args, code: scriptBody(args.code, 'tv') };
       let res = tool === 'act' ? await refuseBadDrawing(args) : null;
       if (!res) {
         res = compactResult(tool, await callBrowserRpc(tool, args), args.verbose);
@@ -931,10 +987,13 @@ async function handle(msg) {
       if (actPaneId) inFlightBrowserActs.delete(id);
       if (params.name === 'browser_screenshot' && res && typeof res.data === 'string' && typeof res.mimeType === 'string') {
         const { data, mimeType, ...meta } = res;
+        // Not one image pixel per CSS pixel: spell out how to get from the picture to a click.
+        const at = v => `${meta.scale === 1 ? v : `${v} / ${meta.scale}`}${meta.rect ? ` + ${meta.rect[v]}` : ''}`;
+        if (meta.scale !== 1 || meta.rect) meta.clickAt = `x = ${at('x')}, y = ${at('y')} (x, y = position in this picture)`;
         const savedTo = params.arguments?.save === false ? null : await saveScreenshotImage(data, mimeType, res.paneId || params.arguments?.paneId);
         return send({ id, result: { content: [{ type: 'image', data, mimeType }, { type: 'text', text: JSON.stringify({ ...meta, ...(savedTo ? { savedTo } : {}) }) }], isError: false } });
       }
-      if ((params.name === 'browser_act' || params.name === 'browser_navigate') && res?.screenshot && typeof res.screenshot.data === 'string' && typeof res.screenshot.mimeType === 'string') {
+      if (['browser_act', 'browser_navigate', 'browser_run'].includes(params.name) && res?.screenshot && typeof res.screenshot.data === 'string' && typeof res.screenshot.mimeType === 'string') {
         const { data, mimeType, ...shotMeta } = res.screenshot;
         const shotOpts = params.arguments?.screenshot;
         const savedTo = shotOpts && typeof shotOpts === 'object' && shotOpts.save === true
@@ -1027,4 +1086,4 @@ if (require.main === module) {
   process.on('SIGINT', quit);
 }
 
-module.exports = { delegateKey, childArgs, listModels, normalizeModel, OPENUI_BRIEF, ORCHESTRATION_INSTRUCTIONS: INSTRUCTIONS, saveScreenshotImage, compactResult };
+module.exports = { delegateKey, childArgs, listModels, normalizeModel, OPENUI_BRIEF, ORCHESTRATION_INSTRUCTIONS: INSTRUCTIONS, saveScreenshotImage, compactResult, scriptBody, evalExpression };

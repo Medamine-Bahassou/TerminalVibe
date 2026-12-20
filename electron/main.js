@@ -118,7 +118,7 @@ function clearPendingSecrets(reason = 'Secret request cancelled') {
   }
 }
 async function dispatchAgentRequest(request) {
-  if (!request || !['list', 'launch', 'read', 'send', 'focus', 'arrange', 'resize', 'place', 'navigate', 'act', 'actAbort', 'evaluate', 'screenshot', 'closeTab', 'secret-request', 'secret-list', 'secret-exec'].includes(request.method)) throw new Error('Unknown method');
+  if (!request || !['list', 'launch', 'read', 'send', 'focus', 'arrange', 'resize', 'place', 'navigate', 'act', 'actAbort', 'evaluate', 'run', 'screenshot', 'closeTab', 'secret-request', 'secret-list', 'secret-exec'].includes(request.method)) throw new Error('Unknown method');
   if (request.method === 'secret-list') {
     const paneId = typeof request.params?.paneId === 'string' && request.params.paneId.trim() ? request.params.paneId.trim() : null;
     return { secrets: getSecretStore().listNames(paneId) };
@@ -146,7 +146,7 @@ async function dispatchAgentRequest(request) {
   const sendRenderer = req => new Promise((resolve, reject) => {
     if (sender.isDestroyed() || sender.isLoadingMainFrame()) return reject(new Error('Main window is not ready'));
     const id = require('crypto').randomUUID();
-    const longBrowser = req.method === 'evaluate' || req.method === 'screenshot'
+    const longBrowser = req.method === 'evaluate' || req.method === 'run' || req.method === 'screenshot'
       || (req.method === 'act' && (Array.isArray(req.params?.steps) || req.params?.action === 'waitFor' || req.params?.action === 'drag' || req.params?.action === 'type' || req.params?.action === 'upload'))
       || (req.method === 'navigate' && !!(req.params?.wait || req.params?.read || req.params?.screenshot));
     const timer = setTimeout(() => {
@@ -2431,6 +2431,9 @@ async function execGuest(wc, program, timeoutMs = 15000, userGesture = false) {
   });
   try {
     return await Promise.race([wc.executeJavaScript(program, userGesture), timeout, lost]);
+  } catch (err) {
+    if (/timed out/.test(err.message) && await require('./browser-input').unfreeze?.(wc)) throw new Error(`The code never ended and froze the page for ${ms}ms, so it was killed (the page works again). Look for a loop whose end condition is never met.`);
+    throw err;
   } finally { clearTimeout(timer); clearTimeout(navTimer); wc.off?.('did-navigate', onNav); }
 }
 function execGuestView(event, target) {
@@ -2551,9 +2554,8 @@ function resolveAgentGuest(event, target) {
   }
   throw new Error('Invalid browser input target');
 }
-ipcMain.handle('browser:input', async (event, target, op) => {
-  const wc = resolveAgentGuest(event, target);
-  const sender = event.sender;
+// Streams what the input layer does to the renderer's agent cursor.
+function cursorStream(sender, target) {
   const targetKey = Number.isInteger(target?.webContentsId)
     ? { webContentsId: target.webContentsId }
     : { viewId: target?.viewId };
@@ -2579,12 +2581,62 @@ ipcMain.handle('browser:input', async (event, target, op) => {
       if (!flushTimer) flushTimer = setTimeout(() => { if (pending) sendNow(pending); }, 12);
     }
   };
-  try {
-    return await browserInputMod().runBrowserInput(wc, op, emit);
-  } finally {
+  const flush = () => {
     if (pending) sendNow(pending);
     else if (flushTimer) { clearTimeout(flushTimer); flushTimer = 0; }
+  };
+  return { emit, flush };
+}
+ipcMain.handle('browser:input', async (event, target, op) => {
+  const wc = resolveAgentGuest(event, target);
+  const { emit, flush } = cursorStream(event.sender, target);
+  try { return await browserInputMod().runBrowserInput(wc, op, emit); } finally { flush(); }
+});
+// What the page's own snapshot can't see: frames from other sites (consent banners, card forms, embedded logins).
+// Each is read in its own process, with its rects moved into the page's coordinates.
+ipcMain.handle('browser:frames', async (event, target) => {
+  const wc = resolveAgentGuest(event, target);
+  const snapshot = require('../browser-snapshot');
+  const src = snapshot._tvSrc || (snapshot._tvSrc = snapshot.toString());
+  const ask = (frame, code) => Promise.race([frame.executeJavaScript(code), new Promise(resolve => setTimeout(resolve, 1500, null))]).catch(() => null);
+  const out = [];
+  const visit = async (frame, dx, dy, depth) => {
+    const boxes = await ask(frame, `(() => {
+      const found = [], walk = root => { for (const el of root.querySelectorAll('*')) { if (el.tagName === 'IFRAME') found.push(el); if (el.shadowRoot) walk(el.shadowRoot); } };
+      walk(document);
+      return found.map(el => {
+        const r = el.getBoundingClientRect(), x = r.left + el.clientLeft, y = r.top + el.clientTop;
+        let own = false; try { own = !!el.contentDocument; } catch {}
+        const seen = r.width >= 20 && r.height >= 20 && r.right > 0 && r.bottom > 0 && x < innerWidth && y < innerHeight && (!el.checkVisibility || el.checkVisibility({ opacityProperty: true, visibilityProperty: true }));
+        return { index: Array.prototype.indexOf.call(window, el.contentWindow), x, y, w: el.clientWidth, h: el.clientHeight, own, seen };
+      });
+    })()`);
+    for (const b of boxes || []) {
+      const child = b.seen ? frame.frames[b.index] : null;
+      if (!child || out.length >= 8) continue;
+      const x = dx + b.x, y = dy + b.y;
+      const snap = await ask(child, `(${src})(document,${JSON.stringify({ maxChars: 800, maxLinks: 10, maxControls: 30, viewportOnly: true })})`);
+      if (snap && (snap.text || snap.controls?.length || snap.links?.length)) {
+        const move = c => ({ ...c, ...(Array.isArray(c.rect) ? { rect: [Math.round(c.rect[0] + x), Math.round(c.rect[1] + y), c.rect[2], c.rect[3]] } : {}) });
+        out.push({ url: snap.url, rect: [Math.round(x), Math.round(y), b.w, b.h], text: snap.text, controls: snap.controls.map(move), links: snap.links.map(move) });
+      }
+      if (depth < 3) await visit(child, x, y, depth + 1);
+    }
+  };
+  await visit(wc.mainFrame, 0, 0, 0);
+  return out;
+});
+// browser_run: start a script on the page, wait for one that is going, or stop it (browser-run.js).
+ipcMain.handle('browser:run', async (event, target, req = {}) => {
+  const wc = resolveAgentGuest(event, target);
+  const mod = require('./browser-run');
+  if (req.stopAny) return { stopped: !!mod.stop(wc, req.reason) };
+  if (req.runId) {
+    const run = mod.get(wc, req.runId);
+    if (req.stop && run.status === 'running') mod.stop(wc, 'Stopped by the agent');
+    return mod.report(run, req.waitMs);
   }
+  return mod.report(mod.start(wc, req, cursorStream(event.sender, target).emit), req.waitMs);
 });
 ipcMain.handle('browser:input-abort', async (event, target) => {
   const wc = resolveAgentGuest(event, target);
@@ -2604,6 +2656,13 @@ async function captureBrowserPageNow(event, target, opts = {}) {
   const quality = Math.max(10, Math.min(100, Math.round(Number(opts?.quality)) || 65));
   let maxWidth = Math.max(100, Math.min(2560, Math.round(Number(opts?.maxWidth)) || 1024));
   const zoom = typeof wc.getZoomFactor === 'function' ? (wc.getZoomFactor() || 1) : 1;
+  // A grid answers in text: one character per cell, for boards and other things drawn on a canvas.
+  if (opts?.grid) {
+    const run = require('./browser-run');
+    const rect = opts.grid.rect || opts.rect;
+    const g = await run.readGrid(wc, { ...opts.grid, rect }, 'grid');
+    return { grid: { cols: g.cols, rows: g.rows, ...(rect ? { rect, cell: { w: +(rect.width / g.cols).toFixed(2), h: +(rect.height / g.rows).toFixed(2) } } : {}), ...run.gridText(g.rgb, g.cols, g.rows, opts.grid.tolerance) }, zoom };
+  }
   let captureRect;
   if (opts?.rect && typeof opts.rect === 'object') {
     const r = opts.rect;
@@ -2657,7 +2716,20 @@ async function captureBrowserPageNow(event, target, opts = {}) {
   if (img.isEmpty()) throw new Error('Browser page has no painted frame yet');
   const orig = img.getSize();
   const origImg = img;
-  if (orig.width > maxWidth) img = img.resize({ width: maxWidth, quality: 'good' });
+  let guestVp = null;
+  try {
+    const info = await Promise.race([
+      vpPromise,
+      new Promise(resolve => setTimeout(() => resolve(null), 600)),
+    ]);
+    if (info && Number.isFinite(Number(info.w)) && Number(info.w) > 0 && Number.isFinite(Number(info.h)) && Number(info.h) > 0) {
+      guestVp = { w: Math.round(Number(info.w)), h: Math.round(Number(info.h)), dpr: Number(info.dpr) > 0 ? Number(info.dpr) : 1 };
+    }
+  } catch { guestVp = null; }
+  // A full-page shot comes out at one image pixel per CSS pixel, whatever the page zoom or display scale: agents
+  // read a position off the picture and click it. (Very wide pages, and an explicit maxWidth, still scale down.)
+  if (!captureRect && opts?.maxWidth === undefined && !timeoutRetried && guestVp && guestVp.w >= 100) maxWidth = Math.min(1440, guestVp.w);
+  if (orig.width > maxWidth || (guestVp && orig.width < maxWidth && maxWidth === guestVp.w && !captureRect && opts?.maxWidth === undefined)) img = img.resize({ width: maxWidth, quality: 'good' });
   let sz = img.getSize();
   let buf = format === 'png' ? img.toPNG() : img.toJPEG(quality);
   // Byte-budget shrink loop (DeskDive realtime pattern): when maxBytes is set
@@ -2678,16 +2750,6 @@ async function captureBrowserPageNow(event, target, opts = {}) {
   // explicit, not derivable-by-guessing. Under a clip, `viewport` stays the FULL
   // guest viewport (asked of the guest, best-effort) and the clip is echoed in
   // CSS px as `rect`; fall back to the capture-size derivation when unavailable.
-  let guestVp = null;
-  try {
-    const info = await Promise.race([
-      vpPromise,
-      new Promise(resolve => setTimeout(() => resolve(null), 600)),
-    ]);
-    if (info && Number.isFinite(Number(info.w)) && Number(info.w) > 0 && Number.isFinite(Number(info.h)) && Number(info.h) > 0) {
-      guestVp = { w: Math.round(Number(info.w)), h: Math.round(Number(info.h)), dpr: Number(info.dpr) > 0 ? Number(info.dpr) : 1 };
-    }
-  } catch { guestVp = null; }
   // Fallback derivation: orig/zoom conflates DPR on clipped captures (orig is
   // clip-sized), so for clips prefer the view's own DIP size over zoom.
   let fallbackVp = { w: Math.round(orig.width / zoom), h: Math.round(orig.height / zoom) };
@@ -2756,7 +2818,7 @@ async function captureBrowserPageNow(event, target, opts = {}) {
 const captureFlights = new Map();
 ipcMain.handle('browser:capture', async (event, target, opts = {}) => {
   let key = null;
-  try { key = JSON.stringify([target, opts?.format, opts?.quality, opts?.maxWidth, opts?.rect, opts?.sinceHash, opts?.maxBytes, opts?.timeoutMs]); } catch {}
+  try { key = JSON.stringify([target, opts?.format, opts?.quality, opts?.maxWidth, opts?.rect, opts?.sinceHash, opts?.maxBytes, opts?.timeoutMs, opts?.grid]); } catch {}
   if (key) {
     const existing = captureFlights.get(key);
     if (existing) return existing;
