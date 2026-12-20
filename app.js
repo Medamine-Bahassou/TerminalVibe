@@ -1467,7 +1467,11 @@
     window.electronAPI.onBrowserDevToolsToggle?.(id => browserTabOfPage(id)?._toggleDevTools?.());
     window.electronAPI.onBrowserFind?.(id => { const t = browserTabOfPage(id); if (t) openBrowserFind(t); });
     window.electronAPI.onBrowserHistory?.(id => browserTabOfPage(id)?._toggleHistory?.());
-    window.electronAPI.onBrowserZoom?.(id => browserTabOfPage(id)?._syncZoom?.(true));
+    window.electronAPI.onBrowserZoom?.(id => {
+      const t = browserTabOfPage(id);
+      if (t) t._tvRefsCache = null; // the agent's element positions are from the old layout
+      t?._syncZoom?.(true);
+    });
     // "Open link/image in new tab" (the page's right-click menu): a browser tab next to it, in the same pane.
     window.electronAPI.onBrowserOpenTab?.(({ id, url } = {}) => {
       const t = browserTabOfPage(id), ws = t && findTermById(t.id)?.ws;
@@ -1506,6 +1510,10 @@
   function syncBrowserSlots() {
     const paneArea = document.getElementById('pane-area');
     if (!paneArea) return;
+    // 0x0 (no layout or paint work), unless an agent is using the tab: see holdBrowserForAgent.
+    const hiddenBrowserBox = t => t._agentHold
+      ? { container: t.browserContainer, x: 0, y: 0, ghost: true, zIndex: -1, ...(t._shownSize || { w: paneArea.clientWidth, h: paneArea.clientHeight }) }
+      : { container: t.browserContainer, x: -9999, y: -9999, w: 0, h: 0 };
 
     // A full-screen settings layer is up (either the separate Electron window or
     // the in-window overlay fallback). Native views paint above the window's DOM,
@@ -1545,11 +1553,12 @@
             // (which tears down/restarts video players when restored).
             if (document.hidden && t.el?.isConnected && t.el.style.display !== 'none' && t.browserContainer.style.visibility === 'visible') continue;
             // OPTIMIZATION: Offscreen positioning instead of display:none prevents iframe reloads
-            updates.push({ container: t.browserContainer, x: -9999, y: -9999, w: 0, h: 0 });
+            updates.push(hiddenBrowserBox(t));
             if (t._viewCreated) viewUpdates.push({ id: t.id, entry: t, show: false });
           } else {
             paneRect ??= paneArea.getBoundingClientRect();
             const slotRect = t.el.getBoundingClientRect();
+            t._shownSize = { w: slotRect.width, h: slotRect.height };
             // Read the content box in this phase (before any writes): its offset
             // inside the container is transform-invariant, so phase 3 can place
             // the native view from the slot rect without re-measuring after the
@@ -1597,7 +1606,7 @@
       if (otherWs.id === activeWsId) continue;
       for (const t of getWorkspaceTerminals(otherWs)) {
         if (t.type === 'browser' && t.browserContainer) {
-          updates.push({ container: t.browserContainer, x: -9999, y: -9999, w: 0, h: 0 });
+          updates.push(hiddenBrowserBox(t));
           if (t._viewCreated) viewUpdates.push({ id: t.id, entry: t, show: false });
         }
       }
@@ -1611,6 +1620,7 @@
       if (bc.style.display !== 'flex') bc.style.display = 'flex'; // Always keep flex to avoid unload
       const vis = u.w === 0 ? 'hidden' : 'visible';
       if (bc.style.visibility !== vis) bc.style.visibility = vis;
+      if (bc.classList.contains('agent-ghost') !== !!u.ghost) bc.classList.toggle('agent-ghost', !!u.ghost);
       const tf = `translate3d(${u.x}px, ${u.y}px, 0)`;
       if (bc.style.transform !== tf) bc.style.transform = tf;
       const w = `${u.w}px`;
@@ -16820,6 +16830,23 @@
       releaseAndHideCursorHost(entry);
     }
   }
+  // DeskDive-style physical takeover: a non-synthetic mouseDown/keyDown on an
+  // agent-blocked guest (main-process guard) latches takeover on the mapped
+  // host — acts stop at the next step boundary and held inputs release now.
+  if (!SETTINGS_ONLY) window.electronAPI?.onBrowserTakeover?.(data => {
+    const id = data?.webContentsId;
+    if (!Number.isInteger(id)) return;
+    const host = liveAgentCursorTargets.get(`wc:${id}`);
+    if (!host || (host instanceof Node && !host.isConnected)) return;
+    if (host._tvTakeover) return;
+    host._tvTakeover = true;
+    try {
+      const nt = host._agentCursorNativeTarget;
+      if (nt && window.electronAPI?.browserInput) window.electronAPI.browserInput(nt, { op: 'releaseAll', silentCursor: true }).catch(() => {});
+    } catch {}
+    host._setAgentCursorPressed?.(false);
+    host._refreshAgentLock?.();
+  });
   if (!SETTINGS_ONLY) window.electronAPI?.onBrowserCursorEvent?.(ev => {
     const t = ev?.target;
     const key = Number.isInteger(t?.webContentsId) ? `wc:${t.webContentsId}` : t?.viewId ? `view:${t.viewId}` : null;
@@ -16958,6 +16985,7 @@
       agentTakeoverEl.hidden = !host._tvTakeover;
       return blocked;
     };
+    host._refreshAgentLock = refreshAgentLock;
     agentLockEl.querySelector('.tv-unlock-btn')?.addEventListener('click', e => {
       e.stopPropagation();
       host._tvUserUnlocked = !host._tvUserUnlocked;
@@ -29957,18 +29985,25 @@
       'Reference data from all splits and tabs, including the receiving chat. Terminal content includes all scrollback still retained by TerminalVibe; previously discarded output cannot be recovered. Browser content is the accessible loaded document, not nested frames, images or canvas.',
       `## Split layout\n${JSON.stringify(layout(wsp.layout), null, 2)}`];
     const sessionIds = new Set();
-    for (const t of getWorkspaceTerminals(wsp)) {
+    const wsTerms = getWorkspaceTerminals(wsp);
+    // Browser snapshots are independent guests: fetch them in parallel up front
+    // (was one serial full-page read per browser tab).
+    const browserSnaps = new Map();
+    await Promise.all(wsTerms.filter(x => x.type === 'browser').map(async x => {
+      try { browserSnaps.set(x.id, await handleAgentRequest({ method: 'read', params: { paneId: x.id, full: true } })); }
+      catch (error) { browserSnaps.set(x.id, { error }); }
+    }));
+    for (const t of wsTerms) {
       parts.push(`## ${t.type === 'browser' ? 'Browser' : 'Terminal'}: ${clean(t.label)}`,
         `Tab ID: ${t.id}\nWorking directory: ${clean(t.cwd) || 'unknown'}\nLocked: ${!!t.locked}\nExited: ${!!t.dead}`);
       if (t.claudeSessionId) { sessionIds.add(t.claudeSessionId); parts.push(`Claude session ID: ${t.claudeSessionId}`); }
       if (t.argv?.length) parts.push(`Launch arguments: ${JSON.stringify(t.argv)}`);
       if (t.type === 'browser') {
         parts.push(`Stored URL: ${clean(t.url)}`);
-        try {
-          const snapshot = await handleAgentRequest({method:'read', params:{paneId:t.id, full:true}});
-          parts.push(snapshot.accessible ? `Loaded browser document:\n${clean(JSON.stringify(snapshot, null, 2))}` :
-            `Browser content unavailable: ${clean(snapshot.reason)}`);
-        } catch (error) { parts.push(`Browser content unavailable: ${clean(error.message)}`); }
+        const prefetched = browserSnaps.get(t.id);
+        if (prefetched?.error) parts.push(`Browser content unavailable: ${clean(prefetched.error.message)}`);
+        else parts.push(prefetched?.accessible ? `Loaded browser document:\n${clean(JSON.stringify(prefetched, null, 2))}` :
+          `Browser content unavailable: ${clean(prefetched?.reason)}`);
         continue;
       }
       if (typeof ensureTerminal === 'function') ensureTerminal(t); // the user asked for this workspace's buffers
@@ -30053,14 +30088,49 @@
     return Object.keys(result).length ? result : undefined;
   }
 
+  // A browser tab that isn't on screen is kept at 0x0 (no layout or paint work), but then its page gets no
+  // input and screenshots are empty. While an agent uses the tab it keeps the size it last had, transparent
+  // and click-through under the other panes: off screen or clipped, Chromium stops painting it.
+  const AGENT_HOLD_MS = 60000;
+  async function holdBrowserForAgent(t) {
+    if (typeof syncBrowserSlots !== 'function') return; // test harnesses load the agent code alone
+    clearTimeout(t._agentHold);
+    t._agentHold = setTimeout(() => { t._agentHold = 0; syncBrowserSlots(); }, AGENT_HOLD_MS);
+    const bc = t.browserContainer;
+    if (!bc || bc.offsetWidth) return;
+    syncBrowserSlots();
+    const surface = bc.querySelector('.browser-surface');
+    if (!bc.offsetWidth || !surface?._guestReady) return;
+    // The page learns its new size a moment later.
+    for (const end = Date.now() + 1000; Date.now() < end;) {
+      if (await surface.executeJavaScript('innerWidth').catch(() => 1)) return;
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+  }
+
+  // Runs code in a webview. A page that goes away while the code runs never answers, so once
+  // a new page is up (plus a moment for a reply already on its way) the call fails instead of hanging.
+  async function runInGuest(surface, code, userGesture = false) {
+    let onNav, timer;
+    const lost = new Promise((_, reject) => {
+      onNav = () => { timer = setTimeout(() => reject(Object.assign(new Error('The page changed during the call'), { pageChanged: true })), 100); };
+      surface.addEventListener?.('did-navigate', onNav);
+    });
+    try { return await Promise.race([surface.executeJavaScript(code, userGesture), lost]); }
+    finally { clearTimeout(timer); surface.removeEventListener?.('did-navigate', onNav); }
+  }
+
+  // paneId -> the page still handling the input of an act that has already answered. The next
+  // request for that pane waits for it, so the act itself doesn't have to.
+  const _agentSettling = new Map();
   const _agentGuestReady = new WeakMap(); // webview -> Set<window key>
   async function execGuestCached(surface, key, fn, arg, userGesture = false) {
     const src = fn._tvSrc || (fn._tvSrc = fn.toString());
     const payload = JSON.stringify(arg);
     // Guest-side try/catch: a throwing guest fn returns {__tvError: stack} as a value instead of
     // rejecting executeJavaScript (which page error handlers could surface as a dialog/alert).
-    const runCached = () => surface.executeJavaScript(`(p=>{try{const r=window.${key};return r?Promise.resolve().then(()=>r(document,p)).catch(e=>({__tvError:String(e&&e.stack||e)})):{__tvInit:1}}catch(e){return{__tvError:String(e&&e.stack||e)}}})(${payload})`, userGesture);
-    const runFresh = () => surface.executeJavaScript(`(p=>{try{const f=(${src});window.${key}=f;return Promise.resolve().then(()=>f(document,p)).catch(e=>({__tvError:String(e&&e.stack||e)}))}catch(e){return{__tvError:String(e&&e.stack||e)}}})(${payload})`, userGesture);
+    const runCached = () => runInGuest(surface, `(p=>{try{const r=window.${key};return r?Promise.resolve(p.settle&&(window.__tvSettle?window.__tvSettle(p.settle):new Promise(d=>setTimeout(d,25)))).then(()=>r(document,p)).catch(e=>({__tvError:String(e&&e.stack||e)})):{__tvInit:1}}catch(e){return{__tvError:String(e&&e.stack||e)}}})(${payload})`, userGesture);
+    const runFresh = () => runInGuest(surface, `(p=>{try{const f=(${src});window.${key}=f;return Promise.resolve(p.settle&&(window.__tvSettle?window.__tvSettle(p.settle):new Promise(d=>setTimeout(d,25)))).then(()=>f(document,p)).catch(e=>({__tvError:String(e&&e.stack||e)}))}catch(e){return{__tvError:String(e&&e.stack||e)}}})(${payload})`, userGesture);
     const markReady = () => {
       let set = _agentGuestReady.get(surface);
       if (!set) {
@@ -30083,8 +30153,9 @@
       return res;
     } catch (err) {
       // The guest navigated (context destroyed) between the cached check and the call: drop the
-      // stale cache entry and retry once with a fresh injection.
-      if (/destroyed|navigation|Script failed to execute/i.test(String(err?.message || err))) {
+      // stale cache entry and retry once with a fresh injection. A call that acts (userGesture) may
+      // have done its work before the page changed, so it is never repeated on the new one.
+      if (err?.pageChanged ? !userGesture : /destroyed|navigation|Script failed to execute/i.test(String(err?.message || err))) {
         _agentGuestReady.get(surface)?.delete(key);
         const res = await runFresh();
         markReady();
@@ -30092,6 +30163,19 @@
       }
       throw err;
     }
+  }
+
+  // Fire-and-forget guest-function injection after a navigate: the ~96KB act
+  // source (+ snapshot fn) parses in the guest while the agent thinks, so the
+  // first real read/act doesn't pay the cold parse on a busy page. Cheap probes
+  // only (empty hitTest / zero-cap snapshot); failures are already-queued retries.
+  // Call it after the navigate's own read is queued, so that read doesn't wait for it.
+  function warmBrowserGuest(surface, hasRead = false) {
+    try {
+      if (surface?.tagName?.toLowerCase() !== 'webview') return;
+      if (!hasRead) execGuestCached(surface, '__tvSnap2', snapshotBrowserPage, { noText: true, maxLinks: 0, maxControls: 0 }, false).catch(() => {});
+      execGuestCached(surface, '__tvAct2', actOnBrowserPage, { phase: 'hitTest', points: [] }, false).catch(() => {});
+    } catch {}
   }
 
   function waitWebviewNav(wv, mode, timeoutMs = 10000) {
@@ -30142,8 +30226,32 @@
     return options;
   }
 
-  async function readBrowserSurface(t, panelPage, rawOptions) {
-    const options = parseSnapshotOptions(rawOptions);
+  // Ref->rect cache from the latest successful snapshot on this pane. Lets act
+  // convert {ref} targets to pure points locally (fast-native batching: one
+  // browserInput IPC for a whole run instead of prepare-EJS + IPC per step).
+  // Gated at conversion time on url/viewport stamp + in-viewport rect + age;
+  // the fast path's hitTest echo still reports what was actually hit.
+  function cacheSnapshotRefs(t, snapshot, host) {
+    try {
+      if (!t || !snapshot || snapshot.__tvError) return;
+      if (!Array.isArray(snapshot.links) && !Array.isArray(snapshot.controls)) return;
+      const refs = {};
+      for (const item of [...(snapshot.links || []), ...(snapshot.controls || [])]) {
+        const r = item?.rect;
+        if (!item?.ref || !Array.isArray(r) || r.length < 4 || !(r[2] > 0) || !(r[3] > 0)) continue;
+        refs[item.ref] = { x: Math.round(r[0] + r[2] / 2), y: Math.round(r[1] + r[3] / 2) };
+      }
+      // Per-surface storage: chat panel tabs share a pane but not a guest, so
+      // refs/revision live on the panel page host when there is one.
+      const store = host || t;
+      store._tvRefsCache = { at: Date.now(), url: snapshot.url || '',
+        viewport: snapshot.viewport?.w > 0 ? { w: snapshot.viewport.w, h: snapshot.viewport.h } : null, refs };
+      if (Number.isInteger(snapshot.revision)) store._tvRev = snapshot.revision;
+    } catch {}
+  }
+
+  async function readBrowserSurface(t, panelPage, rawOptions, settle = null) {
+    const options = { ...parseSnapshotOptions(rawOptions), ...(settle ? { settle } : {}) };
     if (panelPage) {
       const metadata = { paneId: t.id, type: 'chat', via: 'chat-panel', ...(typeof agentWebTabId === 'function' ? { tabId: agentWebTabId(panelPage) } : panelPage._webTabId ? { tabId: panelPage._webTabId } : {}), storedUrl: typeof chatPanelWebUrl === 'function' ? chatPanelWebUrl(t) : null };
       try {
@@ -30151,6 +30259,7 @@
         if (!wv) throw new Error('Browser page has not been opened or loaded');
         const snapshot = await execGuestCached(wv, '__tvSnap2', snapshotBrowserPage, options, false);
         if (snapshot?.__tvError) throw new Error(snapshot.__tvError);
+        cacheSnapshotRefs(t, snapshot, panelPage);
         return { ...metadata, accessible: true, ...snapshot };
       } catch (error) {
         return { ...metadata, accessible: false, reason: error.message,
@@ -30172,6 +30281,7 @@
       } else throw new Error('Browser page has not been opened or loaded');
       if (snapshot?.__tvError) throw new Error(snapshot.__tvError);
       try { if (snapshot?.viewport?.w > 0) t._tvVp = { w: snapshot.viewport.w, h: snapshot.viewport.h, zoom: t._tvVp?.zoom || 1 }; } catch {}
+      cacheSnapshotRefs(t, snapshot);
       return { ...metadata, accessible: true, ...snapshot };
     } catch (error) {
       return { ...metadata, accessible: false, reason: error.message,
@@ -30194,7 +30304,9 @@
       }
       rect = { x: r.x, y: r.y, width: r.width, height: r.height };
     }
-    return { format: o.format, quality: o.quality, maxWidth: o.maxWidth, ...(rect ? { rect } : {}) };
+    return { format: o.format, quality: o.quality, maxWidth: o.maxWidth, ...(rect ? { rect } : {}),
+      ...(typeof o.sinceHash === 'string' && o.sinceHash && o.sinceHash.length <= 64 ? { sinceHash: o.sinceHash } : {}),
+      ...(o.maxBytes !== undefined && Number.isInteger(o.maxBytes) && o.maxBytes >= 1024 && o.maxBytes <= 10485760 ? { maxBytes: o.maxBytes } : {}) };
   }
 
   async function captureBrowserSurface(t, panelPage, opts) {
@@ -30218,6 +30330,7 @@
   }
 
   async function handleAgentRequest({ method, params: p = {} }) {
+    if (_agentSettling.has(p?.paneId)) await _agentSettling.get(p.paneId);
     const describe = wsp => ({ id: wsp.id, name: wsp.label, layout: serializeLayout(wsp.layout),
       panes: getWorkspaceTerminals(wsp).map(t => {
         const group = findGroupContainingTerm(wsp.layout, t.id);
@@ -30233,6 +30346,9 @@
           agentManaged: !!t.agentManaged, groupId: group?.id, size: group?.size,
           bounds: rect ? { x: rect.x, y: rect.y, width: rect.width, height: rect.height } : null };
       }) });
+    if (method === 'list' && p.capsOnly === true) return {
+      capabilities: { launchAsTab: true, launchIntoWorkspace: true, launchBesidePane: true, paneSizing: true, panePlacement: true, compactPanes: true, browserRead: true, browserLaunch: true, browserNavigate: true, browserAct: true, browserBatch: true, browserNativeInput: true, browserScreenshot: true, browserEvaluate: true, browserCloseTab: true, browserUpload: true, secretRequest: true },
+    };
     if (method === 'list') return {
       capabilities: { launchAsTab: true, launchIntoWorkspace: true, launchBesidePane: true, paneSizing: true, panePlacement: true, compactPanes: true, browserRead: true, browserLaunch: true, browserNavigate: true, browserAct: true, browserBatch: true, browserNativeInput: true, browserScreenshot: true, browserEvaluate: true, browserCloseTab: true, browserUpload: true, secretRequest: true },
       minimumPaneSize: { width: SPLIT_MIN_PX, height: SPLIT_MIN_PX },
@@ -30350,6 +30466,7 @@
     const found = p.paneId ? findTermById(p.paneId) : (curChat() ? { term: curChat() } : null); // omitted paneId = current chat, so browser tools default to its right panel first
     if (!found) throw new Error('Unknown paneId');
     const t = found.term;
+    if (t.type === 'browser' && ['act', 'read', 'evaluate', 'screenshot', 'navigate'].includes(method)) await holdBrowserForAgent(t);
     const wsp = workspaces.find(w => getWorkspaceTerminals(w).some(entry => entry.id === t.id));
     if (method === 'resize' || method === 'place') {
       const group = findGroupContainingTerm(wsp.layout, t.id);
@@ -30507,10 +30624,12 @@
           }
           if (!hist.navigated) return { paneId: t.id, type: 'chat', via: 'chat-panel', ...tabMetaOf(page), action: navAction, navigated: false, reason: hist.reason, url: chatPanelWebUrl?.(t) || '' };
           const navState = waitPromise ? await waitPromise : null;
-          const [snapshot, screenshot] = await Promise.all([
+          const feedback = Promise.all([
             readOpts ? readBrowserSurface(t, page, readOpts) : null,
-            shotOpts ? captureBrowserSurface(t, page, shotOpts) : null,
+            shotOpts && !navState?.timedOut ? captureBrowserSurface(t, page, shotOpts) : null,
           ]);
+          warmBrowserGuest(wv, !!readOpts);
+          const [snapshot, screenshot] = await feedback;
           return { paneId: t.id, type: 'chat', via: 'chat-panel', ...tabMetaOf(page), action: navAction, url: chatPanelWebUrl?.(t) || '', navigated: true, ...(navState || {}), ...(snapshot ? { snapshot } : {}), ...(screenshot ? { screenshot } : {}) };
         }
         let waitPromise = null;
@@ -30528,10 +30647,12 @@
         }
         saveState();
         const navState = waitPromise ? await waitPromise : null;
-        const [snapshot, screenshot] = await Promise.all([
+        const feedback = Promise.all([
           readOpts && page ? readBrowserSurface(t, page, readOpts) : null,
-          shotOpts && page ? captureBrowserSurface(t, page, shotOpts) : null,
+          shotOpts && page && !navState?.timedOut ? captureBrowserSurface(t, page, shotOpts) : null,
         ]);
+        if (page) warmBrowserGuest(page.querySelector('.cfp-webview'), !!readOpts);
+        const [snapshot, screenshot] = await feedback;
         return { paneId: t.id, type: 'chat', via: 'chat-panel', ...tabMetaOf(page), url: snapshot?.url || (typeof chatPanelWebUrl === 'function' ? chatPanelWebUrl(t) : null) || url, navigated: true,
           ...(navState || {}), ...(snapshot ? { snapshot } : {}), ...(screenshot ? { screenshot } : {}),
           ...(!wantWait ? { note: 'Navigation requested in the chat right-panel browser; page load success is not confirmed.' } : {}) };
@@ -30545,10 +30666,12 @@
         const hist = runHistory(surface, t._viewCreated ? t.id : null);
         if (!hist.navigated) return { paneId: t.id, type: 'browser', action: navAction, navigated: false, reason: hist.reason, url: t.url };
         const navState = waitPromise ? await waitPromise : null;
-        const [snapshot, screenshot] = await Promise.all([
+        const feedback = Promise.all([
           readOpts ? readBrowserSurface(t, null, readOpts) : null,
-          shotOpts ? captureBrowserSurface(t, null, shotOpts) : null,
+          shotOpts && !navState?.timedOut ? captureBrowserSurface(t, null, shotOpts) : null,
         ]);
+        warmBrowserGuest(surface, !!readOpts);
+        const [snapshot, screenshot] = await feedback;
         const liveUrl = (surface?.tagName?.toLowerCase() === 'webview' ? (() => { try { return surface.getURL(); } catch { return ''; } })() : '') || snapshot?.url || t.url;
         return { paneId: t.id, type: 'browser', action: navAction, url: liveUrl, navigated: true, ...(navState || {}), ...(snapshot ? { snapshot } : {}), ...(screenshot ? { screenshot } : {}) };
       }
@@ -30558,10 +30681,12 @@
       else t.url = url; // A lazy, unopened tab loads this URL on first display.
       saveState();
       const navState = waitPromise ? await waitPromise : null;
-      const [snapshot, screenshot] = await Promise.all([
+      const feedback = Promise.all([
         readOpts ? readBrowserSurface(t, null, readOpts) : null,
-        shotOpts ? captureBrowserSurface(t, null, shotOpts) : null,
+        shotOpts && !navState?.timedOut ? captureBrowserSurface(t, null, shotOpts) : null,
       ]);
+      warmBrowserGuest(surface, !!readOpts);
+      const [snapshot, screenshot] = await feedback;
       const liveUrlAfterNav = snapshot?.url || (surface?.tagName?.toLowerCase() === 'webview' ? (() => { try { return surface.getURL(); } catch { return ''; } })() : '') || url;
       return { paneId: t.id, type: 'browser', url: liveUrlAfterNav, navigated: true,
         ...(navState || {}), ...(snapshot ? { snapshot } : {}), ...(screenshot ? { screenshot } : {}),
@@ -30582,11 +30707,13 @@
       if (!Number.isFinite(paceMs) || paceMs < 0 || paceMs > 2000) throw new Error('paceMs must be 0–2000');
       if (p.fast !== undefined && typeof p.fast !== 'boolean') throw new Error('fast must be boolean (true = turbo: skip hit-test pre-flight, cursor animation/follow, drag stroke pacing, and hover dwells)');
       if (p.turbo !== undefined && typeof p.turbo !== 'boolean') throw new Error('turbo must be boolean (alias for fast)');
+      if (p.dryRun !== undefined && typeof p.dryRun !== 'boolean') throw new Error('dryRun must be boolean (true = resolve targets and return a plan without dispatching any input)');
+      if (p.baseRevision !== undefined && (!Number.isInteger(p.baseRevision) || p.baseRevision < 0)) throw new Error('baseRevision must be a nonnegative integer scene revision from the last browser_read/act result');
       const fastGlobal = p.fast === true || p.turbo === true;
       const readOpts = p.read === true ? { maxChars: 4000 } : (p.read || null);
       if (readOpts) parseSnapshotOptions(readOpts);
       const shotOpts = parseScreenshotOptions(p.screenshot);
-      const VALID_ACTIONS = ['click', 'dblclick', 'type', 'paste', 'select', 'check', 'scroll', 'wheel', 'hover', 'move', 'mouseDown', 'mouseUp', 'press', 'keyDown', 'keyUp', 'back', 'forward', 'reload', 'wait', 'waitFor', 'comment', 'drag', 'release', 'upload'];
+      const VALID_ACTIONS = ['click', 'dblclick', 'type', 'paste', 'select', 'check', 'scroll', 'wheel', 'hover', 'move', 'mouseDown', 'mouseUp', 'press', 'keyDown', 'keyUp', 'back', 'forward', 'reload', 'wait', 'waitFor', 'comment', 'drag', 'release', 'upload', 'inspect', 'zoom'];
       // Skydive-style compact HID primitive aliases (translated to the canonical
       // actions above at validation): the model emits e.g.
       // {action:"left_click",x:842,y:195} or {action:"key",keys:["Return"]}.
@@ -30615,10 +30742,14 @@
         }
       };
       const VALID_MODS = new Set(['ctrl', 'control', 'ctl', 'shift', 'alt', 'option', 'opt', 'meta', 'cmd', 'command', 'super', 'win', 'os', 'mod', 'cmdorctrl', 'commandorcontrol']);
+      // Ordinary keys can be held around an action as well (Space+drag pans a canvas); not Delete or
+      // Backspace, which need a probe (see press).
+      const isMod = m => VALID_MODS.has(m.trim().toLowerCase());
+      const HELD_KEY = /^([ -~]|f([1-9]|1\d|2[0-4])|space|tab|enter|return|esc(ape)?|(arrow)?(up|down|left|right)|home|end|page(up|down))$/i;
       const checkModifiers = mods => {
         if (mods === undefined) return;
-        if (!Array.isArray(mods) || mods.length > 8 || mods.some(m => typeof m !== 'string' || !VALID_MODS.has(m.trim().toLowerCase()))) {
-          throw new Error('modifiers must be an array of modifier names (ctrl, shift, alt, meta, mod)');
+        if (!Array.isArray(mods) || mods.length > 8 || mods.some(m => typeof m !== 'string' || !(isMod(m) || HELD_KEY.test(m)))) {
+          throw new Error('modifiers must be an array of keys to hold: ctrl, shift, alt, meta, mod, or a key like "Space", "w" or "ArrowUp"');
         }
       };
       const checkButton = btn => {
@@ -30643,7 +30774,7 @@
         if ((!s.target || typeof s.target !== 'object' || Array.isArray(s.target)) && Number.isFinite(s.x) && Number.isFinite(s.y)) s.target = { x: s.x, y: s.y };
         const target = (s.target && typeof s.target === 'object' && !Array.isArray(s.target)) ? s.target : {};
         const hasTarget = hasAnyTarget(target);
-        if (['click', 'dblclick', 'hover', 'move', 'comment', 'select', 'check', 'upload'].includes(action) && !hasTarget) {
+        if (['click', 'dblclick', 'hover', 'move', 'comment', 'select', 'check', 'upload', 'inspect'].includes(action) && !hasTarget) {
           throw new Error(`${action} needs a target: {ref} from a browser read, {selector}, {role}, {text}, {label}, or {x, y} in page coordinates`);
         }
         if (action === 'waitFor' && !hasTarget && !(typeof s.urlContains === 'string' && s.urlContains.length) && !(typeof s.until === 'string' && s.until.trim().length)) {
@@ -30683,8 +30814,8 @@
           // evaluated before (selection/scene state) and after (verify effect),
           // so a blind Delete after a guessed click cannot silently destroy
           // the wrong element. Undo with Ctrl+Z + a probe if it goes wrong.
-          const pressMainKey = String(s.key).trim().toLowerCase().split('+').pop().trim();
-          if (action === 'press' && ['delete', 'del', 'backspace', 'bksp'].includes(pressMainKey) && !(typeof s.probe === 'string' && s.probe.trim())) {
+          const pressKeys = String(s.key).toLowerCase().split('+').map(k => k.trim());
+          if (action === 'press' && pressKeys.some(k => ['delete', 'del', 'backspace', 'bksp'].includes(k)) && !(typeof s.probe === 'string' && s.probe.trim())) {
             throw new Error(`press "${s.key}" is destructive and requires a "probe" on the same step (JS expression evaluated before/after, e.g. selection ids or scene element count) so the deletion is verified`);
           }
         }
@@ -30698,6 +30829,11 @@
           for (const axis of ['dy', 'dx']) if (s[axis] !== undefined && (!Number.isFinite(s[axis]) || Math.abs(s[axis]) > 100000)) throw new Error(`${axis} must be a finite pixel amount (max 100000)`);
           const wheelTicks = s.ticks !== undefined ? s.ticks : s.steps;
           if (action === 'wheel' && wheelTicks !== undefined && (!Number.isInteger(wheelTicks) || wheelTicks < 1 || wheelTicks > 40)) throw new Error('wheel ticks/steps must be an integer 1–40');
+          // Shift+wheel is sideways, as in Chrome.
+          if (action === 'wheel' && !s.dx && s.dy && s.modifiers?.some(m => m.trim().toLowerCase() === 'shift')) { s.dx = s.dy; s.dy = 0; }
+        }
+        if (action === 'zoom' && !['in', 'out', 'reset'].includes(s.zoom) && !(Number.isFinite(s.zoom) && s.zoom >= 25 && s.zoom <= 500)) {
+          throw new Error('zoom needs zoom: "in", "out", "reset", or a percentage 25–500 (e.g. 150)');
         }
         if (action === 'move' || action === 'hover') {
           if (s.segments !== undefined && (!Number.isInteger(s.segments) || s.segments < 1 || s.segments > 200)) throw new Error(`${action} segments must be an integer 1–200`);
@@ -30773,7 +30909,15 @@
         if (nt && typeof registerLiveAgentCursor === 'function') registerLiveAgentCursor(nt, cursorHost, wsp.id);
         return nt;
       };
-      const runGuest = async (params, userGesture = false) => {
+      // Native input the page may not have handled yet. The next guest call (or read)
+      // carries it and waits inside the guest for those events (__tvSettle), so a
+      // DOM read never runs ahead of the click before it and costs no extra round trip.
+      let unsettled = null;
+      const noteInput = res => { unsettled = { ups: (unsettled?.ups || 0) + (res?.ups || 0), frame: res?.frame !== false }; };
+      const takeUnsettled = () => { const s = unsettled; unsettled = null; return s; };
+      // passive: cursor/note tracking that runs beside the steps; it must not use up the settle.
+      const runGuest = async (params, userGesture = false, passive = false) => {
+        if (unsettled && !passive && params.phase !== 'follow' && params.phase !== 'releaseAll') params = { ...params, settle: takeUnsettled() };
         const surface = getSurface();
         if (surface?.tagName?.toLowerCase() === 'webview') {
           return execGuestCached(surface, '__tvAct2', actOnBrowserPage, params, userGesture);
@@ -30791,11 +30935,15 @@
         const build = typeof browserWaitUntilProgram === 'function' ? browserWaitUntilProgram : actOnBrowserPage?.browserWaitUntilProgram;
         if (typeof build !== 'function') throw new Error('The running page lacks waitFor until support; refresh the page or restart Electron to load the update.');
         if (surface?.tagName?.toLowerCase() === 'webview') {
-          const program = build(expression, timeoutMs);
-          const ms = Math.max(500, Math.min(17000, timeoutMs + 3000));
+          const ms = Math.max(500, Math.min(17000, timeoutMs + 3000)), end = Date.now() + timeoutMs;
           let timer = 0;
           const timeout = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`waitFor until got no reply after ${ms}ms`)), ms); });
-          try { return await Promise.race([surface.executeJavaScript(program), timeout]); }
+          // The wait carries on in the next page when the one it started in goes away.
+          const poll = left => runInGuest(surface, build(expression, left)).catch(err => {
+            if (err.pageChanged) return poll(Math.max(0, end - Date.now()));
+            throw err;
+          });
+          try { return await Promise.race([poll(timeoutMs), timeout]); }
           finally { clearTimeout(timer); }
         } else if (t._viewCreated && window.electronAPI?.browserAct) {
           return window.electronAPI.browserAct(t.id, { phase: 'waitUntil', until: expression, timeoutMs });
@@ -30806,19 +30954,111 @@
         }
         throw new Error('Browser page has not been opened or loaded');
       };
+      const unseen = () => panelPage ? panelPage.hidden === true || (typeof panelHostSeen === 'function' && !panelHostSeen(t)) : !!t.browserContainer?.classList?.contains('agent-ghost');
       const runNative = (op) => {
         const nt = getNativeTarget();
         return nt ? window.electronAPI.browserInput(nt, op) : null;
       };
       // Chromium's InputRouter is FIFO, so consecutive native sendInputEvent calls need 0ms
-      // between them; only flush briefly before crossing to a DOM read, screenshot, or return.
-      let nativeDirty = false;
-      let lastZoom = 1, lastViewport = null, lastUrl = null, lastTitle = '';
+      // between them. Only needed where no guest call follows to carry `unsettled`:
+      // before a screenshot, an evaluate, a navigation or the return.
+      let lastZoom = t._tvVp?.zoom || 1, lastViewport = null, lastUrl = null, lastTitle = '';
       const flushIfDirty = async () => {
-        if (!nativeDirty) return;
-        nativeDirty = false;
-        await new Promise(resolve => setTimeout(resolve, 25));
+        if (!unsettled) return;
+        // The race only bounds a wedged or navigating guest: __tvSettle caps itself at 40ms.
+        try {
+          const ht = await Promise.race([
+            runGuest({ phase: 'hitTest', points: [] }, false),
+            new Promise(resolve => setTimeout(() => resolve(null), 75)),
+          ]);
+          if (ht?.viewport?.w > 0 && ht?.viewport?.h > 0) lastViewport = { w: ht.viewport.w, h: ht.viewport.h };
+          noteRevision(ht?.revision);
+        } catch {}
       };
+      // Convert a {ref} target to a pure {x,y} point from the latest snapshot
+      // cache (see cacheSnapshotRefs): same trust model as agent-supplied points
+      // from a read, and the fast path still hit-tests the point before acting.
+      // Offscreen-at-read refs stay element targets (prepare scrolls them in).
+      const revHost = panelPage || t;
+      const getRev = () => revHost._tvRev;
+      // Page zoom lays the page out anew: points kept from the last read are wrong.
+      const forgetLayout = () => { revHost._tvRefsCache = null; lastViewport = null; };
+      const convertRefTarget = tgt => {
+        if (!tgt || typeof tgt !== 'object' || typeof tgt.ref !== 'string') return tgt;
+        if (tgt.selector !== undefined || tgt.text !== undefined || tgt.label !== undefined || tgt.role !== undefined || tgt.offset !== undefined) return tgt;
+        const c = revHost._tvRefsCache;
+        if (!c || Date.now() - c.at > 60000) return tgt;
+        const hit = c.refs?.[tgt.ref];
+        if (!hit) return tgt;
+        try {
+          const surf = getSurface();
+          if (surf?.tagName?.toLowerCase() === 'webview') {
+            const liveUrl = surf.getURL?.();
+            if (liveUrl && c.url && liveUrl !== c.url) return tgt;
+          }
+        } catch {}
+        if (c.viewport && (hit.x < 0 || hit.y < 0 || hit.x >= c.viewport.w || hit.y >= c.viewport.h)) return tgt;
+        return { x: hit.x, y: hit.y };
+      };
+      const convertStepRefs = step => {
+        const { s, action } = step;
+        if (!['click', 'dblclick', 'mouseDown', 'mouseUp', 'hover', 'move', 'wheel', 'drag'].includes(action)) return;
+        if (step.target?.ref) {
+          const p = convertRefTarget(step.target);
+          if (p !== step.target) step.target = p;
+        }
+        if (action === 'drag') {
+          if (Array.isArray(s.points)) {
+            const pts = s.points.map(convertRefTarget);
+            if (pts.some((p, i) => p !== s.points[i])) s.points = pts;
+          } else if (s.to?.ref) {
+            const p = convertRefTarget(s.to);
+            if (p !== s.to) s.to = p;
+          }
+        }
+      };
+      const actAborted = () => !!(t._tvActAbort || cursorHost._tvActAbort);
+      // DeskDive-style repeat guard: the 4th identical click/drag across separate
+      // act calls with NO intervening scene change (same guest revision) within
+      // 15s is refused — the agent is looping against a page that isn't
+      // responding; re-observe. Counted once per act call per signature (a
+      // 10-click batch is ONE submission — intra-batch scene changes aren't
+      // visible to the host mid-run). Keys exempt: repeated presses are core
+      // gameplay (canvas games redraw without DOM mutations). Wheel/scroll
+      // exempt (no DOM mutation either); typing exempt (value isn't a mutation).
+      const REPEAT_GUARDED = new Set(['click', 'dblclick', 'drag']);
+      const repeatSeenThisCall = new Set();
+      let fenceChecked = false; // baseRevision live-ping runs once per act call (the batch's own mutations must not self-fence)
+      const repeatSig = step => {
+        // Drags compare exactly (two nearby strokes are not a repeat); clicks by 16px cell.
+        const cell = step.action === 'drag' ? 1 : 16;
+        const bucket = p => !p ? '' : (p.ref || p.selector || p.text || p.label || p.role || p.name || '')
+          + (Number.isFinite(p.x) ? `@${Math.round(p.x / cell)}:${Math.round(p.y / cell)}` : '')
+          + (p.nth !== undefined ? `#${p.nth}` : '') + (p.exact ? '!' : '')
+          + (p.offset ? `o${p.offset.x},${p.offset.y}` : '');
+        const pts = step.s?.points;
+        const ptsKey = Array.isArray(pts) ? pts.map(bucket).join('>') : '';
+        // The URL is part of it: revisions restart at 0 on each page, so "Next" through a pager would look like a repeat.
+        return `${syncMeta().url}|${step.action}|${bucket(step.target || {})}|${bucket(step.s?.to)}|${ptsKey}|${step.s?.key || ''}|${step.s?.button || ''}|${step.s?.clickCount || ''}`;
+      };
+      const repeatGuardHit = step => {
+        if (!REPEAT_GUARDED.has(step.action) || step.s?.probe !== undefined) return false;
+        const sig = repeatSig(step);
+        if (repeatSeenThisCall.has(sig)) return false;
+        repeatSeenThisCall.add(sig);
+        const rev = getRev();
+        const now = Date.now();
+        const g = t._tvRepeatGuard;
+        if (g && g.sig === sig && g.rev === rev && now - g.at < 15000) {
+          g.count++;
+          if (g.count > 3) return true; // no at-refresh on block: lockout lapses 15s after the last ALLOWED repeat
+          g.at = now;
+          return false;
+        }
+        t._tvRepeatGuard = { sig, rev, count: 1, at: now };
+        return false;
+      };
+      const noteRevision = rev => { if (Number.isInteger(rev)) revHost._tvRev = rev; };
       // Pane-persistent viewport memory: flags viewportChanged when the guest
       // viewport/zoom differs from the last act/read on this pane, so stale
       // coordinates from before a reload/resize/zoom are detectable.
@@ -30895,6 +31135,7 @@
           : action === 'keyUp' ? `Release ${s.key}`
           : action === 'drag' ? (Array.isArray(s.points) ? 'Draw' : 'Drag')
           : action === 'release' ? 'Release all'
+          : action === 'zoom' ? (typeof s.zoom === 'number' ? `Zoom ${Math.round(s.zoom)}%` : `Zoom ${s.zoom}`)
           : action === 'waitFor' ? 'Wait'
           : `Wait ${waitMs}ms`;
       };
@@ -30910,7 +31151,7 @@
         if (action === 'mouseDown' || action === 'mouseUp') return { op: action, x: hasTarget ? target.x : undefined, y: hasTarget ? target.y : undefined, button: btn, clickCount: s.clickCount, modifiers: s.modifiers, label, ...turbo };
         if (action === 'drag') {
           const pts = Array.isArray(s.points) ? s.points.map(pt => ({ x: pt.x, y: pt.y })) : [{ x: target.x, y: target.y }, { x: s.to.x, y: s.to.y }];
-          return { op: 'drag', points: pts, button: btn, modifiers: s.modifiers, segments: s.segments, durationMs: s.durationMs, label, ...turbo };
+          return { op: 'drag', points: pts, unseen: unseen(), button: btn, modifiers: s.modifiers, segments: s.segments, durationMs: s.durationMs, label, ...turbo };
         }
         if (action === 'wheel') return { op: 'wheel', x: hasTarget ? target.x : undefined, y: hasTarget ? target.y : undefined, dx: s.dx ?? 0, dy: s.dy ?? 0, steps: s.ticks ?? s.steps, modifiers: s.modifiers, label, ...turbo };
         if (action === 'press') return { op: 'press', key: s.key, modifiers: s.modifiers, repeat: s.repeat, holdMs: s.holdMs, label, ...turbo };
@@ -30934,7 +31175,7 @@
         // When live cursor streaming is available, browser-input.js pushes exact per-step
         // and per-frame drag/move coordinates directly as events are injected into Chromium.
         // Fall back to pre-animating the last visual step only for non-live stubs.
-        const vpBefore = getFastViewport();
+        let vpBefore = getFastViewport();
         let lastVisual = null, pressedState = null;
         for (const st of runSteps) {
           if (st.action === 'mouseDown') pressedState = true;
@@ -30965,11 +31206,17 @@
         let runHits = null;
         if (runPoints.some(Boolean) && !allFast) {
           try {
-            await flushIfDirty();
-            const ht = await runGuest({ phase: 'hitTest', points: runPoints }, false);
+            // Deadline the probe at 75ms: it is advisory (hit echo), the action
+            // is not. On a busy guest (game loop, heavy page) the eval can queue
+            // for seconds — dispatch without the echo instead of stalling.
+            const ht = await Promise.race([
+              runGuest({ phase: 'hitTest', points: runPoints }, false),
+              new Promise(resolve => setTimeout(() => resolve(null), 75)),
+            ]);
             if (Array.isArray(ht?.hits)) {
               runHits = ht.hits;
-              if (ht.viewport?.w > 0 && ht.viewport?.h > 0) lastViewport = { w: ht.viewport.w, h: ht.viewport.h };
+              if (ht.viewport?.w > 0 && ht.viewport?.h > 0) lastViewport = vpBefore = { w: ht.viewport.w, h: ht.viewport.h };
+              noteRevision(ht.revision);
             }
           } catch { runHits = null; }
         }
@@ -30988,12 +31235,8 @@
         }
         const zoomChanged = res?.zoom > 0 && res.zoom !== lastZoom;
         if (zoomChanged) { lastViewport = null; lastZoom = res.zoom; }
-        const hasInputEvent = runSteps.some(st => st.action !== 'wait' && st.action !== 'release');
-        if (hasInputEvent) nativeDirty = true;
-        if (runSteps.some(st => st.action === 'release')) {
-          runGuest({ phase: 'releaseAll' }, false).catch(() => {});
-          if (runSteps[runSteps.length - 1].action === 'release') nativeDirty = false;
-        }
+        if (runSteps.some(st => st.action !== 'wait' && st.action !== 'release')) noteInput(res);
+        if (runSteps.some(st => st.action === 'release')) runGuest({ phase: 'releaseAll' }, false).catch(() => {});
         if (!allFast && !live && (!canPreAnimate || zoomChanged)) {
           const vp = getFastViewport();
           if (pressedState !== null) cursorHost._setAgentCursorPressed?.(pressedState);
@@ -31065,7 +31308,22 @@
         return awaitAnim ? anim : null;
       };
       const executeStep = async (step) => {
+        convertStepRefs(step);
         const { s, action, target, hasTarget, waitMs } = step;
+        if (actAborted()) {
+          return { paneId: t.id, action, acted: false, ...(s.optional === true ? { skipped: true } : {}), reason: 'Aborted (actAbort/stop requested); held inputs released', ...via, url: aimUrl() };
+        }
+        if (p.baseRevision !== undefined && !p.dryRun && !fenceChecked) {
+          // Opt-in fencing needs the LIVE guest revision (host cache can't see
+          // mutations since the last read): one cheap hitTest ping per act call.
+          fenceChecked = true;
+          const ht = await runGuest({ phase: 'hitTest', points: [] }, false).catch(() => null);
+          noteRevision(ht?.revision);
+          if (Number.isInteger(ht?.revision) && ht.revision !== p.baseRevision) {
+            return { paneId: t.id, action, acted: false, ...(s.optional === true ? { skipped: true } : {}), staleScene: true, ...(action === 'inspect' ? { inspected: true } : {}), revision: ht.revision, baseRevision: p.baseRevision,
+              reason: `Stale scene: baseRevision ${p.baseRevision} != current revision ${ht.revision}; re-observe with browser_read and retry with its revision`, ...via, url: aimUrl() };
+          }
+        }
         const optional = s.optional === true;
         const fastStep = stepFast(step);
         const awaitAnim = !fastStep && (s.awaitAnimation === true || p.awaitAnimation === true);
@@ -31079,8 +31337,30 @@
             else anim?.catch(() => {});
             cursorHost._agentCursorPulse?.('wait');
           }
-          if (waitMs > 0) await new Promise(resolve => setTimeout(resolve, waitMs));
-          return { paneId: t.id, action, acted: true, waitedMs: waitMs, ...via, url: aimUrl() };
+          const waitStart = Date.now();
+          if (waitMs > 0) {
+            // Interruptible wait: chunked sleeps notice actAbort within 25ms
+            // instead of sleeping the full requested duration.
+            const waitEnd = waitStart + waitMs;
+            while (Date.now() < waitEnd) {
+              if (actAborted()) break;
+              await new Promise(resolve => setTimeout(resolve, Math.min(25, waitEnd - Date.now())));
+            }
+          }
+          return { paneId: t.id, action, acted: true, waitedMs: Math.min(waitMs, Date.now() - waitStart), ...via, url: aimUrl() };
+        }
+        if (action === 'zoom') {
+          await flushIfDirty();
+          let res;
+          try { res = await runNative({ op: 'zoom', zoom: s.zoom }); } catch (error) {
+            return { paneId: t.id, action, acted: false, reason: error.message.replace(/^Error invoking remote method '[^']*': (Error: )?/, ''), ...via, url: aimUrl() };
+          }
+          if (!res) return { paneId: t.id, action, acted: false, reason: 'Page zoom needs the TerminalVibe desktop app', ...via, url: aimUrl() };
+          forgetLayout();
+          lastZoom = res.zoom;
+          const view = await runGuest({ phase: 'hitTest', points: [] }, false).catch(() => null);
+          if (view?.viewport) { lastViewport = { w: view.viewport.w, h: view.viewport.h }; noteViewport(lastViewport, res.zoom); }
+          return { paneId: t.id, action, acted: true, zoom: res.zoom, ...(view?.viewport ? { viewport: lastViewport, viewportChanged: true } : {}), ...via, url: aimUrl() };
         }
         if (action === 'back' || action === 'forward' || action === 'reload') {
           await flushIfDirty();
@@ -31107,7 +31387,6 @@
           ...(action === 'drag' ? { to: s.to, points: s.points, segments: s.segments, durationMs: s.durationMs, html5: s.html5 } : {}),
           ...(action === 'upload' ? { files: s.files } : {}) };
         if (action === 'waitFor') {
-          await flushIfDirty();
           // `until`: a JS expression polled in the guest (~8ms, one injected
           // program — CSP-safe, no eval) until truthy. Waits for page state no
           // element selector expresses inside the SAME act call; the truthy
@@ -31115,6 +31394,7 @@
           if (typeof s.until === 'string' && s.until.trim()) {
             const untilTimeoutMs = Math.max(0, Math.min(15000, Number.isFinite(s.timeoutMs) ? s.timeoutMs : 5000));
             let res;
+            await flushIfDirty();
             try {
               res = await runWaitUntil(s.until, untilTimeoutMs);
             } catch (error) {
@@ -31138,7 +31418,6 @@
         }
         const isElementTarget = !!(target.ref || target.selector || target.text || target.label || target.role);
         if (action === 'comment') {
-          await flushIfDirty();
           const noteId = String(s.id || 'main').slice(0, 40);
           const aim = await runGuest({ action: 'comment', phase: 'resolve', target, noteId }, false);
           if (!aim?.found) return { paneId: t.id, action, acted: false, ...(optional ? { skipped: true } : {}), reason: aim?.reason || 'Target not found', ...via, url: aim?.url || aimUrl() };
@@ -31149,22 +31428,46 @@
           if (isElementTarget) {
             wireFollowBatch();
             cursorHost._followAgentTarget?.(async () => {
-              const next = await runGuest({ action: 'comment', phase: 'resolve', target, measureOnly: true }, false).catch(() => null);
+              const next = await runGuest({ action: 'comment', phase: 'resolve', target, measureOnly: true }, false, true).catch(() => null);
               return next?.found ? next : null;
             });
           }
           const annotated = cursorHost._agentAnnotate?.({
             x: aim.x, y: aim.y, rect: aim.rect, viewport: aim.viewport, text: s.text, shape: s.shape || 'box', id: noteId, ttl: s.ttl || 0,
-            resolve: async () => { const next = await runGuest({ action: 'comment', phase: 'resolve', target, measureOnly: true }, false).catch(() => null); return next?.found ? next : null; },
+            resolve: async () => { const next = await runGuest({ action: 'comment', phase: 'resolve', target, measureOnly: true }, false, true).catch(() => null); return next?.found ? next : null; },
             onRemove: () => { runGuest({ phase: 'follow', followClear: noteId }, false).catch(() => {}); },
           });
           return { paneId: t.id, action, acted: !!annotated, ...(!annotated ? { reason: 'Could not paint the comment (page not laid out yet)' } : {}), ...via, url: aim.url || aimUrl(), title: aim.title || '', target: aim.label || aim.tag ? { tag: aim.tag || '', label: aim.label || '' } : undefined };
+        }
+        if (action === 'inspect') {
+          // DeskDive-style inspect: resolve the target WITHOUT dispatching input
+          // or animating the cursor — what is at this element/point right now?
+          const isPoint = isPurePoint(target);
+          if (isPoint) {
+            const ht = await runGuest({ phase: 'hitTest', points: [{ x: target.x, y: target.y }] }, false).catch(() => null);
+            const hit = ht?.hits?.[0] || null;
+            if (ht?.viewport) noteViewport(ht.viewport, null);
+            noteRevision(ht?.revision);
+            return { paneId: t.id, action, acted: false, inspected: true, found: !!hit, x: target.x, y: target.y,
+              ...(hit ? { hit } : { reason: 'No element at the target point' }),
+              ...(ht?.viewport ? { viewport: ht.viewport } : {}), ...(Number.isInteger(ht?.revision) ? { revision: ht.revision } : {}), ...via, url: aimUrl() };
+          }
+          const aim = await runGuest({ action: 'click', phase: 'resolve', target, measureOnly: true }, false).catch(() => null);
+          if (!aim?.found) return { paneId: t.id, action, acted: false, inspected: true, found: false, ...(aim?.reason ? { reason: aim.reason } : {}), ...(Number.isInteger(aim?.revision) ? { revision: aim.revision } : {}), ...via, url: aim?.url || aimUrl() };
+          noteRevision(aim.revision);
+          const vpChangedInsp = aim.viewport ? noteViewport(aim.viewport, null) : false;
+          return { paneId: t.id, action, acted: false, inspected: true, found: true, x: aim.x, y: aim.y,
+            ...(aim.rect ? { rect: aim.rect } : {}), ...(aim.tag ? { hit: { tag: aim.tag, label: aim.label || '' } } : {}),
+            ...(aim.outOfViewport ? { outOfViewport: true } : {}), ...(vpChangedInsp ? { viewportChanged: true } : {}),
+            ...(aim.viewport ? { viewport: aim.viewport } : {}), ...(Number.isInteger(aim.revision) ? { revision: aim.revision } : {}),
+            ...via, url: aim.url || aimUrl(), title: aim.title || '' };
         }
         // Prefer Chromium's native trusted input in Electron (isTrusted: true, CSS :hover,
         // setPointerCapture, Tab focus, native editing, zoom scaling, cross-origin frames).
         // Fall back to browser-act.js DOM dispatch for iframes, specialized inputs (range/color/date),
         // and HTML5 draggable="true" drags (where Wayland/Linux native drag loops intercept drop).
         const nativeTarget = NATIVE_ACTIONS.has(action) ? getNativeTarget() : null;
+        if (!nativeTarget && s.modifiers?.some(m => !isMod(m))) return { paneId: t.id, action, acted: false, reason: 'Holding ordinary keys during an action needs the TerminalVibe desktop app', ...via, url: aimUrl() };
         if (nativeTarget && action === 'release') {
           await window.electronAPI.browserInput(nativeTarget, { op: 'releaseAll' }).catch(() => {});
           await runGuest({ phase: 'releaseAll' }, false).catch(() => {});
@@ -31182,7 +31485,6 @@
           }
         }
         if (nativeTarget && !(action === 'drag' && s.html5 === true)) {
-          await flushIfDirty();
           const wantFocus = (action === 'type' || action === 'paste' || action === 'press' || action === 'keyDown') && isElementTarget;
           const prep = await runGuest({
             ...guestParams, phase: 'prepare',
@@ -31225,7 +31527,7 @@
             } else if (action === 'mouseDown' || action === 'mouseUp') {
               nativeOp = { op: action, x: hasTarget ? prep.x : undefined, y: hasTarget ? prep.y : undefined, button: btn, clickCount: s.clickCount, modifiers: s.modifiers, label: verb, silentCursor };
             } else if (action === 'drag') {
-              nativeOp = { op: 'drag', points: dragPoints, button: btn, modifiers: s.modifiers, segments: s.segments, durationMs: s.durationMs, label: verb, silentCursor };
+              nativeOp = { op: 'drag', points: dragPoints, unseen: unseen(), button: btn, modifiers: s.modifiers, segments: s.segments, durationMs: s.durationMs, label: verb, silentCursor };
             } else if (action === 'wheel') {
               nativeOp = { op: 'wheel', x: hasTarget ? prep.x : undefined, y: hasTarget ? prep.y : undefined, dx: s.dx ?? 0, dy: s.dy ?? 0, steps: s.ticks ?? s.steps, modifiers: s.modifiers, label: verb, silentCursor };
             } else if (action === 'press') {
@@ -31240,8 +31542,7 @@
             if (fastStep && nativeOp) nativeOp.fast = true;
             if (hasTarget && (action === 'type' || action === 'paste' || action === 'press') && !isElementTarget) {
               // Coordinate target on type/paste/press: click there first so the page focuses it.
-              await runNative({ op: 'click', x: prep.x, y: prep.y, button: 'left', clickCount: 1, silentCursor: true, ...(fastStep ? { fast: true } : {}) });
-              nativeDirty = true;
+              noteInput(await runNative({ op: 'click', x: prep.x, y: prep.y, button: 'left', clickCount: 1, silentCursor: true, ...(fastStep ? { fast: true } : {}) }));
             }
             let extra = {};
             try {
@@ -31251,10 +31552,9 @@
                 if (nRes.zoom !== lastZoom) lastViewport = null;
                 lastZoom = nRes.zoom;
               }
-              if (action !== 'type' || nRes?.usedInputRouter) nativeDirty = true;
+              if (action !== 'type' || nRes?.usedInputRouter) noteInput(nRes);
               if (action === 'type') {
                 if (s.submit === true || prep.hasMaxLength) {
-                  await flushIfDirty();
                   const after = await runGuest({ action: 'type', phase: 'afterType', ...(hasTarget ? { target } : {}), submit: s.submit === true }, s.submit === true).catch(() => null);
                   if (after?.valueLength !== undefined) extra.valueLength = after.valueLength;
                   if (after?.url) extra.url = lastUrl = after.url;
@@ -31265,7 +31565,6 @@
               } else if (action === 'wheel') {
                 const hasZoomMod = hasZoomModifier(s.modifiers);
                 if (!hasZoomMod) {
-                  await flushIfDirty();
                   const after = await runGuest({ action: 'wheel', phase: 'afterWheel', x: prep.x, y: prep.y, dx: s.dx ?? 0, dy: s.dy ?? 0, scrollBefore: prep.scrollBefore, fallbackScroll: true }, false).catch(() => null);
                   if (after) extra = { prevented: after.prevented, scrollX: after.scrollX, scrollY: after.scrollY };
                 }
@@ -31280,7 +31579,7 @@
             if (isElementTarget && !fastStep) {
               wireFollowBatch();
               cursorHost._followAgentTarget?.(async () => {
-                const next = await runGuest({ ...guestParams, phase: 'resolve', measureOnly: true }, false).catch(() => null);
+                const next = await runGuest({ ...guestParams, phase: 'resolve', measureOnly: true }, false, true).catch(() => null);
                 return next?.found ? next : null;
               });
             }
@@ -31291,8 +31590,9 @@
             const vpChangedPrep = prep.viewport ? noteViewport(prep.viewport, lastZoom > 0 ? lastZoom : null) : false;
             return {
               paneId: t.id, action, acted: prep.outOfViewport !== true, dispatched: true, trusted: true,
-              ...(prep.outOfViewport ? { outOfViewport: true, reason: 'Target point outside the viewport' } : {}),
+              ...(prep.outOfViewport ? { outOfViewport: true, reason: prep.noLayout ? 'The page has no size (its tab is not on screen), so it gets no input; focus its pane and retry' : 'Target point outside the viewport' } : {}),
               ...(vpChangedPrep ? { viewportChanged: true } : {}),
+              ...(Number.isInteger(prep.revision) ? { revision: prep.revision } : {}),
               ...(prep.tag ? { hit: { tag: prep.tag, label: prep.label || '' } } : {}),
               ...(prep.viewport ? { viewport: prep.viewport } : {}),
               ...dragMeta, ...extra, ...via,
@@ -31308,7 +31608,6 @@
         }
         // Single-phase DOM resolve + perform (iframe/web mode, specialized inputs, HTML5 DnD,
         // and scroll). Pass awaitAnimation:true for the resolve -> glide -> perform sequence.
-        await flushIfDirty();
         let aim, performed;
         const useUserGesture = ['click', 'dblclick', 'mouseDown', 'mouseUp', 'press', 'keyDown', 'keyUp', 'drag', 'wheel', 'paste', 'select', 'check', 'upload'].includes(action)
           || (action === 'type' && s.submit === true);
@@ -31349,13 +31648,14 @@
         if (isElementTarget && performed?.acted && !fastStep) {
           wireFollowBatch();
           cursorHost._followAgentTarget?.(async () => {
-            const next = await runGuest({ ...guestParams, phase: 'resolve', measureOnly: true }, false).catch(() => null);
+            const next = await runGuest({ ...guestParams, phase: 'resolve', measureOnly: true }, false, true).catch(() => null);
             return next?.found ? next : null;
           });
         }
         const vpChangedDom = performed?.viewport ? noteViewport(performed.viewport, null) : false;
         return { paneId: t.id, action, acted: !!performed?.acted, dispatched: !!performed?.acted,
           ...(vpChangedDom ? { viewportChanged: true } : {}),
+          ...(Number.isInteger(performed?.revision) ? { revision: performed.revision } : {}),
           ...(performed?.stroke ? { stroke: stripStroke(performed.stroke) } : {}),
           ...(performed?.viewport ? { viewport: performed.viewport } : {}),
           ...(performed?.hit ? { hit: performed.hit } : aim?.tag ? { hit: { tag: aim.tag, label: aim.label || '' } } : {}),
@@ -31379,6 +31679,7 @@
       // the batch). Feedback capture degrades to readError/screenshotError fields
       // instead of throwing away the step results.
       const evalProbeValue = async expression => {
+        await flushIfDirty();
         try {
           const r = await handleAgentRequest({ method: 'evaluate', params: { paneId: t.id, expression } });
           return { value: r.value };
@@ -31391,8 +31692,9 @@
       };
       const captureFeedback = async (feedbackReadOpts, feedbackShotOpts) => {
         const out = {};
+        if (feedbackShotOpts) await flushIfDirty();
         const [snapRes, shotRes] = await Promise.all([
-          feedbackReadOpts ? readBrowserSurface(t, panelPage, feedbackReadOpts).then(v => ({ v })).catch(e => ({ error: e.message })) : Promise.resolve(null),
+          feedbackReadOpts ? readBrowserSurface(t, panelPage, feedbackReadOpts, takeUnsettled()).then(v => ({ v })).catch(e => ({ error: e.message })) : Promise.resolve(null),
           feedbackShotOpts ? captureBrowserSurface(t, panelPage, feedbackShotOpts).then(v => ({ v })).catch(e => ({ error: e.message })) : Promise.resolve(null),
         ]);
         if (snapRes?.v) out.snapshot = snapRes.v; else if (snapRes?.error) out.readError = snapRes.error;
@@ -31400,6 +31702,19 @@
         return out;
       };
       const executeStepWithFeedback = async step => {
+        if (!p.dryRun && repeatGuardHit(step)) {
+          return { paneId: t.id, action: step.action, acted: false, ...(step.s.optional === true ? { skipped: true } : {}),
+            reason: 'Repeat guard: this identical action was already submitted 3 times with no scene change (same revision); re-observe with browser_read before retrying', ...via, url: aimUrl() };
+        }
+        const revBefore = getRev();
+        const res = await executeStepWithFeedbackInner(step);
+        if (Number.isInteger(res?.revision)) {
+          res.sceneChanged = Number.isInteger(revBefore) ? res.revision !== revBefore : undefined;
+          noteRevision(res.revision);
+        }
+        return res;
+      };
+      const executeStepWithFeedbackInner = async step => {
         const { s } = step;
         const probeExpr = typeof s.probe === 'string' && s.probe.trim() ? s.probe : null;
         const cpRaw = (s.checkpoint !== undefined && s.checkpoint !== false) ? s.checkpoint : null;
@@ -31409,11 +31724,10 @@
         if (probeExpr) before = await evalProbeValue(probeExpr);
         const res = await executeStep(step);
         if (probeExpr) {
-          await flushIfDirty();
           let after = await evalProbeValue(probeExpr);
           const same = (a, b) => JSON.stringify(a?.value) === JSON.stringify(b?.value);
-          if (before && !before.error && after && !after.error && same(before, after)) {
-            await new Promise(resolve => setTimeout(resolve, 120));
+          for (let i = 0; i < 8 && before && !before.error && !after.error && same(before, after); i++) {
+            await new Promise(resolve => setTimeout(resolve, 15));
             after = await evalProbeValue(probeExpr);
           }
           const changed = (before?.error || after?.error) ? undefined : !same(before, after);
@@ -31430,16 +31744,15 @@
         }
         if (cpRaw) {
           const checkpoint = {};
-          if (cp.read) {
-            const fb = await captureFeedback(cp.read === true ? { maxChars: 4000 } : cp.read, null);
-            if (fb.snapshot) checkpoint.snapshot = fb.snapshot;
-            if (fb.readError) checkpoint.readError = fb.readError;
-          }
-          if (cp.screenshot) {
-            const fb = await captureFeedback(null, parseScreenshotOptions(cp.screenshot));
-            if (fb.screenshot) checkpoint.screenshot = fb.screenshot;
-            if (fb.screenshotError) checkpoint.screenshotError = fb.screenshotError;
-          }
+          // Read + screenshot in parallel (one captureFeedback Promise.all),
+          // matching every other feedback site — was two serial captures.
+          const fb = await captureFeedback(
+            cp.read ? (cp.read === true ? { maxChars: 4000 } : cp.read) : null,
+            cp.screenshot ? parseScreenshotOptions(cp.screenshot) : null);
+          if (fb.snapshot) checkpoint.snapshot = fb.snapshot;
+          if (fb.readError) checkpoint.readError = fb.readError;
+          if (fb.screenshot) checkpoint.screenshot = fb.screenshot;
+          if (fb.screenshotError) checkpoint.screenshotError = fb.screenshotError;
           if (typeof cp.probe === 'string' && cp.probe.trim()) {
             const pv = await evalProbeValue(cp.probe);
             checkpoint.probe = pv.error ? { error: pv.error } : truncateProbeValue(pv.value);
@@ -31451,7 +31764,7 @@
       const compactStepResult = (item, prevUrl, prevTitle) => {
         if (p.verbose === true) return item;
         const out = { action: item.action, acted: item.acted };
-        for (const k of ['skipped', 'gone', 'trusted', 'dispatched', 'hit', 'outOfViewport', 'viewportChanged', 'noEffect', 'probe', 'checkpoint', 'stroke', 'screenshotError', 'readError', 'viewport', 'zoom', 'html5', 'reason', 'note', 'waitedMs', 'value', 'valueLength', 'dragFrom', 'dragTo', 'selected', 'checked', 'changed', 'scrollX', 'scrollY', 'prevented', 'mode', 'files']) {
+        for (const k of ['skipped', 'gone', 'trusted', 'dispatched', 'hit', 'outOfViewport', 'viewportChanged', 'noEffect', 'probe', 'checkpoint', 'stroke', 'screenshotError', 'readError', 'viewport', 'zoom', 'html5', 'reason', 'note', 'waitedMs', 'value', 'valueLength', 'dragFrom', 'dragTo', 'selected', 'checked', 'changed', 'scrollX', 'scrollY', 'prevented', 'mode', 'files', 'inspected', 'found', 'revision', 'sceneChanged', 'staleScene', 'x', 'y', 'rect']) {
           if (item[k] !== undefined) out[k] = item[k];
         }
         if (out.stroke?.emittedPoints && p.verbose !== true) delete out.stroke.emittedPoints;
@@ -31465,13 +31778,95 @@
         if (item.title && item.title !== prevTitle) out.title = item.title;
         return out;
       };
-      cursorHost._setAgentBusy?.(true);
+      // DeskDive single-writer claim, per pane: one act execution at a time per
+      // browser surface (FIFO queued, never interleaved); reads/screenshots stay
+      // concurrent. The lock wait surfaces as timings.queuedMs.
+      const abortGenAtEntry = t._tvAbortGen || 0;
+      const actT0 = Date.now();
+      const prevTail = t._tvActTail || Promise.resolve();
+      let releaseActLock;
+      const myTail = new Promise(resolve => { releaseActLock = resolve; });
+      t._tvActTail = prevTail.then(() => myTail);
+      await prevTail;
+      const lockWaitMs = Date.now() - actT0;
+      const actAcquiredAt = Date.now();
+      t._tvActAbort = false;
+      cursorHost._tvActAbort = false;
       try {
+        cursorHost._setAgentBusy?.(true);
+        if ((t._tvAbortGen || 0) !== abortGenAtEntry) {
+          return { paneId: t.id, ok: false, acted: false, aborted: true,
+            reason: 'Aborted (actAbort/stop requested) while queued for the per-pane act lock; nothing was dispatched',
+            ...(isBatch ? { count: 0, total: steps.length, failedIndex: 0, results: [] } : { action: steps[0].action }),
+            ...via, url: aimUrl(), timings: { queuedMs: lockWaitMs, executionMs: Date.now() - actAcquiredAt } };
+        }
+        if (cursorHost._tvTakeover) {
+          const reason = 'User has taken control of this browser (lock released via "Take control"). Ask the user to hand control back ("Hand back to agent" in the browser area) before retrying.';
+          return isBatch
+            ? { paneId: t.id, ok: false, count: 0, total: steps.length, failedIndex: 0, reason, ...via, results: [], timings: { queuedMs: lockWaitMs, executionMs: Date.now() - actAcquiredAt } }
+            : { paneId: t.id, action: steps[0].action, acted: false, reason, ...via, url: aimUrl(), timings: { queuedMs: lockWaitMs, executionMs: Date.now() - actAcquiredAt } };
+        }
+        const staleKnown = p.baseRevision !== undefined && Number.isInteger(getRev()) && p.baseRevision !== getRev();
+        if (staleKnown && p.dryRun !== true) {
+          return { paneId: t.id, ok: false, acted: false, staleScene: true, revision: getRev(), baseRevision: p.baseRevision,
+            reason: `Stale scene: baseRevision ${p.baseRevision} != current revision ${getRev()}; re-observe with browser_read and retry with its revision`,
+            ...(isBatch ? { count: 0, total: steps.length, failedIndex: 0, results: [] } : { action: steps[0].action }),
+            ...via, url: aimUrl(), timings: { queuedMs: lockWaitMs, executionMs: Date.now() - actAcquiredAt } };
+        }
+        if (p.dryRun === true) {
+          const plan = [];
+          for (const step of steps) {
+            convertStepRefs(step);
+            const { s, action, target } = step;
+            const entry = { action, dispatched: false, ...(step.hasTarget ? { target } : {}), ...(s.key ? { key: s.key } : {}) };
+            try {
+              if (['click', 'dblclick', 'hover', 'move', 'mouseDown', 'mouseUp', 'wheel', 'drag', 'comment', 'inspect'].includes(action) && step.hasTarget) {
+                if (isPurePoint(target) && action !== 'drag') {
+                  const ht = await runGuest({ phase: 'hitTest', points: [{ x: target.x, y: target.y }] }, false);
+                  entry.found = !!ht?.hits?.[0];
+                  if (ht?.hits?.[0]) entry.hit = ht.hits[0];
+                  if (ht?.viewport) entry.viewport = ht.viewport;
+                  noteRevision(ht?.revision);
+                } else {
+                  const aim = await runGuest({ action: 'click', phase: 'resolve', target, measureOnly: true }, false);
+                  entry.found = !!aim?.found;
+                  if (aim?.reason) entry.reason = aim.reason;
+                  if (Number.isFinite(aim?.x)) { entry.x = aim.x; entry.y = aim.y; }
+                  if (aim?.tag) entry.hit = { tag: aim.tag, label: aim.label || '' };
+                  if (aim?.viewport) entry.viewport = aim.viewport;
+                  noteRevision(aim?.revision);
+                  if (action === 'drag' && s.to) {
+                    const aim2 = await runGuest({ action: 'click', phase: 'resolve', target: s.to, measureOnly: true }, false).catch(() => null);
+                    entry.to = { found: !!aim2?.found, ...(Number.isFinite(aim2?.x) ? { x: aim2.x, y: aim2.y } : {}) };
+                  }
+                  if (action === 'drag' && Array.isArray(s.points)) entry.points = s.points.length;
+                }
+              } else if (step.hasTarget && (target.ref || target.selector || target.text || target.label || target.role)) {
+                const aim = await runGuest({ action: 'click', phase: 'resolve', target, measureOnly: true }, false);
+                entry.found = !!aim?.found;
+                if (aim?.reason) entry.reason = aim.reason;
+                if (Number.isFinite(aim?.x)) { entry.x = aim.x; entry.y = aim.y; }
+                noteRevision(aim?.revision);
+              } else {
+                entry.found = true;
+              }
+            } catch (err) { entry.found = false; entry.reason = err.message; }
+            plan.push(entry);
+          }
+          return { paneId: t.id, dryRun: true, ok: plan.every(e => e.found !== false), count: plan.length, plan,
+            ...(staleKnown ? { staleScene: true, baseRevision: p.baseRevision } : {}),
+            ...(Number.isInteger(getRev()) ? { revision: getRev() } : {}),
+            ...via, url: aimUrl(), timings: { queuedMs: lockWaitMs, executionMs: Date.now() - actAcquiredAt } };
+        }
         if (!isBatch) {
           const res = await executeStepWithFeedback(steps[0]);
-          await flushIfDirty();
           const wantFeedback = res.acted || res.skipped || p.readOnError;
           if (wantFeedback && (readOpts || shotOpts)) Object.assign(res, await captureFeedback(readOpts, shotOpts));
+          else if (unsettled) {
+            const settling = flushIfDirty().finally(() => { if (_agentSettling.get(t.id) === settling) _agentSettling.delete(t.id); });
+            _agentSettling.set(t.id, settling);
+          }
+          res.timings = { queuedMs: lockWaitMs, executionMs: Date.now() - actAcquiredAt };
           return res;
         }
         const results = [];
@@ -31489,45 +31884,82 @@
             lastRaw = { reason: 'User took control of the browser mid-batch (lock released via "Take control")' };
             break;
           }
+          if (actAborted()) {
+            failedIndex = i;
+            lastRaw = { reason: 'Aborted (actAbort/stop requested) mid-batch; held inputs released' };
+            break;
+          }
+          convertStepRefs(steps[i]);
           if (batchNativeTarget && canFastNative(steps[i])) {
             let j = i;
-            while (j < steps.length && canFastNative(steps[j])) j++;
+            while (j < steps.length) { convertStepRefs(steps[j]); if (!canFastNative(steps[j])) break; j++; }
             const runSteps = steps.slice(i, j);
             if (runSteps.some(st => st.action !== 'wait')) {
-              try {
-                const runRes = await runFastNativeRun(runSteps, batchNativeTarget);
-                let runFailed = -1;
-                for (let k = 0; k < runRes.length; k++) {
-                  pushRes(runRes[k]);
-                  if (runFailed === -1 && !runRes[k].acted && !runRes[k].skipped) runFailed = k;
+              if (p.baseRevision !== undefined && !fenceChecked) {
+                fenceChecked = true;
+                const ht = await runGuest({ phase: 'hitTest', points: [] }, false).catch(() => null);
+                noteRevision(ht?.revision);
+                if (Number.isInteger(ht?.revision) && ht.revision !== p.baseRevision) {
+                  pushRes({ paneId: t.id, action: steps[i].action, acted: false, staleScene: true, revision: ht.revision, baseRevision: p.baseRevision,
+                    reason: `Stale scene: baseRevision ${p.baseRevision} != current revision ${ht.revision}; re-observe with browser_read and retry with its revision`, ...via, url: aimUrl() });
+                  failedIndex = i;
+                  break;
                 }
-                if (runFailed !== -1) { failedIndex = i + runFailed; i = j; break; }
-                i = j;
-                if (paceMs > 0 && i < steps.length) await new Promise(resolve => setTimeout(resolve, paceMs));
-                continue;
-              } catch (error) {
-                const off = Number.isInteger(error.stepOffset) ? error.stepOffset : 0;
-                const failRes = { paneId: t.id, action: steps[i + off].action, acted: false, reason: error.message, ...via, url: aimUrl() };
-                pushRes(failRes);
-                failedIndex = i + off;
-                break;
               }
+              let guardBlockedAt = -1;
+              for (let k = 0; k < runSteps.length; k++) {
+                if (repeatGuardHit(runSteps[k])) { guardBlockedAt = k; break; }
+              }
+              const dispatchSteps = guardBlockedAt === -1 ? runSteps : runSteps.slice(0, guardBlockedAt);
+              const guardFail = () => ({ paneId: t.id, action: steps[i + guardBlockedAt].action, acted: false,
+                reason: 'Repeat guard: this identical action was already submitted 3 times with no scene change (same revision); re-observe with browser_read before retrying', ...via, url: aimUrl() });
+              if (dispatchSteps.some(st => st.action !== 'wait')) {
+                try {
+                  const runRes = await runFastNativeRun(dispatchSteps, batchNativeTarget);
+                  let runFailed = -1;
+                  for (let k = 0; k < runRes.length; k++) {
+                    pushRes(runRes[k]);
+                    if (runFailed === -1 && !runRes[k].acted && !runRes[k].skipped) runFailed = k;
+                  }
+                  if (runFailed !== -1) { failedIndex = i + runFailed; i = j; break; }
+                  if (guardBlockedAt !== -1) { pushRes(guardFail()); failedIndex = i + guardBlockedAt; break; }
+                  i = j;
+                  if (paceMs > 0 && i < steps.length) await new Promise(resolve => setTimeout(resolve, paceMs));
+                  continue;
+                } catch (error) {
+                  const off = Number.isInteger(error.stepOffset) ? error.stepOffset : 0;
+                  const failRes = { paneId: t.id, action: steps[i + off].action, acted: false, reason: error.message, ...via, url: aimUrl() };
+                  pushRes(failRes);
+                  failedIndex = i + off;
+                  break;
+                }
+              }
+              if (guardBlockedAt !== -1) { pushRes(guardFail()); failedIndex = i + guardBlockedAt; break; }
             }
           }
           const res = await executeStepWithFeedback(steps[i]);
           pushRes(res);
-          if (!res.acted && !res.skipped) { failedIndex = i; break; }
+          if (res.staleScene || (!res.acted && !res.skipped && !res.inspected)) { failedIndex = i; break; }
           i++;
           if (paceMs > 0 && i < steps.length) await new Promise(resolve => setTimeout(resolve, paceMs));
         }
-        await flushIfDirty();
         const ok = failedIndex === -1;
-        const wantFeedback = ok || p.readOnError;
-        const feedback = wantFeedback && (readOpts || shotOpts) ? await captureFeedback(readOpts, shotOpts) : {};
+        const wantFeedback = (ok || p.readOnError) && (readOpts || shotOpts);
+        const feedback = wantFeedback ? await captureFeedback(readOpts, shotOpts) : {};
+        if (!wantFeedback) await flushIfDirty();
         return { paneId: t.id, ok, count: results.length, total: steps.length, ...(ok ? {} : { failedIndex, reason: lastRaw?.reason || 'Step failed' }),
-          ...via, url: lastRaw?.url || aimUrl(), title: lastRaw?.title || '', results, ...feedback };
+          ...(Number.isInteger(getRev()) ? { revision: getRev() } : {}),
+          ...via, url: lastRaw?.url || aimUrl(), title: lastRaw?.title || '', results, ...feedback,
+          timings: { queuedMs: lockWaitMs, executionMs: Date.now() - actAcquiredAt } };
       } finally {
+        releaseActLock();
         cursorHost._setAgentBusy?.(false);
+        if (actAborted()) {
+          const nt = getNativeTarget();
+          if (nt) window.electronAPI.browserInput(nt, { op: 'releaseAll', silentCursor: true }).catch(() => {});
+          runGuest({ phase: 'releaseAll' }, false).catch(() => {});
+          cursorHost._setAgentCursorPressed?.(false);
+        }
         if (p.finish) {
           const nt = getNativeTarget();
           if (nt) window.electronAPI.browserInput(nt, { op: 'releaseAll', silentCursor: true }).catch(() => {});
@@ -31538,6 +31970,27 @@
           runGuest({ phase: 'follow', followClear: '*' }, false).catch(() => {});
         }
       }
+    }
+    if (method === 'actAbort') {
+      // DeskDive instant stop: flag the pane (act loop checks between steps),
+      // release held inputs in main immediately, and signal the input queue to
+      // stop at the next op boundary. Takes effect even mid-batch.
+      t._tvActAbort = true;
+      t._tvAbortGen = (t._tvAbortGen || 0) + 1;
+      const host = (typeof chatRightPanelHost === 'function' ? chatRightPanelHost(t) : t) || t;
+      if (host && host !== t) host._tvActAbort = true;
+      const panelPage = t.type !== 'browser' && t.threadHistory && typeof chatPanelWebPage === 'function' ? chatPanelWebPage(t, p.tabId) : null;
+      if (panelPage) panelPage._tvActAbort = true;
+      try {
+        const surface = panelPage ? panelPage.querySelector('.cfp-webview') : t.browserContainer?.querySelector('.browser-surface');
+        let nt = null;
+        if (surface?.tagName?.toLowerCase() === 'webview' && typeof surface.getWebContentsId === 'function') {
+          try { const id = surface.getWebContentsId(); if (Number.isInteger(id)) nt = { webContentsId: id }; } catch {}
+        } else if (t._viewCreated) nt = { viewId: t.id };
+        if (nt && window.electronAPI?.browserInputAbort) window.electronAPI.browserInputAbort(nt).catch(() => {});
+        if (nt && window.electronAPI?.browserInput) window.electronAPI.browserInput(nt, { op: 'releaseAll', silentCursor: true }).catch(() => {});
+      } catch {}
+      return { paneId: t.id, aborted: true };
     }
     if (method === 'evaluate') {
       const panelPage = t.type !== 'browser' && t.threadHistory && typeof chatPanelWebPage === 'function' ? chatPanelWebPage(t, p.tabId) : null;

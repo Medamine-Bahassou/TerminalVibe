@@ -4,7 +4,26 @@
 const assert = require('node:assert/strict');
 const { spawn } = require('child_process');
 const fs = require('fs'), os = require('os'), path = require('path');
-const { childArgs, normalizeModel, listModels } = require('../electron/delegate-mcp');
+const { childArgs, normalizeModel, listModels, compactResult } = require('../electron/delegate-mcp');
+
+// Browser results an agent reads: one line per link/control, repeats dropped, nothing lost that it acts on.
+{
+  const snap = { url: 'http://a.b/x', title: 'T', readyState: 'complete', text: 'hi', offset: 0, truncated: true, focused: null, linksTruncated: false, controlsTruncated: true, limitations: 'x',
+    links: [{ ref: 'l0', text: 'Next\n page', url: 'http://a.b/n?q=1', rect: [1, 2, 3, 4] }, { ref: 'l1', text: 'Out', url: 'https://c.d/' }],
+    controls: [{ ref: 'c0', tag: 'input', type: 'checkbox', name: 'ok', label: 'OK', value: 'on', checked: true, rect: [1, 2, 3, 4] }, { ref: 'c1', tag: 'select', type: 'select-one', name: '', label: 'Size', value: 's', disabled: true, options: [{ value: 's', label: 'Small' }, { value: 'XL', label: 'XL' }] }] };
+  const read = compactResult('read', snap);
+  assert.deepEqual(read.links, ['l0 [1,2,3,4] Next page → /n?q=1', 'l1 Out → https://c.d/']);
+  assert.deepEqual(read.controls, ['c0 checkbox [1,2,3,4] "OK" name=ok checked', 'c1 select "Size" value="s" options=["s: Small","XL"] disabled']);
+  assert(read.truncated && read.controlsTruncated && !('limitations' in read) && !('linksTruncated' in read));
+  const step = { action: 'click', acted: true, trusted: true, dispatched: true, hit: { tag: 'button', label: 'Go', rect: [1] }, viewport: { w: 1 }, zoom: 1 };
+  const missed = { action: 'click', acted: false, dispatched: true, reason: 'No element at the target point', viewport: { w: 2 } };
+  const act = { ok: false, results: [step, step, missed], snapshot: snap };
+  const out = compactResult('act', act);
+  assert.deepEqual(out.results[1], { action: 'click', acted: true, hit: { tag: 'button', label: 'Go' } });
+  assert.deepEqual(out.results[2], missed, 'a changed viewport and the failure details stay');
+  assert.equal(out.snapshot.links[0], read.links[0]);
+  assert.equal(compactResult('act', act, true), act, 'verbose:true returns everything');
+}
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tv-delegate-mcp-'));
 const fake = (name, body) => { const f = path.join(tmp, name); fs.writeFileSync(f, `#!/usr/bin/env node\n${body}`); fs.chmodSync(f, 0o755); return f; };
@@ -115,7 +134,9 @@ const codexCtx = home => ({ codexHome: home, env: { ...process.env, CODEX_HOME: 
     assert(names.includes('list_subagents') && names.includes('subagent_status') && names.includes('get_subagent_result') && names.includes('cancel_subagent'), `subagent tools: ${names}`);
     const actTool = listed.result.tools.find(t => t.name === 'browser_act');
     assert.equal(actTool.inputSchema.properties.steps.maxItems, 100);
-    assert.equal(actTool.inputSchema.properties.steps.items.properties.action.enum.length, 32);
+    assert.equal(actTool.inputSchema.properties.steps.items.properties.action.enum.length, 34);
+    assert(actTool.inputSchema.properties.steps.items.properties.action.enum.includes('inspect'), 'inspect action missing from schema');
+    assert(actTool.inputSchema.properties.dryRun && actTool.inputSchema.properties.baseRevision, 'dryRun/baseRevision schema props missing');
     assert(actTool.inputSchema.properties.steps.items.properties.action.enum.includes('left_click') && actTool.inputSchema.properties.steps.items.properties.keys, 'Skydive-style primitive aliases missing from schema');
     assert(actTool.inputSchema.properties.actions, 'browser_act actions[] alias prop missing');
     assert(actTool.inputSchema.properties.screenshot && actTool.inputSchema.properties.verbose && actTool.inputSchema.properties.ticks, 'browser_act speed/feedback schema props');
@@ -123,6 +144,8 @@ const codexCtx = home => ({ codexHome: home, env: { ...process.env, CODEX_HOME: 
     assert.match(actTool.description, /never paint over existing content/, 'browser_act must forbid painting over existing canvas content');
     assert.match(actTool.inputSchema.properties.steps.items.properties.points.description, /target area is blank/, 'points[] must require verifying the target area is blank');
     assert.match(init.result.instructions, /blank area \(new\/clear\/pan/, 'server instructions must carry the blank-space rule');
+    assert.match(actTool.description, /never report success while problems is non-empty/, 'browser_act must carry the diagram rules');
+    assert(actTool.inputSchema.properties.allowOverlap, 'browser_act allowOverlap prop missing');
     assert(actTool.inputSchema.properties.tabId, 'browser_act tabId prop missing');
     // Turbo mode + in-guest waitFor.until schema surface (top-level via STEP_SCHEMA spread, and per-step).
     for (const scope of ['top', 'step']) {

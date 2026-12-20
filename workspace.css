@@ -1284,3 +1284,8 @@ body.low-cpu .browser-agent-trail-glow { display:none; }
   .browser-agent-layer, .browser-agent-trail-active, .browser-agent-cursor, .browser-agent-cursor-label, .browser-agent-note-shape, .browser-agent-note-bubble { transition:none; }
   .browser-agent-cursor.is-idle .browser-agent-cursor-lift, .browser-agent-cursor.pulse .browser-agent-cursor-glyph, .browser-agent-cursor.pulse-soft .browser-agent-cursor-glyph, .browser-agent-trail-prev.fade, .browser-agent-burst.go span, .browser-agent-burst.go-soft span { animation:none; }
 }
+
+/* ── Browser tab an agent is using while it isn't on screen (holdBrowserForAgent in app.js): the
+   page still paints and takes the agent's input, but is never seen or hit by the mouse. ── */
+body .browser-slot.agent-ghost, body .browser-slot.agent-ghost * { pointer-events:none !important; }
+body .browser-slot.agent-ghost { opacity:0 !important; }

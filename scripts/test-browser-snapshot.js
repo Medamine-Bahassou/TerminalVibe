@@ -39,6 +39,7 @@ app.whenReady().then(async () => {
     const read = options => handleAgentRequest({method:'read', params:{paneId:entry.id, ...options}});
     const first = await read({maxChars:40});
     check(first.accessible && first.title === 'Gmail results', 'Cannot read real webview');
+    check(Number.isInteger(first.revision), 'Snapshot scene revision missing');
     check(first.storedUrl.includes('q=google') && first.controls[0].value === 'gmail', 'Live search field was guessed from URL');
     check(first.truncated && first.text.length === 40, 'Text limit not enforced');
     check(first.links[0].url === 'https://mail.google.com/', 'Missing live link');
@@ -52,6 +53,7 @@ app.whenReady().then(async () => {
     await surface.executeJavaScript('document.title = "Updated"; document.querySelector("input").value = "draft search"');
     const updated = await read({});
     check(updated.title === 'Updated' && updated.controls[0].value === 'draft search', 'Snapshot is stale');
+    check(updated.revision > first.revision, 'Scene revision did not advance after DOM mutation: ' + first.revision + ' -> ' + updated.revision);
     await surface.executeJavaScript(${JSON.stringify(`{
       const content=document.createElement('div');content.textContent='full document '.repeat(12000);document.body.append(content);
       for(let i=0;i<120;i++) {const a=document.createElement('a');a.href='https://example.com/'+i;a.textContent='Link '+i;document.body.append(a);}

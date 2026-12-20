@@ -100,7 +100,7 @@ async function dispatchWithCapabilities(request, dispatch) {
   const hasSecrets = node => !!node && (Array.isArray(node.secrets) && node.secrets.length > 0 ||
     (Array.isArray(node.children) && node.children.some(hasSecrets)));
   if (request.method === 'launch' && request.params?.placement?.mode === 'tab') {
-    const state = await dispatch({ method: 'list', params: {} });
+    const state = await dispatch({ method: 'list', params: { capsOnly: true } });
     if (!state.capabilities?.launchAsTab) throw new Error('The running TerminalVibe page lacks launchAsTab. No panes were changed. Save active terminal work, then refresh the page or restart Electron to load the update.');
   }
   const capability = request.method === 'navigate' ? 'browserNavigate'
@@ -111,7 +111,7 @@ async function dispatchWithCapabilities(request, dispatch) {
     : (['secret-request', 'secret-list', 'secret-exec'].includes(request.method) || (request.method === 'launch' && hasSecrets(request.params?.layout))) ? 'secretRequest'
     : null;
   if (capability) {
-    const state = await dispatch({ method: 'list', params: {} });
+    const state = await dispatch({ method: 'list', params: { capsOnly: true } });
     if (!state.capabilities?.[capability]) throw new Error(
       `The running TerminalVibe page lacks ${capability}. No panes were changed. Save active terminal work, then refresh the page or restart the Electron app to load the update.`);
   }

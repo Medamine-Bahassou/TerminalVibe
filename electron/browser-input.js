@@ -54,7 +54,7 @@ const guestStates = new WeakMap(); // webContents -> { x, y, buttons: Set, mods:
 function getState(wc) {
   let st = guestStates.get(wc);
   if (!st) {
-    st = { x: 0, y: 0, moved: false, buttons: new Set(), mods: new Set(), keys: new Set(), activeCount: 0, suppressUntil: 0, agentBlocked: false, syntheticDepth: 0 };
+    st = { x: 0, y: 0, moved: false, buttons: new Set(), mods: new Set(), keys: new Set(), activeCount: 0, suppressUntil: 0, agentBlocked: false, syntheticDepth: 0, abortAt: 0, ups: 0, lastType: '' };
     guestStates.set(wc, st);
     wc.once?.('destroyed', () => guestStates.delete(wc));
   }
@@ -109,7 +109,15 @@ function normalizeMods(list) {
   return out;
 }
 
-// Parse either a single key ("Enter", "a", "ArrowLeft", "+") or a chord ("Ctrl+Shift+z", "Mod+a", "Ctrl++").
+// Keys that aren't modifiers but can be held too: Space (pan), letters and arrows (games, tool keys).
+function heldKey(raw, where) {
+  const known = /^([ -~]|f([1-9]|1\d|2[0-4]))$/i.test(raw) || SPECIAL_KEYS[String(raw).toLowerCase()];
+  if (!known) throw new Error(`Unknown key "${raw}" in ${where}`);
+  return resolveKey(raw);
+}
+
+// Parse a single key ("Enter", "a", "ArrowLeft", "+"), a chord ("Ctrl+Shift+z", "Mod+a", "Ctrl++"),
+// or keys held together ("w+d", "Space+ArrowRight"): everything before the last key is held around it.
 function parseKeySpec(rawKey, extraMods) {
   const s = String(rawKey ?? '');
   const mods = normalizeMods(extraMods);
@@ -123,18 +131,28 @@ function parseKeySpec(rawKey, extraMods) {
   } else if (s.endsWith('++')) {
     parts = [...s.slice(0, -2).split('+').filter(Boolean), '+'];
   } else if (s.includes('+')) {
-    parts = s.split('+').map((p, i, arr) => (i === arr.length - 1 && p === ' ' ? ' ' : p.trim())).filter(Boolean);
+    parts = s.split('+').map(p => (p === ' ' ? ' ' : p.trim())).filter(Boolean);
   } else {
     parts = [s];
   }
   if (!parts.length) throw new Error('key is required');
   const mainRaw = parts.pop();
+  const held = splitHeld(extraMods).held;
   for (const p of parts) {
     const m = normalizeMod(p);
-    if (!m) throw new Error(`Unknown modifier "${p}" in key "${s}"`);
-    mods.add(m);
+    if (m) mods.add(m);
+    else held.push(heldKey(p, `key "${s}"`));
   }
-  return { ...resolveKey(mainRaw), mods };
+  let main = resolveKey(mainRaw);
+  if (main.modName && held.length) { mods.add(main.modName); main = held.pop(); } // "w+Shift" is "Shift+w"
+  return { ...main, mods, held };
+}
+
+// `modifiers` may name ordinary keys as well (["Space"] for Space+drag): split the two kinds.
+function splitHeld(list) {
+  const mods = [], held = [];
+  for (const item of Array.isArray(list) ? list : []) (normalizeMod(item) ? mods : held).push(item);
+  return { mods, held: held.map(k => heldKey(k, 'modifiers')) };
 }
 
 function resolveKey(raw) {
@@ -251,7 +269,21 @@ function send(wc, event) {
   if (!wc || wc.isDestroyed?.()) throw new Error('Browser page was closed during input');
   const st = getState(wc);
   st.syntheticDepth++;
+  st.lastType = event.type;
+  if (event.type === 'mouseUp' || event.type === 'keyUp') st.ups++;
   try { wc.sendInputEvent(event); } finally { st.syntheticDepth--; }
+}
+
+// Chromium hands a page one move per frame, so the shorter ramped strokes only keep their
+// corners on a page that paints often (about 12+ fps). A slow or silent page gets even spacing.
+async function paintsFast(wc) {
+  let timer;
+  try {
+    return await Promise.race([
+      wc.executeJavaScript('document.hidden?false:new Promise(r=>requestAnimationFrame(a=>requestAnimationFrame(b=>r(b-a<60))))'),
+      new Promise(resolve => { timer = setTimeout(resolve, 100, false); }),
+    ]) === true;
+  } catch { return false; } finally { clearTimeout(timer); }
 }
 
 async function moveAlong(wc, st, fromX, fromY, toX, toY, segments, durationMs, extraMods, z, emit, label) {
@@ -274,6 +306,7 @@ async function moveAlong(wc, st, fromX, fromY, toX, toY, segments, durationMs, e
     emit({ kind: 'moveStart', x: fromX, y: fromY, zoom: z, label });
   }
   for (let i = 1; i <= n; i++) {
+    if (st.abortAt > (st.runStartedAt || 0)) throw new Error('Aborted (actAbort/stop requested)');
     const nx = fromX + (toX - fromX) * (i / n);
     const ny = fromY + (toY - fromY) * (i / n);
     const { x, y } = pt(wc, st, nx, ny, z);
@@ -296,6 +329,29 @@ async function moveAlong(wc, st, fromX, fromY, toX, toY, segments, durationMs, e
   }
 }
 
+// Chromium keeps zoom per host name, ports aside: zooming a 127.0.0.1 page would zoom a TerminalVibe
+// that is itself served from there (dev mode; the packaged app is a file).
+function sharesAppZoom(wc) {
+  try {
+    const host = u => new URL(u).hostname;
+    const app = wc.hostWebContents && host(wc.hostWebContents.getURL());
+    return !!app && app === host(wc.getURL());
+  } catch { return false; }
+}
+
+async function setPageZoom(wc, level) {
+  if (Math.abs(level - wc.getZoomLevel()) < 0.001) return;
+  const width = () => wc.executeJavaScript('innerWidth').catch(() => 0);
+  const before = await width();
+  wc.setZoomLevel(level);
+  // The tab's zoom indicator hears about it, like the user's own zoom (main.js zoomBy).
+  const host = wc.hostWebContents;
+  if (host && !host.isDestroyed()) host.send('browser:zoomed', wc.id, level);
+  // Coordinates read next must be the new layout's.
+  for (let i = 0; i < 25 && await width() === before; i++) await sleep(8);
+}
+const zoomStep = (wc, steps) => Math.max(-5, Math.min(5, wc.getZoomLevel() + steps * 0.5)); // Chrome's steps: factor 1.2^level
+
 async function withTempMods(wc, st, extraMods, fn) {
   const added = [];
   for (const m of extraMods) {
@@ -313,6 +369,36 @@ async function withTempMods(wc, st, extraMods, fn) {
       st.mods.delete(m);
       if (!wc.isDestroyed?.()) send(wc, { type: 'keyUp', keyCode: MOD_KEYS[m], modifiers: [...st.mods] });
     }
+  }
+}
+
+function holdKey(wc, st, spec) {
+  const mods = buildModifiers(st, spec.shifted ? ['shift'] : null);
+  if (st.keys.has(spec.keyCode)) mods.push('isAutoRepeat');
+  st.keys.add(spec.keyCode);
+  send(wc, { type: 'keyDown', keyCode: spec.keyCode, modifiers: mods });
+  const hasShortcut = st.mods.has('control') || st.mods.has('alt') || st.mods.has('meta');
+  if (spec.text && !spec.unicode && !hasShortcut) send(wc, { type: 'char', keyCode: spec.text, modifiers: mods });
+}
+
+function dropKey(wc, st, spec) {
+  st.keys.delete(spec.keyCode);
+  if (!wc.isDestroyed?.()) send(wc, { type: 'keyUp', keyCode: spec.keyCode, modifiers: buildModifiers(st, spec.shifted ? ['shift'] : null) });
+}
+
+// Hold ordinary keys around an action; keys the agent already holds stay down after it.
+async function withHeldKeys(wc, st, keys, fn) {
+  const added = [];
+  try {
+    for (const k of keys) {
+      if (st.keys.has(k.keyCode)) continue;
+      added.push(k);
+      holdKey(wc, st, k);
+    }
+    return await fn();
+  } finally {
+    // An abort in the meantime has released them already.
+    for (const k of added.reverse()) if (st.keys.has(k.keyCode)) dropKey(wc, st, k);
   }
 }
 
@@ -372,8 +458,23 @@ function ensureFocus(wc, op) {
   wc.focus?.();
 }
 
+// Chromium drops a page nobody sees to about 5 frames a second, so a stroke would reach it as two or
+// three moves. It doesn't do that to a page whose frames are being captured: capture during the stroke.
+async function withFrames(wc, fn) {
+  try { wc.beginFrameSubscription(false, () => {}); } catch { return fn(); }
+  try { return await fn(); } finally { if (!wc.isDestroyed()) wc.endFrameSubscription(); }
+}
+
 async function execSingleOp(wc, st, op, z, onEvent) {
+  if (op.op === 'drag' && op.unseen) return withFrames(wc, () => execSingleOp(wc, st, { ...op, unseen: false }, z, onEvent));
   const kind = op?.op;
+  if (Array.isArray(op?.modifiers) && !['press', 'keyDown', 'keyUp'].includes(kind)) {
+    const { mods, held } = splitHeld(op.modifiers);
+    if (held.length) return withTempMods(wc, st, normalizeMods(mods), () => withHeldKeys(wc, st, held, () => execSingleOp(wc, st, { ...op, modifiers: undefined }, z, onEvent)));
+  }
+  // Mid-op abort checks (drag segments, type chars, press repeats, moves):
+  // an actAbort stamped after this run started stops at the next iteration.
+  const checkAbort = () => { if (st.abortAt > (st.runStartedAt || 0)) throw new Error('Aborted (actAbort/stop requested)'); };
   const emit = typeof onEvent === 'function' && !op?.silentCursor ? onEvent : null;
   if (kind === 'sleep') {
     const ms = Math.max(0, Math.min(10000, Number(op.ms) || 0));
@@ -384,6 +485,11 @@ async function execSingleOp(wc, st, op, z, onEvent) {
   if (kind === 'releaseAll') {
     await releaseAll(wc);
     if (emit) emit({ kind: 'release', zoom: z, label: op.label });
+    return { ok: true };
+  }
+  if (kind === 'zoom') {
+    if (sharesAppZoom(wc)) throw new Error('Zooming this address would zoom TerminalVibe too (both are on it in dev mode); open the page by another name, such as localhost instead of 127.0.0.1');
+    await setPageZoom(wc, op.zoom === 'reset' ? 0 : op.zoom === 'in' ? zoomStep(wc, 1) : op.zoom === 'out' ? zoomStep(wc, -1) : Math.log(op.zoom / 100) / Math.log(1.2));
     return { ok: true };
   }
   if (kind === 'move') {
@@ -401,11 +507,14 @@ async function execSingleOp(wc, st, op, z, onEvent) {
     const button = normalizeButton(op.button);
     const clickCount = Math.max(1, Math.min(3, Math.round(Number(op.clickCount)) || 1));
     const mods = normalizeMods(op.modifiers);
+    const alreadyThere = Number.isFinite(op.x) && Number.isFinite(op.y) && st.x === op.x && st.y === op.y && st.moved;
     const { x, y } = pt(wc, st, op.x, op.y, z);
     // Always hover first (even at the cached position): the page may have
-    // scrolled or lost hover state since the last move.
+    // scrolled or lost hover state since the last move. The dwell only buys
+    // wall-clock for hover handlers — skip it when a move to this exact point
+    // already went out in this batch/session (FIFO ordering is unchanged).
     send(wc, { type: 'mouseMove', x, y, modifiers: buildModifiers(st, mods) });
-    if (!op.fast) await sleep(12);
+    if (!op.fast && !alreadyThere) await sleep(12);
     st.buttons.add(button);
     send(wc, { type: 'mouseDown', x, y, button, clickCount, modifiers: buildModifiers(st, mods) });
     if (emit) emit({ kind: 'mouseDown', x: st.x, y: st.y, zoom: z, button, label: op.label });
@@ -459,7 +568,7 @@ async function execSingleOp(wc, st, op, z, onEvent) {
     let compiledDurationMs = null;
     let compiledStrokeInfo = null;
     if (op.segments === undefined && op.durationMs === undefined && !op.fast) {
-      const compiled = compileStroke(points);
+      const compiled = compileStroke(points, { even: !(await paintsFast(wc)) });
       if (compiled.points.length >= 2) {
         points = compiled.points; compiledDurationMs = compiled.durationMs;
         compiledStrokeInfo = {
@@ -486,13 +595,16 @@ async function execSingleOp(wc, st, op, z, onEvent) {
     const delay = totalSteps > 0 ? durationMs / totalSteps : 0;
     const liveStream = !!(emit && durationMs > 0);
     await withTempMods(wc, st, mods, async () => {
+      const alreadyAtStart = st.moved && st.x === points[0].x && st.y === points[0].y;
       const start = pt(wc, st, points[0].x, points[0].y, z);
       send(wc, { type: 'mouseMove', x: start.x, y: start.y, modifiers: buildModifiers(st) });
       // Hover dwell: tools that activate on hover/focus (and a just-switched
       // tool awaiting its first pointerdown) miss same-tick down+move drags.
       // Turbo (fast) drags skip it: discrete down/move/up events are enough
       // (e.g. chess/board pieces, where click-click is preferred anyway).
-      if (!op.fast) await sleep(16);
+      // Also skipped when the pointer already sits at the start point — the
+      // hover move is already queued ahead of this pointerdown (FIFO).
+      if (!op.fast && !alreadyAtStart) await sleep(16);
       st.buttons.add(button);
       send(wc, { type: 'mouseDown', x: start.x, y: start.y, button, clickCount: 1, modifiers: buildModifiers(st) });
       let lastEmit = 0, pendingPts = [];
@@ -501,11 +613,12 @@ async function execSingleOp(wc, st, op, z, onEvent) {
         emit({ kind: 'dragStart', x: st.x, y: st.y, zoom: z, button, label: op.label });
       }
       const dragMods = buildModifiers(st);
-      const dragStartAt = Date.now();
+      let dragStartAt = Date.now();
       let stepIdx = 0;
       for (let leg = 0; leg < legs; leg++) {
         const a = points[leg], b = points[leg + 1];
         for (let i = 1; i <= segsPerLeg; i++) {
+          checkAbort();
           const nx = a.x + (b.x - a.x) * (i / segsPerLeg);
           const ny = a.y + (b.y - a.y) * (i / segsPerLeg);
           const p = pt(wc, st, nx, ny, z);
@@ -522,9 +635,12 @@ async function execSingleOp(wc, st, op, z, onEvent) {
           }
           if (stepIdx < totalSteps) {
             if (compiledDurationMs !== null) {
-              // Per-step sleep (no deadline catch-up): deadline pacing bursts
-              // moves after a timer overshoot and the renderer coalesces the
-              // burst into one frame — short drags arrived as down/up only.
+              // Per-step sleep with a 16ms floor (no catch-up bursts): at the
+              // compiler's 8ms pace the guest coalesces moves within a frame
+              // and intermediate pointermove events are LOST (verified: right-
+              // drag held moves dropped at 8ms pacing in hidden windows).
+              // 16ms ≈ one frame guarantees delivery; duration runs ~2x the
+              // compiler's nominal pace — reliability over nominal speed.
               await sleep(Math.max(16, delay));
             } else if (durationMs > 0) {
               const wait = dragStartAt + durationMs * stepIdx / totalSteps - Date.now();
@@ -587,15 +703,7 @@ async function execSingleOp(wc, st, op, z, onEvent) {
           send(wc, { type: 'keyDown', keyCode: MOD_KEYS[m], modifiers: buildModifiers(st) });
         }
       }
-      const repeat = st.keys.has(spec.keyCode);
-      st.keys.add(spec.keyCode);
-      const mods = buildModifiers(st, spec.shifted ? ['shift'] : null);
-      if (repeat) mods.push('isAutoRepeat');
-      send(wc, { type: 'keyDown', keyCode: spec.keyCode, modifiers: mods });
-      const hasShortcut = st.mods.has('control') || st.mods.has('alt') || st.mods.has('meta');
-      if (spec.text && !spec.unicode && !hasShortcut) {
-        send(wc, { type: 'char', keyCode: spec.text, modifiers: mods });
-      }
+      for (const k of [...spec.held, spec]) holdKey(wc, st, k);
     }
     return { ok: true, keyCode: spec.keyCode, heldMods: [...st.mods], heldKeys: [...st.keys] };
   }
@@ -606,8 +714,7 @@ async function execSingleOp(wc, st, op, z, onEvent) {
       st.mods.delete(spec.modName);
       send(wc, { type: 'keyUp', keyCode: spec.keyCode, modifiers: buildModifiers(st) });
     } else {
-      st.keys.delete(spec.keyCode);
-      send(wc, { type: 'keyUp', keyCode: spec.keyCode, modifiers: buildModifiers(st, spec.shifted ? ['shift'] : null) });
+      for (const k of [spec, ...spec.held.reverse()]) dropKey(wc, st, k);
       for (const m of spec.mods) {
         st.mods.delete(m);
         send(wc, { type: 'keyUp', keyCode: MOD_KEYS[m], modifiers: buildModifiers(st) });
@@ -620,10 +727,15 @@ async function execSingleOp(wc, st, op, z, onEvent) {
     const repeat = Math.max(1, Math.min(50, Math.round(Number(op.repeat)) || 1));
     const holdMs = Math.max(0, Math.min(5000, Number(op.holdMs) || 0));
     if (emit) emit({ kind: 'key', action: 'press', key: op.key, x: op.x, y: op.y, zoom: z, label: op.label });
-    for (let i = 0; i < repeat; i++) {
-      await sendSingleKey(wc, st, spec, holdMs);
-      if (!op.fast && holdMs > 0 && i < repeat - 1) await sleep(2);
-    }
+    const pressAll = async () => {
+      for (let i = 0; i < repeat; i++) {
+        checkAbort();
+        await sendSingleKey(wc, st, spec, holdMs);
+        if (!op.fast && holdMs > 0 && i < repeat - 1) await sleep(2);
+      }
+    };
+    if (spec.held.length) await withTempMods(wc, st, spec.mods, () => withHeldKeys(wc, st, spec.held, pressAll));
+    else await pressAll();
     return { ok: true, keyCode: spec.keyCode, repeat };
   }
   if (kind === 'type') {
@@ -654,6 +766,7 @@ async function execSingleOp(wc, st, op, z, onEvent) {
       if (delayMs > 0) {
         const chars = [...text];
         for (let i = 0; i < chars.length; i++) {
+          checkAbort();
           const ch = chars[i];
           if (ch === '\n') await sendSingleKey(wc, st, resolveKey('Enter'), 0);
           else if (ch === '\t') await sendSingleKey(wc, st, resolveKey('Tab'), 0);
@@ -686,19 +799,37 @@ const inputQueues = new WeakMap(); // webContents -> tail promise: one input str
 async function runBrowserInput(wc, op, onEvent) {
   if (!wc || wc.isDestroyed?.()) throw new Error('Browser page is not ready');
   const prev = inputQueues.get(wc) || Promise.resolve();
-  const run = prev.catch(() => {}).then(() => runBrowserInputNow(wc, op, onEvent));
+  const run = prev.catch(() => {}).then(async () => {
+    const st = getState(wc);
+    st.ups = 0; st.lastType = '';
+    const res = await runBrowserInputNow(wc, op, onEvent);
+    // What the page still has to handle (browser-act.js __tvSettle): releases it can
+    // count, and whether the run ended on an event Chromium holds back until a frame.
+    return { ...res, ups: st.ups, frame: !/Up$/.test(st.lastType) };
+  });
   inputQueues.set(wc, run);
   return run;
+}
+
+// DeskDive-style instant stop at the input layer: flag + release held inputs
+// NOW; the running batch checks the flag between ops and stops. Timestamped so
+// an abort racing just ahead of a batch start doesn't kill the next batch.
+function abortInput(wc) {
+  if (!wc || wc.isDestroyed?.()) return;
+  const st = getState(wc);
+  st.abortAt = Date.now();
+  releaseAll(wc).catch(() => {});
 }
 
 async function runBrowserInputNow(wc, op, onEvent) {
   if (!wc || wc.isDestroyed?.()) throw new Error('Browser page is not ready');
   const st = getState(wc);
+  const runStartedAt = Date.now();
+  st.runStartedAt = runStartedAt;
   st.activeCount++;
   // Keep native context-menu suppression briefly past the call (right-click context-menu fires asynchronously).
   st.suppressUntil = Math.max(st.suppressUntil, Date.now() + 250);
   try {
-    const z = zoomOf(wc);
     if (op?.op === 'batch') {
       const ops = op.ops;
       if (!Array.isArray(ops) || ops.length < 1 || ops.length > 250) {
@@ -706,20 +837,21 @@ async function runBrowserInputNow(wc, op, onEvent) {
       }
       const results = [];
       for (let i = 0; i < ops.length; i++) {
+        if (st.abortAt > runStartedAt) throw new Error(`[batch:${i}] Aborted (actAbort/stop requested)`);
         const sub = ops[i];
         if (!sub || sub.op === 'batch') throw new Error(`Invalid or nested op at batch[${i}]`);
         try {
-          results.push(await execSingleOp(wc, st, sub, z, onEvent));
+          results.push(await execSingleOp(wc, st, sub, zoomOf(wc), onEvent));
         } catch (err) {
           err.batchIndex = i;
           if (!/^\[batch:\d+\]/.test(String(err.message || ''))) err.message = `[batch:${i}] ${err.message}`;
           throw err;
         }
       }
-      return { ok: true, count: results.length, zoom: z, x: st.x, y: st.y, results };
+      return { ok: true, count: results.length, zoom: zoomOf(wc), x: st.x, y: st.y, results };
     }
-    const res = await execSingleOp(wc, st, op, z, onEvent);
-    return { ...res, zoom: z };
+    const res = await execSingleOp(wc, st, op, zoomOf(wc), onEvent);
+    return { ...res, zoom: zoomOf(wc) };
   } finally {
     st.activeCount = Math.max(0, st.activeCount - 1);
     st.suppressUntil = Math.max(st.suppressUntil, Date.now() + 80);
@@ -737,4 +869,4 @@ async function runBrowserInputNow(wc, op, onEvent) {
   }
 }
 
-module.exports = { runBrowserInput, releaseAll, isAgentInputActive, isSyntheticDispatch, isAgentBlocked, setAgentBlocked, parseKeySpec, resolveKey };
+module.exports = { runBrowserInput, sharesAppZoom, releaseAll, abortInput, isAgentInputActive, isSyntheticDispatch, isAgentBlocked, setAgentBlocked, parseKeySpec, resolveKey };

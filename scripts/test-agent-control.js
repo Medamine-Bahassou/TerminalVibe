@@ -447,7 +447,7 @@ async function main() {
     sandbox.setTimeout = setTimeout;
     sandbox.clearTimeout = clearTimeout;
     let legacyWebPage = false, forwardedMutations = 0;
-    browserClient.on('message', async (data, binary) => {
+    const onBrowserMessage = async (data, binary) => {
       if (binary) { captured += data.subarray(36).toString(); outputEvents.emit('output'); return; }
       const msg = JSON.parse(data.toString());
       if (msg.type === 'agent:created') {
@@ -459,7 +459,8 @@ async function main() {
           ? { capabilities: { browserRead: true } } : await sandbox.handleAgentRequest(msg) })); }
         catch (error) { browserClient.send(JSON.stringify({ type: 'agent:result', id: msg.id, error: error.message })); }
       }
-    });
+    };
+    browserClient.on('message', onBrowserMessage);
     await once(browserClient, 'open');
     const register = async client => {
       const pong = new Promise(resolve => {
@@ -567,7 +568,15 @@ async function main() {
     assert.equal((await browserCall('place', { paneId: browserAdded.result.launches[0].id, anchorPaneId: liveId, side: 'right' })).status, 200);
     await browserCall('send', { paneId: liveId, text: 'parent still running', enter: true });
     await waitOutput('RECEIVED:parent still running');
+    // A downgrade means a page reload/reconnect in production (new WS client =
+    // fresh caps cache in server.js). Simulate that, not a same-socket flip.
     legacyWebPage = true;
+    browserClient.close(); await once(browserClient, 'close');
+    browserClient = new WebSocket(`ws://127.0.0.1:${wsPort}`, { origin: `http://127.0.0.1:${appPort}` });
+    browserClient.on('message', onBrowserMessage);
+    sandbox.ws = browserClient;
+    await once(browserClient, 'open');
+    await register(browserClient);
     const mutationsBeforeMismatch = forwardedMutations;
     assert.match((await browserCall('launch', { workspaceId: browserLaunch.result.workspace.id, layout: browserLeaf })).error, /page lacks browserLaunch/);
     assert.match((await browserCall('navigate', { paneId: webBrowserId, url: browserLeaf.url })).error, /page lacks browserNavigate/);

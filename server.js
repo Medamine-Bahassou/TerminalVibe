@@ -27,10 +27,12 @@ const agentClients = new Set();
 const agentRequests = new Map();
 const secretStore = createSecretStore();
 const pendingSecretRequests = new Map();
+let capsCache = null; // { client, caps } — browser-mode capability pre-flight cache
+let capsInflight = null; // { client, promise }
 const controlReady = startAgentControl({
   directory: path.join(os.homedir(), '.terminalvibe', 'control'),
   async dispatch(request) {
-    if (!request || !['list', 'launch', 'read', 'send', 'focus', 'arrange', 'resize', 'place', 'navigate', 'act', 'evaluate', 'screenshot', 'secret-request', 'secret-list', 'secret-exec'].includes(request.method)) throw new Error('Unknown method');
+    if (!request || !['list', 'launch', 'read', 'send', 'focus', 'arrange', 'resize', 'place', 'navigate', 'act', 'actAbort', 'evaluate', 'screenshot', 'secret-request', 'secret-list', 'secret-exec'].includes(request.method)) throw new Error('Unknown method');
     if (request.method === 'secret-list') {
       const paneId = typeof request.params?.paneId === 'string' && request.params.paneId.trim() ? request.params.paneId.trim() : null;
       return { secrets: secretStore.listNames(paneId) };
@@ -51,10 +53,13 @@ const controlReady = startAgentControl({
     const sendClient = req => new Promise((resolve, reject) => {
       if (client.readyState !== client.OPEN || !agentClients.has(client) || agentClients.size !== 1) return reject(new Error('Browser connection changed; inspect list before retrying'));
       const id = randomUUID();
+      const longBrowser = req.method === 'evaluate' || req.method === 'screenshot'
+        || (req.method === 'act' && (Array.isArray(req.params?.steps) || req.params?.action === 'waitFor' || req.params?.action === 'drag' || req.params?.action === 'type' || req.params?.action === 'upload'))
+        || (req.method === 'navigate' && !!(req.params?.wait || req.params?.read || req.params?.screenshot));
       const timer = setTimeout(() => {
         agentRequests.delete(id);
         reject(new Error('Browser request timed out; inspect list before retrying a mutation'));
-      }, 15000);
+      }, longBrowser ? 90000 : 15000);
       agentRequests.set(id, { client, resolve, reject, timer });
       client.send(JSON.stringify({ ...req, id, type: 'agent:request' }));
     });
@@ -75,7 +80,23 @@ const controlReady = startAgentControl({
       if (req.method === 'launch') {
         return sendClient({ ...req, params: secretStore.prepareLaunch(req.params) });
       }
-      return sendClient(req);
+      // Caps pre-flight cache (mirrors electron/main.js): dispatchWithCapabilities
+      // probes `list` before every browser op; browser-mode used to pay a full
+      // list serialization on EVERY call. Keyed by client identity (reconnect = new client).
+      if (req.method === 'list' && request.method !== 'list') {
+        if (capsCache?.client === client) return { capabilities: capsCache.caps };
+        if (capsInflight?.client === client) return capsInflight.promise;
+        const probe = sendClient(req).then(res => {
+          if (res?.capabilities && typeof res.capabilities === 'object' && capsInflight?.promise === probe) capsCache = { client, caps: res.capabilities };
+          return res?.capabilities ? { capabilities: res.capabilities } : res;
+        }).finally(() => { if (capsInflight?.promise === probe) capsInflight = null; });
+        capsInflight = { client, promise: probe };
+        return probe;
+      }
+      return sendClient(req).then(res => {
+        if (req.method === 'list' && res?.capabilities && typeof res.capabilities === 'object') capsCache = { client, caps: res.capabilities };
+        return res;
+      });
     });
     if (request.method === 'read' && result && typeof result.text === 'string') {
       return { ...result, text: secretStore.redact(result.text) };

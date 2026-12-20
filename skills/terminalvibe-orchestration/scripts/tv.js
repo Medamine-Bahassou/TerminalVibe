@@ -53,6 +53,12 @@ function instances(directory) {
       const d = readJson(file);
       let alive = true;
       try { process.kill(d.pid, 0); } catch (e) { alive = e.code === 'EPERM'; }
+      // Seed the descriptor cache with the parse we just did (loadDescriptor
+      // would otherwise re-read/re-parse the same file for the RPC).
+      try {
+        const url = new URL(d.url);
+        if (url.protocol === 'http:' && url.hostname === '127.0.0.1' && url.pathname === '/rpc') descriptorCache.set(file, { d, url });
+      } catch {}
       return [{ file, pid: d.pid, alive }];
     } catch { return []; } // Ignore a partially written/crashed descriptor.
   });
@@ -62,14 +68,29 @@ function instances(directory) {
 // is one of them, which beats any inherited (possibly stale) descriptor path.
 function ancestorPids(pid = process.ppid) {
   const pids = new Set();
+  if (process.platform === 'darwin') {
+    // One `ps` spawn for the whole table instead of one per ancestor hop.
+    let ppidOf = null;
+    try {
+      ppidOf = new Map();
+      const out = require('child_process').execFileSync('ps', ['-axo', 'pid=,ppid='], { encoding: 'utf8' });
+      for (const line of out.split('\n')) {
+        const m = /^\s*(\d+)\s+(\d+)\s*$/.exec(line);
+        if (m) ppidOf.set(Number(m[1]), Number(m[2]));
+      }
+    } catch { return pids; }
+    for (let i = 0; pid > 1 && i < 64 && !pids.has(pid); i++) {
+      pids.add(pid);
+      pid = ppidOf.get(pid) || 0;
+    }
+    return pids;
+  }
   for (let i = 0; pid > 1 && i < 64 && !pids.has(pid); i++) {
     pids.add(pid);
     try {
       pid = process.platform === 'linux'
         ? Number(fs.readFileSync(`/proc/${pid}/stat`, 'utf8').split(') ').pop().split(' ')[1])
-        : process.platform === 'darwin'
-          ? Number(require('child_process').execFileSync('ps', ['-o', 'ppid=', '-p', String(pid)], { encoding: 'utf8' }))
-          : 0;
+        : 0;
     } catch { break; }
   }
   return pids;
@@ -126,12 +147,11 @@ async function rpc(descriptor, method, params = {}, timeoutMs = 20000) {
   const body = JSON.stringify({ method, params });
   return new Promise((resolve, reject) => {
     const req = http.request(url, { method: 'POST', agent: keepAliveAgent, headers: { Authorization: `Bearer ${d.token}`, 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) } }, res => {
-      let output = '';
-      res.setEncoding('utf8');
-      res.on('data', data => { output += data; });
+      const chunks = [];
+      res.on('data', data => { chunks.push(data); });
       res.on('end', () => {
         try {
-          const reply = JSON.parse(output);
+          const reply = JSON.parse(Buffer.concat(chunks).toString('utf8'));
           if (reply.error || res.statusCode !== 200) reject(new Error(reply.error || `HTTP ${res.statusCode}`));
           else resolve(reply.result);
         } catch (err) { reject(err); }
@@ -243,7 +263,7 @@ async function main(args) {
   if (method === 'secret-exec' && params.cwd === undefined) {
     params.cwd = path.resolve(process.cwd());
   }
-  if (method === 'launch' && params.placement?.mode === 'tab' && !(await rpc(descriptor, 'list')).capabilities?.launchAsTab) {
+  if (method === 'launch' && params.placement?.mode === 'tab' && !(await rpc(descriptor, 'list', { capsOnly: true })).capabilities?.launchAsTab) {
     throw new Error('The running TerminalVibe backend/page lacks launchAsTab. No panes were changed. Save active terminal work, restart the backend and refresh the page (or restart Electron), then retry.');
   }
   // Backend enforces browserNavigate/browserAct via dispatchWithCapabilities, so skip the
@@ -251,7 +271,7 @@ async function main(args) {
   const preflightCap = method === 'launch' && hasBrowser(params.layout) ? 'browserLaunch'
     : (['secret-request', 'secret-list', 'secret-exec'].includes(method) || (method === 'launch' && hasSecrets(params.layout))) ? 'secretRequest'
     : null;
-  if (preflightCap && !(await rpc(descriptor, 'list')).capabilities?.[preflightCap]) {
+  if (preflightCap && !(await rpc(descriptor, 'list', { capsOnly: true })).capabilities?.[preflightCap]) {
     throw new Error(`The running TerminalVibe backend/page lacks ${preflightCap}. No panes were changed. Save active terminal work, restart the dev backend and refresh the tab (or restart Electron), then retry. Do not relaunch to work around this mismatch.`);
   }
   const longBrowser = (method === 'act' && (Array.isArray(params.steps) || params.action === 'waitFor' || params.action === 'drag' || params.action === 'type'))
@@ -274,7 +294,10 @@ async function main(args) {
     console.log(JSON.stringify({ ...meta, savedTo: path.resolve(outFile), bytes: Buffer.byteLength(data, 'base64') }, null, 2));
     return;
   }
-  console.log(JSON.stringify(result, null, 2));
+  // Pretty-print small results for humans; large browser payloads (snapshots,
+  // screenshots) go out compact — agents parse this, indentation is pure bytes.
+  const compact = JSON.stringify(result);
+  console.log(compact.length > 8192 ? compact : JSON.stringify(result, null, 2));
 }
 if (require.main === module) main(process.argv.slice(2)).catch(err => { console.error(err.message); process.exitCode = 1; }).finally(() => keepAliveAgent.destroy());
 module.exports = { main, linuxPath, wslInvocation, instances, resolveLauncher, ancestorPids, selectInstance };

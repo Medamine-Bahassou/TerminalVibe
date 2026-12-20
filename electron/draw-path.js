@@ -10,7 +10,8 @@
 //   1. Ramer-Douglas-Peucker simplification (removes jitter, keeps corners
 //      and real curves; closed loops simplify per-chain so closure survives)
 //   2. closure snap (near-closed paths close exactly)
-//   3. arc-length resampling at ~constant spacing, vertices kept exact
+//   3. arc-length resampling, dense at vertices and wider along straight legs,
+//      vertices kept exact
 //   4. a pacing budget so the receiving app actually gets the moves
 //      (fast bursts get coalesced away by the renderer)
 //
@@ -73,17 +74,25 @@ function pathLengthOf(points) {
   return total;
 }
 
-function resampleStroke(points, spacing) {
+function resampleStroke(points, spacing, even = false) {
   if (points.length < 2) return points.slice();
   const out = [points[0]];
   for (let i = 1; i < points.length; i++) {
     const a = points[i - 1], b = points[i];
     const len = distPt(a, b);
     if (len < 1e-9) continue;
-    const steps = Math.max(1, Math.round(len / spacing));
-    for (let k = 1; k <= steps; k++) {
-      const t = k / steps;
-      out.push(k === steps ? { x: b.x, y: b.y } : { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t });
+    // Each move costs a frame, and pens only need density at the corners: steps
+    // widen to 4x spacing in the middle of a long straight leg, like a hand does.
+    const ramp = [];
+    let mid = len;
+    for (let s = spacing; !even && s < spacing * 4 && mid > s * 4; s *= 2) { ramp.push(s); mid -= s * 2; }
+    const steps = Math.max(1, Math.round(mid / (spacing * 2 ** ramp.length)));
+    const gaps = [...ramp, ...new Array(steps).fill(mid / steps), ...ramp.slice().reverse()];
+    let at = 0;
+    for (let k = 0; k < gaps.length; k++) {
+      at += gaps[k];
+      const t = at / len;
+      out.push(k === gaps.length - 1 ? { x: b.x, y: b.y } : { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t });
     }
   }
   return out;
@@ -133,10 +142,10 @@ function compileStroke(rawPoints, opts = {}) {
     ? Math.max(1, Number(opts.spacing) || COMPILE_DEFAULTS.eps)
     : Math.min(6.5, Math.max(4, totalLen / 300));
   if (!(spacing > 0)) spacing = 4;
-  let points = resampleStroke(simplified, spacing);
+  let points = resampleStroke(simplified, spacing, opts.even === true);
   while (points.length > maxPoints) {
     spacing *= 1.25;
-    points = resampleStroke(simplified, spacing);
+    points = resampleStroke(simplified, spacing, opts.even === true);
   }
   const durationMs = opts.durationMs !== undefined
     ? Math.max(0, Math.min(COMPILE_DEFAULTS.maxDurationMs, Number(opts.durationMs) || 0))

@@ -140,7 +140,7 @@ async function mainHandlerTests() {
     const handlers = {};
     let mode = 'ok';
     let calls = 0;
-    const img = (empty, w = 1600, h = 1200) => ({ isEmpty: () => empty, getSize: () => ({ width: w, height: h }), resize() { return this; }, toJPEG: () => 'jpegbytes', toPNG: () => 'pngbytes' });
+    const img = (empty, w = 1600, h = 1200) => ({ isEmpty: () => empty, getSize: () => ({ width: w, height: h }), resize() { return this; }, toJPEG: () => mode === 'bufbytes' ? Buffer.from('jpegbytes') : 'jpegbytes', toPNG: () => 'pngbytes' });
     const fakeWc = {
       isDestroyed: () => false, on: () => {}, getZoomFactor: () => 1,
       executeJavaScript: async () => ({ w: 800, h: 600, dpr: 2 }),
@@ -187,6 +187,15 @@ async function mainHandlerTests() {
     assert.equal(clipped.scale, 2, 'clipped scale must be relative to the clip');
     assert.equal(clipped.coords.rect.x, 10, 'coords.rect.x missing');
     assert.equal(clipped.coords.rect.width, 100, 'coords.rect.width missing');
+    // Content-hash dedup: identical frame + sinceHash -> unchanged, no data payload.
+    mode = 'bufbytes'; calls = 0;
+    const hashed = await cap({ sender: senderWc }, { viewId: 'v1' }, {});
+    assert.equal(typeof hashed.hash, 'string', 'capture hash missing');
+    assert.equal(hashed.data, 'anBlZ2J5dGVz', 'bufbytes capture data wrong: ' + hashed.data);
+    const deduped = await cap({ sender: senderWc }, { viewId: 'v1' }, { sinceHash: hashed.hash });
+    assert.equal(deduped.unchanged, true, 'sinceHash dedup did not return unchanged');
+    assert.equal(deduped.data, undefined, 'deduped capture still carried image data');
+    assert.equal(deduped.hash, hashed.hash, 'deduped hash mismatch');
     mode = 'flaky'; calls = 0;
     const retried = await cap({ sender: senderWc }, { viewId: 'v1' }, {});
     assert.equal(retried.data, 'jpegbytes');
@@ -327,7 +336,7 @@ app.whenReady().then(async () => {
     ${handler}
     const guest = code => currentWv.executeJavaScript(code);
     const read = o => handleAgentRequest({method:'read', params:{paneId:entry.id, ...(o||{})}});
-    const act = p => handleAgentRequest({method:'act', params:{paneId:entry.id, ...p}});
+    const act = async p => { const r = await handleAgentRequest({method:'act', params:{paneId:entry.id, ...p}}); await _agentSettling.get(entry.id); return r; }; // the checks read the page directly, not through a request that waits for the input
     const ev = p => handleAgentRequest({method:'evaluate', params:{paneId:entry.id, ...p}});
     const load = async (surf, html) => {
       const ready = new Promise((res, rej) => { const t = setTimeout(() => rej(new Error('load timeout')), 15000); surf.addEventListener('dom-ready', () => { clearTimeout(t); res(); }, { once: true }); });

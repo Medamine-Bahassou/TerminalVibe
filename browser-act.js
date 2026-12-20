@@ -7,6 +7,42 @@
 (function () {
   async function actOnBrowserPage(doc, act = {}) {
     const win = doc.defaultView;
+    // Scene-revision observer (shared flag with browser-snapshot.js): install
+    // unconditionally so EVERY phase (hitTest/resolve/perform) reports a live
+    // revision, not just shadow-scan paths. childList+characterData+attributes.
+    try {
+      if (win && !win.__tvRevHooked) {
+        win.__tvRevHooked = true;
+        const ro = new win.MutationObserver(() => { win.__tvRev = (win.__tvRev || 0) + 1; });
+        ro.observe(doc.documentElement || doc, { childList: true, subtree: true, characterData: true, attributes: true });
+      }
+    } catch { try { win.__tvRevHooked = false; } catch {} }
+    // Input acknowledgement: native events reach the page on another channel than
+    // injected scripts, so a script sent right after a click can run before it. The
+    // host passes how many releases (pointerup/keyup) it sent since the last sync;
+    // __tvSettle resolves once the page has handled them, or after a short cap when
+    // they can't be seen here (cross-origin frame, page that swallows them).
+    if (win && !win.__tvSettle) {
+      let seen = 0, synced = 0, wake = null;
+      const onUp = e => { if (e.isTrusted) { seen++; wake?.(); } };
+      for (const type of ['pointerup', 'keyup']) win.addEventListener(type, onUp, { capture: true, passive: true });
+      win.__tvSettle = ({ ups = 0, frame = false } = {}) => new Promise(resolve => {
+        const target = synced + ups;
+        let done = false;
+        const timer = setTimeout(() => finish(), ups ? 40 : 25);
+        function finish() {
+          if (done) return;
+          done = true; wake = null; clearTimeout(timer); synced = seen;
+          resolve();
+        }
+        // A task later: the capture listener runs before the page's own handlers and the click event.
+        const handled = () => { wake = null; if (frame) win.requestAnimationFrame(() => setTimeout(finish, 0)); else setTimeout(finish, 0); };
+        wake = () => { if (seen >= target) handled(); };
+        wake();
+      });
+      win.__tvSettle.sync = () => { synced = seen; };
+    }
+    if (act.phase !== 'follow') win?.__tvSettle?.sync();
     const action = act.action;
     const target = act.target || {};
     const nowMs = () => (win.performance ? win.performance.now() : Date.now());
@@ -62,10 +98,16 @@
           const a = points[i - 1], b = points[i];
           const len = dPt(a, b);
           if (len < 1e-9) continue;
-          const steps = Math.max(1, Math.round(len / spacing));
-          for (let k = 1; k <= steps; k++) {
-            const t = k / steps;
-            out.push(k === steps ? { x: b.x, y: b.y } : { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t });
+          const ramp = [];
+          let mid = len;
+          for (let s = spacing; s < spacing * 4 && mid > s * 4; s *= 2) { ramp.push(s); mid -= s * 2; }
+          const steps = Math.max(1, Math.round(mid / (spacing * 2 ** ramp.length)));
+          const gaps = [...ramp, ...new Array(steps).fill(mid / steps), ...ramp.slice().reverse()];
+          let at = 0;
+          for (let k = 0; k < gaps.length; k++) {
+            at += gaps[k];
+            const t = at / len;
+            out.push(k === gaps.length - 1 ? { x: b.x, y: b.y } : { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t });
           }
         }
         return out;
@@ -181,14 +223,18 @@
         try {
           const mo = new win.MutationObserver(list => {
             for (let i = 0; i < list.length; i++) {
-              if (list[i].addedNodes.length || list[i].removedNodes.length) { cache.dirty = true; break; }
+              if (list[i].addedNodes.length || list[i].removedNodes.length) {
+                cache.dirty = true;
+                win.__tvRev = (win.__tvRev || 0) + 1;
+                break;
+              }
             }
           });
           mo.observe(doc.documentElement || doc, { childList: true, subtree: true });
-        } catch {}
+        } catch { cache.hooked = false; }
       }
       const now = nowMs();
-      if (!force && !cache.dirty && now - cache.at < 250) {
+      if (!force && !cache.dirty && now - cache.at < (cache.hooked ? 2000 : 250)) {
         const live = cache.roots.length ? cache.roots.filter(sr => sr.host?.isConnected) : cache.roots;
         _shadowRoots = live;
         return live;
@@ -368,14 +414,16 @@
       let parts;
       if (s === '+') parts = ['+'];
       else if (s.endsWith('++')) parts = [...s.slice(0, -2).split('+').filter(Boolean), '+'];
-      else if (s.includes('+')) parts = s.split('+').map((p, i, arr) => (i === arr.length - 1 && p === ' ' ? ' ' : p.trim())).filter(Boolean);
+      else if (s.includes('+')) parts = s.split('+').map(p => (p === ' ' ? ' ' : p.trim())).filter(Boolean);
       else parts = [s];
       const main = parts.pop() || '';
+      const held = [];
       for (const p of parts) {
         const mk = MOD_ALIAS[p.toLowerCase()];
-        if (!mk) throw new Error(`Unknown modifier "${p}" in key "${s}"`);
-        mods[mk] = true;
+        if (mk) mods[mk] = true;
+        else held.push(p);
       }
+      if (held.length) return { ...parseKey(main, Object.keys(mods).filter(k => mods[k])), held: held.map(k => parseKey(k)) };
       const low = main.toLowerCase();
       if (KEY_INFO[low]) {
         const [key, code, keyCode] = KEY_INFO[low];
@@ -479,7 +527,7 @@
         repeat, bubbles: true, cancelable: true, view: win, ...modInit(mods),
       }));
     };
-    const state = () => ({ url: doc.location.href, title: doc.title });
+    const state = () => ({ url: doc.location.href, title: doc.title, revision: win.__tvRev || 0 });
 
     if (act.phase === 'releaseAll') {
       const aim = deepElementFromPoint(inp.x, inp.y) || deepActiveElement() || doc.body;
@@ -1025,7 +1073,7 @@
       }
       return {
         found: true, x, y,
-        outOfViewport: x < 0 || y < 0 || x >= vw || y >= vh,
+        noLayout: !win.innerWidth, outOfViewport: x < 0 || y < 0 || x >= vw || y >= vh || (!win.innerWidth && !['type', 'paste'].includes(action)),
         rect: at?.rect || null, viewport: { w: vw, h: vh },
         tag: at?.tag || aimEl?.tagName?.toLowerCase() || '',
         inputType: at?.inputType || aimEl?.type || '',
@@ -1160,9 +1208,10 @@
       const [bNum, bMask] = getButton(act.button);
       const mods = mergeMods(inp.mods, parseMods(act.modifiers));
       const detail = Math.max(1, Math.min(3, Math.round(Number(act.clickCount)) || 1));
+      const alreadyThere = inp.x === x && inp.y === y;
       const hit = movePointerTo(x, y, mods, inp.buttons, el);
       if (!hit) return { found: false, acted: false, reason: 'No element at the target point', ...state() };
-      if (!act.fast) await sleep(12);
+      if (!act.fast && !alreadyThere) await sleep(12);
       inp.buttons |= bMask;
       pointerEv(hit, 'pointerdown', x, y, bNum, inp.buttons, mods);
       const ok = mouseEv(hit, 'mousedown', x, y, bNum, inp.buttons, mods, detail);
@@ -1267,8 +1316,9 @@
       const totalSteps = segsPerLeg * legs;
       const delay = totalSteps > 0 ? durationMs / totalSteps : 0;
       const downButtons = inp.buttons | bMask;
+      const alreadyAtStart = inp.x === p0.x && inp.y === p0.y;
       movePointerTo(p0.x, p0.y, mods, inp.buttons, startEl);
-      if (!act.fast) await sleep(16);
+      if (!act.fast && !alreadyAtStart) await sleep(16);
       pointerEv(startEl, 'pointerdown', p0.x, p0.y, bNum, downButtons, mods);
       mouseEv(startEl, 'mousedown', p0.x, p0.y, bNum, downButtons, mods, 1);
       if (useHtml5 && typeof win.DragEvent === 'function') {
@@ -1308,7 +1358,7 @@
         }
       }
       let stepIdx = 0;
-      const dragStartAt = nowMs();
+      let dragStartAt = nowMs();
       for (let leg = 0; leg < legs; leg++) {
         const a = pts[leg], b = pts[leg + 1];
         for (let i = 1; i <= segsPerLeg; i++) {
@@ -1317,8 +1367,9 @@
           stepIdx++;
           if (stepIdx < totalSteps) {
             if (compiledDurationMs !== null) {
-              // Per-step sleep, no deadline catch-up bursts (twin of the
-              // native path): bursts coalesce into one frame in the page.
+              // Per-step sleep with a 16ms floor, no catch-up bursts (twin of
+              // the native path): at 8ms pace the guest coalesces moves within
+              // a frame and intermediate events are lost. Reliability first.
               await sleep(Math.max(16, delay));
             } else if (durationMs > 0) {
               const wait = dragStartAt + durationMs * stepIdx / totalSteps - nowMs();
@@ -1482,6 +1533,7 @@
       const aim = el || deepActiveElement() || doc.body;
       if (el) aim?.focus?.();
       const sp = parseKey(act.key, act.modifiers);
+      if (sp.held) throw new Error('Press keys held together with action "press", or keyDown them one by one');
       if (sp.modKey) {
         inp.mods[sp.modKey] = true;
         keyEv(aim, 'keydown', sp, inp.mods);
@@ -1505,6 +1557,7 @@
     if (action === 'keyUp') {
       const aim = el || deepActiveElement() || doc.body;
       const sp = parseKey(act.key, act.modifiers);
+      if (sp.held) throw new Error('keyUp the held keys one by one, or use release');
       if (sp.modKey) {
         inp.mods[sp.modKey] = false;
         keyEv(aim, 'keyup', sp, inp.mods);
@@ -1528,6 +1581,7 @@
       const repeat = Math.max(1, Math.min(50, Math.round(Number(act.repeat)) || 1));
       const holdMs = Math.max(0, Math.min(5000, Number(act.holdMs) || 0));
       const m = mergeMods(inp.mods, sp.mods);
+      for (const h of sp.held || []) keyEv(aim, 'keydown', h, m);
       for (let i = 0; i < repeat; i++) {
         const added = [];
         for (const mk of ['ctrl', 'shift', 'alt', 'meta']) {
@@ -1548,6 +1602,7 @@
         }
         if (!act.fast && i < repeat - 1) await sleep(10);
       }
+      for (const h of (sp.held || []).reverse()) keyEv(aim, 'keyup', h, m);
       return { found: true, acted: true, repeat, ...base, ...state() };
     }
     if (action === 'scroll') {
@@ -1623,7 +1678,8 @@
       if (t === 'undefined') return null;
       if (t === 'number') return Number.isFinite(v) ? v : String(v);
       if (t === 'bigint') return v.toString();
-      if (t === 'string' || t === 'boolean') return v;
+      if (t === 'boolean') return v;
+      if (t === 'string') return v.length > 100000 ? v.slice(0, 100000) + '…[truncated]' : v;
       if (t === 'symbol') return String(v);
       if (t === 'function') return { __function: v.name || 'anonymous' };
       if (v instanceof Date) return { __date: isNaN(v.getTime()) ? null : v.toISOString() };
@@ -1682,7 +1738,8 @@
       if (t === 'undefined') return null;
       if (t === 'number') return Number.isFinite(v) ? v : String(v);
       if (t === 'bigint') return v.toString();
-      if (t === 'string' || t === 'boolean') return v;
+      if (t === 'boolean') return v;
+      if (t === 'string') return v.length > 100000 ? v.slice(0, 100000) + '…[truncated]' : v;
       if (t === 'symbol') return String(v);
       if (t === 'function') return { __function: v.name || 'anonymous' };
       if (v instanceof Date) return { __date: isNaN(v.getTime()) ? null : v.toISOString() };

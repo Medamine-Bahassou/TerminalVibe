@@ -81,6 +81,7 @@ let agentControl = null;
 const agentRequests = new Map();
 const pendingSecretRequests = new Map();
 let agentCapsCache = null; // { sender, caps }
+let agentCapsInflight = null; // { sender, promise } — coalesces concurrent cold-caps probes into one list RPC
 const agentCapsWatched = new WeakSet();
 ipcMain.on('agent:result', (event, payload) => {
   const { id, result, error } = payload || {};
@@ -117,7 +118,7 @@ function clearPendingSecrets(reason = 'Secret request cancelled') {
   }
 }
 async function dispatchAgentRequest(request) {
-  if (!request || !['list', 'launch', 'read', 'send', 'focus', 'arrange', 'resize', 'place', 'navigate', 'act', 'evaluate', 'screenshot', 'closeTab', 'secret-request', 'secret-list', 'secret-exec'].includes(request.method)) throw new Error('Unknown method');
+  if (!request || !['list', 'launch', 'read', 'send', 'focus', 'arrange', 'resize', 'place', 'navigate', 'act', 'actAbort', 'evaluate', 'screenshot', 'closeTab', 'secret-request', 'secret-list', 'secret-exec'].includes(request.method)) throw new Error('Unknown method');
   if (request.method === 'secret-list') {
     const paneId = typeof request.params?.paneId === 'string' && request.params.paneId.trim() ? request.params.paneId.trim() : null;
     return { secrets: getSecretStore().listNames(paneId) };
@@ -133,17 +134,17 @@ async function dispatchAgentRequest(request) {
     }
   }
   const sender = mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents : null;
-  if (!sender || sender.isDestroyed() || sender.isLoading()) throw new Error('Main window is not ready');
+  if (!sender || sender.isDestroyed() || sender.isLoadingMainFrame()) throw new Error('Main window is not ready');
   if (!agentCapsWatched.has(sender)) {
     agentCapsWatched.add(sender);
-    const drop = () => { if (agentCapsCache?.sender === sender) agentCapsCache = null; };
+    const drop = () => { if (agentCapsCache?.sender === sender) agentCapsCache = null; if (agentCapsInflight?.sender === sender) agentCapsInflight = null; };
     sender.on('did-start-navigation', (_e, _u, isInPlace) => { if (!isInPlace) drop(); });
     sender.on('did-finish-load', drop);
     sender.on('render-process-gone', drop);
     sender.on('destroyed', drop);
   }
   const sendRenderer = req => new Promise((resolve, reject) => {
-    if (sender.isDestroyed() || sender.isLoading()) return reject(new Error('Main window is not ready'));
+    if (sender.isDestroyed() || sender.isLoadingMainFrame()) return reject(new Error('Main window is not ready'));
     const id = require('crypto').randomUUID();
     const longBrowser = req.method === 'evaluate' || req.method === 'screenshot'
       || (req.method === 'act' && (Array.isArray(req.params?.steps) || req.params?.action === 'waitFor' || req.params?.action === 'drag' || req.params?.action === 'type' || req.params?.action === 'upload'))
@@ -159,10 +160,13 @@ async function dispatchAgentRequest(request) {
     if (req.method === 'list' && request.method !== 'list' && agentCapsCache?.sender === sender) {
       return { capabilities: agentCapsCache.caps };
     }
+    if (req.method === 'list' && request.method !== 'list' && agentCapsInflight?.sender === sender) {
+      return agentCapsInflight.promise;
+    }
     if (req.method === 'secret-request') {
       const parsed = validateSecretRequestParams(req.params);
       return new Promise((resolve, reject) => {
-        if (sender.isDestroyed() || sender.isLoading()) return reject(new Error('Main window is not ready'));
+        if (sender.isDestroyed() || sender.isLoadingMainFrame()) return reject(new Error('Main window is not ready'));
         const id = require('crypto').randomUUID();
         const timer = setTimeout(() => {
           pendingSecretRequests.delete(id);
@@ -175,6 +179,15 @@ async function dispatchAgentRequest(request) {
     }
     if (req.method === 'launch') {
       return sendRenderer({ ...req, params: getSecretStore().prepareLaunch(req.params) });
+    }
+    const isCapsProbe = req.method === 'list' && request.method !== 'list';
+    if (isCapsProbe) {
+      const probe = sendRenderer(req).then(res => {
+        if (res?.capabilities && typeof res.capabilities === 'object' && agentCapsInflight?.promise === probe) agentCapsCache = { sender, caps: res.capabilities };
+        return res?.capabilities ? { capabilities: res.capabilities } : res;
+      }).finally(() => { if (agentCapsInflight?.promise === probe) agentCapsInflight = null; });
+      agentCapsInflight = { sender, promise: probe };
+      return probe;
     }
     const res = await sendRenderer(req);
     if (req.method === 'list' && res?.capabilities && typeof res.capabilities === 'object') {
@@ -2355,10 +2368,10 @@ ipcMain.handle('browser:read', async (event, id, options = {}) => {
   const payload = JSON.stringify(options);
   const key = '__tvSnap2';
   if (guest._tvSnapReady) {
-    const hit = await execGuest(guest, `(p=>{try{const r=window.${key};return r?Promise.resolve().then(()=>r(document,p)).catch(e=>({__tvError:String(e&&e.stack||e)})):{__tvInit:1}}catch(e){return{__tvError:String(e&&e.stack||e)}}})(${payload})`, 30000);
+    const hit = await execGuest(guest, `(p=>{try{const r=window.${key};return r?Promise.resolve(p.settle&&(window.__tvSettle?window.__tvSettle(p.settle):new Promise(d=>setTimeout(d,25)))).then(()=>r(document,p)).catch(e=>({__tvError:String(e&&e.stack||e)})):{__tvInit:1}}catch(e){return{__tvError:String(e&&e.stack||e)}}})(${payload})`, 30000);
     if (!hit || hit.__tvInit !== 1) return hit;
   }
-  const out = await execGuest(guest, `(p=>{try{const f=(${src});window.${key}=f;return Promise.resolve().then(()=>f(document,p)).catch(e=>({__tvError:String(e&&e.stack||e)}))}catch(e){return{__tvError:String(e&&e.stack||e)}}})(${payload})`, 30000);
+  const out = await execGuest(guest, `(p=>{try{const f=(${src});window.${key}=f;return Promise.resolve(p.settle&&(window.__tvSettle?window.__tvSettle(p.settle):new Promise(d=>setTimeout(d,25)))).then(()=>f(document,p)).catch(e=>({__tvError:String(e&&e.stack||e)}))}catch(e){return{__tvError:String(e&&e.stack||e)}}})(${payload})`, 30000);
   guest._tvSnapReady = true;
   if (!guest._tvCacheHooked) {
     guest._tvCacheHooked = true;
@@ -2388,10 +2401,10 @@ ipcMain.handle('browser:act', async (event, id, act = {}) => {
   const gesture = ['click', 'dblclick', 'mouseDown', 'mouseUp', 'drag', 'wheel', 'press', 'keyDown', 'keyUp', 'paste', 'select', 'check', 'upload'].includes(act?.action)
     || (act?.action === 'type' && act?.submit === true);
   if (guest._tvActReady) {
-    const hit = await execGuest(guest, `(p=>{try{const r=window.${key};return r?Promise.resolve().then(()=>r(document,p)).catch(e=>({__tvError:String(e&&e.stack||e)})):{__tvInit:1}}catch(e){return{__tvError:String(e&&e.stack||e)}}})(${payload})`, 120000, gesture);
+    const hit = await execGuest(guest, `(p=>{try{const r=window.${key};return r?Promise.resolve(p.settle&&(window.__tvSettle?window.__tvSettle(p.settle):new Promise(d=>setTimeout(d,25)))).then(()=>r(document,p)).catch(e=>({__tvError:String(e&&e.stack||e)})):{__tvInit:1}}catch(e){return{__tvError:String(e&&e.stack||e)}}})(${payload})`, 120000, gesture);
     if (!hit || hit.__tvInit !== 1) return hit;
   }
-  const out = await execGuest(guest, `(p=>{try{const f=(${src});window.${key}=f;return Promise.resolve().then(()=>f(document,p)).catch(e=>({__tvError:String(e&&e.stack||e)}))}catch(e){return{__tvError:String(e&&e.stack||e)}}})(${payload})`, 120000, gesture);
+  const out = await execGuest(guest, `(p=>{try{const f=(${src});window.${key}=f;return Promise.resolve(p.settle&&(window.__tvSettle?window.__tvSettle(p.settle):new Promise(d=>setTimeout(d,25)))).then(()=>f(document,p)).catch(e=>({__tvError:String(e&&e.stack||e)}))}catch(e){return{__tvError:String(e&&e.stack||e)}}})(${payload})`, 120000, gesture);
   guest._tvActReady = true;
   if (!guest._tvCacheHooked) {
     guest._tvCacheHooked = true;
@@ -2409,9 +2422,16 @@ async function execGuest(wc, program, timeoutMs = 15000, userGesture = false) {
   const ms = Math.max(100, Math.min(120000, Number.isFinite(timeoutMs) ? timeoutMs : 15000));
   let timer = 0;
   const timeout = new Promise((_, rej) => { timer = setTimeout(() => rej(new Error(`Browser evaluate timed out after ${ms}ms; the guest page may be busy or navigated away`)), ms); });
+  // A page that goes away while the code runs never answers: fail once the new one is up
+  // (plus a moment for a reply already on its way) instead of waiting out the timeout.
+  let onNav, navTimer = 0;
+  const lost = new Promise((_, rej) => {
+    onNav = () => { navTimer = setTimeout(() => rej(new Error('The page changed during the call; run it again on the new page')), 100); };
+    wc.on?.('did-navigate', onNav);
+  });
   try {
-    return await Promise.race([wc.executeJavaScript(program, userGesture), timeout]);
-  } finally { clearTimeout(timer); }
+    return await Promise.race([wc.executeJavaScript(program, userGesture), timeout, lost]);
+  } finally { clearTimeout(timer); clearTimeout(navTimer); wc.off?.('did-navigate', onNav); }
 }
 function execGuestView(event, target) {
   if (!mainWindow || event.sender !== mainWindow.webContents) throw new Error('Unauthorized browser actor');
@@ -2489,6 +2509,7 @@ function deliverForwardedGuestKey(wc, input) {
     try { host.sendInputEvent({ type: 'char', keyCode: text, modifiers: mods }); } catch {}
   }
 }
+const takeoverSignalAt = new WeakMap();
 function blockedGuestKeyGuard(wc, event, input) {
   const mod = _browserInputMod;
   if (mod?.isSyntheticDispatch?.(wc)) return false; // agent's own keys: pass
@@ -2496,6 +2517,19 @@ function blockedGuestKeyGuard(wc, event, input) {
     event.preventDefault();
     forwardGuestKeyToHost(wc, input);
     return true;
+  }
+  // Physical takeover (DeskDive): a real mouse press on an agent-blocked guest
+  // means the user's hands are on the page — signal the renderer to latch
+  // takeover + release held agent inputs. The click itself still reaches the
+  // page (not prevented); agent acts stop at the next step boundary.
+  if (mod?.isAgentBlocked?.(wc) && input.type === 'mouseDown') {
+    const now = Date.now();
+    if (now - (takeoverSignalAt.get(wc) || 0) > 1000) {
+      takeoverSignalAt.set(wc, now);
+      let host = wc.hostWebContents;
+      if (!host || host.isDestroyed()) { try { host = BrowserWindow.fromWebContents(wc)?.webContents; } catch {} }
+      if (host && !host.isDestroyed()) host.send('browser:takeover', { webContentsId: wc.id });
+    }
   }
   return false;
 }
@@ -2552,6 +2586,11 @@ ipcMain.handle('browser:input', async (event, target, op) => {
     else if (flushTimer) { clearTimeout(flushTimer); flushTimer = 0; }
   }
 });
+ipcMain.handle('browser:input-abort', async (event, target) => {
+  const wc = resolveAgentGuest(event, target);
+  browserInputMod().abortInput?.(wc);
+  return { aborted: true };
+});
 // Renderer pushes the agent-lock blocked state per guest (see attachAgentCursor).
 ipcMain.on('browser:agent-lock', (event, target, blocked) => {
   try {
@@ -2559,7 +2598,7 @@ ipcMain.on('browser:agent-lock', (event, target, blocked) => {
     browserInputMod().setAgentBlocked(wc, blocked === true);
   } catch {}
 });
-ipcMain.handle('browser:capture', async (event, target, opts = {}) => {
+async function captureBrowserPageNow(event, target, opts = {}) {
   const wc = resolveAgentGuest(event, target);
   const format = opts?.format === 'png' ? 'png' : 'jpeg';
   const quality = Math.max(10, Math.min(100, Math.round(Number(opts?.quality)) || 65));
@@ -2579,6 +2618,14 @@ ipcMain.handle('browser:capture', async (event, target, opts = {}) => {
   // unavailable display surface / empty frame); retry up to 3 times with 30ms backoff.
   // A wedged guest makes capturePage hang forever: bound the whole capture by a deadline.
   const timeoutMs = Math.max(1000, Math.min(60000, Number.isFinite(Number(opts?.timeoutMs)) && opts.timeoutMs !== undefined ? Number(opts.timeoutMs) : 12000));
+  // Viewport/DPR probe fired NOW (guest-side, concurrent with capture+encode in
+  // main) instead of as a sequential round-trip after the encode. The 600ms
+  // race is applied at AWAIT time below (not from creation): capture retries
+  // must not eat the probe budget, and a busy guest (game loop, loading) whose
+  // eval queues for seconds falls back to derivation instead of stalling.
+  const vpPromise = typeof wc.executeJavaScript === 'function'
+    ? wc.executeJavaScript('({ w: window.innerWidth, h: window.innerHeight, dpr: window.devicePixelRatio || 1 })').catch(() => null)
+    : Promise.resolve(null);
   let deadline = Date.now() + timeoutMs;
   let timeoutRetried = false;
   let img;
@@ -2609,26 +2656,48 @@ ipcMain.handle('browser:capture', async (event, target, opts = {}) => {
   }
   if (img.isEmpty()) throw new Error('Browser page has no painted frame yet');
   const orig = img.getSize();
+  const origImg = img;
   if (orig.width > maxWidth) img = img.resize({ width: maxWidth, quality: 'good' });
-  const sz = img.getSize();
-  const buf = format === 'png' ? img.toPNG() : img.toJPEG(quality);
+  let sz = img.getSize();
+  let buf = format === 'png' ? img.toPNG() : img.toJPEG(quality);
+  // Byte-budget shrink loop (DeskDive realtime pattern): when maxBytes is set
+  // and the JPEG overshoots, re-encode at 3/4 size from the ORIGINAL capture
+  // (never stack resizes), max 3 rounds, stopping early if it stops shrinking.
+  const maxBytes = Number(opts?.maxBytes);
+  if (format !== 'png' && Number.isFinite(maxBytes) && maxBytes > 0 && buf && typeof buf.length === 'number') {
+    let curW = sz.width;
+    for (let round = 0; round < 3 && buf.length > maxBytes && curW > 100; round++) {
+      curW = Math.max(100, Math.floor(curW * 0.75));
+      const sized = orig.width > curW ? origImg.resize({ width: curW, quality: 'good' }) : origImg;
+      const nbuf = sized.toJPEG(quality);
+      if (!nbuf || nbuf.length >= buf.length) break;
+      img = sized; sz = sized.getSize(); buf = nbuf;
+    }
+  }
   // Coordinate contract for the agent: image px per CSS px ("scale") must be
   // explicit, not derivable-by-guessing. Under a clip, `viewport` stays the FULL
   // guest viewport (asked of the guest, best-effort) and the clip is echoed in
   // CSS px as `rect`; fall back to the capture-size derivation when unavailable.
   let guestVp = null;
   try {
-    if (typeof wc.executeJavaScript === 'function') {
-      const info = await Promise.race([
-        wc.executeJavaScript('({ w: window.innerWidth, h: window.innerHeight, dpr: window.devicePixelRatio || 1 })'),
-        new Promise(resolve => setTimeout(() => resolve(null), 2000)),
-      ]);
-      if (info && Number.isFinite(Number(info.w)) && Number(info.w) > 0 && Number.isFinite(Number(info.h)) && Number(info.h) > 0) {
-        guestVp = { w: Math.round(Number(info.w)), h: Math.round(Number(info.h)), dpr: Number(info.dpr) > 0 ? Number(info.dpr) : 1 };
-      }
+    const info = await Promise.race([
+      vpPromise,
+      new Promise(resolve => setTimeout(() => resolve(null), 600)),
+    ]);
+    if (info && Number.isFinite(Number(info.w)) && Number(info.w) > 0 && Number.isFinite(Number(info.h)) && Number(info.h) > 0) {
+      guestVp = { w: Math.round(Number(info.w)), h: Math.round(Number(info.h)), dpr: Number(info.dpr) > 0 ? Number(info.dpr) : 1 };
     }
   } catch { guestVp = null; }
-  const viewport = guestVp ? { w: guestVp.w, h: guestVp.h } : { w: Math.round(orig.width / zoom), h: Math.round(orig.height / zoom) };
+  // Fallback derivation: orig/zoom conflates DPR on clipped captures (orig is
+  // clip-sized), so for clips prefer the view's own DIP size over zoom.
+  let fallbackVp = { w: Math.round(orig.width / zoom), h: Math.round(orig.height / zoom) };
+  if (!guestVp && captureRect) {
+    try {
+      const gs = typeof wc.getSize === 'function' ? wc.getSize() : null;
+      if (gs && gs.width > 0 && gs.height > 0) fallbackVp = { w: Math.max(1, Math.round(gs.width / zoom)), h: Math.max(1, Math.round(gs.height / zoom)) };
+    } catch {}
+  }
+  const viewport = guestVp ? { w: guestVp.w, h: guestVp.h } : fallbackVp;
   const rectCss = captureRect ? {
     x: Math.round(captureRect.x / zoom), y: Math.round(captureRect.y / zoom),
     width: Math.max(1, Math.round(captureRect.width / zoom)), height: Math.max(1, Math.round(captureRect.height / zoom)),
@@ -2636,8 +2705,30 @@ ipcMain.handle('browser:capture', async (event, target, opts = {}) => {
   const cssCaptureW = rectCss ? rectCss.width : viewport.w;
   const scale = cssCaptureW > 0 ? Math.round((sz.width / cssCaptureW) * 10000) / 10000 : zoom;
   const dpr = guestVp?.dpr;
-  return {
-    data: buf.toString('base64'),
+  // DeskDive-style since_observation dedup: every capture carries a content hash;
+  // a caller passing the last hash back gets {unchanged:true} with no image
+  // payload when the frame is byte-identical (polling loops on static pages).
+  let hash = null;
+  try {
+    if (buf && typeof buf.length === 'number') {
+      // Dependency-free FNV-1a pair over the encoded bytes. Typed arrays are
+      // detected via ArrayBuffer.isView (realm-safe); strings feed BOTH bytes
+      // of each UTF-16 code unit (no 8-bit truncation collisions). Production
+      // bufs are Buffers; the string path only serves test doubles.
+      let h1 = 0x811c9dc5, h2 = (0x01000193 ^ buf.length) >>> 0;
+      const feed = b => {
+        h1 = Math.imul(h1 ^ b, 0x01000193) >>> 0;
+        h2 = Math.imul(h2 ^ (b + 1), 0x85ebca6b) >>> 0;
+      };
+      if (typeof buf === 'string') {
+        for (let i = 0; i < buf.length; i++) { const c = buf.charCodeAt(i); feed(c & 0xff); feed((c >> 8) & 0xff); }
+      } else if (ArrayBuffer.isView(buf)) {
+        for (let i = 0; i < buf.length; i++) feed(buf[i]);
+      }
+      if (h1 !== null) hash = h1.toString(16).padStart(8, '0') + h2.toString(16).padStart(8, '0');
+    }
+  } catch {}
+  const meta = {
     mimeType: format === 'png' ? 'image/png' : 'image/jpeg',
     width: sz.width, height: sz.height,
     viewport,
@@ -2645,6 +2736,7 @@ ipcMain.handle('browser:capture', async (event, target, opts = {}) => {
     scale,
     ...(dpr ? { dpr } : {}),
     ...(rectCss ? { clipped: true, rect: rectCss } : {}),
+    ...(hash ? { hash } : {}),
     coords: {
       viewport,
       image: { w: sz.width, h: sz.height },
@@ -2652,8 +2744,30 @@ ipcMain.handle('browser:capture', async (event, target, opts = {}) => {
       zoom,
       ...(dpr ? { dpr } : {}),
       ...(rectCss ? { rect: rectCss } : {}),
+      ...(hash ? { hash } : {}),
     },
   };
+  if (hash && typeof opts?.sinceHash === 'string' && opts.sinceHash === hash) return { ...meta, unchanged: true };
+  return { data: buf.toString('base64'), ...meta };
+}
+// Single-flight: identical concurrent captures (same target+opts) share ONE
+// capturePage+encode instead of piling parallel captures onto a busy compositor
+// (DeskDive latest-only coalescing). Different opts still run independently.
+const captureFlights = new Map();
+ipcMain.handle('browser:capture', async (event, target, opts = {}) => {
+  let key = null;
+  try { key = JSON.stringify([target, opts?.format, opts?.quality, opts?.maxWidth, opts?.rect, opts?.sinceHash, opts?.maxBytes, opts?.timeoutMs]); } catch {}
+  if (key) {
+    const existing = captureFlights.get(key);
+    if (existing) return existing;
+  }
+  const run = captureBrowserPageNow(event, target, opts);
+  if (key) {
+    captureFlights.set(key, run);
+    const clear = () => { if (captureFlights.get(key) === run) captureFlights.delete(key); };
+    run.then(clear, clear);
+  }
+  return run;
 });
 // A browser tab's DevTools render in a native view laid over the tab's drawer
 // placeholder. Not a second <webview>: a webview-hosted DevTools frontend loads
@@ -3037,6 +3151,7 @@ app.whenReady().then(async () => {
       // Page zoom, as in Chrome: Ctrl+wheel and Ctrl+= / Ctrl+- / Ctrl+0 (level steps of 0.5, factor 1.2^level).
       // The tab's toolbar shows the level (its zoom indicator), so it hears about each change.
       const zoomBy = d => {
+        if (browserInputMod().sharesAppZoom(wc)) return;
         const level = d ? Math.max(-5, Math.min(5, wc.getZoomLevel() + d)) : 0;
         wc.setZoomLevel(level);
         const host = wc.hostWebContents;
