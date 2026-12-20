@@ -108,7 +108,7 @@ app.whenReady().then(async () => {
     const click = await act({action:'click', target:{text:'Go'}});
     check(click.acted, 'Click by text failed: ' + JSON.stringify(click));
     check(entry._pulse === 'click', 'Cursor pulse not fired for click');
-    check(entry._aim && entry._aim.viewport && entry._aim.label === 'Click' && entry._aim.rect && entry._aim.rect.width > 0, 'Cursor did not aim at the button: ' + JSON.stringify(entry._aim));
+    check(entry._aim && entry._aim.viewport && entry._aim.label === 'Click Go' && entry._aim.rect && entry._aim.rect.width > 0, 'Cursor did not aim at the button: ' + JSON.stringify(entry._aim));
     check(typeof entry._follow === 'function', 'Cursor did not anchor to its target for scroll-following');
     check(await guest('window.counter') === 1, 'Guest click counter did not move');
 
@@ -152,7 +152,7 @@ app.whenReady().then(async () => {
     check(chatSnap.accessible && chatSnap.via === 'chat-panel' && chatSnap.controls[0].ref === 'c0', 'Chat-panel read failed: ' + JSON.stringify(chatSnap).slice(0, 200));
     const chatClick = await chatAct({action:'click', target:{selector:'#go'}});
     check(chatClick.acted && chatClick.via === 'chat-panel', 'Chat-panel click failed: ' + JSON.stringify(chatClick));
-    check(panelPage._pulse === 'click' && panelPage._aim && panelPage._aim.label === 'Click', 'Panel cursor did not dive');
+    check(panelPage._pulse === 'click' && panelPage._aim && /^Click( |$)/.test(panelPage._aim.label), 'Panel cursor did not dive');
     check(panelPage._hideCalls === 0, 'Panel cursor hid between workflow steps');
     check(await guest('window.counter') === 2, 'Panel click did not reach the page');
     // Multi-tab panel routing: tabId activates + targets the chosen tab; unknown tabId rejects; newTab creates.
@@ -741,6 +741,7 @@ app.whenReady().then(async () => {
   // Real attachAgentCursor: live drag tracking + immediate turn-end force hide.
   const cursorStart = source.indexOf('  function attachAgentCursor(');
   const cursorSrc = source.slice(cursorStart, source.indexOf('\n  // The chat pane\'s open right-panel browser page', cursorStart));
+  const barCss = fs.readFileSync(path.join(root, 'workspace.css'), 'utf8').split('\n').filter(l => l.includes('.browser-agent-bar')).join('\n');
   const cursorCheck = await win.webContents.executeJavaScript(`(async () => {
     let agentCursorLayerSeq = 0;
     const activeAgentCursorHosts = new Set();
@@ -795,12 +796,6 @@ app.whenReady().then(async () => {
     if (!lockEl || lockEl.hidden) throw new Error('Agent lock not shown while busy');
     if (!lockEl.classList.contains('is-blocking')) throw new Error('Agent lock not blocking while busy');
     if (!box.classList.contains('tv-agent-host')) throw new Error('container not marked tv-agent-host');
-    document.body.dispatchEvent(new MouseEvent('mousemove', { clientX: 10, clientY: 10, bubbles: true }));
-    await new Promise(r => setTimeout(r, 80));
-    if (!box.classList.contains('tv-agent-hover')) throw new Error('hover class not set inside working area');
-    document.body.dispatchEvent(new MouseEvent('mousemove', { clientX: 9999, clientY: 9999, bubbles: true }));
-    await new Promise(r => setTimeout(r, 80));
-    if (box.classList.contains('tv-agent-hover')) throw new Error('hover class stuck outside working area');
     lockEl.querySelector('.tv-take-btn').click();
     if (!host._tvTakeover) throw new Error('Take control did not latch takeover');
     if (!lockEl.hidden) throw new Error('Lock still visible after takeover');
@@ -813,6 +808,25 @@ app.whenReady().then(async () => {
     if (lockEl.hidden) throw new Error('Lock disappeared between workflow steps (busy=false)');
     if (!lockEl.classList.contains('is-blocking')) throw new Error('Lock not blocking between workflow steps');
     if (!host._tvAgentWorkflow || host._tvAgentExecuting) throw new Error('Workflow/executing flags wrong between steps');
+    // Hover-gated bar: hidden and inert while the pointer is away, faded in over the page.
+    const barStyle = document.createElement('style');
+    if (!${JSON.stringify(barCss)}.includes('transition:opacity 160ms ease-out')) throw new Error('Agent bar fade transition missing from workspace.css');
+    barStyle.textContent = ${JSON.stringify(barCss)} + '.browser-agent-bar{transition:none !important}'; // transitions do not advance in this hidden fixture window
+    document.head.append(barStyle);
+    box.style.left = '480px'; box.style.top = '180px';
+    const agentBar = lockEl.querySelector('.browser-agent-bar');
+    const agentBarState = () => { const s = getComputedStyle(agentBar); return s.opacity + '/' + s.visibility + '/' + s.pointerEvents; };
+    const hoverAt = async (x, y) => { document.dispatchEvent(new MouseEvent('mousemove', { clientX: x, clientY: y })); await new Promise(r => setTimeout(r, 350)); };
+    const br = box.getBoundingClientRect();
+    await hoverAt(Math.max(0, br.left - 40), Math.max(0, br.top - 40));
+    if (box.classList.contains('tv-agent-hover')) throw new Error('Agent hover class stuck on outside the page');
+    if (agentBarState() !== '0/hidden/none') throw new Error('Agent bar not hidden away from the page: ' + agentBarState() + ' hover=' + box.matches(':hover') + ' barFocus=' + agentBar.matches(':focus-within'));
+    await hoverAt(br.left + br.width / 2, br.top + br.height / 2);
+    if (!box.classList.contains('tv-agent-hover')) throw new Error('Agent hover class missing over the page');
+    if (agentBarState() !== '1/visible/auto') throw new Error('Agent bar not shown over the page: ' + agentBarState());
+    await hoverAt(Math.max(0, br.left - 40), Math.max(0, br.top - 40));
+    if (box.classList.contains('tv-agent-hover')) throw new Error('Agent hover class stuck after leaving the page');
+    if (agentBarState() !== '0/hidden/none') throw new Error('Agent bar did not fade away: ' + agentBarState());
     host._hideAgentCursor(true, { force: true });
     if (!lockEl.hidden) throw new Error('Lock still visible after workflow finish');
     if (host._tvAgentWorkflow) throw new Error('Workflow flag stuck after finish');
@@ -824,6 +838,37 @@ app.whenReady().then(async () => {
     if (!layer.hidden || layer.classList.contains('show') || activeAgentCursorHosts.has(host)) {
       throw new Error('Cursor did not stay hidden after force hide');
     }
+    // The companion card: "step\\nreason", always inside the page, never under the corner bar.
+    const card = box.querySelector('.browser-agent-card'), txt = () => [...card.children].slice(1).map(e => e.textContent).join('|');
+    const cardCss = document.createElement('style');
+    cardCss.textContent = '.browser-agent-layer,.browser-agent-lock{position:absolute;inset:0}.browser-agent-cursor{position:absolute;left:0;top:0;width:0}.browser-agent-card{position:absolute;left:0;top:0;width:200px;height:60px}.browser-agent-bar{position:absolute;right:12px;bottom:12px;width:150px;height:36px}[data-agent-bar=left] .browser-agent-bar{right:auto;left:12px}[data-agent-bar=top] .browser-agent-bar{bottom:auto;top:12px}[hidden]{display:none}';
+    document.head.append(cardCss);
+    for (const width of [380, 900]) {
+      box.style.width = width + 'px';
+      host._setAgentBusy(true);
+      for (const x of [5, width / 2, width - 5]) for (const y of [5, 150, 295]) {
+        host._liveAgentCursor({ kind: 'dragStart', x, y, zoom: 1, label: 'Click Search\\nBoth cities are set.' });
+        const b = box.getBoundingClientRect(), c = card.getBoundingClientRect(), q = box.querySelector('.browser-agent-bar').getBoundingClientRect();
+        const at = width + ':' + x + ',' + y;
+        if (c.left < b.left || c.right > b.right || c.top < b.top || c.bottom > b.bottom) throw new Error('Card left the page at ' + at);
+        if (c.left < q.right && c.right > q.left && c.top < q.bottom && c.bottom > q.top) throw new Error('Card under the control bar at ' + at);
+      }
+      if (txt() !== 'Click Search|Both cities are set.') throw new Error('Card text: ' + txt());
+      host._hideAgentCursor(true, { force: true });
+    }
+    // Failure, then finish: the card stays to say how it ended, but the page is free at once.
+    host._setAgentBusy(true);
+    host._liveAgentCursor({ kind: 'click', x: 50, y: 50, zoom: 1, label: 'Click Book' });
+    if (txt() !== 'Click Book|') throw new Error('An earlier reason stuck: ' + txt());
+    host._agentStepFailed('Click Book\\nwhy', 'A banner covers it');
+    if (txt() !== 'Couldn’t click Book|A banner covers it') throw new Error('Failure card: ' + txt());
+    host._setAgentBusy(false);
+    host._hideAgentCursor(true, { done: { summary: 'Found 4 trains.' } });
+    if (txt() !== 'Done|Found 4 trains.' || layer.hidden) throw new Error('Done card: ' + txt());
+    if (!lockEl.hidden || host._tvAgentWorkflow) throw new Error('Page still locked while the done card shows');
+    host._hideAgentCursor(true, { force: true });
+    if (layer.classList.contains('show')) throw new Error('Turn end did not take the done card away');
+    cardCss.remove();
     return 'PASS: live drag cursor tracking and turn-end force hide';
   })()`);
   console.log(cursorCheck);

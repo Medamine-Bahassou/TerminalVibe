@@ -7,6 +7,7 @@
   // instead of leaving the app stuck forever.
   window.__tvAppJsRan = true;
 
+  const agentFocusShield = setupAgentFocusShield(); // before any other focus/blur listener: it must see those events first
   setupAppTooltips();
 
   // Declared up front: sidebar toggles run during boot, before the resize section.
@@ -73,6 +74,7 @@
       if (document.hidden) return;
       if (!_browserTabExists()) { _syncBrowserFocusPoll(); return; }
       const ae = document.activeElement;
+      if (agentLockedGuest(ae)) return; // an agent click, not the user entering the page
       if (ae && (ae.tagName === 'IFRAME' || ae.tagName === 'WEBVIEW')) {
         if (ae !== _lastActiveIframe) {
           _lastActiveIframe = ae;
@@ -83,6 +85,90 @@
         _lastActiveIframe = null;
       }
     }, 100);
+  }
+
+  // A browser page only the agent can be focusing: the user is locked out of it (attachAgentCursor), was until a
+  // moment ago, or unlocked it and then went to another tab.
+  function agentLockedGuest(el) {
+    const box = el?.matches?.('webview.browser-surface, webview.cfp-webview') && el.closest('.tv-agent-host');
+    return !!box && (box.classList.contains('tv-agent-locked') || box._tvShieldUntil > Date.now()
+      || (box.classList.contains('tv-agent-working') && !el.checkVisibility({ visibilityProperty: true, opacityProperty: true })));
+  }
+  // Chromium focuses a <webview> on every injected mouse press, and nothing on the guest or the element prevents it.
+  // The app would see the user leave (blur) and enter the page (focus): menus close, the composer loses the caret,
+  // the page's tab becomes the active one. While a page is locked, hide that round trip from every other listener
+  // and put focus back as soon as the webview reports it. Earlier is too early: the document then stays unfocused.
+  // A press that lands during the way back takes focus without any report, hence the re-check.
+  function setupAgentFocusShield() {
+    let last = null;  // the app element the user is in
+    let held = null;  // focus events hidden from the app: [target, type]
+    let guest = null; // the locked page that took focus
+    let timer = 0, retry = 0, tries = 0;
+    const anyLocked = () => [...document.querySelectorAll('.tv-agent-host webview')].some(agentLockedGuest);
+    const settle = () => {
+      const events = held; held = guest = null; tries = 0; clearTimeout(timer); clearTimeout(retry);
+      const at = document.activeElement;
+      if (!events || agentLockedGuest(at)) return;
+      if (last !== at && document.hasFocus()) last = null;
+      // Focus didn't come back: the user really left the field or the window, so the app hears about it after all.
+      for (const [target, type] of events) {
+        if (!document.hasFocus() || (target !== window && target !== at)) target.dispatchEvent(new FocusEvent(type, { bubbles: type === 'focusout' }));
+      }
+    };
+    const giveBack = () => {
+      last = appElement() || last; // focused by the app while the document had no focus
+      guest.blur();
+      if (last?.isConnected && last.checkVisibility()) last.focus({ preventScroll: true });
+    };
+    const recheck = () => {
+      if (agentLockedGuest(document.activeElement)) guest = document.activeElement;
+      if (!guest || document.hasFocus() || ++tries > 6) return;
+      guest.focus({ preventScroll: true });
+      giveBack();
+    };
+    const hide = (e, ms = 250) => {
+      e.stopImmediatePropagation();
+      clearTimeout(timer); timer = setTimeout(settle, ms);
+      clearTimeout(retry); retry = setTimeout(recheck, 30);
+    };
+    // A key pressed in the few ms before the webview reports its focus lands on <body>: it belongs to the user's field.
+    const onKeydown = e => {
+      const at = document.activeElement;
+      if (!e.isTrusted || !agentLockedGuest(at) || !last?.isConnected || !last.checkVisibility()) return;
+      held ||= []; guest = at;
+      hide(e);
+      last.focus({ preventScroll: true }); // the character that follows the keydown goes there by itself
+      const { key, code, keyCode, location, repeat, ctrlKey, shiftKey, altKey, metaKey } = e;
+      if (!last.dispatchEvent(new KeyboardEvent('keydown', { key, code, keyCode, which: keyCode, location, repeat, ctrlKey, shiftKey, altKey, metaKey, bubbles: true, cancelable: true, composed: true }))) e.preventDefault();
+    };
+    const onFocusEvent = e => {
+      const t = e.target;
+      if (e.type === 'blur' || e.type === 'focusout') {
+        if (!e.isTrusted || t?.tagName === 'WEBVIEW' || e.relatedTarget) return;
+        if (!held && !anyLocked()) { if (e.type === 'focusout' && document.hasFocus()) last = null; return; }
+        (held ||= []).push([t, e.type]);
+        // Still focused: either the user clicked an empty spot, or the first sign of an agent click. Wait for the next.
+        hide(e, document.hasFocus() ? 60 : 250);
+      } else if (agentLockedGuest(t)) {
+        held ||= [];
+        hide(e);
+        if (e.type !== 'focus') return;
+        guest = t;
+        giveBack();
+      } else if (held && (t === window || t === last)) {
+        hide(e); // focus coming back to where it was
+        if (e.type === 'focusin') settle();
+      } else if (e.type === 'focusin' && t?.tagName !== 'WEBVIEW') last = t;
+    };
+    for (const type of ['blur', 'focusout', 'focus', 'focusin']) window.addEventListener(type, onFocusEvent, true);
+    window.addEventListener('keydown', onKeydown, true);
+    const appElement = () => { const at = document.activeElement; return at && at !== document.body && at.tagName !== 'WEBVIEW' ? at : null; };
+    return {
+      // The user went to a locked page: it can't take the keyboard, and the pane they left must not keep it.
+      leave() { last = null; appElement()?.blur(); },
+      // A tab switch focused its terminal or composer. During an agent click the document has no focus, so no event says so.
+      enter() { last = appElement() || last; },
+    };
   }
 
   // Permanently remove native tooltip sources before any settings boot.
@@ -1340,6 +1426,10 @@
 
   function focusSlot(entry) {
     if (!entry || !entry.el) return;
+    // Focus never switches tabs (activateTerminal does): a page in a hidden tab can take focus on its own, and
+    // following it would leave the tab bar showing one tab and the app working in another.
+    if (entry.el.style.display === 'none') return;
+    if (entry.type === 'browser' && agentLockedGuest(entry.browserContainer?.querySelector('webview.browser-surface'))) agentFocusShield.leave();
     clearSlotFocus();
     entry.el.classList.add('focused');
     focusedSlotId = entry.el.id;
@@ -1467,6 +1557,11 @@
     window.electronAPI.onBrowserDevToolsToggle?.(id => browserTabOfPage(id)?._toggleDevTools?.());
     window.electronAPI.onBrowserFind?.(id => { const t = browserTabOfPage(id); if (t) openBrowserFind(t); });
     window.electronAPI.onBrowserHistory?.(id => browserTabOfPage(id)?._toggleHistory?.());
+    window.electronAPI.onBrowserAudible?.(setPageAudible);
+    // A moved or recreated <webview> gets a new guest, whose old one never reported going silent.
+    document.addEventListener('dom-ready', e => {
+      try { setPageAudible(e.target.getWebContentsId(), e.target.isCurrentlyAudible()); } catch {}
+    }, true);
     window.electronAPI.onBrowserZoom?.(id => {
       const t = browserTabOfPage(id);
       if (t) t._tvRefsCache = null; // the agent's element positions are from the old layout
@@ -4217,7 +4312,7 @@
       if (active && active.el && isTermOnScreen(wsp, active.id)) {
         focusSlot(active);
         if (active.type === 'browser') { if (!active._focusUrlOnActivate) { try { active.browserContainer?.querySelector('.browser-surface')?.focus({ preventScroll: true }); } catch {} } }
-        else active.term?.focus();
+        else { active.term?.focus(); agentFocusShield.enter(); }
       }
     }
 
@@ -4237,7 +4332,7 @@
       if (active && active.el && isTermOnScreen(wsp, active.id)) {
         focusSlot(active);
         if (active.type === 'browser') { if (!active._focusUrlOnActivate) { try { active.browserContainer?.querySelector('.browser-surface')?.focus({ preventScroll: true }); } catch {} } }
-        else active.term?.focus();
+        else { active.term?.focus(); agentFocusShield.enter(); }
       }
       _syncVisibleRenderers(wsp); // layout settled + focus set: attach WebGL, blink only on focused
       updateFocusedGroup();
@@ -6196,6 +6291,7 @@
   }
 
   function syncBrowserTabIcon(entry, tab) {
+    syncTabAudioIcon(tab, entry._audible);
     const icon = tab.querySelector('.tg-tab-icon');
     if (!icon) return;
     icon.innerHTML = '<svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><circle cx="8" cy="8" r="6.5"/><ellipse cx="8" cy="8" rx="3" ry="6.5"/><line x1="1.5" y1="8" x2="14.5" y2="8"/></svg>';
@@ -6208,6 +6304,31 @@
     }, { once: true });
     icon.replaceChildren(img);
     img.src = src;
+  }
+  // The speaker after a tab's name while its page makes sound.
+  function syncTabAudioIcon(tab, on) {
+    const old = tab.querySelector('.tab-audio');
+    if (!on) { old?.remove(); return; }
+    if (old) return;
+    tab.querySelector('.tg-tab-name, .cfp-tab-name')?.insertAdjacentHTML('afterend',
+      '<i class="ph ph-speaker-high tab-audio" role="img" aria-label="Playing audio" title="Playing audio"></i>');
+  }
+  // `id`: the page's webContents id. It's a browser tab, or a web page in a chat's right panel.
+  function setPageAudible(id, on) {
+    const entry = browserTabOfPage(id);
+    if (entry) {
+      entry._audible = on;
+      document.querySelectorAll('.tg-tab[data-termid]').forEach(tab => {
+        if (tab.dataset.termid === entry.id) syncTabAudioIcon(tab, on);
+      });
+      return;
+    }
+    const page = [...document.querySelectorAll('webview.cfp-webview')]
+      .find(wv => { try { return wv.getWebContentsId() === id; } catch { return false; } })?.closest('.cfp-page');
+    if (!page?._tab) return;
+    syncTabAudioIcon(page._tab, on);
+    const owner = page.parentElement?._owner;
+    if (owner) refreshChatPanelStrips(owner); // the side chat's copy of the strip
   }
   function setBrowserTabFavicon(entry, favicons) {
     entry._favicon = (Array.isArray(favicons) ? favicons : []).find(url =>
@@ -6458,12 +6579,9 @@
       if (group) {
         const groupEl = document.getElementById('group-' + group.id);
         if (groupEl) {
-          // Update tab active state: only the old and new tabs can change.
-          const tabElFor = id => id ? groupEl.querySelector(`.tg-tab[data-termid="${id}"]`) : null;
-          const prevTabEl = tabElFor(groupPrevTermId);
-          if (prevTabEl && groupPrevTermId !== termId) prevTabEl.classList.remove('active');
-          const newTabEl = tabElFor(termId);
-          if (newTabEl) newTabEl.classList.add('active');
+          // Clear what the bar really shows, not what the model says it showed: exactly one tab is active after this.
+          groupEl.querySelectorAll('.tg-tab.active').forEach(tab => { if (tab.dataset.termid !== termId) tab.classList.remove('active'); });
+          groupEl.querySelector(`.tg-tab[data-termid="${termId}"]`)?.classList.add('active');
           activeGroupEl = groupEl;
           // Sync group color from active tab
           const activeTab = groupEl.querySelector('.tg-tab.active');
@@ -6473,11 +6591,11 @@
             groupEl.style.removeProperty('--group-tab-color');
           }
           // Toggle slot visibility + suspend/resume browser tabs. Only the
-          // previously-active and newly-active slots change visibility, so
-          // only touch those two — walking every terminal in the group (slot
+          // newly-active slot and those still shown change visibility, so
+          // only touch those — walking every terminal in the group (slot
           // lookup + _syncWebgl) made the click handler scale with tab count.
           group.terminals.forEach(t => {
-            if (t.id !== termId && t.id !== prev && t.id !== groupPrevTermId) return;
+            if (t.id !== termId && t.id !== prev && t.id !== groupPrevTermId && (!t.el || t.el.style.display === 'none')) return;
             const slot = !t.float && document.getElementById('slot-' + t.id);
             if (!slot) return;
             const isActive = t.id === termId;
@@ -6555,6 +6673,7 @@
               if (activeWsId !== wsId || wsp.activeTermId !== termId) return;
               if (t.term && !t.dead && t.el && t.el.offsetParent !== null) {
                 t.term.focus();
+                agentFocusShield.enter();
                 if (!t.threadHistory || t._cliView) fitTerm(t);
               }
             });
@@ -6938,11 +7057,7 @@
               const slot = !t.float && document.getElementById('slot-' + t.id);
               if (!slot) return;
               const isActive = t.id === group.activeTermId;
-              slot.style.display = isActive ? (t.type === 'browser' ? 'flex' : 'block') : 'none';
-              if (isActive) {
-                slot.classList.add('focused');
-                if (t.type === 'browser' && t.browserContainer) t.browserContainer.classList.add('focused');
-              }
+              slot.style.display = isActive ? (t.type === 'browser' ? 'flex' : 'block') : 'none'; // focusSlot below marks the focused one
             });
             syncGroupChatButton(groupEl, group.terminals.find(t => t.id === group.activeTermId));
           }
@@ -8665,7 +8780,7 @@
                 entry._applyAutoZoom?.();
                 if (entry._pendingFocus && (typeof urlInput === 'undefined' || document.activeElement !== urlInput)) {
                   entry._pendingFocus = false;
-                  try { surface.focus({ preventScroll: true }); } catch {}
+                  if (focusedSlotId === entry.el?.id) { try { surface.focus({ preventScroll: true }); } catch {} } // still the tab the user is in
                 }
               });
               surface.addEventListener('render-process-gone', () => { surface._guestReady = false; showLoading(false); showCrashPanel(); });
@@ -11233,13 +11348,22 @@
     // "default" effort shows the model's own default (as the composer chip does).
     const defEffort = (!opts.effort || opts.effort === 'default') && CHAT_AGENTS[id] && (chatModels(id).find(x => x.id === opts.model) || {}).defaultEffort;
     const _eff = defEffort || opts.effort;
-    const meta = [opts.model && opts.model !== 'default' ? cleanModelLabel(opts.model, true) : opts.model, _eff && _eff !== 'default' ? effortLabel(_eff) : _eff].filter(value => value && value !== 'default').join(' · ');
-    const head = name + '|' + meta;
+    const model = opts.model && opts.model !== 'default' ? cleanModelLabel(opts.model, true) : '';
+    const effort = _eff && _eff !== 'default' ? effortLabel(_eff) : '';
+    const meta = [model, effort].filter(Boolean).join(' · ');
+    const head = `${name}|${model}|${effort}`;
+    // Only the effort differs from the last header (prev): "High → Medium", without repeating the agent and model.
+    const effortHtml = (prev, cls, tip) => {
+      const cut = prev.lastIndexOf('|') + 1;
+      if (!cut || prev === head || prev.slice(0, cut) !== `${name}|${model}|`) return '';
+      const from = prev.slice(cut) || 'Default', to = effort || 'Default';
+      return `<div class="thr-seg thr-effort-switch${cls}" data-head="${escHtml(head)}" aria-label="Effort changed from ${escHtml(from)} to ${escHtml(to)}"${tip ? ` data-tip="${escHtml(tip)}"` : ''}><span class="thr-seg-name">${escHtml(from)}</span><i class="ph ph-arrow-right" aria-hidden="true"></i><span class="thr-seg-name">${escHtml(to)}</span></div>`;
+    };
     // logo + name + model · effort, for the handoff line (from → to).
     const chip = () => `<span class="thr-handoff-agent"${agent?.color ? ` style="--agent-color:${agent.color}"` : ''}>${procIconHtml(agent?.bin || '', 'ph-robot')}<span class="thr-seg-name">${escHtml(name)}</span>${meta ? `<span class="thr-seg-meta">${escHtml(meta)}</span>` : ''}</span>`;
     // Logo only, named in its tooltip: an earlier agent when several handed off.
     const logo = () => `<span class="thr-handoff-logo" data-tip="${escHtml(meta ? `${name} · ${meta}` : name)}"${agent?.color ? ` style="--agent-color:${agent.color}"` : ''}>${procIconHtml(agent?.bin || '', 'ph-robot')}</span>`;
-    return { head, chip, logo, html: (cls = '') => { const tip = clockDateTime(time); return `<div class="thr-seg${cls}" data-head="${escHtml(head)}"${tip ? ` data-tip="${escHtml(tip)}"` : ''}${agent?.color ? ` style="--agent-color:${agent.color}"` : ''}>${procIconHtml(agent?.bin || '', 'ph-robot')}<span class="thr-seg-name">${escHtml(name)}</span>${meta ? `<span class="thr-seg-meta">${escHtml(meta)}</span>` : ''}</div>`; } };
+    return { head, chip, logo, html: (cls = '', prev = '') => { const tip = clockDateTime(time); return effortHtml(prev, cls, tip) || `<div class="thr-seg${cls}" data-head="${escHtml(head)}"${tip ? ` data-tip="${escHtml(tip)}"` : ''}${agent?.color ? ` style="--agent-color:${agent.color}"` : ''}>${procIconHtml(agent?.bin || '', 'ph-robot')}<span class="thr-seg-name">${escHtml(name)}</span>${meta ? `<span class="thr-seg-meta">${escHtml(meta)}</span>` : ''}</div>`; } };
   };
   // "from, from → to" in the agent header's place: earlier agents handed their history to a new session.
   const handoffHtml = (from, to, time, cls = '') => { const tip = clockDateTime(time); return `<div class="thr-seg thr-handoff${cls}" data-head="${escHtml(to.head)}" aria-label="Context handed off"${tip ? ` data-tip="${escHtml(tip)}"` : ''}><span class="thr-handoff-from">${from.length > 1 ? from.map(x => x.logo()).join('') : from[0].chip()}</span><i class="ph ph-arrow-right" aria-hidden="true"></i>${to.chip()}</div>`; };
@@ -11252,11 +11376,12 @@
       const harness = p.options.harness || ws._usedModel?.harness;
       const h = agentHead(p.options, harness, new Date(p.at).toISOString(), harness === ws._usedModel?.harness ? ws._usedModel.model : null);
       if (h.head !== lastHead) {
+        const prev = lastHead;
         lastHead = h.head;
         // Another agent than the one that spoke last starts a new session with the history (startChatAgent):
         // show the handoff line now, as the transcript will.
         const from = ws._handoffFrom || [];
-        head = from.length && (harness !== ws._handoffFromHarness || ws._handoffNext) ? handoffHtml(from, h, p.at, ' thr-pending') : h.html(' thr-pending');
+        head = from.length && (harness !== ws._handoffFromHarness || ws._handoffNext) ? handoffHtml(from, h, p.at, ' thr-pending') : h.html(' thr-pending', prev);
       }
     }
     return head + pendingMessageHtml(p);
@@ -15259,7 +15384,8 @@
   // the language itself (segments split on pauses, transcribed in a worker). threadSettings.dictation
   // names the model; a missing one opens the #stt-models picker, which downloads it in the open (Vosk
   // into ~/.terminalvibe/models as tvmodel://, Whisper via transformers.js into the browser cache).
-  // Any chat can use Claude Code's own /voice instead (threadSettings.claudeVoice, electron/claude-voice.js).
+  // Claude chats can use Claude Code's own /voice instead (threadSettings.claudeVoice, electron/claude-voice.js);
+  // other harnesses use the local models only.
   {
     const mic = thrChip('mic'), editor = threadPart(thrPage, 'input-links');
     let voskLib = null, loaded = null, run = null, idle = 0;
@@ -15438,10 +15564,11 @@
       ['vosk-model-small-ko-0.22', 'Korean', 83], ['vosk-model-small-vn-0.4', 'Vietnamese', 32],
     ].map(([name, label, size]) => ({ name, label, size, title: name === WHISPER_MODEL ? WHISPER_ID : name })); // title: the model's exact name
     const DEF_MODEL = 'vosk-model-small-en-us-0.15';
-    const CLAUDE_VOICE = { name: 'claude-voice', label: 'Claude Code voice' };
-    // Claude Code's voice runs in its own hidden session, so any harness's chat can dictate with it
+    const CLAUDE_VOICE = { name: 'claude-voice', label: 'Claude Code voice', risk: true }; // risk: red with a badge, its use is a grey area in Anthropic's terms
+    // Claude Code's voice runs in its own hidden session and is offered only in Claude chats,
     // while Claude Code is installed (unknown until the agent scan lands: offered meanwhile).
-    const claudeVoiceOn = () => !!window.electronAPI?.claudeVoiceStart && (!_chatAgentsFound || !!_chatAgentsFound.claude);
+    const isClaudeChat = (tab = curChat()) => !!tab && chatOpts(tab).harness === 'claude';
+    const claudeVoiceOn = () => !!window.electronAPI?.claudeVoiceStart && isClaudeChat() && (!_chatAgentsFound || !!_chatAgentsFound.claude);
     const dictationChoices = () => claudeVoiceOn() ? [CLAUDE_VOICE, ...DICTATION_MODELS] : DICTATION_MODELS;
     const currentModel = () => claudeVoiceOn() && threadSettings.claudeVoice ? CLAUDE_VOICE.name : threadSettings.dictation || DEF_MODEL;
     const isReady = name => name === CLAUDE_VOICE.name || downloaded.has(name);
@@ -15487,11 +15614,12 @@
             : dl
               ? `<button type="button" class="stt-model-act" data-stt-use="${escHtml(m.name)}" title="Use ${escHtml(m.label)}" aria-label="Use ${escHtml(m.label)}"><i class="ph ph-check" aria-hidden="true"></i></button>`
               : `<button type="button" class="stt-model-act" data-stt-download="${escHtml(m.name)}" title="Download ${escHtml(m.label)}" aria-label="Download ${escHtml(m.label)}"${downloading ? ' disabled' : ''}><i class="ph ph-download-simple" aria-hidden="true"></i></button>`;
-        return `<li class="stt-model-row"><strong class="stt-model-name"${m.title ? ` title="${escHtml(m.label)}"` : ''}>${escHtml(m.title || m.label)}</strong>${
-          busy ? `<span class="stt-model-state">${escHtml(dlStateText())}</span>` : `<span class="stt-model-meta">${m.size ? `${m.size} MB` : 'Sends audio to Anthropic'}${cur && dl ? ' · Current' : dl && m.size ? ' · Downloaded' : ''}</span>`}${act}</li>`;
+        return `<li class="stt-model-row${m.risk ? ' risk' : ''}"><strong class="stt-model-name"${m.title ? ` title="${escHtml(m.label)}"` : ''}>${escHtml(m.title || m.label)}${m.risk ? RISK_BADGE : ''}</strong>${
+          busy ? `<span class="stt-model-state">${escHtml(dlStateText())}</span>` : `<span class="stt-model-meta">${m.size ? `${m.size} MB` : 'Audio to Anthropic'}${cur && dl ? ' · Current' : dl && m.size ? ' · Downloaded' : ''}</span>`}${act}</li>`;
       }).join('');
     }
     function selectModel(name) {
+      if (name === CLAUDE_VOICE.name && !isClaudeChat()) return; // Claude voice is for Claude chats only
       if (loaded && loaded.name !== name) dropModel();
       threadSettings = name === CLAUDE_VOICE.name ? { ...threadSettings, claudeVoice: true }
         : { ...threadSettings, dictation: name, claudeVoice: false };
@@ -15609,6 +15737,7 @@
         // Nothing downloads silently: a missing model opens the picker, and dictation follows the pick.
         await refreshDownloaded();
         let name = currentModel();
+        if (name === CLAUDE_VOICE.name && !isClaudeChat(tab)) name = threadSettings.dictation || DEF_MODEL; // never dictate Claude voice into another harness
         if (!isReady(name)) {
           const picked = await openModelDialog('dictate');
           if (!picked || curChat() !== tab) throw Object.assign(new Error(), { quiet: true });
@@ -16858,7 +16987,13 @@
   });
   // Agent e2e cursor layer, shared by browser tabs and chat right-panel pages: a host-DOM layer
   // above the surface so the user watches the AI glide to its target with a tapered comet trail,
-  // dual-ring click bursts, and pinned annotations (no target container, no badge).
+  // a card saying what it does and why, and pinned annotations (nothing drawn on the target).
+  // The logo of the agent driving a page: the calling pane's, else that of the pane the page belongs to.
+  function agentCardIcon(callerId, owner) {
+    const t = (callerId && findTermById(callerId)?.term) || owner;
+    const h = harnessOf(t?._sdk?.harness || t?._chatCfg?.harness || _tabAgent.get(t?.id));
+    return h ? procIconHtml(h.bin || h.id, 'ph-robot') : '';
+  }
   function attachAgentCursor(container, host) {
     const gradId = `tv-trail-g-${++agentCursorLayerSeq}`;
     const agentLayer = document.createElement('div');
@@ -16875,71 +17010,68 @@
       + `<path class="browser-agent-trail-glow" stroke="url(#${gradId})" d=""/>`
       + `<path class="browser-agent-trail-core" stroke="url(#${gradId})" d=""/>`
       + `</g></svg>`
-      + `<div class="browser-agent-burst" aria-hidden="true"><span class="browser-agent-ripple"></span><span class="browser-agent-ripple-outer"></span><span class="browser-agent-ripple-dot"></span></div>`
       + `<div class="browser-agent-notes"></div>`
-      + `<div class="browser-agent-cursor"><span class="browser-agent-cursor-lift"><span class="browser-agent-cursor-glyph"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3L4 20l8-5 8 5Z"/></svg></span></span><span class="browser-agent-cursor-label"></span></div>`;
+      + `<div class="browser-agent-cursor"><span class="browser-agent-cursor-lift"><span class="browser-agent-cursor-glyph"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3L4 20l8-5 8 5Z"/></svg></span></span>`
+      + `<div class="browser-agent-card"><span class="browser-agent-card-icon"></span><span class="browser-agent-card-step"></span><span class="browser-agent-card-why"></span></div></div>`;
     container.appendChild(agentLayer);
-    // Agent status over the working area: for the whole workflow (first act step until
-    // finish:true) the page is LOCKED against user input by default (shimmering
-    // border only, content untinted + blurred guest; bar always visible) so the
-    // agent drives it undisturbed. "Unlock to interact" lets the user click/type cooperatively
-    // without pausing the agent ("Lock page" re-blocks). "Take control" releases held inputs
-    // and latches host._tvTakeover — acts then refuse until the user hands control back.
+    // Controls over the working area: for the whole workflow (first act step until
+    // finish:true) the page is LOCKED against user input by default (blurred guest, nothing
+    // drawn over the page but a small corner bar) so the agent drives it undisturbed. The lock
+    // button lets the user click/type cooperatively without pausing the agent (press again to
+    // re-block). "Take control" releases held inputs and latches host._tvTakeover — acts then
+    // refuse until the user hands control back.
     const agentLockEl = document.createElement('div');
     agentLockEl.className = 'browser-agent-lock';
     agentLockEl.hidden = true;
-    agentLockEl.innerHTML = '<div class="browser-agent-lock-bar"><span class="browser-agent-lock-badge"><i class="ph ph-lock" aria-hidden="true"></i>Agent is using this browser</span><span class="browser-agent-lock-actions"><button type="button" class="browser-agent-lock-btn tv-unlock-btn" aria-pressed="false">Unlock to interact</button><button type="button" class="browser-agent-lock-btn tv-take-btn">Take control</button></span></div>';
+    agentLockEl.innerHTML = '<div class="browser-agent-bar"><button type="button" class="browser-agent-lock-btn tv-unlock-btn" aria-pressed="false"><i class="ph ph-lock-simple" aria-hidden="true"></i></button><button type="button" class="browser-agent-lock-btn tv-take-btn">Take control</button></div>';
     const agentTakeoverEl = document.createElement('div');
     agentTakeoverEl.className = 'browser-agent-takeover';
     agentTakeoverEl.hidden = true;
-    agentTakeoverEl.innerHTML = '<div class="browser-agent-lock-bar is-takeover"><span class="browser-agent-lock-badge"><i class="ph ph-lock-simple-open" aria-hidden="true"></i>You have control</span><button type="button" class="browser-agent-lock-btn">Hand back to agent</button></div>';
+    agentTakeoverEl.innerHTML = '<div class="browser-agent-bar"><span class="browser-agent-bar-text">You have control</span><button type="button" class="browser-agent-lock-btn">Hand back</button></div>';
     container.appendChild(agentLockEl);
     container.appendChild(agentTakeoverEl);
-    // Hover-gated status (design A note): the text/button bar shows only while
-    // the pointer is over this tab's working area or its strip tab (always
-    // while locked, via .tv-agent-locked). Tracked on
-    // document mousemove (rAF-throttled) because host :hover does not reliably
-    // fire over the native <webview> surface; CSS :hover/:focus-within on the
-    // container covers the same cases visually as a fallback.
     container.classList.add('tv-agent-host');
-    let hoverRaf = 0, hoverTimer = 0, hoverPt = null;
+    // Hover-gated corner bar (fade in workspace.css): shown only while the pointer is over
+    // this page's working area or its tab. Tracked on document mousemove (rAF-throttled)
+    // because container :hover does not reliably fire over the native <webview> surface
+    // when the page is unlocked / taken over (events pass through to the guest); CSS :hover
+    // covers the blocking case, where the lock cover intercepts the pointer itself.
+    let agentHoverRaf = 0, agentHoverTimer = 0, agentHoverPt = null;
     const updateAgentHover = () => {
-      hoverRaf = 0;
-      clearTimeout(hoverTimer); hoverTimer = 0;
-      if (!hoverPt) return;
-      const inside = rect => !!rect && hoverPt.x >= rect.left && hoverPt.x <= rect.right && hoverPt.y >= rect.top && hoverPt.y <= rect.bottom;
+      agentHoverRaf = 0;
+      clearTimeout(agentHoverTimer); agentHoverTimer = 0;
+      if (!agentHoverPt) return;
+      const inside = rect => !!rect && rect.width > 0 && rect.height > 0 && agentHoverPt.x >= rect.left && agentHoverPt.x <= rect.right && agentHoverPt.y >= rect.top && agentHoverPt.y <= rect.bottom;
       let on = inside(container.getBoundingClientRect());
       if (!on) { try { on = inside(host._tab?.getBoundingClientRect?.()); } catch {} }
       container.classList.toggle('tv-agent-hover', on);
     };
-    document.addEventListener('mousemove', e => {
-      hoverPt = { x: e.clientX, y: e.clientY };
-      if (!hoverRaf && !hoverTimer) {
-        hoverRaf = requestAnimationFrame(updateAgentHover);
+    const onAgentHoverLeave = () => { agentHoverPt = null; container.classList.remove('tv-agent-hover'); };
+    const onAgentHoverMove = e => {
+      if (!container.isConnected) {
+        document.removeEventListener('mousemove', onAgentHoverMove);
+        document.documentElement.removeEventListener('mouseleave', onAgentHoverLeave);
+        return;
+      }
+      agentHoverPt = { x: e.clientX, y: e.clientY };
+      if (!agentHoverRaf && !agentHoverTimer) {
+        agentHoverRaf = requestAnimationFrame(updateAgentHover);
         // rAF pauses in hidden windows; fall back to a timer tick.
-        hoverTimer = setTimeout(() => {
-          hoverTimer = 0;
-          if (hoverRaf) { cancelAnimationFrame(hoverRaf); hoverRaf = 0; updateAgentHover(); }
+        agentHoverTimer = setTimeout(() => {
+          agentHoverTimer = 0;
+          if (agentHoverRaf) { cancelAnimationFrame(agentHoverRaf); agentHoverRaf = 0; updateAgentHover(); }
         }, 32);
       }
-    }, { passive: true });
+    };
+    document.addEventListener('mousemove', onAgentHoverMove, { passive: true });
+    document.documentElement.addEventListener('mouseleave', onAgentHoverLeave);
     let lockBlocked = false;
     const guestSurface = () => container.querySelector('webview.browser-surface, iframe.browser-surface, .cfp-webview');
     // Keyboard-focus separation while the agent owns this page: injected agent
-    // clicks grab the guest's OS focus (host activeElement becomes the webview),
-    // so the user's physical typing would land in the page, merged with the
-    // agent's input. Push the blocked state to main (its before-input-event
-    // guard forwards physical keys to the host), and after each act blur the
-    // surface + refocus the pane element the user was last in. Blur is the
-    // primitive that flips hasFocus back (host.focus() alone does not, for
-    // <webview> guests — verified empirically).
+    // clicks grab focus for the guest. setupAgentFocusShield hands it straight
+    // back; for keys typed in between, main gets the blocked state (its
+    // before-input-event guard forwards physical keys to the host).
     let lockPushed = null; // last blocked value sent to main; null = never sent
-    let hostFocusEl = null; // last focused host element outside the guest surface
-    document.addEventListener('focusin', e => {
-      const t = e.target;
-      if (!t || t === guestSurface() || t.tagName?.toLowerCase() === 'webview') return;
-      hostFocusEl = t;
-    }, true);
     const pushAgentBlock = blocked => {
       if (!window.electronAPI?.browserAgentLock || lockPushed === blocked) return;
       let target = host._agentCursorNativeTarget || null;
@@ -16952,14 +17084,6 @@
       lockPushed = blocked;
       try { window.electronAPI.browserAgentLock(target, blocked); } catch {}
     };
-    const restoreFocusAfterAgent = () => {
-      try { guestSurface()?.blur?.(); } catch {}
-      const el = hostFocusEl;
-      if (el && el.isConnected && el !== guestSurface() && (!el.checkVisibility || el.checkVisibility())) {
-        try { el.focus({ preventScroll: true }); } catch { try { el.focus(); } catch {} }
-      }
-    };
-    host._restoreFocusAfterAgent = restoreFocusAfterAgent;
     const refreshAgentLock = () => {
       // Locked for the whole workflow (first act step until finish:true / turn end),
       // not just while one act call executes: agentBusy drops between calls while the
@@ -16977,8 +17101,16 @@
       agentLockEl.hidden = !busy;
       agentLockEl.classList.toggle('is-blocking', blocked);
       container.classList.toggle('tv-agent-locked', blocked);
+      container.classList.toggle('tv-agent-working', busy);
       const toggleBtn = agentLockEl.querySelector('.tv-unlock-btn');
-      if (toggleBtn) { toggleBtn.textContent = host._tvUserUnlocked ? 'Lock page' : 'Unlock to interact'; toggleBtn.setAttribute('aria-pressed', String(!!host._tvUserUnlocked)); }
+      if (toggleBtn) {
+        const open = !!host._tvUserUnlocked;
+        toggleBtn.firstElementChild.className = `ph ph-lock-simple${open ? '-open' : ''}`;
+        toggleBtn.dataset.tip = open ? 'Lock page' : 'Unlock to interact';
+        toggleBtn.setAttribute('aria-label', toggleBtn.dataset.tip);
+        toggleBtn.setAttribute('aria-pressed', String(open));
+      }
+      container.classList.toggle('tv-agent-user', !!host._tvTakeover);
       if (blocked && !lockBlocked) { try { guestSurface()?.blur?.(); } catch {} }
       lockBlocked = blocked;
       pushAgentBlock(blocked);
@@ -17015,10 +17147,32 @@
     const agentTrailActive = agentLayer.querySelector('.browser-agent-trail-active');
     const agentTrailGlow = agentLayer.querySelector('.browser-agent-trail-glow');
     const agentTrailCore = agentLayer.querySelector('.browser-agent-trail-core');
-    const agentBurst = agentLayer.querySelector('.browser-agent-burst');
     const agentCursorEl = agentLayer.querySelector('.browser-agent-cursor');
     const agentCursorLift = agentLayer.querySelector('.browser-agent-cursor-lift');
-    const agentCursorLabel = agentLayer.querySelector('.browser-agent-cursor-label');
+    const agentCard = agentLayer.querySelector('.browser-agent-card');
+    const agentCardIconEl = agentCard.querySelector('.browser-agent-card-icon');
+    let agentCardKey = null, agentCardW = 0, agentCardH = 0, agentCardAt = '';
+    const measureAgentCard = () => {
+      agentCardW = agentCard.offsetWidth; agentCardH = agentCard.offsetHeight; agentCardAt = '';
+      if (agentPos.x !== null) placeAgentCursor(agentPos.x, agentPos.y, container.clientWidth, container.clientHeight);
+    };
+    // The card that rides with the cursor. A label is "step\nreason" (verbOf), so the reason needs
+    // no path of its own through batches and live events. tone: 'ok' | 'bad'.
+    const setAgentCard = (label, tone = '') => {
+      const [step, why = ''] = String(label).split('\n');
+      const iconHtml = host._agentIconHtml || '<i class="ph ph-robot" aria-hidden="true"></i>';
+      const key = [step, why, tone, iconHtml].join('\n');
+      if (key === agentCardKey && !agentCard.classList.contains('is-resting')) return;
+      agentCardKey = key;
+      const wait = !tone && /^(Wait|Opening)\b/.test(step);
+      agentCard.classList.remove('is-resting');
+      agentCard.classList.toggle('has-why', !!why);
+      agentCardIconEl.classList.toggle('is-wait', wait);
+      agentCardIconEl.innerHTML = wait ? '' : tone ? `<i class="ph ph-${tone === 'ok' ? 'check-circle' : 'warning-circle'}" aria-hidden="true"></i>` : iconHtml;
+      agentCard.children[1].textContent = step;
+      agentCard.children[2].textContent = why;
+      measureAgentCard();
+    };
     const agentNotes = agentLayer.querySelector('.browser-agent-notes');
     const agentAnnotations = new Map(); // id -> { shape, shapeEl, bubble, resolve, bw, bh, timer, els, clearNote }
     const agentPos = { x: null, y: null, vx: 0, vy: 0 };
@@ -17028,9 +17182,8 @@
     // events become smooth motion because the spring interpolates between
     // targets at display rate; the trail is drawn from RENDERED positions,
     // rebuilt once per frame (not per event), so it is a smooth comet.
-    const motion = { mode: null, tx: 0, ty: 0, omega: 14, path: null, pathStart: 0, pathDur: 0, resolve: null, onSettle: null, finishOnSettle: false, watchdog: 0, burstX: null, burstY: null, lastT: 0, lastLift: 0 };
+    const motion = { mode: null, tx: 0, ty: 0, omega: 14, path: null, pathStart: 0, pathDur: 0, resolve: null, onSettle: null, finishOnSettle: false, watchdog: 0, lastT: 0, lastLift: 0 };
     let renderedTrail = [];
-    let lastFlipX = null, lastFlipY = null;
     const sampleCatmullRom = pts => {
       const out = [pts[0]];
       for (let i = 0; i < pts.length - 1; i++) {
@@ -17197,7 +17350,7 @@
       placeAgentCursor(x, y, w, h);
     };
     let agentRaf = 0, agentShowSeq = 0, agentWatchdog = 0, agentLabelTimer = 0, agentTrailTimer = 0, agentHideTimer = 0;
-    let agentPendingPulse = null, agentPendingHide = false, agentLabelW = 80;
+    let agentPendingPulse = null, agentPendingHide = false;
     let liveDragPts = null, lastViewBox = '';
     const polyD = pts => pts.map((p, i) => `${i === 0 ? 'M' : 'L'} ${p.x.toFixed(1)} ${p.y.toFixed(1)}`).join(' ');
     const setTrailViewBox = (w, h) => {
@@ -17216,13 +17369,17 @@
       agentPos.x = x; agentPos.y = y;
       agentCursorEl.style.transform = `translate3d(${x.toFixed(2)}px, ${y.toFixed(2)}px, 0)`;
       if (w && h) {
-        const fx = x > w - agentLabelW - 24, fy = y > h - 46;
-        if (fx !== lastFlipX) { lastFlipX = fx; agentCursorEl.classList.toggle('flip-x', fx); }
-        if (fy !== lastFlipY) { lastFlipY = fy; agentCursorEl.classList.toggle('flip-y', fy); }
+        // The card sits below right of the tip, else left of it, else slides along the edge (narrow panes).
+        const cw = agentCardW, ch = agentCardH;
+        const left = x + 14 + cw <= w - 8 ? 14 : x - 6 - cw >= 8 ? -6 - cw : Math.round(Math.max(8, w - 8 - cw) - x);
+        const top = y + 20 + ch <= h - 8 ? 20 : -6 - ch;
+        const at = `translate(${left}px, ${top}px)`;
+        if (at !== agentCardAt) { agentCardAt = at; agentCard.style.transform = at; }
+        // The corner bar makes way for the cursor and its card, but never from under the pointer.
+        const near = y > h - 60 - ch && x > w - 200 - cw;
+        const spot = !near ? '' : w - 200 - 2 * cw > 160 ? 'left' : 'top';
+        if ((container.dataset.agentBar || '') !== spot && !agentLockEl.firstElementChild.matches(':hover')) container.dataset.agentBar = spot;
       }
-    };
-    const placeAgentBurst = (x, y) => {
-      agentBurst.style.transform = `translate3d(${x.toFixed(2)}px, ${y.toFixed(2)}px, 0)`;
     };
     const setTrailGrad = (x1, y1, x2, y2) => {
       const dx = x2 - x1, dy = y2 - y1;
@@ -17301,8 +17458,6 @@
       if (motion.mode === 'path') return;
       if (agentPos.x === null) {
         placeAgentCursor(tx, ty, w, h);
-        placeAgentBurst(tx, ty);
-        motion.burstX = tx; motion.burstY = ty;
         return;
       }
       if (Math.hypot(tx - agentPos.x, ty - agentPos.y) < 0.25 && motion.mode) return;
@@ -17317,10 +17472,6 @@
       motion.omega = motion.mode === 'live' ? motion.omega : 15;
       motion.finishOnSettle = false;
       kickMotion();
-      if (motion.burstX === null || Math.hypot(tx - motion.burstX, ty - motion.burstY) > 4) {
-        placeAgentBurst(tx, ty);
-        motion.burstX = tx; motion.burstY = ty;
-      }
     };
     const scheduleFollow = (delay, seq) => {
       clearTimeout(agentFollowTimer);
@@ -17388,10 +17539,17 @@
     host._stopAgentFollow = stopAgentFollow;
     // Persistent for the whole test/workflow: shown from the first action until the agent
     // finishes (finish:true hides it); it never auto-hides between steps, however long
-    // the agent pauses. Only the trail line (3s) and the action tooltip (5s) time out
+    // the agent pauses. Only the trail line (3s) goes and the card folds to its logo (5s)
     // after arriving (scheduleAgentFade below).
-    const hideAgentCursorNow = () => {
+    const endAgentWorkflow = () => {
       const wasBlocked = (!!agentBusy || agentWorkflow) && !host._tvTakeover && !host._tvUserUnlocked;
+      agentWorkflow = false;
+      host._tvLeft = false;
+      host._tvUserUnlocked = false; // the next workflow starts locked again
+      refreshAgentLock();
+      if (wasBlocked) container._tvShieldUntil = Date.now() + 300; // the last click's focus may still be on its way
+    };
+    const hideAgentCursorNow = () => {
       agentShowSeq++;
       agentPendingHide = false;
       agentPendingPulse = null;
@@ -17404,14 +17562,12 @@
       if (agentRaf) { cancelAnimationFrame(agentRaf); agentRaf = 0; }
       stopAgentFollow();
       host._clearAgentAnnotations?.();
-      agentWorkflow = false;
-      host._tvUserUnlocked = false; // the next workflow starts locked again
       activeAgentCursorHosts.delete(host);
       const seq = agentShowSeq;
       agentCursorEl.classList.remove('is-idle', 'is-pressed');
       agentLayer.classList.remove('show');
-      refreshAgentLock();
-      if (wasBlocked) restoreFocusAfterAgent();
+      endAgentWorkflow();
+      delete container.dataset.agentBar;
       setTrailPath('');
       setTimeout(() => { if (seq === agentShowSeq) agentLayer.hidden = true; }, 130);
     };
@@ -17419,37 +17575,57 @@
       if (!now) return;
       stopAgentFollow();
       if (opts?.force) { hideAgentCursorNow(); return; }
+      // Finished: the page is the user's again at once, the card stays a moment to say how it
+      // went. The next step (or the turn's end, force) cuts that short.
+      if (opts?.done && !agentLayer.hidden && agentPos.x !== null && !host._tvTakeover) {
+        if (!opts.done.failed) setAgentCard(opts.done.summary ? `Done\n${opts.done.summary}` : 'Done', 'ok');
+        endAgentWorkflow();
+        clearTimeout(agentHideTimer);
+        agentHideTimer = setTimeout(hideAgentCursorNow, opts.done.summary || opts.done.failed ? 2800 : 1200);
+        return;
+      }
       if (agentRaf) { agentPendingHide = true; return; }
       hideAgentCursorNow();
     };
+    // A step failed: say so on the card, where the user is looking.
+    host._agentStepFailed = (label, reason) => {
+      if (agentLayer.hidden || agentPos.x === null || host._tvTakeover) return;
+      setAgentCard(`Couldn’t ${label.charAt(0).toLowerCase()}${label.slice(1).split('\n')[0]}\n${reason || ''}`, 'bad');
+    };
+    // A page is loading for the agent: the card waits mid-page. Outside a workflow (a bare
+    // navigate) nothing else would take it away, so it leaves once the page is in.
+    host._agentOpening = url => {
+      const w = container.clientWidth, h = container.clientHeight, surf = guestSurface();
+      if (!w || !h || !surf || host._tvTakeover) return;
+      let name = url;
+      try { name = new URL(url).host || url; } catch {}
+      agentShowSeq++;
+      agentPendingHide = false;
+      clearTimeout(agentLabelTimer); clearTimeout(agentHideTimer);
+      agentLayer.hidden = false;
+      agentLayer.classList.add('show');
+      activeAgentCursorHosts.add(host);
+      if (agentPos.x === null) placeAgentCursor(w / 2, h / 2, w, h);
+      setAgentCard(`Opening ${String(name).slice(0, 40)}`);
+      const seq = agentShowSeq;
+      const loaded = () => {
+        surf.removeEventListener('did-stop-loading', loaded);
+        if (seq !== agentShowSeq) return;
+        if (agentWorkflow) { agentCard.classList.add('is-resting'); measureAgentCard(); } else hideAgentCursorNow();
+      };
+      surf.addEventListener('did-stop-loading', loaded);
+      agentHideTimer = setTimeout(loaded, 15000); // a page that never stops loading
+    };
     const scheduleAgentFade = () => {
       clearTimeout(agentLabelTimer); clearTimeout(agentTrailTimer);
-      agentLabelTimer = setTimeout(() => { agentCursorLabel.classList.add('is-faded'); }, 5000);
+      agentLabelTimer = setTimeout(() => { agentCard.classList.add('is-resting'); measureAgentCard(); }, 5000);
       agentTrailTimer = setTimeout(() => { agentTrailActive.style.opacity = '0'; }, 3000);
     };
     const triggerPulseNow = kind => {
       if (agentLayer.hidden) return;
-      const isClick = kind === 'click' || kind === 'dblclick';
-      const isSoft = kind === 'type' || kind === 'press' || kind === 'scroll' || kind === 'wheel' || kind === 'paste';
       agentCursorEl.classList.remove('pulse', 'pulse-soft');
-      if (isClick || isSoft) agentBurst.classList.remove('go', 'go-soft');
-      // Single layout read restarts both animations without double synchronous reflow.
-      void agentCursorEl.offsetWidth;
+      void agentCursorEl.offsetWidth; // restarts the animation
       agentCursorEl.classList.add(kind === 'click' ? 'pulse' : 'pulse-soft');
-      if (isClick) {
-        agentBurst.classList.add('go');
-        if (kind === 'dblclick') {
-          const seq = agentShowSeq;
-          setTimeout(() => {
-            if (seq !== agentShowSeq || agentLayer.hidden) return;
-            agentBurst.classList.remove('go', 'go-soft');
-            void agentBurst.offsetWidth;
-            agentBurst.classList.add('go');
-          }, 95);
-        }
-      } else if (isSoft) {
-        agentBurst.classList.add('go-soft');
-      }
       scheduleAgentFade();
     };
     // Agent comments painted on the page: a shape around the target plus a floating text
@@ -17499,7 +17675,6 @@
       agentPos.vx = 0; agentPos.vy = 0;
       agentCursorLift.style.transform = '';
       placeAgentCursor(tx, ty, w, h);
-      placeAgentBurst(tx, ty);
       agentCursorEl.classList.add('is-idle');
       if (agentPendingPulse) {
         const k = agentPendingPulse;
@@ -17529,13 +17704,7 @@
       agentLayer.hidden = false;
       activeAgentCursorHosts.add(host);
       setTrailViewBox(w, h);
-      const nextLabel = aim.label || 'Agent';
-      if (agentCursorLabel.textContent !== nextLabel) {
-        agentCursorLabel.textContent = nextLabel;
-        agentLabelW = Math.min(180, agentCursorLabel.offsetWidth || 80);
-      }
-      agentCursorLabel.classList.remove('is-faded');
-      placeAgentBurst(tx, ty);
+      setAgentCard(aim.label || 'Agent');
       const showSeq = agentShowSeq;
       if (wasHidden || !agentLayer.classList.contains('show')) requestAnimationFrame(() => { if (showSeq === agentShowSeq && !agentLayer.hidden) agentLayer.classList.add('show'); });
       const firstShow = agentPos.x === null;
@@ -17625,11 +17794,7 @@
       activeAgentCursorHosts.add(host);
       if (!agentLayer.classList.contains('show')) agentLayer.classList.add('show');
       setTrailViewBox(w, h);
-      if (ev.label && agentCursorLabel.textContent !== ev.label) {
-        agentCursorLabel.textContent = ev.label;
-        agentLabelW = Math.min(180, agentCursorLabel.offsetWidth || 80);
-      }
-      agentCursorLabel.classList.remove('is-faded');
+      if (ev.label) setAgentCard(ev.label);
       const appendLivePts = (pts, fallback) => {
         if (!liveDragPts) liveDragPts = [];
         const addPt = q => {
@@ -17655,7 +17820,6 @@
         agentCursorEl.classList.add('is-pressed');
         liveDragPts = [p];
         snapMotionTo(p.x, p.y, w, h);
-        placeAgentBurst(p.x, p.y);
         return;
       }
       if (ev.kind === 'dragMove' && p) {
@@ -17694,7 +17858,6 @@
         appendLivePts(ev.pts, p);
         if (agentCursorEl.classList.contains('is-pressed')) {
           retargetLive(p.x, p.y, false);
-          placeAgentBurst(p.x, p.y);
           scheduleAgentFade();
         } else {
           liveDragPts = null;
@@ -17717,7 +17880,6 @@
         liveDragPts = null;
         agentCursorEl.classList.remove('is-pressed');
         retargetLive(p.x, p.y, true);
-        placeAgentBurst(p.x, p.y);
         triggerPulseNow((ev.clickCount || 1) >= 2 ? 'dblclick' : 'click');
         return;
       }
@@ -17725,7 +17887,6 @@
         agentCursorEl.classList.add('is-pressed');
         liveDragPts = [p];
         retargetLive(p.x, p.y, false);
-        placeAgentBurst(p.x, p.y);
         triggerPulseNow('click');
         return;
       }
@@ -17740,10 +17901,8 @@
         liveDragPts = null;
         if (p) {
           retargetLive(p.x, p.y, true);
-          placeAgentBurst(p.x, p.y);
         } else if (agentPos.x === null) {
           snapMotionTo(w / 2, h / 2, w, h);
-          placeAgentBurst(w / 2, h / 2);
         }
         triggerPulseNow('wheel');
         return;
@@ -17751,10 +17910,8 @@
       if (ev.kind === 'key' || ev.kind === 'type' || ev.kind === 'wait') {
         if (p) {
           retargetLive(p.x, p.y, true);
-          placeAgentBurst(p.x, p.y);
         } else if (agentPos.x === null) {
           snapMotionTo(w / 2, h / 2, w, h);
-          placeAgentBurst(w / 2, h / 2);
         }
         triggerPulseNow(ev.kind === 'wait' ? 'wait' : ev.action || 'press');
       }
@@ -17769,11 +17926,8 @@
       const next = !!busy;
       const wasBusy = agentBusy;
       agentBusy = next;
-      if (next) { agentWorkflow = true; activeAgentCursorHosts.add(host); lockPushed = null; }
-      const blockedNow = refreshAgentLock();
-      // Act finished but the workflow is still locked: hand keyboard focus back
-      // to the user's pane so their typing never merges into the agent's page.
-      if (!next && wasBusy && blockedNow) restoreFocusAfterAgent();
+      if (next) { agentWorkflow = true; activeAgentCursorHosts.add(host); lockPushed = null; clearTimeout(agentHideTimer); agentPendingHide = false; }
+      refreshAgentLock();
       if (wasBusy && !next && !agentLayer.hidden && (agentFollowBatch || agentFollow || agentAnnotations.size)) {
         scheduleFollow(16, agentFollowSeq);
       }
@@ -17811,7 +17965,7 @@
     if (tabId) {
       const byId = pages.find(p => agentWebTabId(p) === String(tabId));
       if (!byId) return null;
-      if (byId.hidden && typeof activateChatPanelTab === 'function' && (typeof panelHostSeen !== 'function' || panelHostSeen(owner))) activateChatPanelTab(byId);
+      if (byId.hidden && !byId._tvLeft && typeof activateChatPanelTab === 'function' && (typeof panelHostSeen !== 'function' || panelHostSeen(owner))) activateChatPanelTab(byId);
       return byId;
     }
     return pages.find(p => !p.hidden) || pages[0];
@@ -18297,6 +18451,8 @@
   }
   function activateChatPanelTab(page) {
     for (const p of page.parentElement.querySelectorAll(':scope > .cfp-page')) {
+      // Left while the agent works in it: its next action must not pull the panel back (until the workflow ends).
+      p._tvLeft = p !== page && !!p._tvAgentWorkflow && (p._tvLeft || !p.hidden);
       p.hidden = p !== page;
       p._tab.setAttribute('aria-selected', String(p === page));
       p._tab.tabIndex = p === page ? 0 : -1;
@@ -22520,8 +22676,8 @@
     const addAgentHeader = (opts, fallbackHarness, time, usedModel) => {
       const h = agentHead(opts, fallbackHarness, time, usedModel);
       if (h.head === lastHead) return;
+      html += h.html('', lastHead);
       lastHead = h.head;
-      html += h.html();
     };
     // Background commands (Claude Code's Bash with run_in_background). They end with the agent's session: one still
     // "running" in a transcript whose agent is gone was stopped with it.
@@ -22757,6 +22913,10 @@
       for (let u = firstPrompt; u >= 0 && u < list.length;) {
         let e = u + 1;
         while (e < list.length && !startsTurn(list[e].m)) e++;
+        if (_turnIdx < _skipUntilTurn) { // keep lastHead right, so the first shown switch names the effort it came from
+          const o = ws.chat?.turnOptions?.[list[u].m.ts];
+          if (o) lastHead = agentHead(o, seg.harness, list[u].m.ts, used(o)).head;
+        }
         if (_turnIdx < _skipUntilTurn) { chunks.push(''); _turnIdx++; u = e; continue; } // windowed out: no HTML build (see pre-pass)
         if (_turnIdx === _skipUntilTurn && _skipUntilTurn > 0 && _builtChunkStart < 0) _builtChunkStart = chunks.length + (html ? 1 : 0);
         _turnIdx++;
@@ -24249,6 +24409,7 @@
   const ctxEl = document.getElementById('ctx');
   let ctxPreviousFocus;
 
+  const RISK_BADGE = '<span class="risk-badge" title="May not be allowed by Anthropic\'s terms">Risk</span>';
   function showCtxMenu(e, type, data) {
     if (!ctxEl.contains(document.activeElement)) ctxPreviousFocus = document.activeElement;
     // Take focus out of a browser pane so clicking back into it fires focusin (closes the menu).
@@ -24316,7 +24477,8 @@
       list.className = 'ctx-list';
       ctxEl.appendChild(list);
       if (data.models.length) for (const m of data.models) {
-        const el = item('<i class="ph ph-microphone" aria-hidden="true"></i>', escHtml(m.label), m.name === data.current ? '<i class="ph ph-check" aria-hidden="true"></i>' : '', () => data.pick(m.name), false, list);
+        const el = item('<i class="ph ph-microphone" aria-hidden="true"></i>', escHtml(m.label) + (m.risk ? RISK_BADGE : ''), m.name === data.current ? '<i class="ph ph-check" aria-hidden="true"></i>' : '', () => data.pick(m.name), m.risk, list);
+        if (m.risk) el.classList.add('risk');
         el.setAttribute('role', 'menuitemradio');
         el.setAttribute('aria-checked', String(m.name === data.current));
       } else item('<i class="ph ph-microphone" aria-hidden="true"></i>', 'No models downloaded', '', () => {}, false, list);
@@ -30239,7 +30401,7 @@
       for (const item of [...(snapshot.links || []), ...(snapshot.controls || [])]) {
         const r = item?.rect;
         if (!item?.ref || !Array.isArray(r) || r.length < 4 || !(r[2] > 0) || !(r[3] > 0)) continue;
-        refs[item.ref] = { x: Math.round(r[0] + r[2] / 2), y: Math.round(r[1] + r[3] / 2) };
+        refs[item.ref] = { x: Math.round(r[0] + r[2] / 2), y: Math.round(r[1] + r[3] / 2), name: item.label || item.text || '' };
       }
       // Per-surface storage: chat panel tabs share a pane but not a guest, so
       // refs/revision live on the panel page host when there is one.
@@ -30567,6 +30729,11 @@
       const readOpts = p.read === true ? { maxChars: 4000 } : (p.read || null);
       if (readOpts) parseSnapshotOptions(readOpts);
       const shotOpts = parseScreenshotOptions(p.screenshot);
+      const showOpening = host => {
+        if (typeof host?._agentOpening !== 'function') return;
+        host._agentIconHtml = agentCardIcon(p.callerPaneId, t);
+        host._agentOpening(url);
+      };
       // Agent navigation never moves the user: no workspace/terminal activation here. Its page
       // comes forward only when the user is already on this chat (panelHostSeen gates below).
       const runHistory = (wv, viewId) => {
@@ -30640,11 +30807,12 @@
           _agentGuestReady.delete(wv);
           if (wantWait) waitPromise = waitWebviewNav(wv, p.wait, p.timeoutMs);
           try { if (page._webReady && wv.loadURL) wv.loadURL(url)?.catch(() => {}); else wv.src = url; } catch { try { wv.src = url; } catch {} }
-          if (page.hidden !== false && typeof activateChatPanelTab === 'function' && (typeof panelHostSeen !== 'function' || panelHostSeen(t))) activateChatPanelTab(page);
+          if (page.hidden !== false && !page._tvLeft && typeof activateChatPanelTab === 'function' && (typeof panelHostSeen !== 'function' || panelHostSeen(t))) activateChatPanelTab(page);
         } else {
           page = openChatBrowserPanel(t, url) || chatPanelWebPage(t);
           if (wantWait && page) waitPromise = waitWebviewNav(page.querySelector('.cfp-webview'), p.wait, p.timeoutMs);
         }
+        showOpening(page);
         saveState();
         const navState = waitPromise ? await waitPromise : null;
         const feedback = Promise.all([
@@ -30677,6 +30845,7 @@
       }
       const waitPromise = wantWait && surface?.tagName?.toLowerCase() === 'webview' ? waitWebviewNav(surface, p.wait, p.timeoutMs) : null;
       if (surface) _agentGuestReady.delete(surface);
+      showOpening(t);
       if (t._loadUrl) await t._loadUrl(url);
       else t.url = url; // A lazy, unopened tab loads this URL on first display.
       saveState();
@@ -30884,9 +31053,10 @@
       if (typeof actOnBrowserPage !== 'function') return { paneId: t.id, ...(isBatch ? { ok: false, results: [] } : { action: steps[0].action, acted: false }), reason: 'The running page lacks browserAct support; refresh the page or restart Electron to load the update.' };
       // Background by default: agent browser work never switches the user's workspace or tab.
       // The live preview comes forward only when the user is already on the concerned chat.
-      if (panelPage && panelPage.hidden !== false && typeof activateChatPanelTab === 'function' && (typeof panelHostSeen !== 'function' || panelHostSeen(t))) activateChatPanelTab(panelPage);
+      if (panelPage && panelPage.hidden !== false && !panelPage._tvLeft && typeof activateChatPanelTab === 'function' && (typeof panelHostSeen !== 'function' || panelHostSeen(t))) activateChatPanelTab(panelPage);
       const cursorHost = panelPage || t;
       if (cursorHost) cursorHost._agentCursorWsId = wsp.id;
+      if (cursorHost && typeof agentCardIcon === 'function') cursorHost._agentIconHtml = agentCardIcon(p.callerPaneId, t);
       const hasLiveCursor = () => typeof window !== 'undefined' && typeof window.electronAPI?.onBrowserCursorEvent === 'function' && typeof cursorHost._liveAgentCursor === 'function';
       const via = panelPage ? { via: 'chat-panel', ...(typeof agentWebTabId === 'function' ? { tabId: agentWebTabId(panelPage) } : panelPage._webTabId ? { tabId: panelPage._webTabId } : {}) } : {};
       const aimUrl = () => panelPage ? (typeof chatPanelWebUrl === 'function' ? chatPanelWebUrl(t) : '') || '' : t.url;
@@ -31111,7 +31281,7 @@
         if (action === 'wait' || action === 'release') return true;
         return false;
       };
-      const verbOf = ({ s, action, hasTarget, waitMs }) => {
+      const actionVerb = ({ s, action, hasTarget, waitMs }) => {
         const btn = (s.button || 'left').toLowerCase();
         const clickVerb = btn === 'right' ? 'Right-click' : btn === 'middle' ? 'Middle-click'
           : (action === 'dblclick' || s.clickCount === 2 ? 'Double-click' : s.clickCount === 3 ? 'Triple-click' : 'Click');
@@ -31138,6 +31308,15 @@
           : action === 'zoom' ? (typeof s.zoom === 'number' ? `Zoom ${Math.round(s.zoom)}%` : `Zoom ${s.zoom}`)
           : action === 'waitFor' ? 'Wait'
           : `Wait ${waitMs}ms`;
+      };
+      // The cursor card's label: the step, what it acts on, and on a second line the agent's reason.
+      const oneLine = (v, max) => { const x = typeof v === 'string' ? v.replace(/\s+/g, ' ').trim() : ''; return x.length > max ? x.slice(0, max - 1) + '…' : x; };
+      const verbOf = step => {
+        const { s, action } = step, tgt = s.target || {};
+        const names = ['click', 'dblclick', 'hover', 'select', 'check', 'upload'].includes(action);
+        const name = names ? oneLine(tgt.text || tgt.label || tgt.name || revHost._tvRefsCache?.refs?.[tgt.ref]?.name, 28) : '';
+        const why = oneLine(s.why, 120);
+        return oneLine(actionVerb(step), 60) + (name ? ` ${name}` : '') + (why ? `\n${why}` : '');
       };
       const toFastNativeOp = (step) => {
         const { s, action, target, hasTarget, waitMs } = step;
@@ -31792,6 +31971,12 @@
       const actAcquiredAt = Date.now();
       t._tvActAbort = false;
       cursorHost._tvActAbort = false;
+      let stepFailed = false;
+      const showFailure = (step, res) => {
+        if (!res || res.acted || res.skipped || res.inspected) return;
+        stepFailed = true;
+        if (!cursorHost._tvTakeover && !actAborted()) cursorHost._agentStepFailed?.(verbOf(step), oneLine(res.reason, 120));
+      };
       try {
         cursorHost._setAgentBusy?.(true);
         if ((t._tvAbortGen || 0) !== abortGenAtEntry) {
@@ -31860,6 +32045,7 @@
         }
         if (!isBatch) {
           const res = await executeStepWithFeedback(steps[0]);
+          showFailure(steps[0], res);
           const wantFeedback = res.acted || res.skipped || p.readOnError;
           if (wantFeedback && (readOpts || shotOpts)) Object.assign(res, await captureFeedback(readOpts, shotOpts));
           else if (unsettled) {
@@ -31944,6 +32130,7 @@
           if (paceMs > 0 && i < steps.length) await new Promise(resolve => setTimeout(resolve, paceMs));
         }
         const ok = failedIndex === -1;
+        if (!ok) showFailure(steps[failedIndex], lastRaw);
         const wantFeedback = (ok || p.readOnError) && (readOpts || shotOpts);
         const feedback = wantFeedback ? await captureFeedback(readOpts, shotOpts) : {};
         if (!wantFeedback) await flushIfDirty();
@@ -31966,7 +32153,7 @@
           runGuest({ phase: 'releaseAll' }, false).catch(() => {});
           cursorHost._setAgentCursorPressed?.(false);
           cursorHost._clearAgentAnnotations?.();
-          cursorHost._hideAgentCursor?.(true);
+          cursorHost._hideAgentCursor?.(true, actAborted() ? undefined : { done: { summary: oneLine(p.summary, 140), failed: stepFailed } });
           runGuest({ phase: 'follow', followClear: '*' }, false).catch(() => {});
         }
       }
@@ -33141,6 +33328,7 @@
     window.addEventListener('blur', () => {
       setTimeout(() => {
         const ae = document.activeElement;
+        if (agentLockedGuest(ae)) return; // an agent click, not the user entering the page
         if (ae && (ae.tagName === 'IFRAME' || ae.tagName === 'WEBVIEW')) {
           const bc = ae.closest('.browser-slot');
           if (bc) bc.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));

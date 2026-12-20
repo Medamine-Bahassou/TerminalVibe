@@ -3157,6 +3157,11 @@ app.whenReady().then(async () => {
         const host = wc.hostWebContents;
         if (host && !host.isDestroyed()) host.send('browser:zoomed', wc.id, level);
       };
+      // Real sound only (a muted video doesn't count): the tab shows a speaker while it lasts.
+      wc.on('audio-state-changed', e => {
+        const host = wc.hostWebContents;
+        if (host && !host.isDestroyed()) host.send('browser:audible', wc.id, e.audible);
+      });
       wc.on('zoom-changed', (_e, dir) => zoomBy(dir === 'in' ? 0.5 : -0.5));
       wc.on('before-input-event', (event, input) => {
         if (blockedGuestKeyGuard(wc, event, input)) return;

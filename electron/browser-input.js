@@ -4,7 +4,7 @@
 // isTrusted: true, CSS :hover/:active, setPointerCapture, Tab focus traversal,
 // native editing, zoom-accurate coordinates, and cross-origin iframe targeting.
 
-const { clipboard, BrowserWindow } = require('electron');
+const { BrowserWindow } = require('electron');
 const { compileStroke } = require('./draw-path');
 
 const IS_MAC = process.platform === 'darwin';
@@ -224,45 +224,19 @@ async function inspectActiveField(wc, selectAll = false) {
   } catch { return { password: false, selected: false }; }
 }
 
-function snapshotClipboard() {
-  try {
-    const formats = clipboard.availableFormats();
-    if (!formats.length) return { empty: true };
-    const snap = {};
-    if (formats.some(f => f.startsWith('text/plain'))) snap.text = clipboard.readText();
-    if (formats.includes('text/html')) snap.html = clipboard.readHTML();
-    if (formats.includes('text/rtf')) snap.rtf = clipboard.readRTF();
-    if (formats.some(f => f.startsWith('image/'))) {
-      const img = clipboard.readImage();
-      if (img && !img.isEmpty()) snap.image = img;
-    }
-    return snap;
-  } catch { return null; }
-}
-
-function restoreClipboard(snap) {
-  if (!snap) return;
-  try {
-    if (snap.empty) { clipboard.clear(); return; }
-    if (Object.keys(snap).length) clipboard.write(snap);
-  } catch {}
-}
-
-// Serialize clipboard save/restore so concurrent pastes never clobber the user's clipboard.
-let pasteChain = Promise.resolve();
-function withClipboardPaste(text, fn) {
-  const next = pasteChain.then(async () => {
-    const prev = snapshotClipboard();
-    try {
-      clipboard.writeText(text);
-      await fn();
-      await sleep(25);
-    } finally {
-      restoreClipboard(prev);
-    }
-  });
-  pasteChain = next.catch(() => {});
-  return next;
+// Paste as the page sees it: a paste event carrying the text, then the text itself unless the page handled the
+// event. wc.paste() would need the guest to hold the keyboard focus; without it, it pastes into whatever the user
+// has focused in TerminalVibe, and it goes through the user's clipboard.
+async function pasteText(wc, text) {
+  const handled = await wc.executeJavaScript(`(() => {
+    let el = document.activeElement;
+    for (let next; (next = el?.shadowRoot?.activeElement || (el?.tagName === 'IFRAME' && el.contentDocument?.activeElement)); ) el = next;
+    if (!el) return false;
+    const win = el.ownerDocument.defaultView, data = new win.DataTransfer();
+    data.setData('text/plain', ${JSON.stringify(text)});
+    return !el.dispatchEvent(new win.ClipboardEvent('paste', { bubbles: true, cancelable: true, composed: true, clipboardData: data }));
+  })()`);
+  if (!handled && text) await wc.insertText(text);
 }
 
 function send(wc, event) {
@@ -445,17 +419,6 @@ async function releaseAll(wc) {
     st.mods.delete(m);
     try { send(wc, { type: 'keyUp', keyCode: MOD_KEYS[m], modifiers: buildModifiers(st) }); } catch {}
   }
-}
-
-// Only paste needs the guest's real WebContents focus (wc.paste() acts on the
-// focused element). sendInputEvent keys and wc.insertText() land in the guest's
-// active element without it — verified empirically — so keyboard ops must NOT
-// call this: focusing the guest steals OS focus from the user's own pane and
-// routes their physical typing into the page, merged with the agent's input.
-function ensureFocus(wc, op) {
-  if (op.focus === false) return;
-  try { if (typeof wc.isFocused === 'function' && wc.isFocused()) return; } catch {}
-  wc.focus?.();
 }
 
 // Chromium drops a page nobody sees to about 5 frames a second, so a stroke would reach it as two or
@@ -786,10 +749,9 @@ async function execSingleOp(wc, st, op, z, onEvent) {
     if (!op.preChecked && (await inspectActiveField(wc, false)).password) {
       throw new Error('Refusing to paste into a password field; the user enters credentials themselves');
     }
-    ensureFocus(wc, op);
     if (emit) emit({ kind: 'type', action: 'paste', x: op.x, y: op.y, zoom: z, label: op.label });
     const text = String(op.text ?? '');
-    await withClipboardPaste(text, () => { wc.paste?.(); });
+    await pasteText(wc, text);
     return { ok: true };
   }
   throw new Error(`Unknown browser input op: ${kind}`);
@@ -855,16 +817,12 @@ async function runBrowserInputNow(wc, op, onEvent) {
   } finally {
     st.activeCount = Math.max(0, st.activeCount - 1);
     st.suppressUntil = Math.max(st.suppressUntil, Date.now() + 80);
-    // Blocked workflow: injected clicks/paste grab the guest's OS focus, which
-    // would route the user's physical typing into the page. Hand focus back to
-    // the host renderer after every op (the renderer's surface blur + refocus
-    // is the stronger half for <webview> guests; this covers view guests).
-    if (st.agentBlocked && !wc.isDestroyed?.()) {
-      try {
-        const host = wc.hostWebContents && !wc.hostWebContents.isDestroyed() ? wc.hostWebContents : null;
-        if (host) host.focus();
-        else BrowserWindow?.fromWebContents?.(wc)?.webContents?.focus?.();
-      } catch {}
+    // Blocked workflow: injected clicks grab focus for the guest. A <webview>'s
+    // host page takes it back itself (app.js setupAgentFocusShield); focusing it
+    // from here would also raise the app's window over whatever the user is in.
+    // A view guest has no such host element, so it still gets it here.
+    if (st.agentBlocked && !wc.isDestroyed?.() && !wc.hostWebContents) {
+      try { BrowserWindow?.fromWebContents?.(wc)?.webContents?.focus?.(); } catch {}
     }
   }
 }

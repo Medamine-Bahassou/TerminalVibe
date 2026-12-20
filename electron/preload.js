@@ -285,6 +285,12 @@ contextBridge.exposeInMainWorld('electronAPI', {
     ipcRenderer.on('browser:zoomed', l);
     return () => ipcRenderer.removeListener('browser:zoomed', l);
   },
+  // A browser tab's page started or stopped making sound: (page's webContents id, audible).
+  onBrowserAudible: (cb) => {
+    const l = (_e, id, audible) => cb(id, audible);
+    ipcRenderer.on('browser:audible', l);
+    return () => ipcRenderer.removeListener('browser:audible', l);
+  },
   // A browser tab's page got Ctrl+H (its history drawer): the page's webContents id.
   onBrowserHistory: (cb) => {
     const l = (_e, id) => cb(id);

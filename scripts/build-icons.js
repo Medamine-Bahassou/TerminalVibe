@@ -58,7 +58,7 @@ const PH_TO_LUCIDE = {
   'selection': 'square-dashed', 'selection-all': 'square-dashed-mouse-pointer', 'server': 'server', 'shield': 'shield',
   'shield-slash': 'shield-off', 'sidebar-simple': 'panel-left', 'sidebar-right': 'panel-right', 'panel-right-open': 'panel-right-open', 'panel-right-close': 'panel-right-close', 'picture-in-picture': 'picture-in-picture-2', 'dots-six': 'grip-horizontal', 'dots-six-vertical': 'grip-vertical','shapes': 'shapes', 'arrow-square-in': 'square-arrow-down-left', 'sign-in': 'log-in',
   'sliders-horizontal': 'sliders-horizontal', 'sort-ascending': 'arrow-up-narrow-wide',
-  'sort-descending': 'arrow-down-wide-narrow', 'sparkle': 'sparkle', 'square': 'square', 'square-dashed-mouse-pointer': 'square-dashed-mouse-pointer',
+  'sort-descending': 'arrow-down-wide-narrow', 'sparkle': 'sparkle', 'speaker-high': 'volume-2', 'square': 'square', 'square-dashed-mouse-pointer': 'square-dashed-mouse-pointer',
   'squares-four': 'layout-grid', 'square-split-horizontal': 'columns-2', 'square-split-vertical': 'rows-2',
   'stack': 'layers', 'desktop': 'monitor','star': 'star', 'stop': 'square', 'question': 'circle-help', 'stop-circle': 'circle-stop', 'sun': 'sun',
   'terminal': 'terminal', 'terminal-window': 'square-terminal', 'text-aa': 'type', 'text-t': 'type',

@@ -54,7 +54,7 @@ app.whenReady().then(async () => {
     surface.src = 'data:text/html,' + encodeURIComponent('<html style="background:#25282d"><body style="margin:0"><div style="height:2000px">Resize fixture</div></body></html>');
     await new Promise(resolve => surface.addEventListener('dom-ready', resolve, {once:true}));
     const tab = document.createElement('div'); tab.className = 'tg-tab'; tab.dataset.termid = entry.id;
-    tab.innerHTML = '<span class="tg-tab-icon"></span>'; document.body.append(tab);
+    tab.innerHTML = '<span class="tg-tab-icon"></span><span class="tg-tab-name"></span>'; document.body.append(tab);
     const favicon = 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16" fill="red"/></svg>');
     surface.dispatchEvent(Object.assign(new Event('page-favicon-updated'), { favicons: [favicon] }));
     check(tab.querySelector('img')?.src === favicon, 'Website favicon did not reach tab');
@@ -67,6 +67,12 @@ app.whenReady().then(async () => {
     check(!tab.querySelector('img') && tab.querySelector('svg'), 'Broken icon did not fall back to globe');
     setBrowserTabFavicon(entry, ['javascript:alert(1)']);
     check(!entry._favicon, 'Invalid favicon URL accepted');
+    const browserTabOfPage = id => id === surface.getWebContentsId() ? entry : null;
+    setPageAudible(surface.getWebContentsId(), true);
+    syncBrowserTabIcon(entry, tab);
+    check(tab.querySelectorAll('.tab-audio').length === 1, 'Audible page must show one speaker, also after a redraw');
+    setPageAudible(surface.getWebContentsId(), false);
+    check(!tab.querySelector('.tab-audio'), 'Silent page kept its speaker');
     let navigations = 0;
     surface.addEventListener('did-navigate', () => navigations++);
     await surface.executeJavaScript('window.fixtureState = 42; scrollTo(0, 180)');

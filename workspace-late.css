@@ -1607,9 +1607,9 @@ body dialog.gh-login .gh-login-open:hover:not(:disabled) { background:color-mix(
 body dialog.gh-login .gh-login-open:disabled { opacity:0.5; cursor:default; }
 body dialog.gh-login :is(.prompt-actions button, .gh-login-copy):focus-visible { outline:none; box-shadow:0 0 0 2px var(--ui-surface), 0 0 0 4px color-mix(in srgb,var(--accent) 60%,transparent); }
 @media (prefers-reduced-motion: reduce) { dialog.gh-login .gh-spin { animation:none; } }
-/* A citation placed mid-message sits inline in the text: cap its width so the sentence stays readable
-   and the chip fits after a short sentence instead of wrapping onto its own line. */
-#sbr-thread :not(.thr-cites) > a.thr-cite { max-width:min(260px, 100%); vertical-align:bottom; }
+/* A citation in a message sits inline in the text and ellipsizes only at the bubble edge;
+   a long one takes its own line. */
+#sbr-thread :not(.thr-cites) > a.thr-cite { max-width:100%; vertical-align:bottom; }
 
 /* Agent question row: the icon and caret follow the question's first line when it wraps (open), not its middle.
    20px lines + 5px padding keep the collapsed row at 30px. */
@@ -4242,7 +4242,7 @@ body .browser-btn.browser-zoom[hidden] { display:none !important; }
 .thr-handoff-logo + .thr-handoff-logo { margin-left:4px; }
 .thr-handoff-logo .ws-proc-icon { width:14px; height:14px; font-size:14px; fill:currentColor; flex-shrink:0; }
 .thr-handoff-agent .ws-proc-icon { width:14px; height:14px; font-size:14px; fill:currentColor; color:var(--agent-color, var(--fg)); flex-shrink:0; }
-.thr-handoff > .ph-arrow-right { font-size:13px; color:var(--dim-text); flex-shrink:0; }
+:is(.thr-handoff, .thr-effort-switch) > .ph-arrow-right { font-size:13px; color:var(--dim-text); flex-shrink:0; }
 
 /* ── Floating tab (tabFloatWindow): a terminal or chat tab lifted out of its tab bar, in the floating browser's shell
    (same edge, shadow, 16px corners, grip strip with Dock and Close, resize grips: rules shared above via :is()).
@@ -4595,3 +4595,11 @@ body.low-cpu #sbr-thread .oui-item-thumb.loading::before { animation:none; }
 @media (prefers-reduced-motion: reduce) {
   :is(.openui-error-source summary, .browser-crash-panel button, .ws-offline-banner button, .branch-empty-state button) { transition:none; }
 }
+
+/* Claude Code voice in the mic menu and the Dictation models dialog: red with a "Risk" badge (user's request). */
+.risk-badge { display:inline-block; margin-left:8px; padding:0 6px; border-radius:6px !important; background:color-mix(in srgb,var(--ui-error) 16%,transparent); color:var(--ui-error); font:500 11px/16px var(--ui-font); }
+#stt-models .stt-model-row.risk { grid-template-columns:max-content minmax(0,1fr) auto; } /* the badge never cuts off: the note gives way */
+#stt-models .stt-model-row.risk > .stt-model-meta { overflow:hidden; text-overflow:ellipsis; text-align:right; }
+body .ctx-item.risk, body .ctx-item.risk i.ph,
+#stt-models .stt-model-row.risk > .stt-model-name,
+#stt-models .stt-model-row.risk > :is(button.stt-model-act, button.stt-model-act:enabled:hover) > i { color:var(--ui-error); }

@@ -1169,61 +1169,32 @@ body.low-cpu :is(#close-confirm-overlay, #chat-schedule, #agent-updates, #prov-a
   body.ui-animations #splash.hide { display:none; transition:opacity 160ms ease-out, visibility 0s linear 160ms, display 0s linear 160ms; transition-behavior:allow-discrete; }
 }
 
-/* ── Browser agent cursor: Skydive-style live e2e preview. Host-DOM overlay
-   above the page surface (pointer-events none). Rounded solid accent triangle
-   glides in a fixed pointer pose along a tapered gradient trail, triggers a
-   dual-ring burst on click, and stays alive until finish:true (trail fades at
-   3s, tooltip at 5s). No target ring container, no top-left badge chrome. ── */
-.browser-agent-layer { position:absolute; inset:0; z-index:6; overflow:hidden; pointer-events:none; opacity:0; transition:opacity 110ms ease-out; }
+/* ── Browser agent companion: the agent's cursor over the page, with a card in the cursor's own
+   color that says what it does and why (picked as "Companion", cursor blue, original logo). The
+   cursor glides along a tapered trail and dips on a click; nothing is ever drawn on the button or
+   field it uses. The trail fades at 3s, the card folds to its logo at 5s, both stay until finish:true. ── */
+.browser-agent-layer { position:absolute; inset:0; z-index:6; overflow:hidden; container-type:inline-size; pointer-events:none; opacity:0; transition:opacity 110ms ease-out; }
 .browser-agent-layer.show { opacity:1; }
-.browser-agent-layer[hidden] { display:none; }
-/* Agent status over the working area for the whole workflow, first act step
-   until finish:true (design A): plain text top-left + plain text button
-   top-right, NO pill/container/scrim. The bar
-   appears only while hovering the tab/working area (container :hover, a JS
-   .tv-agent-hover class from document mousemove, or keyboard focus inside)
-   unless locked; the accent border frame stays visible the whole time
-   the agent is using the browser — border only, the page content itself is
-   never tinted. While locked (the default) the cover blocks the page
-   (pointer-events:auto, not-allowed cursor; guest blurred for keys)
-   and the bar is always visible; "Unlock to interact" makes it cooperative
-   again (agent keeps working), "Lock page" re-blocks. Taking control swaps
-   the text to "You have control" + Hand back (no frame). */
-.browser-agent-lock { position:absolute; inset:0; z-index:7; pointer-events:none; animation:browser-agent-lock-in 140ms ease-out; }
+.browser-agent-layer[hidden], .tv-agent-user > .browser-agent-layer { display:none; }
+/* The page is covered (not-allowed cursor) while the agent works, with one small bar in the corner:
+   lock / unlock + Take control, or "You have control" + Hand back. A still accent ring glows in from the page's edges meanwhile.
+   data-agent-bar moves the bar out of the cursor's way. The bar itself is hover-only: it fades in while the
+   pointer is over the page (or the tab), and is gone (and inert) otherwise, so it never sits over the page
+   while the user is looking elsewhere; the ring stays for the whole workflow. */
+.browser-agent-lock, .browser-agent-takeover { position:absolute; inset:0; z-index:7; pointer-events:none; animation:browser-agent-lock-in 140ms ease-out; }
+.browser-agent-lock { box-shadow:inset 0 0 0 1px color-mix(in srgb, var(--accent) 70%, transparent), inset 0 0 10px color-mix(in srgb, var(--accent) 45%, transparent), inset 0 0 28px color-mix(in srgb, var(--accent) 25%, transparent); }
 .browser-agent-lock.is-blocking { pointer-events:auto; cursor:not-allowed; }
-/* Shimmering border: a 2px ring (masked ::before, no fill) whose conic
-   gradient bright band travels around the perimeter while the agent works.
-   The ring lives inside the lock cover, so hiding the cover at workflow end
-   (finish:true / turn end) or on takeover stops the shimmer with it. */
-@property --tv-agent-shimmer { syntax:"<angle>"; inherits:false; initial-value:0deg; }
-.browser-agent-lock::before { content:''; position:absolute; inset:0; padding:2px; pointer-events:none;
-  background:conic-gradient(from var(--tv-agent-shimmer),
-    color-mix(in srgb, var(--accent) 45%, transparent) 0deg,
-    color-mix(in srgb, var(--accent) 45%, transparent) 110deg,
-    color-mix(in srgb, var(--accent) 65%, var(--fg)) 165deg,
-    color-mix(in srgb, var(--accent) 45%, transparent) 230deg,
-    color-mix(in srgb, var(--accent) 45%, transparent) 360deg);
-  -webkit-mask:linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0); -webkit-mask-composite:xor;
-  mask:linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0); mask-composite:exclude;
-  animation:tv-agent-border-shimmer 2.6s linear infinite; }
-@keyframes tv-agent-border-shimmer { to { --tv-agent-shimmer:360deg; } }
 .browser-agent-lock[hidden], .browser-agent-takeover[hidden] { display:none; }
 @keyframes browser-agent-lock-in { from { opacity:0; } to { opacity:1; } }
-.browser-agent-lock-bar { position:absolute; top:10px; left:12px; right:12px; display:flex; align-items:center; justify-content:space-between; gap:10px; pointer-events:none; opacity:0; visibility:hidden; transition:opacity 140ms ease-out, visibility 0s linear 140ms; }
-.tv-agent-host:hover .browser-agent-lock-bar,
-.tv-agent-host.tv-agent-hover .browser-agent-lock-bar,
-.tv-agent-host.tv-agent-locked .browser-agent-lock-bar,
-.tv-agent-host:focus-within .browser-agent-lock-bar { opacity:1; visibility:visible; transition:opacity 140ms ease-out, visibility 0s; }
-.browser-agent-lock-actions { display:inline-flex; gap:8px; pointer-events:none; }
-.browser-agent-lock-badge { display:inline-flex; align-items:center; gap:7px; color:var(--fg); font:500 12.5px var(--ui-font); text-shadow:0 1px 10px var(--bg), 0 0 6px var(--bg), 0 0 2px var(--bg); white-space:nowrap; pointer-events:none; }
-.browser-agent-lock-badge i.ph { font-size:13px; color:var(--accent); }
-.browser-agent-lock-btn { pointer-events:auto; background:transparent; color:var(--accent); border:0; padding:4px 2px; font:500 12.5px var(--ui-font); text-shadow:0 1px 10px var(--bg), 0 0 6px var(--bg), 0 0 2px var(--bg); cursor:pointer; }
-.browser-agent-lock-btn:hover { text-decoration:underline; text-underline-offset:3px; }
-.browser-agent-takeover { position:absolute; top:10px; left:50%; transform:translateX(-50%); z-index:7; pointer-events:none; animation:browser-agent-lock-in 140ms ease-out; }
-.browser-agent-takeover .browser-agent-lock-bar { position:static; }
-.browser-agent-takeover .browser-agent-lock-btn { color:var(--fg); }
-@media (prefers-reduced-motion: reduce) { .browser-agent-lock, .browser-agent-takeover, .browser-agent-lock-bar, .browser-agent-lock::before { animation:none; transition:none; }
-  .browser-agent-lock::before { background:color-mix(in srgb, var(--accent) 55%, transparent); } }
+.browser-agent-bar { position:absolute; right:12px; bottom:12px; display:flex; align-items:center; gap:2px; padding:4px; pointer-events:none; cursor:default; background:var(--bg); border:1px solid color-mix(in srgb, var(--bg) 82%, var(--fg)); border-radius:16px !important; box-shadow:0 1px 2px #0006, 0 8px 24px #0005; opacity:0; visibility:hidden; transition:opacity 160ms ease-out, visibility 0s linear 160ms; }
+.tv-agent-host:hover .browser-agent-bar, .tv-agent-host.tv-agent-hover .browser-agent-bar, .browser-agent-bar:focus-within { opacity:1; visibility:visible; pointer-events:auto; transition:opacity 160ms ease-out, visibility 0s; }
+[data-agent-bar="left"] .browser-agent-bar { right:auto; left:12px; }
+[data-agent-bar="top"] .browser-agent-bar { bottom:auto; top:12px; }
+.browser-agent-bar-text { padding:0 8px; color:var(--muted-text); font:400 12.5px var(--ui-font); white-space:nowrap; }
+.browser-agent-lock-btn { height:28px; padding:0 11px; display:inline-flex; align-items:center; justify-content:center; background:transparent; border:0; border-radius:10px !important; color:var(--fg); font:500 12.5px var(--ui-font); white-space:nowrap; transition:background-color 150ms, color 150ms; }
+.browser-agent-lock-btn.tv-unlock-btn { width:28px; padding:0; color:var(--muted-text); font-size:14px; }
+.browser-agent-lock-btn:hover { background:var(--ui-hover); color:var(--fg); }
+@media (prefers-reduced-motion: reduce) { .browser-agent-lock, .browser-agent-takeover { animation:none; } .browser-agent-bar, .browser-agent-lock-btn { transition:none; } }
 .browser-agent-trail { position:absolute; inset:0; width:100%; height:100%; overflow:visible; color:var(--accent); }
 .browser-agent-trail-active { opacity:1; transition:opacity 220ms ease-out; }
 .browser-agent-trail-core { fill:none; stroke-width:2.2; stroke-linecap:round; stroke-linejoin:round; }
@@ -1232,27 +1203,12 @@ body.low-cpu :is(#close-confirm-overlay, #chat-schedule, #agent-updates, #prov-a
 .browser-agent-trail-prev.fade { animation:browser-agent-trail-ghost 260ms ease-out forwards; }
 @keyframes browser-agent-trail-ghost { 0% { opacity:.45; } 100% { opacity:0; } }
 .browser-agent-layer:not(.show) .browser-agent-trail-active { opacity:0; }
-.browser-agent-burst { position:absolute; left:0; top:0; width:0; height:0; will-change:transform; pointer-events:none; }
-.browser-agent-ripple,
-.browser-agent-ripple-outer,
-.browser-agent-ripple-dot { position:absolute; left:0; top:0; border-radius:50% !important; corner-shape:round; opacity:0; will-change:transform, opacity; }
-.browser-agent-ripple { width:34px; height:34px; margin:-17px 0 0 -17px; border:2px solid var(--accent); }
-.browser-agent-ripple-outer { width:46px; height:46px; margin:-23px 0 0 -23px; border:1.5px solid color-mix(in srgb, var(--accent) 55%, transparent); }
-.browser-agent-ripple-dot { width:8px; height:8px; margin:-4px 0 0 -4px; background:var(--accent); }
-.browser-agent-burst.go .browser-agent-ripple { animation:browser-agent-ripple-in 240ms cubic-bezier(.16, 1, .3, 1); }
-.browser-agent-burst.go .browser-agent-ripple-outer { animation:browser-agent-ripple-out 300ms cubic-bezier(.16, 1, .3, 1) 25ms; }
-.browser-agent-burst.go .browser-agent-ripple-dot { animation:browser-agent-ripple-dot 170ms ease-out; }
-.browser-agent-burst.go-soft .browser-agent-ripple { border-width:1.5px; animation:browser-agent-ripple-soft 200ms ease-out; }
-@keyframes browser-agent-ripple-in { 0% { transform:scale(.22); opacity:.95; } 100% { transform:scale(1.25); opacity:0; } }
-@keyframes browser-agent-ripple-out { 0% { transform:scale(.35); opacity:.65; } 100% { transform:scale(1.55); opacity:0; } }
-@keyframes browser-agent-ripple-dot { 0% { transform:scale(.6); opacity:.9; } 50% { transform:scale(1.35); opacity:.5; } 100% { transform:scale(1.8); opacity:0; } }
-@keyframes browser-agent-ripple-soft { 0% { transform:scale(.3); opacity:.6; } 100% { transform:scale(1.05); opacity:0; } }
 .browser-agent-cursor { position:absolute; left:0; top:0; width:0; height:0; will-change:transform; opacity:1; transition:opacity 140ms ease-out; }
 .browser-agent-cursor.offscreen { opacity:.42; }
 .browser-agent-cursor-lift { display:block; will-change:transform; }
 .browser-agent-cursor-glyph { display:block; will-change:transform; }
-.browser-agent-cursor svg { display:block; width:30px; height:30px; margin:-4px 0 0 -15px; transform-origin:50% 12%; transform:rotate(-25deg); filter:drop-shadow(0 1px 2px #0008) drop-shadow(0 3px 10px color-mix(in srgb, var(--accent) 26%, #0005)); }
-.browser-agent-cursor svg path { fill:var(--accent); stroke:var(--accent); stroke-width:2.6; stroke-linejoin:round; }
+.browser-agent-cursor-glyph svg { display:block; width:30px; height:30px; margin:-4px 0 0 -15px; transform-origin:50% 12%; transform:rotate(-25deg); filter:drop-shadow(0 1px 2px #0008) drop-shadow(0 3px 10px color-mix(in srgb, var(--accent) 26%, #0005)); }
+.browser-agent-cursor-glyph svg path { fill:var(--accent); stroke:var(--accent); stroke-width:2.6; stroke-linejoin:round; }
 .browser-agent-cursor.is-idle .browser-agent-cursor-lift { animation:browser-agent-breathe 2.6s ease-in-out infinite; }
 @keyframes browser-agent-breathe { 0%, 100% { transform:scale(1); } 50% { transform:scale(1.045); } }
 .browser-agent-cursor.pulse .browser-agent-cursor-glyph { animation:browser-agent-dip 125ms cubic-bezier(.22, 1, .36, 1); }
@@ -1260,10 +1216,16 @@ body.low-cpu :is(#close-confirm-overlay, #chat-schedule, #agent-updates, #prov-a
 .browser-agent-cursor.is-pressed .browser-agent-cursor-glyph { transform:scale(.84) translate3d(0, 1.5px, 0); }
 @keyframes browser-agent-dip { 0% { transform:scale(1); } 38% { transform:scale(.79); } 100% { transform:scale(1); } }
 @keyframes browser-agent-dip-soft { 0% { transform:scale(1); } 45% { transform:scale(.9); } 100% { transform:scale(1); } }
-.browser-agent-cursor-label { position:absolute; left:18px; top:20px; max-width:176px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; background:var(--accent); color:#0d1017; font:500 11px/1.15 var(--ui-font); padding:4px 8px; border-radius:6px !important; box-shadow:0 2px 10px #0006, 0 0 0 1px color-mix(in srgb, #000 18%, transparent); opacity:1; transform:translate3d(0, 0, 0); transition:opacity 140ms ease-out, transform 140ms ease-out; }
-.browser-agent-cursor-label.is-faded { opacity:0; transform:translate3d(0, 3px, 0); }
-.browser-agent-cursor.flip-x .browser-agent-cursor-label { left:auto; right:14px; }
-.browser-agent-cursor.flip-y .browser-agent-cursor-label { top:auto; bottom:14px; }
+.browser-agent-card { position:absolute; left:0; top:0; width:max-content; max-width:min(224px, calc(100cqw - 16px)); box-sizing:border-box; display:grid; grid-template-columns:auto 1fr; align-items:center; gap:3px 8px; padding:7px 12px 7px 10px; background:var(--accent); color:#0d1017; border-radius:16px !important; box-shadow:0 1px 2px #0003, 0 6px 18px #0003; font:500 13px/18px var(--ui-font); }
+.browser-agent-card.has-why { padding:10px 12px; }
+.browser-agent-card-icon { position:relative; width:18px; height:18px; display:grid; place-items:center; font-size:16px; }
+.browser-agent-card-icon .ws-proc-icon { width:18px; height:18px; margin:0; object-fit:contain; }
+.browser-agent-card-icon.is-wait::before { content:''; position:absolute; inset:2px; border:1.5px solid color-mix(in srgb, #0d1017 28%, var(--accent)); border-top-color:#0d1017; border-radius:50% !important; corner-shape:round; animation:browser-agent-card-spin .9s linear infinite; }
+@keyframes browser-agent-card-spin { to { transform:rotate(360deg); } }
+.browser-agent-card-step { overflow-wrap:anywhere; }
+.browser-agent-card-why { grid-column:1 / -1; color:color-mix(in srgb, #0d1017 82%, var(--accent)); font:400 12px/17px var(--ui-font); overflow-wrap:anywhere; }
+.browser-agent-card-why:empty, .browser-agent-card.is-resting :is(.browser-agent-card-step, .browser-agent-card-why) { display:none; }
+.browser-agent-card.is-resting { padding:7px; gap:0; }
 /* Agent comments painted on the page: a shape around the target plus a lifted floating
    callout with a directional caret. Persist until replaced, ttl, or workflow finish. */
 .browser-agent-notes { position:absolute; inset:0; pointer-events:none; }
@@ -1277,15 +1239,18 @@ body.low-cpu :is(#close-confirm-overlay, #chat-schedule, #agent-updates, #prov-a
 .browser-agent-note-bubble.is-offscreen { opacity:0; }
 .browser-agent-note-bubble::after { content:''; position:absolute; left:var(--caret-x, 50%); bottom:-5px; width:8px; height:8px; margin-left:-4px; background:var(--ui-surface); border-right:1px solid color-mix(in srgb, var(--accent) 34%, var(--border)); border-bottom:1px solid color-mix(in srgb, var(--accent) 34%, var(--border)); transform:rotate(45deg); }
 .browser-agent-note-bubble.is-below::after { bottom:auto; top:-5px; transform:rotate(-135deg); }
-body.low-cpu .browser-agent-cursor svg { filter:drop-shadow(0 1px 3px #0008); }
+body.low-cpu .browser-agent-cursor-glyph svg { filter:drop-shadow(0 1px 3px #0008); }
 body.low-cpu .browser-agent-cursor.is-idle .browser-agent-cursor-lift { animation:none; }
 body.low-cpu .browser-agent-trail-glow { display:none; }
 @media (prefers-reduced-motion: reduce) {
-  .browser-agent-layer, .browser-agent-trail-active, .browser-agent-cursor, .browser-agent-cursor-label, .browser-agent-note-shape, .browser-agent-note-bubble { transition:none; }
-  .browser-agent-cursor.is-idle .browser-agent-cursor-lift, .browser-agent-cursor.pulse .browser-agent-cursor-glyph, .browser-agent-cursor.pulse-soft .browser-agent-cursor-glyph, .browser-agent-trail-prev.fade, .browser-agent-burst.go span, .browser-agent-burst.go-soft span { animation:none; }
+  .browser-agent-layer, .browser-agent-trail-active, .browser-agent-cursor, .browser-agent-note-shape, .browser-agent-note-bubble { transition:none; }
+  .browser-agent-cursor.is-idle .browser-agent-cursor-lift, .browser-agent-cursor.pulse .browser-agent-cursor-glyph, .browser-agent-cursor.pulse-soft .browser-agent-cursor-glyph, .browser-agent-trail-prev.fade, .browser-agent-card-icon.is-wait::before { animation:none; }
 }
 
 /* ── Browser tab an agent is using while it isn't on screen (holdBrowserForAgent in app.js): the
    page still paints and takes the agent's input, but is never seen or hit by the mouse. ── */
 body .browser-slot.agent-ghost, body .browser-slot.agent-ghost * { pointer-events:none !important; }
 body .browser-slot.agent-ghost { opacity:0 !important; }
+
+/* ── Speaker on a browser tab (or a chat panel's web page tab) whose page is making sound ── */
+.tg-tab > .tab-audio, .chat-file-panel .cfp-tab > .tab-audio { flex:none; font-size:14px; color:var(--accent); }
