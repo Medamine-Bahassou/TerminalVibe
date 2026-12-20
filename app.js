@@ -20272,7 +20272,7 @@
       clocks.set(x.w.id, { time: ago(x.updated), status: x.work ? (x.work.wait ? end : `Working ${end}`) : '' });
       return [x.w.id, x.draft ? 1 : 0, x.unsent ? 1 : 0, x.title, x.folder, x.branch, x.cwd, x.project || '',
         x.work ? (x.work.wait ? 2 : 1) : 0, x.updated,
-        x.w.chat?.pinned ? 1 : 0, x.w.chat?.kidsOpen ? 1 : 0, x.w.chat?.unseenCompletion ? 1 : 0, x.w._titling ? 1 : 0,
+        x.w.chat?.pinned ? 1 : 0, x.w.chat?.kidsOpen ? 1 : 0, x.w.chat?.unseenCompletion ? 1 : 0, x.w.chat?.lastFailed || x.w.chat?.unseenError ? 1 : 0, x.w._titling ? 1 : 0,
         threadSettledAt(x.w.chat, x.updated),
         (!x.draft && !x.work) ? threadQuotaError(x.w.chat) : '',
         x.w.chat?.forkOf || '', x.w.chat?.forkOf ? (tabByKey.get(x.w.chat.forkOf)?.chat?.title || '') : '',
@@ -20307,9 +20307,12 @@
       const unsent = x.unsent ? ' unsent' : '';
       const draftIcon = x.unsent ? '<i class="ph ph-note-pencil ts-draft-icon" aria-label="Unsent draft"></i>' : '';
 
-      const done = !quota && !x.draft && !x.work && x.w.chat.unseenCompletion
+      // Same states as the tab badge (syncTabAgentIcon): a failed last response, else an unseen finished one.
+      const failed = !quota && !x.draft && !x.work && !!(x.w.chat.lastFailed || x.w.chat.unseenError);
+      const done = failed ? '<span class="ts-status done failed"><i class="ph ph-warning-circle" aria-hidden="true"></i>Failed</span>'
+        : !quota && !x.draft && !x.work && x.w.chat.unseenCompletion
         ? '<span class="ts-status done"><i class="ph ph-check-circle" aria-hidden="true"></i>Done</span>' : '';
-      const statusLabel = x.work ? ', working' : quota ? ', quota reached' : done ? ', done' : '';
+      const statusLabel = x.work ? ', working' : quota ? ', quota reached' : failed ? ', failed' : done ? ', done' : '';
       // Project threads and the active status shelves use full cards; the Settled shelf is slim.
       if (shelf !== 'settled') {
         const heading = shelf === 'project' ? draftIcon + title
@@ -21970,6 +21973,7 @@
     if (!(ws && hasFocusFor(tab) && isTabSeen(ws, tab))) tab.chat.unseenError = true;
     tab.chat.lastFailed = true; // the tab keeps its red badge, seen or not, until the next turn starts
     syncTabAgentIcon(tab);
+    renderThreadsSidebar(); // its card shows Failed too
     const surface = curChat() === tab ? thrPage : tab.el?.querySelector('.thr-snapshot');
     const flow = surface?.querySelector('.thr-flow');
     renderQuotaResume(tab, surface);
@@ -22974,7 +22978,11 @@
         // Undo only on the latest finished turn: once another response starts, older turns lose it.
         const latest = !working && !pendingMessages(ws).length && i === segs.length - 1 && e === list.length;
         const changes = changesHtml(changedFiles, 'chg:' + i + ':' + prompt.j, latest ? git?.range : null);
-        html += fin >= 0 ? msgHtml(rest[fin].m, i + ':' + rest[fin].j, true, changes) : changes;        // A turn the user stopped ends with a status line (Claude Code's "[Request interrupted by user]").
+        // A standalone screenshot call (direct or execute-wrapped) is meant for the user: its picture shows in the
+        // reply, not only inside the folded steps. The latest one only, so verification loops don't flood it.
+        const shotTool = fin >= 0 && steps.map(x => x.m).reverse().find(m => m.role === 'tool' && /browser_screenshot$/i.test(toolDisplayOf(m).name || ''));
+        const shot = shotTool ? toolImageHtml(shotTool) : '';
+        html += fin >= 0 ? msgHtml(rest[fin].m, i + ':' + rest[fin].j, true, shot + changes) : changes;        // A turn the user stopped ends with a status line (Claude Code's "[Request interrupted by user]").
         const stopped = !live && (prompt.m.interrupted || rest.find(x => x.m.interrupted)?.m.interrupted);
         if (stopped && !preview && i === segs.length - 1 && e === list.length) {
           const at = Math.max(Date.parse(prompt.m.ts) || 0, ...rest.map(x => Date.parse(x.m.interruptedAt || x.m.ts) || 0));

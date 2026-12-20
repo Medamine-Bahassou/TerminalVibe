@@ -479,6 +479,7 @@ body.show-emails .xterm .xterm-decoration.term-email-blur { display:none !import
 #threads-sidebar .ts-status.quota + .ts-end { margin-left:0; }
 #threads-sidebar .ts-status.working { color:var(--accent); }
 #threads-sidebar .ts-status.done { color:var(--ui-success); margin-right:8px; }
+#threads-sidebar .ts-status.done.failed { color:var(--ui-error); }
 #threads-sidebar .ts-spin { animation:ts-spin 900ms linear infinite; }
 @keyframes ts-spin { to { transform:rotate(360deg); } }
 #threads-sidebar .ts-title { font-size:14px; font-weight:500; line-height:1.35; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
@@ -1364,6 +1365,9 @@ body #ctx .ts-pick-check { position:absolute; right:-5px; bottom:-4px; font-size
 #sbr-thread .thr-tool-image .thr-md-img { margin:0; }
 #sbr-thread .thr-tool-image .thr-img { max-height:200px; }
 /* The image file is gone (the loader dropped it): show its path, like before. */
+/* A screenshot the agent took for the user shows under its reply, not just in the folded steps. */
+#sbr-thread .thr-msg > .thr-tool-image { padding:8px 0 0; }
+#sbr-thread .thr-msg > .thr-tool-image .thr-img { max-height:360px; }
 #sbr-thread .thr-tool-image:empty::before { content:attr(data-path); font:12px/1.5 var(--mono-font); color:var(--muted-text); }
 
 /* A chat's auxiliary shell is a split within the pane, without a tab. */
