@@ -11,7 +11,7 @@ setTimeout(() => app.exit(1), 20000);
 app.whenReady().then(async () => {
   const win = new BrowserWindow({ show: false, width: Number(process.argv.find(a => /^\d+$/.test(a))) || 760, height: 2300, webPreferences: { backgroundThrottling: false, offscreen: true } });
   await win.loadURL('about:blank');
-  for (const file of ['vendor/tailwind.css', 'style.css', 'workspace.css']) await win.webContents.insertCSS(fs.readFileSync(path.join(root, file), 'utf8'));
+  for (const file of ['vendor/tailwind.css', 'style.css', 'workspace.css', 'workspace-late.css']) await win.webContents.insertCSS(fs.readFileSync(path.join(root, file), 'utf8'));
   const font = (dir, css) => css.replace(/url\(["']?([^"')]+\.woff2)[^)]*\)/g, (_, f) => `url(data:font/woff2;base64,${fs.readFileSync(path.join(root, dir, f)).toString('base64')})`);
   await win.webContents.insertCSS(font('vendor/lucide', fs.readFileSync(path.join(root, 'vendor/lucide/icons.css'), 'utf8')));
   await win.webContents.executeJavaScript(fs.readFileSync(path.join(root, 'vendor/highlight.min.js'), 'utf8') + ';window.hljs = hljs; 0');
@@ -39,6 +39,8 @@ app.whenReady().then(async () => {
     check($('table.thr-table tbody tr').children.length === 3 && box.textContent === 'N56' && $('td').style.textAlign === 'right', 'HTML table: ' + box.innerHTML);
     show('| a | b |\\n|---|---|\\n| x<br>y | <span title="q">z</span> |');
     check($('td br') && box.querySelectorAll('.thr-table-wrap').length === 1 && $('.thr-table-copy').dataset.md.includes('x<br>y | <span title="q">z</span>'), 'Tags in a markdown table: ' + box.innerHTML);
+    show('| # | Issue |\\n|---|---|\\n| 10 | ' + 'long words '.repeat(60) + '|\\n| [#12](https://a.b) | x |');
+    check([...box.querySelectorAll('tr > :first-child')].every(c => { const r = document.createRange(); r.selectNodeContents(c); return r.getBoundingClientRect().height < 24; }), 'A short column keeps its words whole');
     show('<p>\\n  wrapped\\n  text\\n</p>\\n\\none<br>\\ntwo\\nthree');
     check($('p').textContent === 'wrapped text' && box.textContent === 'wrapped textonetwo\\nthree', 'Whitespace: ' + JSON.stringify(box.innerHTML));
     show('<a href="https://example.com/a">https://example.com</a> <a href="#x">top</a>');

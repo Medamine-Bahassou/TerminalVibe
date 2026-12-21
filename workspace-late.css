@@ -1098,6 +1098,8 @@ body .ctx-item .ci-key { padding-left:12px; font-size:11px; }
 #sbr-thread .thr-msg-text .thr-table { width:100%; border-collapse:collapse; font-size:12.5px; font-variant-numeric:tabular-nums; }
 #sbr-thread .thr-msg-text .thr-table :is(th, td) { padding:8px 16px 8px 0; border-bottom:1px solid var(--ui-line); text-align:left; vertical-align:top; }
 #sbr-thread .thr-msg-text .thr-table th { font-weight:600; }
+/* The message's `anywhere` lets a column shrink to one character ("10" on two lines); a table too wide for its words scrolls instead. */
+#sbr-thread .thr-table, #sbr-thread .thr-table .thr-link { overflow-wrap:break-word; }
 #sbr-thread .thr-table-copy { display:grid; place-items:center; width:24px; height:24px; padding:0; background:transparent; border:0; border-radius:10px !important; color:var(--muted-text); cursor:pointer; user-select:none; transition:background-color 140ms, color 140ms; }
 #sbr-thread .thr-table-copy:hover { background:var(--ui-hover); color:var(--fg); }
 /* Shown on hovering the table (or keyboard focus), like the message actions. */
