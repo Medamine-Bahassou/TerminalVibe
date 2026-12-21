@@ -19,6 +19,19 @@ const { app, BaseWindow, BrowserWindow, WebContentsView, ipcMain, shell, clipboa
 if (process.platform === 'linux') {
   app.commandLine.appendSwitch('enable-features', 'NetworkServiceInProcess,NetworkServiceInProcess2');
 }
+// Opt-in (TERMINALVIBE_BROWSER_HARNESS=on): a loopback CDP endpoint so browser-harness can drive the
+// embedded right-pane pages. Off by default: the endpoint has no authentication, so any local process
+// could drive the whole app (terminals included) through it, and the built-in driver is faster.
+// Port '0' picks a free one, learned afterwards from
+// DevToolsActivePort (see cdpPort below). A user/test-supplied --remote-debugging-port wins.
+if (!app.commandLine.hasSwitch('remote-debugging-port') && process.env.TERMINALVIBE_BROWSER_HARNESS === 'on') {
+  app.commandLine.appendSwitch('remote-debugging-port', process.env.TERMINALVIBE_CDP_PORT || '0');
+}
+function cdpPort() {
+  const flag = app.commandLine.getSwitchValue('remote-debugging-port');
+  if (flag && flag !== '0') { const n = Number(flag); return Number.isInteger(n) && n > 0 ? n : null; }
+  try { const n = Number(fs.readFileSync(path.join(app.getPath('userData'), 'DevToolsActivePort'), 'utf8').split(/\r?\n/)[0]); return Number.isInteger(n) && n > 0 ? n : null; } catch { return null; }
+}
 // Weak machines (renderer-side twin: _detectLowPerf in app.js): the spellcheck
 // service costs CPU/memory on every keystroke in chat inputs — off there.
 const _lowCpuMain = (require('os').cpus().length || 8) <= 4;
@@ -119,7 +132,7 @@ function clearPendingSecrets(reason = 'Secret request cancelled') {
   }
 }
 async function dispatchAgentRequest(request) {
-  if (!request || !['list', 'launch', 'read', 'send', 'focus', 'arrange', 'resize', 'place', 'navigate', 'act', 'actAbort', 'evaluate', 'run', 'screenshot', 'closeTab', 'secret-request', 'secret-list', 'secret-exec'].includes(request.method)) throw new Error('Unknown method');
+  if (!request || !['list', 'launch', 'read', 'send', 'focus', 'arrange', 'resize', 'place', 'navigate', 'act', 'actAbort', 'evaluate', 'run', 'screenshot', 'closeTab', 'browserTarget', 'secret-request', 'secret-list', 'secret-exec'].includes(request.method)) throw new Error('Unknown method');
   if (request.method === 'secret-list') {
     const paneId = typeof request.params?.paneId === 'string' && request.params.paneId.trim() ? request.params.paneId.trim() : null;
     return { secrets: getSecretStore().listNames(paneId) };
@@ -2522,7 +2535,6 @@ function deliverForwardedGuestKey(wc, input) {
     try { host.sendInputEvent({ type: 'char', keyCode: text, modifiers: mods }); } catch {}
   }
 }
-const takeoverSignalAt = new WeakMap();
 function blockedGuestKeyGuard(wc, event, input) {
   const mod = _browserInputMod;
   if (mod?.isSyntheticDispatch?.(wc)) return false; // agent's own keys: pass
@@ -2530,19 +2542,6 @@ function blockedGuestKeyGuard(wc, event, input) {
     event.preventDefault();
     forwardGuestKeyToHost(wc, input);
     return true;
-  }
-  // Physical takeover (DeskDive): a real mouse press on an agent-blocked guest
-  // means the user's hands are on the page — signal the renderer to latch
-  // takeover + release held agent inputs. The click itself still reaches the
-  // page (not prevented); agent acts stop at the next step boundary.
-  if (mod?.isAgentBlocked?.(wc) && input.type === 'mouseDown') {
-    const now = Date.now();
-    if (now - (takeoverSignalAt.get(wc) || 0) > 1000) {
-      takeoverSignalAt.set(wc, now);
-      let host = wc.hostWebContents;
-      if (!host || host.isDestroyed()) { try { host = BrowserWindow.fromWebContents(wc)?.webContents; } catch {} }
-      if (host && !host.isDestroyed()) host.send('browser:takeover', { webContentsId: wc.id });
-    }
   }
   return false;
 }
@@ -2637,6 +2636,25 @@ ipcMain.handle('browser:frames', async (event, target) => {
   return out;
 });
 ipcMain.handle('browser:logs', (event, target) => require('./browser-logs').readLogs(resolveAgentGuest(event, target)));
+// CDP targetId of an embedded page, for browser-harness: Electron exposes no direct
+// webContents->targetId mapping, but attaching our debugger to the guest marks exactly
+// its target attached:true in Target.getTargets (verified). Cached per guest lifetime.
+const harnessTargetIds = new Map();
+ipcMain.handle('browser:targetId', async (event, target) => {
+  const wc = resolveAgentGuest(event, target);
+  const cached = harnessTargetIds.get(wc.id);
+  if (cached) return { targetId: cached, webContentsId: wc.id };
+  const wasAttached = wc.debugger.isAttached();
+  if (!wasAttached) wc.debugger.attach('1.3');
+  try {
+    const { targetInfos } = await wc.debugger.sendCommand('Target.getTargets');
+    const self = (targetInfos || []).find(t => t.attached);
+    if (!self?.targetId) throw new Error('Browser page target not found over CDP');
+    harnessTargetIds.set(wc.id, self.targetId);
+    wc.once('destroyed', () => harnessTargetIds.delete(wc.id));
+    return { targetId: self.targetId, webContentsId: wc.id };
+  } finally { if (!wasAttached) { try { wc.debugger.detach(); } catch {} } }
+});
 // browser_run: start a script on the page, wait for one that is going, or stop it (browser-run.js).
 ipcMain.handle('browser:run', async (event, target, req = {}) => {
   const wc = resolveAgentGuest(event, target);
@@ -3143,7 +3161,7 @@ app.whenReady().then(async () => {
   }
   if (cliArgs.cmd === 'attach') {
     if (headlessAttach(cliArgs)) {
-      try { agentControl = await startAgentControl({ directory: path.join(CONFIG_DIR, 'control'), dispatch: dispatchAgentRequest }); }
+      try { agentControl = await startAgentControl({ directory: path.join(CONFIG_DIR, 'control'), dispatch: dispatchAgentRequest, cdpPort: cdpPort() }); }
       catch (err) { console.error('[agent-control]', err); }
       createWindow();
   require('./claude-voice').setupClaudeVoice({ ipcMain, dir: path.join(CONFIG_DIR, 'voice'), env: () => providers.envFor('claude', terminalEnv()) });
@@ -3192,7 +3210,7 @@ app.whenReady().then(async () => {
   const startDeferredBootTasks = () => {
     if (deferredBootStarted) return;
     deferredBootStarted = true;
-    startAgentControl({ directory: path.join(CONFIG_DIR, 'control'), dispatch: dispatchAgentRequest })
+    startAgentControl({ directory: path.join(CONFIG_DIR, 'control'), dispatch: dispatchAgentRequest, cdpPort: cdpPort() })
       .then(ctl => { agentControl = ctl; })
       .catch(err => console.error('[agent-control]', err));
     try { if (JSON.parse(fs.readFileSync(path.join(CONFIG_DIR, 'mobile.json'), 'utf8')).enabled !== false) loadMobile(); }

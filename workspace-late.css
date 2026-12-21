@@ -3495,10 +3495,21 @@ body.cfp-float-dragging :is(webview, iframe) { pointer-events:none; }
 .chat-file-panel .cfp-diff .cfx-git[data-git="A"] { color:var(--ansi-green, var(--ui-success)); }
 .chat-file-panel .cfp-diff .gdv-file:not(.cfp-collapsed) > .gdv-file-diff { margin:2px 0 6px; border-top:1px solid var(--ui-line); border-bottom:1px solid var(--ui-line); }
 
-/* Chat: SVG / Mermaid previews pan (drag) and zoom (wheel); the picture stays inside its tile. */
+/* Chat: SVG / Mermaid previews pan (drag) and zoom (wheel or the corner buttons); the picture stays inside its tile. */
 #sbr-thread .thr-svg-wrap > .thr-svg-preview { overflow:hidden; cursor:grab; touch-action:none; user-select:none; }
 #sbr-thread .thr-svg-wrap > .thr-svg-preview.dragging { cursor:grabbing; }
 #sbr-thread .thr-svg-wrap > .thr-svg-preview img { pointer-events:none; transform-origin:center; }
+/* Zoom buttons at the preview's bottom-right, the same quiet tile (and hover reveal) as Copy / Show code at the top-right. */
+#sbr-thread .thr-svg-zoom { position:absolute; right:6px; bottom:6px; display:flex; gap:4px; opacity:0; transition:opacity 140ms; }
+#sbr-thread .thr-code-wrap:hover .thr-svg-zoom, #sbr-thread .thr-svg-zoom:focus-within { opacity:1; }
+#sbr-thread .thr-svg-zoom button { display:grid; place-items:center; width:24px; height:24px; padding:0;
+  background:color-mix(in srgb,var(--fg) 5%,var(--bg)); border:0; border-radius:10px !important; color:var(--muted-text); cursor:pointer;
+  user-select:none; -webkit-user-select:none; transition:background-color 140ms, color 140ms; }
+#sbr-thread .thr-svg-zoom button:hover { background:var(--ui-hover); color:var(--fg); }
+#sbr-thread .thr-svg-zoom button:focus-visible { outline:none; box-shadow:0 0 0 2px var(--bg), 0 0 0 4px color-mix(in srgb,var(--accent) 60%,transparent); }
+#sbr-thread .thr-svg-zoom button i { font-size:13px; }
+#sbr-thread .thr-svg-wrap[data-view="code"] > .thr-svg-zoom { display:none; }
+@media (prefers-reduced-motion: reduce) { #sbr-thread .thr-svg-zoom, #sbr-thread .thr-svg-zoom button { transition:none; } }
 
 /* ── Threads sidebar side chats (app.js sideRowsHtml): a state icon per row, a drawn ring while the chat works. ── */
 :is(#sbr-thread, #threads-sidebar) .wk-state { flex:none; font-size:13px; }

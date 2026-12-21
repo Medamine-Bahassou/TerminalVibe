@@ -240,12 +240,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   browserRun: (target, req) => ipcRenderer.invoke('browser:run', target, req),
   browserFrames: (target, opts) => ipcRenderer.invoke('browser:frames', target, opts),
   browserLogs: (target) => ipcRenderer.invoke('browser:logs', target),
+  browserTargetId: (target) => ipcRenderer.invoke('browser:targetId', target),
   browserInputAbort: (target) => ipcRenderer.invoke('browser:input-abort', target),
-  onBrowserTakeover: (cb) => {
-    const l = (_e, data) => cb(data);
-    ipcRenderer.on('browser:takeover', l);
-    return () => ipcRenderer.removeListener('browser:takeover', l);
-  },
   browserAgentLock: (target, blocked) => ipcRenderer.send('browser:agent-lock', target, blocked),
   onBrowserCursorEvent: (cb) => {
     const l = (_e, data) => cb(data);

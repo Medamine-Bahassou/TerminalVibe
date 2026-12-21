@@ -16967,24 +16967,6 @@
       releaseAndHideCursorHost(entry);
     }
   }
-  // DeskDive-style physical takeover: a non-synthetic mouseDown/keyDown on an
-  // agent-blocked guest (main-process guard) latches takeover on the mapped
-  // host — acts stop at the next step boundary and held inputs release now.
-  if (!SETTINGS_ONLY) window.electronAPI?.onBrowserTakeover?.(data => {
-    const id = data?.webContentsId;
-    if (!Number.isInteger(id)) return;
-    const host = liveAgentCursorTargets.get(`wc:${id}`);
-    if (!host || (host instanceof Node && !host.isConnected)) return;
-    if (host._tvTakeover) return;
-    host._tvTakeover = true;
-    stopBrowserRun(host, 'The user took control of the page');
-    try {
-      const nt = host._agentCursorNativeTarget;
-      if (nt && window.electronAPI?.browserInput) window.electronAPI.browserInput(nt, { op: 'releaseAll', silentCursor: true }).catch(() => {});
-    } catch {}
-    host._setAgentCursorPressed?.(false);
-    host._refreshAgentLock?.();
-  });
   if (!SETTINGS_ONLY) window.electronAPI?.onBrowserCursorEvent?.(ev => {
     const t = ev?.target;
     const key = Number.isInteger(t?.webContentsId) ? `wc:${t.webContentsId}` : t?.viewId ? `view:${t.viewId}` : null;
@@ -17133,19 +17115,23 @@
       refreshAgentLock();
       if (host._tvUserUnlocked) { try { guestSurface()?.focus?.({ preventScroll: true }); } catch {} }
     });
-    agentLockEl.querySelector('.tv-take-btn').addEventListener('click', e => {
+    const takeControl = e => {
       e.stopPropagation();
+      if (host._tvTakeover) return;
       host._tvTakeover = true;
       if (typeof stopBrowserRun === 'function') stopBrowserRun(host, 'The user took control of the page');
       interruptMotion();
       agentCursorEl.classList.remove('is-pressed');
       agentCursorLift.style.transform = '';
-      try {
-        const nt = host._agentCursorNativeTarget;
-        if (nt && window.electronAPI?.browserInput) window.electronAPI.browserInput(nt, { op: 'releaseAll', silentCursor: true }).catch(() => {});
-      } catch {}
+      // Abort, not just releaseAll: input is queued per page, so a release would wait behind the
+      // running stroke or batch. The abort stops it at its next event and lets go of what is held.
+      const nt = host._agentCursorNativeTarget;
+      if (nt) window.electronAPI?.browserInputAbort?.(nt)?.catch(() => {});
       refreshAgentLock();
-    });
+    };
+    agentLockEl.querySelector('.tv-take-btn').addEventListener('click', takeControl);
+    // Pressing the locked page itself takes over too. The cover gets the press, never the guest.
+    agentLockEl.addEventListener('pointerdown', e => { if (e.target === agentLockEl) takeControl(e); });
     agentTakeoverEl.querySelector('.browser-agent-lock-btn').addEventListener('click', e => {
       e.stopPropagation();
       host._tvTakeover = false;
@@ -17987,7 +17973,9 @@
       try { url = wv?.getURL?.() || ''; } catch {}
       if (!url) url = p.querySelector(':scope .cfp-web-url')?.value || '';
       const title = p._tab?.querySelector('.cfp-tab-name')?.textContent || p.getAttribute('aria-label') || url;
-      return { tabId: agentWebTabId(p), title, url, active: !p.hidden };
+      let webContentsId = null;
+      try { const id = wv?.getWebContentsId?.(); if (Number.isInteger(id)) webContentsId = id; } catch {}
+      return { tabId: agentWebTabId(p), title, url, active: !p.hidden, ...(webContentsId ? { webContentsId } : {}) };
     });
   }
   function chatPanelWebUrl(owner) {
@@ -21031,7 +21019,7 @@
     if (node.nodeType === Node.DOCUMENT_FRAGMENT_NODE) return kids(node);
     if (node.nodeType !== Node.ELEMENT_NODE) return '';
     const el = node, tag = el.nodeName;
-    if (tag === 'I' || tag === 'IMG' || el.matches('.thr-actions, .thr-table-copy, .thr-code-copy, .thr-code-run, .thr-svg-toggle, .thr-svg-preview, .thr-pending-kind, .thr-seg, .thr-worked, .thr-tools > summary, .thr-tool > summary, .thr-turn > summary, button[data-act]')) return ''; // icons, chrome
+    if (tag === 'I' || tag === 'IMG' || el.matches('.thr-actions, .thr-table-copy, .thr-code-copy, .thr-code-run, .thr-svg-toggle, .thr-svg-zoom, .thr-svg-preview, .thr-pending-kind, .thr-seg, .thr-worked, .thr-tools > summary, .thr-tool > summary, .thr-turn > summary, button[data-act]')) return ''; // icons, chrome
     if (el.matches('.thr-math[data-tex]')) return el.matches('.thr-math-display') ? block('$$\n' + el.dataset.tex + '\n$$') : '$' + el.dataset.tex + '$';
     if (el.matches('.thr-msg-text, .thr-queued-text') || tag === 'P') return block(kids(el).trim());
     if (tag === 'BR') return '\n';
@@ -21174,7 +21162,12 @@
     return `<div class="thr-code-wrap${preview ? ' thr-svg-wrap' : ''}${SHELL_FENCE.test(label) && code.trim() ? ' thr-code-has-run' : ''}"${preview ? ' data-view="preview"' : ''}>${preview}<pre class="thr-code" data-lang="${escHtml(tag)}" data-label="${escHtml(label.toLowerCase())}"><code class="hljs">${hlFence(code.replace(/\n$/, ''), tag)}</code></pre>`
       + '<button type="button" class="thr-code-copy" title="Copy code" aria-label="Copy code"><i class="ph ph-copy" aria-hidden="true"></i></button>'
       + (SHELL_FENCE.test(label) && code.trim() ? '<button type="button" class="thr-code-run" title="Run in terminal" aria-label="Run in terminal"><i class="ph ph-play" aria-hidden="true"></i></button>' : '')
-      + (preview ? '<button type="button" class="thr-svg-toggle" title="Show code" aria-label="Show code"><i class="ph ph-code" aria-hidden="true"></i></button>' : '') + '</div>';
+      + (preview ? '<button type="button" class="thr-svg-toggle" title="Show code" aria-label="Show code"><i class="ph ph-code" aria-hidden="true"></i></button>'
+        + '<span class="thr-svg-zoom" role="toolbar" aria-label="Preview zoom">'
+        + '<button type="button" data-zoom="out" title="Zoom out" aria-label="Zoom out"><i class="ph ph-magnifying-glass-minus" aria-hidden="true"></i></button>'
+        + '<button type="button" data-zoom="in" title="Zoom in" aria-label="Zoom in"><i class="ph ph-magnifying-glass-plus" aria-hidden="true"></i></button>'
+        + '<button type="button" data-zoom="reset" title="Reset view" aria-label="Reset view"><i class="ph ph-corners-in" aria-hidden="true"></i></button>'
+        + '</span>' : '') + '</div>';
   }
   // Escape first, then the markdown agents use: fences (highlighted by their language tag), `code`, **bold**,
   // *italic*, ~~strike~~, links, headings, lists, > quotes, tables and --- rules.
@@ -23290,30 +23283,32 @@
     });
     if (typeof renderMermaidBlocks === 'function') renderMermaidBlocks(root);
     if (typeof renderMathBlocks === 'function') renderMathBlocks(root);
-    // A diagram/SVG preview pans by dragging, zooms with the wheel (toward the cursor), and resets on double-click.
+    // A diagram/SVG preview pans by dragging, zooms with the wheel (toward the cursor) or the corner
+    // buttons, and resets on double-click or the reset button. The view lives on the box, so the
+    // buttons (handled in bindThreadFlowClicks) share it with the drag/wheel here.
     root.querySelectorAll('.thr-svg-wrap > .thr-svg-preview').forEach(box => {
       if (box._svgBound) return;
       box._svgBound = true;
-      let x = 0, y = 0, z = 1;
-      const apply = () => { const img = box.querySelector('img'); if (img) img.style.transform = `translate(${x}px, ${y}px) scale(${z})`; };
+      const view = box._svgView ||= { x: 0, y: 0, z: 1 };
+      const apply = () => { const img = box.querySelector('img'); if (img) img.style.transform = `translate(${view.x}px, ${view.y}px) scale(${view.z})`; };
       box.addEventListener('pointerdown', e => {
         if (e.button !== 0) return;
         e.preventDefault();
-        const sx = e.clientX - x, sy = e.clientY - y;
+        const sx = e.clientX - view.x, sy = e.clientY - view.y;
         box.setPointerCapture(e.pointerId);
         box.classList.add('dragging');
-        const move = ev => { x = ev.clientX - sx; y = ev.clientY - sy; apply(); };
+        const move = ev => { view.x = ev.clientX - sx; view.y = ev.clientY - sy; apply(); };
         box.addEventListener('pointermove', move);
         box.addEventListener('pointerup', () => { box.removeEventListener('pointermove', move); box.classList.remove('dragging'); }, { once: true });
       });
       box.addEventListener('wheel', e => {
         e.preventDefault();
         const r = box.getBoundingClientRect(), cx = e.clientX - r.left - r.width / 2, cy = e.clientY - r.top - r.height / 2;
-        const nz = Math.min(8, Math.max(0.25, z * Math.exp(-e.deltaY * 0.002)));
-        x = cx - (cx - x) * nz / z; y = cy - (cy - y) * nz / z; z = nz;
+        const nz = Math.min(8, Math.max(0.25, view.z * Math.exp(-e.deltaY * 0.002)));
+        view.x = cx - (cx - view.x) * nz / view.z; view.y = cy - (cy - view.y) * nz / view.z; view.z = nz;
         apply();
       }, { passive: false });
-      box.addEventListener('dblclick', () => { x = y = 0; z = 1; apply(); });
+      box.addEventListener('dblclick', () => { view.x = view.y = 0; view.z = 1; apply(); });
     });
     if (ws && typeof mountOpenui === 'function') {
       const ouiClaimed = new Set();
@@ -23402,6 +23397,21 @@
         const label = code ? 'Preview' : 'Show code';
         svgToggle.title = label; svgToggle.setAttribute('aria-label', label);
         svgToggle.innerHTML = `<i class="ph ${code ? 'ph-eye' : 'ph-code'}" aria-hidden="true"></i>`;
+        return;
+      }
+      const svgZoom = target.closest?.('.thr-svg-zoom button');
+      if (svgZoom && flow.contains(svgZoom)) {
+        const box = svgZoom.closest('.thr-svg-wrap')?.querySelector(':scope > .thr-svg-preview');
+        if (box) {
+          const view = box._svgView ||= { x: 0, y: 0, z: 1 };
+          if (svgZoom.dataset.zoom === 'reset') { view.x = view.y = 0; view.z = 1; }
+          else {
+            const nz = Math.min(8, Math.max(0.25, view.z * (svgZoom.dataset.zoom === 'in' ? 1.25 : 1 / 1.25)));
+            view.x *= nz / view.z; view.y *= nz / view.z; view.z = nz; // zoom about the centre (the wheel's cx/cy = 0)
+          }
+          const img = box.querySelector('img');
+          if (img) img.style.transform = `translate(${view.x}px, ${view.y}px) scale(${view.z})`;
+        }
         return;
       }
       const codeRun = target.closest?.('.thr-code-run');
@@ -30556,10 +30566,10 @@
           bounds: rect ? { x: rect.x, y: rect.y, width: rect.width, height: rect.height } : null };
       }) });
     if (method === 'list' && p.capsOnly === true) return {
-      capabilities: { launchAsTab: true, launchIntoWorkspace: true, launchBesidePane: true, paneSizing: true, panePlacement: true, compactPanes: true, browserRead: true, browserLaunch: true, browserNavigate: true, browserAct: true, browserBatch: true, browserNativeInput: true, browserScreenshot: true, browserEvaluate: true, browserRun: true, browserCloseTab: true, browserUpload: true, secretRequest: true },
+      capabilities: { launchAsTab: true, launchIntoWorkspace: true, launchBesidePane: true, paneSizing: true, panePlacement: true, compactPanes: true, browserRead: true, browserLaunch: true, browserNavigate: true, browserAct: true, browserBatch: true, browserNativeInput: true, browserScreenshot: true, browserEvaluate: true, browserRun: true, browserCloseTab: true, browserUpload: true, secretRequest: true, browserHarness: typeof window !== 'undefined' && typeof window.electronAPI?.browserTargetId === 'function' },
     };
     if (method === 'list') return {
-      capabilities: { launchAsTab: true, launchIntoWorkspace: true, launchBesidePane: true, paneSizing: true, panePlacement: true, compactPanes: true, browserRead: true, browserLaunch: true, browserNavigate: true, browserAct: true, browserBatch: true, browserNativeInput: true, browserScreenshot: true, browserEvaluate: true, browserRun: true, browserCloseTab: true, browserUpload: true, secretRequest: true },
+      capabilities: { launchAsTab: true, launchIntoWorkspace: true, launchBesidePane: true, paneSizing: true, panePlacement: true, compactPanes: true, browserRead: true, browserLaunch: true, browserNavigate: true, browserAct: true, browserBatch: true, browserNativeInput: true, browserScreenshot: true, browserEvaluate: true, browserRun: true, browserCloseTab: true, browserUpload: true, secretRequest: true, browserHarness: typeof window !== 'undefined' && typeof window.electronAPI?.browserTargetId === 'function' },
       minimumPaneSize: { width: SPLIT_MIN_PX, height: SPLIT_MIN_PX },
       activeWorkspaceId: activeWsId,
       activePaneId: findWs(activeWsId)?.activeTermId || null,
@@ -30675,7 +30685,7 @@
     const found = p.paneId ? findTermById(p.paneId) : (curChat() ? { term: curChat() } : null); // omitted paneId = current chat, so browser tools default to its right panel first
     if (!found) throw new Error('Unknown paneId');
     const t = found.term;
-    if (t.type === 'browser' && ['act', 'read', 'evaluate', 'run', 'screenshot', 'navigate'].includes(method)) await holdBrowserForAgent(t);
+    if (t.type === 'browser' && ['act', 'read', 'evaluate', 'run', 'screenshot', 'navigate', 'browserTarget'].includes(method)) await holdBrowserForAgent(t);
     const wsp = workspaces.find(w => getWorkspaceTerminals(w).some(entry => entry.id === t.id));
     if (method === 'resize' || method === 'place') {
       const group = findGroupContainingTerm(wsp.layout, t.id);
@@ -30722,6 +30732,27 @@
       activateWorkspace(wsp.id);
       activateTerminal(wsp.id, t.id);
       return { paneId: t.id };
+    }
+    if (method === 'browserTarget') {
+      // Resolve this pane's browser page (right-panel tab or standalone browser tab) to its
+      // CDP targetId, so browser-harness can drive that exact page. No page is created here:
+      // the embedded tab's lifecycle stays with the app (harness cannot create Electron targets).
+      if (p.tabId !== undefined && (typeof p.tabId !== 'string' || !p.tabId.trim() || p.tabId.length > 64)) throw new Error('tabId must be a tab id string from list panelBrowser.tabs (e.g. "wt1")');
+      const panelPage = t.type !== 'browser' && t.threadHistory && typeof chatPanelWebPage === 'function' ? chatPanelWebPage(t, p.tabId) : null;
+      const surface = panelPage ? panelPage.querySelector('.cfp-webview') : t.browserContainer?.querySelector('.browser-surface');
+      let target = null;
+      try {
+        if (surface?.tagName?.toLowerCase() === 'webview' && typeof surface.getWebContentsId === 'function' && Number.isInteger(surface.getWebContentsId())) target = { webContentsId: surface.getWebContentsId() };
+        else if (!panelPage && t._viewCreated) target = { viewId: t.id };
+      } catch {}
+      if (!target || typeof window.electronAPI?.browserTargetId !== 'function') throw new Error('No browser page is open here for browser-harness to drive (open one with browser_navigate first)');
+      const { targetId } = await window.electronAPI.browserTargetId(target);
+      let url = '', title = '';
+      try { url = surface?.getURL?.() || ''; } catch {}
+      try { title = surface?.getTitle?.() || ''; } catch {}
+      return { paneId: t.id, type: panelPage ? 'chat' : 'browser', ...(panelPage ? { via: 'chat-panel', tabId: agentWebTabId(panelPage) } : {}),
+        ...(target.webContentsId ? { webContentsId: target.webContentsId } : {}), targetId,
+        url: url || (panelPage ? (typeof chatPanelWebUrl === 'function' ? chatPanelWebUrl(t) : '') || '' : t.url || ''), title };
     }
     if (method === 'closeTab') {
       // Remove right-panel tab(s) at an agent's request ("remove all tabs in the right panel"):
@@ -31180,9 +31211,17 @@
         throw new Error('Browser page has not been opened or loaded');
       };
       const unseen = () => panelPage ? panelPage.hidden === true || (typeof panelHostSeen === 'function' && !panelHostSeen(t)) : !!t.browserContainer?.classList?.contains('agent-ghost');
+      // Why input must not go on (or was cut short), or ''. Checked right before each dispatch, so a step
+      // caught between looking and clicking stays put, and an interrupted one is never reported as done.
+      const haltReason = err => cursorHost._tvTakeover ? 'User took control of the browser (lock released via "Take control"); the action was not completed'
+        : actAborted() || /Aborted \(actAbort/.test(err?.message || '') ? 'Aborted (actAbort/stop requested); held inputs released' : '';
+      const sendNative = async (nt, op) => {
+        if (haltReason()) throw new Error(haltReason());
+        return window.electronAPI.browserInput(nt, op);
+      };
       const runNative = (op) => {
         const nt = getNativeTarget();
-        return nt ? window.electronAPI.browserInput(nt, op) : null;
+        return nt ? sendNative(nt, op) : null;
       };
       // Chromium's InputRouter is FIFO, so consecutive native sendInputEvent calls need 0ms
       // between them. Only needed where no guest call follows to carry `unsettled`:
@@ -31468,7 +31507,7 @@
         const payload = ops.length === 1 ? ops[0] : { op: 'batch', ops };
         let res;
         try {
-          res = await window.electronAPI.browserInput(nativeTarget, payload);
+          res = await sendNative(nativeTarget, payload);
         } catch (err) {
           if ((live || canPreAnimate) && (pressedState === true || runSteps.some(st => st.action === 'drag'))) cursorHost._setAgentCursorPressed?.(false);
           const m = /\[batch:(\d+)\]\s*/.exec(String(err.message || ''));
@@ -31724,6 +31763,7 @@
           try {
             return (await runFastNativeRun([step], nativeTarget))[0];
           } catch (error) {
+            if (haltReason(error)) return { paneId: t.id, action, acted: false, reason: haltReason(error), ...via, url: aimUrl() };
             if (!['click', 'dblclick', 'drag', 'press'].includes(action) || /trailing|modifier|button|Unknown|batch/i.test(error.message)) {
               return { paneId: t.id, action, acted: false, reason: error.message, ...via, url: aimUrl() };
             }
@@ -31793,7 +31833,11 @@
             if (fastStep && nativeOp) nativeOp.fast = true;
             if (hasTarget && (action === 'type' || action === 'paste' || action === 'press') && !isElementTarget) {
               // Coordinate target on type/paste/press: click there first so the page focuses it.
-              noteInput(await runNative({ op: 'click', x: prep.x, y: prep.y, button: 'left', clickCount: 1, silentCursor: true, ...(fastStep ? { fast: true } : {}) }));
+              try { noteInput(await runNative({ op: 'click', x: prep.x, y: prep.y, button: 'left', clickCount: 1, silentCursor: true, ...(fastStep ? { fast: true } : {}) })); }
+              catch (error) {
+                if (haltReason(error)) return { paneId: t.id, action, acted: false, reason: haltReason(error), ...via, url: aimUrl() };
+                throw error;
+              }
             }
             let extra = {};
             try {
@@ -31822,6 +31866,7 @@
               }
             } catch (error) {
               if (action === 'drag' || action === 'mouseDown') cursorHost._setAgentCursorPressed?.(false);
+              if (haltReason(error)) return { paneId: t.id, action, acted: false, reason: haltReason(error), ...via, url: aimUrl() };
               if (!['click', 'dblclick', 'drag', 'press', 'type'].includes(action)) {
                 return { paneId: t.id, action, acted: false, reason: error.message, ...via, url: aimUrl() };
               }
@@ -32189,7 +32234,7 @@
                   continue;
                 } catch (error) {
                   const off = Number.isInteger(error.stepOffset) ? error.stepOffset : 0;
-                  const failRes = { paneId: t.id, action: steps[i + off].action, acted: false, reason: error.message, ...via, url: aimUrl() };
+                  const failRes = { paneId: t.id, action: steps[i + off].action, acted: false, reason: haltReason(error) || error.message, ...via, url: aimUrl() };
                   pushRes(failRes);
                   failedIndex = i + off;
                   break;

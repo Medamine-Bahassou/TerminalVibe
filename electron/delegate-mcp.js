@@ -512,7 +512,8 @@ function readControlFile(file) {
     const url = new URL(d.url);
     if (url.protocol !== 'http:' || url.hostname !== '127.0.0.1' || url.pathname !== '/rpc' || typeof d.token !== 'string') return null;
     if (Number.isInteger(d.pid) && !pidAlive(d.pid)) return null;
-    return { file, url, token: d.token, pid: d.pid };
+    const cdpPort = Number.isInteger(d.cdpPort) && d.cdpPort > 0 && d.cdpPort <= 65535 ? d.cdpPort : null;
+    return { file, url, token: d.token, pid: d.pid, cdpPort };
   } catch { return null; }
 }
 function resolveControl(force = false) {
@@ -640,7 +641,7 @@ function evalExpression(code) {
   if (typeof code !== 'string' || parses(`(async()=>(${code.replace(/;\s*$/, '')}))`)) return code;
   return `(async()=>{${scriptBody(code)}\n})()`;
 }
-async function callBrowserRpc(method, rawArgs = {}) {
+function prepareBrowserArgs(method, rawArgs = {}) {
   const params = rawArgs && typeof rawArgs === 'object' ? { ...rawArgs } : {};
   if (params.paneId === undefined && process.env.TERMINALVIBE_PANE_ID) params.paneId = process.env.TERMINALVIBE_PANE_ID;
   if (!params.paneId) throw new Error('paneId is required (TERMINALVIBE_PANE_ID is not set)');
@@ -651,6 +652,9 @@ async function callBrowserRpc(method, rawArgs = {}) {
   // handler default): 4k matches the inline read:true preset and keeps repeat
   // reads lean; pass maxChars/full explicitly for more.
   if (method === 'read' && params.maxChars === undefined && params.full !== true) params.maxChars = 4000;
+  return params;
+}
+async function browserRpcTransport(method, params) {
   const longOp = method === 'screenshot' || method === 'evaluate' || method === 'run'
     || (method === 'act' && (Array.isArray(params.steps) || params.action === 'waitFor' || params.action === 'drag' || params.action === 'type' || params.action === 'upload'))
     || (method === 'navigate' && !!(params.wait || params.read || params.screenshot));
@@ -663,6 +667,39 @@ async function callBrowserRpc(method, rawArgs = {}) {
     }
     throw err;
   }
+}
+async function callBrowserRpc(method, rawArgs = {}) {
+  return browserRpcTransport(method, prepareBrowserArgs(method, rawArgs));
+}
+
+// Browser page actions run through browser-harness (CDP onto the embedded right-pane
+// page) only with TERMINALVIBE_BROWSER_HARNESS=on; browser_run/closeTab and anything the harness cannot do
+// stay on the renderer driver above. Results carry driver:"browser-harness" when so.
+const { createBrowserHarnessBridge, HarnessUnsupported } = require('./browser-harness');
+let harnessBridge = null;
+function getHarnessBridge() {
+  return harnessBridge ??= createBrowserHarnessBridge({
+    legacyCall: (method, args) => callBrowserRpc(method, args),
+    getCdpPort: () => { try { return resolveControl(false).cdpPort || null; } catch { return null; } },
+    getInstancePid: () => { try { return resolveControl(false).pid || null; } catch { return null; } },
+    getDataDir: dataDir,
+  });
+}
+const HARNESS_METHODS = new Set(['navigate', 'read', 'act', 'evaluate', 'screenshot']);
+async function callBrowserTool(method, rawArgs = {}) {
+  const params = prepareBrowserArgs(method, rawArgs);
+  if (HARNESS_METHODS.has(method)) {
+    const bridge = getHarnessBridge();
+    if (bridge.available()) {
+      try { return await bridge.call(method, params); }
+      catch (err) {
+        // Pre-dispatch failures (no harness/uv/CDP, unsupported action) fall back to the
+        // renderer driver; failures after input was sent must not be replayed.
+        if (!(err instanceof HarnessUnsupported || err?.preDispatch)) throw err;
+      }
+    }
+  }
+  return browserRpcTransport(method, params);
 }
 
 // ── Drawing guard (scene-check.js): refuse bad strokes, then report what is really on the canvas ──
@@ -982,7 +1019,7 @@ async function handle(msg) {
       if (tool === 'run' && args.code !== undefined) args = { ...args, code: scriptBody(args.code, 'tv') };
       let res = tool === 'act' ? await refuseBadDrawing(args) : null;
       if (!res) {
-        res = compactResult(tool, await callBrowserRpc(tool, args), args.verbose);
+        res = compactResult(tool, await callBrowserTool(tool, args), args.verbose);
         if (['act', 'screenshot'].includes(tool)) res = await withDrawing(args, res);
       }
       if (actPaneId) inFlightBrowserActs.delete(id);
@@ -1081,10 +1118,10 @@ if (require.main === module) {
     }
   });
   // The agent went away: its subagents go too.
-  const quit = () => { browserAgent.destroy(); for (const c of running.values()) c.cancel(); setTimeout(() => process.exit(0), 200); };
+  const quit = () => { browserAgent.destroy(); try { harnessBridge?.stop(); } catch {} for (const c of running.values()) c.cancel(); setTimeout(() => process.exit(0), 200); };
   process.stdin.on('end', quit);
   process.on('SIGTERM', quit);
   process.on('SIGINT', quit);
 }
 
-module.exports = { delegateKey, childArgs, listModels, normalizeModel, OPENUI_BRIEF, ORCHESTRATION_INSTRUCTIONS: INSTRUCTIONS, saveScreenshotImage, compactResult, scriptBody, evalExpression };
+module.exports = { delegateKey, childArgs, listModels, normalizeModel, OPENUI_BRIEF, ORCHESTRATION_INSTRUCTIONS: INSTRUCTIONS, saveScreenshotImage, compactResult, scriptBody, evalExpression, prepareBrowserArgs, callBrowserTool };

@@ -80,6 +80,7 @@
     "npmRebuild": true,
     "asarUnpack": [
       "electron/delegate-mcp.js",
+      "electron/browser-harness.js",
       "electron/openui-prompt.js",
       "electron/scene-check.js",
       "node_modules/node-pty/**"

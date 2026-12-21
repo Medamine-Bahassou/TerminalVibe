@@ -19,7 +19,8 @@ if (!process.versions.electron) {
         if (process.platform === 'linux' && has('xvfb-run')) { delete env.WAYLAND_DISPLAY; args.unshift('xvfb-run', '-a', '-s', '-screen 0 1600x1000x24'); args.push('--ozone-platform=x11'); }
         const r = cp.spawnSync(args[0], args.slice(1), { stdio: 'inherit', env });
         server.kill();
-        fs.rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+        // Shells of the closed app may still be writing here; leftovers in /tmp are not a test failure.
+        try { fs.rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch {}
         process.exit(r.status ?? 1);
       });
     });
@@ -289,6 +290,26 @@ app.whenReady().then(async () => {
     await clickA(); await clickA(); await quiet();
     assert.equal(await guestA.executeJavaScript('n'), n + 2, 'the clicks did not reach the background page');
     assert.deepEqual(await shown(), [tabs[1].tabId], 'the agent took the panel back');
+  });
+  await check('pressing the page takes control and stops a running stroke', async () => {
+    await pick(pane); await press({ paneId: pane });
+    await guest.executeJavaScript(`window.ups = 0; window.moves = 0; addEventListener('mouseup', () => ups++); addEventListener('mousemove', e => { if (e.buttons) moves++; }); 0`);
+    const at = await ev(`(() => { const r = [...document.querySelectorAll('.browser-agent-lock.is-blocking')].map(e => e.getBoundingClientRect()).find(r => r.width && r.height); return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height * .7) }; })()`);
+    const before = await presses();
+    const run = request('act', { paneId: pane, steps: [{ action: 'drag', points: [{ x: 20, y: 80 }, { x: 180, y: 160 }], segments: 100, durationMs: 4000 }, { action: 'click', target: { text: 'Press' } }] });
+    await until('the stroke is under way', () => guest.executeJavaScript('moves > 3'), 5000);
+    const t0 = Date.now();
+    for (const type of ['mouseDown', 'mouseUp']) win.webContents.sendInputEvent({ type, ...at, button: 'left', clickCount: 1 });
+    const r = await run, ms = Date.now() - t0;
+    assert.equal(r.ok, false, JSON.stringify(r)); assert.match(r.reason, /took control/);
+    assert.ok(r.results.every(x => !x.acted), 'a cut-short stroke was reported as done: ' + JSON.stringify(r.results));
+    assert.ok(ms < 1000, `the agent went on for ${ms}ms`);
+    await until('the button is let go', () => guest.executeJavaScript('ups > 0'), 2000);
+    assert.equal(await presses(), before, 'the next step still ran');
+    const single = await request('act', { paneId: pane, action: 'click', target: { text: 'Press' } });
+    assert.equal(single.acted, false); assert.equal(await presses(), before);
+    await ev(`[...document.querySelectorAll('.browser-agent-takeover')].find(e => !e.hidden).querySelector('button').click()`);
+    await press({ paneId: pane, finish: true }); assert.equal(await presses(), before + 1, 'handing back did not let the agent go on');
   });
   const failed = results.filter(ok => !ok).length;
   console.log(failed ? `FAIL: ${failed} of ${results.length}` : 'PASS: agent clicks leave the rest of the app alone.');
