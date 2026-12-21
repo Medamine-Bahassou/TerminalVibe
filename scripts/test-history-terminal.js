@@ -28,7 +28,7 @@ function desktopBackend() {
     pty: { spawn(...args) { spawns++; return pty.spawn(...args); } }, ptys,
     terminalEnv: () => ({ ...process.env, HOME: temp }), prepareShellStartup, agentControl: null,
     defaultShellId: '', findShell: () => null, resolveExecutable,
-    detachedWindows: new Map(), notifyBusy: new Map(), ptyIO: new Map(), console, setTimeout, clearTimeout,
+    detachedWindows: new Map(), notifyBusy: new Map(), ptyIO: new Map(), _fgMemo: new Map(), console, setTimeout, clearTimeout,
     ptyFlow: new Map(), createPtyFlow: require('../electron/pty-flow').createPtyFlow,
     sendToRenderer(channel, payload) {
       if (channel === 'terminal:data') output += payload.data;
