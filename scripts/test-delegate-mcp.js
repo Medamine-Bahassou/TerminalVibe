@@ -168,6 +168,7 @@ const codexCtx = home => ({ codexHome: home, env: { ...process.env, CODEX_HOME: 
     assert(!navTool.inputSchema.required, 'browser_navigate url must be optional when action is set');
     assert(navTool.inputSchema.properties.screenshot, 'browser_navigate inline screenshot prop');
     assert(listed.result.tools.find(t => t.name === 'browser_read').inputSchema.properties.selector, 'browser_read selector prop');
+    assert(listed.result.tools.find(t => t.name === 'browser_read').inputSchema.properties.logs, 'browser_read logs prop');
     assert(listed.result.tools.find(t => t.name === 'browser_screenshot').inputSchema.properties.rect, 'browser_screenshot rect prop');
     assert.match(listed.result.tools.find(t => t.name === 'delegate_task').inputSchema.properties.model.description, /list_models/);
 

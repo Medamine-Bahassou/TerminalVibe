@@ -626,6 +626,7 @@ function createWindow() {
     }
     callback({ responseHeaders: headers });
   });
+  require('./browser-logs').watchRequests(session.defaultSession, id => webContents.fromId(id));
 
   // F12 / Ctrl+Shift+I → toggle DevTools (default menu is hidden by titleBarStyle)
   mainWindow.webContents.on('before-input-event', (event, input) => {
@@ -2635,6 +2636,7 @@ ipcMain.handle('browser:frames', async (event, target) => {
   await visit(wc.mainFrame, 0, 0, 0);
   return out;
 });
+ipcMain.handle('browser:logs', (event, target) => require('./browser-logs').readLogs(resolveAgentGuest(event, target)));
 // browser_run: start a script on the page, wait for one that is going, or stop it (browser-run.js).
 ipcMain.handle('browser:run', async (event, target, req = {}) => {
   const wc = resolveAgentGuest(event, target);
@@ -3006,6 +3008,7 @@ function createBrowserView(id, url) {
   view.setBackgroundColor('#ffffff');
   bviews.set(id, view);
   bviewOwner.set(view.webContents, id);
+  require('./browser-logs').watchPage(view.webContents);
   const st = bviewState.get(id) || { bounds: null, visible: false, url: url || '' };
   if (url) st.url = url;
   bviewState.set(id, st);
@@ -3217,6 +3220,7 @@ app.whenReady().then(async () => {
     });
     if (wc.getType() === 'webview') {
       browserContextMenu(wc);
+      require('./browser-logs').watchPage(wc);
       // Agent/user navigations must not be cancelled by a page's beforeunload prompt.
       wc.on('will-prevent-unload', e => { e.preventDefault(); });
       // Page zoom, as in Chrome: Ctrl+wheel and Ctrl+= / Ctrl+- / Ctrl+0 (level steps of 0.5, factor 1.2^level).

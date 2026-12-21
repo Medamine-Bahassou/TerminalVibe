@@ -704,7 +704,7 @@ const TARGET_SCHEMA = {
 const SHORT_TARGET = { type: 'object' };
 const READ_OPTS_SCHEMA = {
   type: ['boolean', 'object'],
-  description: 'Pass true (maxChars 4000) or {selector,maxChars,offset,full,noText,noRects,shadow,viewportOnly,maxLinks,maxControls} to include a page snapshot in the same call (use selector to scope to a subtree for maximum speed).',
+  description: 'Pass true (maxChars 4000) or {selector,maxChars,offset,full,noText,noRects,shadow,viewportOnly,maxLinks,maxControls,logs} to include a page snapshot in the same call (use selector to scope to a subtree for maximum speed).',
 };
 const RECT_SCHEMA = {
   type: 'object',
@@ -808,6 +808,7 @@ const BROWSER_TOOLS = [
         noText: { type: 'boolean' }, noRects: { type: 'boolean' }, shadow: { type: 'boolean' },
         viewportOnly: { type: 'boolean' },
         maxLinks: { type: 'integer' }, maxControls: { type: 'integer' },
+        logs: { type: 'boolean', description: 'Also return logs[]: console output, uncaught errors and failed requests (HTTP 400+ or network error) since the page loaded. Use it when debugging a page.' },
       },
     },
     annotations: { title: 'Read browser page', readOnlyHint: true, destructiveHint: false, openWorldHint: true },

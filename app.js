@@ -30445,6 +30445,18 @@
   }
 
   async function readBrowserSurface(t, panelPage, rawOptions, settle = null) {
+    const result = await snapshotBrowserSurface(t, panelPage, rawOptions, settle);
+    if (rawOptions?.logs !== true) return result;
+    // After the snapshot, so errors from the action just done are in; and even when the page can't be read.
+    const surface = panelPage ? panelPage.querySelector('.cfp-webview') : t.browserContainer?.querySelector('.browser-surface');
+    try {
+      const target = surface?.tagName?.toLowerCase() === 'webview' ? { webContentsId: surface.getWebContentsId() } : t._viewCreated ? { viewId: t.id } : null;
+      if (!target || !window.electronAPI?.browserLogs) throw new Error('Logs need an open page in the TerminalVibe desktop app (restart it after an update)');
+      return { ...result, ...await window.electronAPI.browserLogs(target) };
+    } catch (error) { return { ...result, logsError: error.message }; }
+  }
+
+  async function snapshotBrowserSurface(t, panelPage, rawOptions, settle) {
     const options = { ...parseSnapshotOptions(rawOptions), ...(settle ? { settle } : {}) };
     if (panelPage) {
       const metadata = { paneId: t.id, type: 'chat', via: 'chat-panel', ...(typeof agentWebTabId === 'function' ? { tabId: agentWebTabId(panelPage) } : panelPage._webTabId ? { tabId: panelPage._webTabId } : {}), storedUrl: typeof chatPanelWebUrl === 'function' ? chatPanelWebUrl(t) : null };
@@ -32315,7 +32327,7 @@
     // A chat pane read with browser parameters snapshots the browser merged into its right
     // panel; a plain read (lines) still returns the chat/terminal transcript below.
     if (t.threadHistory && method === 'read' && typeof chatPanelWebPage === 'function' &&
-        (p.browser === true || p.maxChars !== undefined || p.offset !== undefined || p.full === true || p.noText === true || p.noRects === true || p.shadow !== undefined || p.viewportOnly === true || p.selector !== undefined)) {
+        (p.browser === true || p.maxChars !== undefined || p.offset !== undefined || p.full === true || p.noText === true || p.noRects === true || p.shadow !== undefined || p.viewportOnly === true || p.selector !== undefined || p.logs === true)) {
       const page = chatPanelWebPage(t, p.tabId);
       if (page) return readBrowserSurface(t, page, p);
     }

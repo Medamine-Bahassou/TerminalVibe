@@ -239,6 +239,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   browserInput: (target, op) => ipcRenderer.invoke('browser:input', target, op),
   browserRun: (target, req) => ipcRenderer.invoke('browser:run', target, req),
   browserFrames: (target, opts) => ipcRenderer.invoke('browser:frames', target, opts),
+  browserLogs: (target) => ipcRenderer.invoke('browser:logs', target),
   browserInputAbort: (target) => ipcRenderer.invoke('browser:input-abort', target),
   onBrowserTakeover: (cb) => {
     const l = (_e, data) => cb(data);
