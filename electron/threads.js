@@ -62,7 +62,7 @@ async function parseRows(raw, filter) {
   }
   return out;
 }
-const isClaudeRow = l => l.includes('"user"') || l.includes('"assistant"') || l.includes('"cost-state"') || l.includes('"queued_command"');
+const isClaudeRow = l => l.includes('"user"') || l.includes('"assistant"') || l.includes('"cost-state"') || l.includes('"queued_command"') || l.includes('"compact_boundary"');
 const isCodexRow = l => l.includes('"event_msg"') || l.includes('"session_meta"') || l.includes('"turn_context"') || l.includes('"response_item"');
 const isAgyContextRow = l => l.includes('"PLANNER_RESPONSE"');
 // TerminalVibe's handoff context rides on the user's first message (XML tag; older builds used brackets).
@@ -285,6 +285,11 @@ function parseClaude(list, side = false, st = claudeState()) {
       items.session = { ...t, cost: Number.isFinite(row.totalCostUSD) ? row.totalCostUSD : null };
       continue;
     }
+    // Compacted: what is left in the context until the next reply counts it.
+    if (row.type === 'system' && row.subtype === 'compact_boundary' && !row.isSidechain && items.last && row.compactMetadata?.postTokens > 0) {
+      items.last = { model: items.last.model, input: row.compactMetadata.postTokens, cacheRead: 0, cacheWrite: 0, output: 0 };
+      continue;
+    }
     if (!['user', 'assistant'].includes(row.type) || row.isMeta || (row.isSidechain && !side)) continue;
     // The context in use: the latest reply's prompt (fresh + cached input) plus what it wrote, which the next prompt carries.
     const u = row.type === 'assistant' && row.message?.model !== '<synthetic>' && row.message?.usage;
@@ -321,6 +326,9 @@ function parseClaude(list, side = false, st = claudeState()) {
           items.push({ role: 'event', kind: 'compact', text, ts: row.timestamp || null }); continue;
         }
         if (row.type === 'user' && taskNotification(text)) { onNotification(taskNotification(text), row.timestamp || null); continue; }
+        // Claude Code saves a typed /compact after the summary it asked for: show it before.
+        const summary = cmd && /^\/compact\b/.test(text) && items.at(-1)?.kind === 'compact' && items.at(-1);
+        if (summary) { items.splice(-1, 0, { role: 'user', text, ts: summary.ts }); continue; }
         if (text && !text.startsWith('<') && !(row.type === 'user' && isOldHandoff(text))) items.push({ role: row.type, text: row.type === 'user' ? stripNote(text) : text, ...(row.type === 'user' ? threadRefs(text) : {}), ts: row.timestamp || null });
       } else if (b?.type === 'thinking' && row.type === 'assistant') {
         const text = String(b.thinking || '').trim();
@@ -385,8 +393,9 @@ function parseCodex(list) {
     if (r.type === 'event_msg' && p?.type === 'token_count' && p.info?.last_token_usage) {
       // Codex's input_tokens include the cached ones: split them so the tooltip reads like Claude's.
       const split = t => t && { input: Math.max(0, (t.input_tokens || 0) - (t.cached_input_tokens || 0)), cacheRead: t.cached_input_tokens || 0, cacheWrite: 0, output: t.output_tokens || 0 };
-      ctx = { used: p.info.last_token_usage.input_tokens || 0, max: p.info.model_context_window || 0,
-        last: split(p.info.last_token_usage), ...(p.info.total_token_usage ? { session: { ...split(p.info.total_token_usage), cost: null } } : {}) };
+      // Right after a compaction only the total is known (no input yet).
+      ctx = { used: p.info.last_token_usage.input_tokens || p.info.last_token_usage.total_tokens || 0, max: p.info.model_context_window || 0,
+        ...(p.info.last_token_usage.input_tokens ? { last: split(p.info.last_token_usage) } : {}), ...(p.info.total_token_usage ? { session: { ...split(p.info.total_token_usage), cost: null } } : {}) };
     }
     if (r.type === 'event_msg' && ['task_started', 'task_complete', 'turn_aborted'].includes(p?.type)) {
       turnState = { status: p.type === 'task_started' ? 'working' : p.type === 'task_complete' ? 'completed' : 'aborted', at: Date.parse(r.timestamp) || 0 };
@@ -409,6 +418,8 @@ function parseCodex(list) {
           ...(it.status === 'failed' || it.error ? { error: true } : {}),
           ...(isDelegate(name) ? { input: jsonInput(it.arguments), ...(it.result ? { output: toolOutput(it.result.content ?? it.result) } : {}) } : {}),
           ...(/screenshot/i.test(name) && it.result ? { output: toolOutput(it.result.content ?? it.result) } : {}) });
+      } else if (it.type === 'ContextCompaction') {
+        items.push({ role: 'event', kind: 'compact', text: '', ts });
       } else if (it.type === 'ImageView' && it.path) {
         const file = String(it.path).replace(/^file:\/\//, '');
         items.push({ role: 'tool', name: 'view_image', summary: clip(file), detail: file, ts });
@@ -734,6 +745,7 @@ function parseAcp(list) {
   const out = items.filter(r => ['user', 'assistant', 'thinking', 'tool', 'event'].includes(r.role)).map(r => ({ ...(r.role === 'user'
     ? { role: 'user', text: stripNote(String(r.text || '')), ...threadRefs(String(r.text || '')), ts: r.ts || null }
     // A background job ended (OpenCode 2.x): the line its own turn starts with, as Claude Code's task notifications.
+    : r.role === 'event' && r.kind === 'compact' ? { role: 'event', kind: 'compact', text: '', ts: r.ts || null }
     : r.role === 'event' ? { role: 'event', kind: r.kind === 'agent' ? 'agent' : 'bg', status: String(r.status || 'completed'), text: String(r.text || ''),
       title: String(r.title || ''), command: String(r.command || ''), ts: r.ts || null, ...(r.inTurn ? { inTurn: true } : {}) }
     : r.role === 'tool' ? { role: 'tool', name: String(r.name || 'tool'), summary: String(r.summary || ''), detail: String(r.detail || ''), ...(r.output !== undefined ? { output: toolOutput(r.output) } : {}), ts: r.ts || null, ...(r.error ? { error: true } : {}),
@@ -1523,6 +1535,15 @@ if (require.main === module) {
   // Context windows: 1M for current models, 200k for Haiku 4.5 and pre-4.6 models, and never below a prompt that outgrew 200k.
   for (const [m, w] of [['claude-opus-5-5', 1e6], ['claude-haiku-5-5', 1e6], ['claude-opus-4-6', 1e6], ['claude-haiku-4-5-20251001', 2e5],
     ['claude-sonnet-4-5-20250929', 2e5], ['claude-opus-4-1-20250805', 2e5], ['claude-sonnet-4-20250514', 2e5], ['claude-sonnet-4-5[1m]', 1e6]]) assert.strictEqual(claudeWindow(m), w, m);
+  // Compacted: the meter reads what is left, and the typed /compact comes before its line.
+  const compacted = parseClaude([
+    { type: 'assistant', message: { model: 'claude-opus-5-6', content: 'Done', usage: { input_tokens: 5, cache_read_input_tokens: 800000 } } },
+    { type: 'system', subtype: 'compact_boundary', compactMetadata: { postTokens: 12000 } },
+    { type: 'user', isCompactSummary: true, message: { content: 'Summary' } },
+    { type: 'user', message: { content: '<command-name>/compact</command-name>\n<command-args></command-args>' } },
+  ].filter(r => isClaudeRow(JSON.stringify(r))));
+  assert.deepStrictEqual(compacted.map(m => m.kind || m.text), ['Done', '/compact', 'compact']);
+  assert.strictEqual(claudeContext(compacted.last).used, 12000);
   const ctx = claudeContext({ model: 'claude-haiku-4-5', input: 5, cacheRead: 210000, cacheWrite: 0, output: 10 });
   assert.deepStrictEqual([ctx.used, ctx.max], [210015, 1e6]);
   const items = parseClaude([

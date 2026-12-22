@@ -264,6 +264,7 @@ warnings|view retained warnings and diagnostic details
 worktree|start or continue a conversation in a new worktree`),
   // The chat runs OpenCode through its server (chat-sdk.js post), not its TUI: only what the server can do.
   opencode: [{ name: 'compact', description: 'compact the session to free up context' }],
+  antigravity: [{ name: 'compact', description: 'Summarize the conversation to free up context' }],
 };
 const _jsonCache = new Map();
 function readJson(file) {
@@ -481,6 +482,7 @@ function listCommands(harness, cwd, home = os.homedir(), env = process.env) {
   const seen = new Set(['model', 'effort']); // the chat's model picker sets these
   // The chat's own: a side question opens a side chat (forked from this one) instead of the TUI overlay.
   const chat = [{ name: 'side', description: 'Ask a side question in a new side chat' }, { name: 'btw', description: 'Ask a side question in a new side chat' }];
+  if (['claude', 'codex', 'opencode', 'antigravity', 'cursor-agent'].includes(harness)) chat.push({ name: 'login', description: 'Sign in to this agent, or switch account' });
   if (harness === 'opencode' || harness === 'antigravity') chat.push({ name: 'skills', description: 'List available skills' });
   return [...own.map(c => ({ ...c, custom: true })), ...chat, ...(BUILTIN[harness] || [])].filter(c => !seen.has(c.name) && seen.add(c.name));
 }

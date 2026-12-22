@@ -10973,7 +10973,7 @@
       if (snap && !snap.endAt) { snap.endAt = Date.now(); saveState(); }
     }
     if (!busy && !turn) return null;
-    return { label: turn?.resume ? 'Continuing' : 'Thinking', since: turn ? turn.since : (t._workSince || Date.now()) };
+    return { label: sdk?.compacting ? 'Compacting context' : turn?.resume ? 'Continuing' : 'Thinking', since: turn ? turn.since : (t._workSince || Date.now()) };
   }
   // The user can't switch chat ⇄ terminal mid-turn (a question or lock waiting on them still can).
   function viewSwitchBlocked(tab) {
@@ -12984,15 +12984,9 @@
     }
     else if (ev.type === 'idle') {
       const wasBusy = s.busy; // _turns can be gone by now (queued messages); a run that was busy still finished
-      s.busy = false; s.idleAt = t._idleAt = Date.now(); t._agentWorking = false;
+      s.busy = s.compacting = false; s.idleAt = t._idleAt = Date.now(); t._agentWorking = false;
       if (ev.error) noteChatError(t, `${name}: ${ev.error}`, s.harness);
-      if (s.harness === 'claude' && claudeSignInRequired(ev.error)) {
-        // The next turn must start a fresh Claude process so it reads the new login.
-        s.alive = false; s.ask = null;
-        _tabAgent.set(t.id, null);
-        void window.electronAPI.chatSdkStop(t.id).catch(() => {});
-        refreshWorkspaceProcsSoon();
-      }
+      if (signInRequired(ev.error)) dropChatAgent(t); // the next turn starts a fresh process, which reads the new login
       const completed = !ev.error && (_turns.has(t.id) || !!wasBusy);
       if (completed && threadQuotaError(t.chat)) {
         t.chat.quotaRecoveredAt = Date.now();
@@ -13010,6 +13004,7 @@
       }
     }
     else if (ev.type === 'ask-done') { if (s.ask?.id === ev.id) s.ask = null; }
+    else if (ev.type === 'compacting') { s.compacting = !!ev.on; if (curChat() === t) syncWorking(t); }
     else if (ev.type === 'tasks') { s.bgTasks = ev.tasks || []; } // composer sync is coalesced below
     else if (ev.type === 'mode') { if (t._chatCfg) t._chatCfg.access = ev.mode; setChatOpts(t, { access: ev.mode }); }
     else if (ev.type === 'models' && s.harness === 'antigravity') setAgyModels(ev.models);
@@ -13575,7 +13570,6 @@
     surface.classList.toggle('thr-new', fresh);
     cwdEl.disabled = !fresh;
     const folderName = chatFolderName(cwd);
-    cwdEl.dataset.projectCwd = folderName === 'No project' ? '' : cwd;
     const icon = projectIconHtml(cwd, 'ph-selection');
     // Runs every poll tick: rewriting unchanged markup re-lays out the whole transcript.
     const cwdHtml = `${folderName === 'No project' || icon.startsWith('<img') ? icon : chatFolderIcon(cwd)}<span>${escHtml(folderName)}</span>${fresh ? '<i class="ph ph-caret-down thr-caret" aria-hidden="true"></i>' : ''}`;
@@ -13885,9 +13879,9 @@
   function chatFolderIcon(path, open = false) {
     // Both Windows UNC spellings identify WSL folders; ordinary Linux paths do not.
     if (/^[\\/]{2}wsl(?:\.localhost|\$)[\\/]/i.test(path || '')) {
-      return '<i class="ph ph-linux-logo" aria-hidden="true"></i>';
+      return `<i class="ph ph-linux-logo" data-proj-icon="${escHtml(path)}" aria-hidden="true"></i>`;
     }
-    return `<i class="ph ph-folder${open ? '-open' : ''}" aria-hidden="true"></i>`;
+    return `<i class="ph ph-folder${open ? '-open' : ''}" data-proj-icon="${escHtml(path)}" aria-hidden="true"></i>`;
   }
   function setChatCwd(tab, dir, scratch = false) {
     if (!tab || (!dir && !scratch) || threadHasMessages(tab)) return;
@@ -19680,7 +19674,8 @@
     if (sideAsk) { clearChatDraft(ws); void openSideChat(ws, (sideAsk[1] || '').trim(), files); return; }
     const message = { id: uuid(), text, typed, files, at: Date.now(), after: _turns.get(ws.id)?.sentAt || Date.now() }, working = !!chatWorking(ws);
     // Ctrl+Enter with messages already queued (e.g. a paused queue) adds to the end of that queue.
-    if (((working || ws.chat.queuedMessages?.length) && _chatCtrl) || _chatStarting.has(ws.id) || _chatSending.has(ws.id)) {
+    // A turn can't be steered into compacting: /compact waits for it to end.
+    if (((working || ws.chat.queuedMessages?.length) && _chatCtrl) || (working && isCompactCommand(typed)) || _chatStarting.has(ws.id) || _chatSending.has(ws.id)) {
       if (!ws.chat.queuedMessages?.length) delete ws.chat.queuePaused;
       (ws.chat.queuedMessages ||= []).push(message);
       clearChatDraft(ws); renderChatQueue(ws); saveState();
@@ -19697,6 +19692,16 @@
     }
     if (curChat() === ws) { syncThreadComposer(ws); thrInput.focus({ preventScroll: true }); }
   });
+  const isCompactCommand = text => /^\/compact\b/i.test(text || '');
+  const COMPACT_HARNESSES = ['claude', 'codex', 'opencode', 'antigravity'];
+  // The usage card's Compact button: now, or after the running turn.
+  function compactChat(ws) {
+    if (!ws?.chat || ws.chat.queuedMessages?.some(m => isCompactCommand(m.typed))) return;
+    const message = { id: uuid(), text: '/compact', typed: '/compact', files: [], at: Date.now(), after: _turns.get(ws.id)?.sentAt || Date.now() };
+    if (!chatWorking(ws) && !_chatStarting.has(ws.id) && !_chatSending.has(ws.id)) { void deliverChatMessage(ws, message); return; }
+    (ws.chat.queuedMessages ||= []).push(message);
+    renderChatQueue(ws); saveState();
+  }
   function clearChatDraft(ws) {
     ws._draft = ''; ws._files = [];
     if (ws.chat) ws.chat.draftFiles = [];
@@ -19886,6 +19891,8 @@
   async function deliverChatMessage(ws, message, steer = false) {
     // Every send (composer, slash picker, queue, phone) passes here: /clear never reaches the agent.
     if (/^\/clear$/i.test(String(message.typed ?? message.text ?? '').trim()) && !message.files?.length) return clearChatThread(ws);
+    // /login is the CLIs' own screen, which a chat's agent doesn't have: the chat signs in itself.
+    if (/^\/login$/i.test(String(message.typed ?? message.text ?? '').trim()) && !message.files?.length) { signInAgent(harnessOf(chatOpts(ws).harness)); return true; }
     if (_chatSending.has(ws.id) || _chatStarting.has(ws.id) || !findTermById(ws.id)) return false;
     _chatSending.add(ws.id);
     const { text, typed } = message;
@@ -20187,11 +20194,12 @@
   } catch {}
   const tsProjectKey = x => x.folder === 'No project' ? '' : normalizeThreadProjectPath(x.project || x.cwd || '');
   // A project's own icon (favicon / app icon, found by the main process like T3 Code), else the folder icon.
-  // Looked up once per folder per session; the sidebar and composer update when one arrives.
+  // Looked up once per folder per session. Until it arrives, a folder icon marked data-proj-icon stands in,
+  // and every one on screen (menus, pickers, composer, sidebar) is swapped in place.
   const _projIcons = new Map(); // cwd -> { value: dataUrl | null } (value absent while loading)
   let _tsIconTimer = 0;
   function projectIconHtml(cwd, fallback = 'ph-folder') {
-    const folderIcon = `<i class="ph ${fallback === 'ph-folder' ? 'ph-folder ft-folder' : fallback}" aria-hidden="true"></i>`;
+    const folderIcon = `<i class="ph ${fallback === 'ph-folder' ? 'ph-folder ft-folder' : fallback}"${cwd ? ` data-proj-icon="${escHtml(cwd)}"` : ''} aria-hidden="true"></i>`;
     if (!cwd || chatFolderName(cwd) === 'No project' || !window.electronAPI?.projectIcon) return folderIcon;
     let entry = _projIcons.get(cwd);
     if (!entry) {
@@ -20199,10 +20207,8 @@
       window.electronAPI.projectIcon(cwd).then(v => {
         entry.value = v || null;
         if (!v) return;
-        document.querySelectorAll('.thr-cwd[data-project-cwd]').forEach(button => {
-          if (button.dataset.projectCwd === cwd && button.firstElementChild) {
-            button.firstElementChild.outerHTML = projectIconHtml(cwd);
-          }
+        document.querySelectorAll('i[data-proj-icon]').forEach(i => {
+          if (i.dataset.projIcon === cwd) i.outerHTML = projectIconHtml(cwd);
         });
         if (!_tsIconTimer) _tsIconTimer = setTimeout(() => { _tsIconTimer = 0; renderThreadsSidebar(); }, 50);
       }, () => { entry.value = null; });
@@ -21919,7 +21925,8 @@
 
   // The start of an error without its "Agent: " prefix or a trailing "…", to find the same text in a reply.
   const chatErrorNeedle = message => String(message).replace(/^[^:]*?: /, '').replace(/…$/, '').replace(/\s+/g, ' ').trim().slice(0, 120);
-  const isChatQuotaError = message => /^\s*(?:API Error:\s*)?(?:⚠\uFE0F?\s*)?(?:You['’]ve hit your usage limit\b|You['’]ve hit your (?:[\w-]+ )?limit\s*(?:·\s*)?resets\b|(?:(?:individual|weekly|session|daily)\s+)?quota (?:reached|exceeded)\b|(?:usage|rate) limit (?:reached|exceeded)\b)/i.test(message || '');
+  // Antigravity sends its limits as a reply starting with ⚠ ("⚠ 5-hour third-party usage limit reached. …"): any wording counts there.
+  const isChatQuotaError = message => /^\s*(?:API Error:\s*)?(?:⚠\uFE0F?\s*(?:[\w-]+\s+){0,4}(?:quota|limit) (?:reached|exceeded)\b|(?:⚠\uFE0F?\s*)?(?:You['’]ve hit your usage limit\b|You['’]ve hit your (?:[\w-]+ )?limit\s*(?:·\s*)?resets\b|(?:(?:individual|weekly|session|daily)\s+)?quota (?:reached|exceeded)\b|(?:usage|rate) limit (?:reached|exceeded)\b))/i.test(message || '');
   function threadQuotaEvent(chat) {
     const saved = chat?.errors?.at(-1);
     const reply = chat?.quotaReply;
@@ -22028,21 +22035,96 @@
       if (curChat() === tab) renderQuotaResume(tab);
     }
   }
-  const claudeSignInRequired = message => /^\s*(?:API Error:\s*)?(?:Failed to authenticate:\s*OAuth session expired\b|Not logged in\b)/i.test(message || '');
-  function addClaudeSignIn(container) {
-    if (container.querySelector(':scope > .thr-claude-sign-in')) return;
+  // Claude Code writes these as replies too, so they are matched from the start of the text.
+  const claudeSignInRequired = message => /^\s*(?:API Error:\s*)?(?:Failed to authenticate\b|401\b.*authentication_error|OAuth token (?:has expired|revoked)\b|Not logged in\b|[^\n]{0,160}· Please run \/login\s*$)/i.test(message || '');
+  // An agent's error that a sign-in fixes.
+  const signInRequired = message => claudeSignInRequired(message)
+    || /\bnot (?:logged|signed) in\b|\b(?:authentication|login|sign-in) (?:is )?required\b|unexpected status 401\b|\b401 unauthorized\b|\btoken (?:has expired|could not be refreshed)\b|\b(?:log|sign) in again\b/i.test(message || '');
+  const signInName = h => h.id === 'claude' ? 'Claude' : h.name;
+  // When each agent was last signed in from here: errors from before it no longer offer it.
+  const _signedInAt = (() => { try { return JSON.parse(localStorage.getItem('tv-signed-in')) || {}; } catch { return {}; } })();
+  // End a chat's idle agent process; its next message resumes the session in a new one.
+  function dropChatAgent(t) {
+    t._sdk.alive = false; t._sdk.ask = null;
+    _tabAgent.set(t.id, null);
+    void window.electronAPI.chatSdkStop(t.id).catch(() => {});
+    refreshWorkspaceProcsSoon();
+  }
+  function agentSignedIn(h) {
+    _signedInAt[h.id] = Date.now();
+    try { localStorage.setItem('tv-signed-in', JSON.stringify(_signedInAt)); } catch {}
+    for (const t of allChatTabs()) if (t._sdk?.alive && !t._sdk.busy && t._sdk.harness === h.id) dropChatAgent(t); // still on the old login
+    zoomBadge(`Signed in to ${signInName(h)}`);
+    void refreshUsageLimits(true, true);
+    document.querySelectorAll(`.thr-claude-sign-in[data-harness="${CSS.escape(h.id)}"]`).forEach(b => b.remove()); // a redraw keeps the rows it has
+  }
+  // Claude Code and Codex sign in from a dialog (agent-login.js); the others in a terminal tab.
+  let _agentLoginDialog = null;
+  function signInAgent(h) {
+    const api = window.electronAPI;
+    if (!h || (!PROV_LOGIN[h.id] && !h.acp)) { zoomBadge.error(`${h?.name || 'This agent'} has no sign-in command`); return; }
+    if (!api?.agentLoginStart || !['claude', 'codex'].includes(h.id)) { void startProviderLogin(h); return; }
+    if (_agentLoginDialog?.open) return;
+    const name = signInName(h), d = _agentLoginDialog ||= document.body.appendChild(Object.assign(document.createElement('dialog'), { className: 'gh-login agent-login' }));
+    d.setAttribute('aria-labelledby', 'agent-login-title');
+    d.innerHTML = `<div class="gh-login-icon">${procIconHtml(h.bin, 'ph-robot')}</div>
+      <h2 id="agent-login-title">Sign in to ${escHtml(name)}</h2>
+      <p class="gh-login-text">Finish signing in in your browser, then come back here.</p>
+      <form class="agent-login-code" hidden><input type="text" aria-label="Sign-in code" placeholder="If the page shows a code, paste it here" spellcheck="false" autocomplete="off"><button type="submit" disabled>Submit</button></form>
+      <div class="gh-login-status" role="status"></div>
+      <div class="prompt-actions"><button type="button" class="gh-login-cancel">Cancel</button><button type="button" class="gh-login-open" disabled>Open browser again</button></div>`;
+    const q = s => d.querySelector(s), form = q('form'), input = q('input'), main = q('.gh-login-open');
+    const status = (icon, text, error) => {
+      q('.gh-login-status').classList.toggle('error', !!error);
+      q('.gh-login-status').innerHTML = `<i class="ph ${icon}" aria-hidden="true"></i><span>${escHtml(text)}</span>`;
+    };
+    let live = true;
+    d.onclose = () => { if (live) { live = false; void api.agentLoginCancel(); } }; // Cancel, Esc
+    q('.gh-login-cancel').onclick = () => d.close();
+    input.oninput = () => { form.querySelector('button').disabled = !input.value.trim(); };
+    form.onsubmit = e => {
+      e.preventDefault();
+      if (!input.value.trim()) return;
+      void api.agentLoginCode(input.value);
+      form.querySelector('button').disabled = true;
+      status('ph-circle-notch gh-spin', 'Checking the code…');
+    };
+    const ended = r => {
+      if (!live) return;
+      if (r.ok) { live = false; d.close(); agentSignedIn(h); return; }
+      form.hidden = true; input.value = '';
+      status('ph-warning-circle', r.error, true);
+      main.textContent = 'Try again'; main.disabled = false; main.onclick = run;
+    };
+    const run = async () => {
+      main.textContent = 'Open browser again'; main.disabled = true;
+      status('ph-circle-notch gh-spin', 'Opening your browser…');
+      const r = await api.agentLoginStart(h.id, _prov?.agents[h.bin]?.path || _chatAgentsFound?.[h.bin] || h.bin).catch(err => ({ error: err.message }));
+      if (!live) return;
+      if (!r.url) return ended(r);
+      form.hidden = !r.code;
+      main.disabled = false; main.onclick = () => { void api.agentLoginOpen(); };
+      status('ph-circle-notch gh-spin', 'Waiting for you to sign in…');
+      ended(await api.agentLoginWait());
+    };
+    d.showModal();
+    void run();
+  }
+  function addSignIn(container, h, at) {
+    if (at < (_signedInAt[h.id] || 0) || container.querySelector(':scope > .thr-claude-sign-in')) return;
     const button = document.createElement('button');
     button.type = 'button';
     button.className = 'thr-claude-sign-in';
-    button.innerHTML = '<i class="ph ph-sign-in" aria-hidden="true"></i>Sign in to Claude';
-    button.title = 'Opens Claude sign-in in a terminal tab';
-    button.addEventListener('click', () => startProviderLogin(harnessOf('claude')));
+    button.dataset.harness = h.id;
+    button.innerHTML = '<i class="ph ph-sign-in" aria-hidden="true"></i>';
+    button.append(`Sign in to ${signInName(h)}`);
+    button.addEventListener('click', () => signInAgent(h));
     container.append(button);
     container.classList.add('thr-chat-error-signin');
   }
   function renderChatErrors(tab, flow) {
     flow.querySelectorAll('.thr-chat-error').forEach(el => el.remove());
-    flow.querySelectorAll('.thr-msg[data-claude-sign-in]').forEach(addClaudeSignIn);
+    flow.querySelectorAll('.thr-msg[data-claude-sign-in]').forEach(el => addSignIn(el, harnessOf('claude'), Number(el.dataset.claudeSignIn) || Date.now()));
     const boundaries = [...flow.querySelectorAll(':is(.thr-msg.user, .thr-resumed, .thr-merge-status)[data-ts], .thr-interruption-status')];
     const olderPill = flow.querySelector('.thr-load-older-wrap');
     const firstVisibleTs = olderPill ? (Number(boundaries.find(el => el.dataset.ts)?.dataset.ts) || 0) : 0;
@@ -22057,18 +22139,20 @@
       if (olderPill && next === olderPill) next = olderPill.nextElementSibling;
       // Claude Code also writes an API error into the transcript as a reply: show that reply in red, not the error twice.
       const reply = [...flow.querySelectorAll('.thr-msg.assistant')].filter(el => !next || el.compareDocumentPosition(next) & Node.DOCUMENT_POSITION_FOLLOWING).at(-1);
-      const signIn = /^Claude Code: /i.test(error.message) && claudeSignInRequired(error.message.replace(/^Claude Code: /i, ''));
+      // "Codex: …": the agent's own error, not one of the app's (a git push's failed login, say).
+      const from = THREAD_HARNESSES.find(h => error.message.startsWith(h.name + ': '));
+      const signIn = from && signInRequired(error.message.slice(from.name.length + 2)) ? from : null;
       let needle = chatErrorNeedle(error.message);
       if (signIn) needle = needle.replace(/^API Error:\s*/i, '');
       if (needle && reply?.querySelector(':scope > .thr-msg-text')?.textContent.replace(/\s+/g, ' ').includes(needle)) {
         reply.classList.add('thr-msg-error');
-        if (signIn) addClaudeSignIn(reply);
+        if (signIn) addSignIn(reply, signIn, error.at);
         continue;
       }
       const row = document.createElement('div'); row.className = 'thr-chat-error'; row.setAttribute('role', 'alert');
       row.innerHTML = '<i class="ph ph-warning-circle" aria-hidden="true"></i><span></span>';
       row.querySelector('span').textContent = error.message;
-      if (signIn) addClaudeSignIn(row);
+      if (signIn) addSignIn(row, signIn, error.at);
       flow.insertBefore(row, next || flow.querySelector(':scope > :is(.thr-working, .thr-queue)'));
     }
   }
@@ -22187,6 +22271,7 @@
     pop.addEventListener('click', async ev => {
       const btn = ev.target.closest('[data-act]');
       if (btn?.dataset.act === 'usage') { _skillPop?.close(); openUsageModal(); }
+      else if (btn?.dataset.act === 'compact') { _skillPop?.close(); compactChat(curChat()); }
       else if (btn?.dataset.act === 'refresh') {
         btn.disabled = true;
         await refreshUsageLimits(true, true);
@@ -22216,7 +22301,8 @@
       left = `<section class="uc-col"><div class="uc-head"><span class="uc-title">Context window</span><span class="uc-sub">${fmtTokens(ctx.used)} / ${fmtTokens(ctx.max)}</span></div>`
         + `${cells(kinds)}<div class="uc-rows">${legend}</div>`
         + (s || ctx.model ? `<div class="uc-rows uc-meta">${s ? row('Session', `${fmtTokens(sTotal)} tokens${s.cost != null ? ` · $${s.cost.toFixed(2)}` : ''}`) : ''}`
-          + (ctx.model ? (() => { const mLabel = typeof cleanModelLabel === 'function' ? cleanModelLabel(ctx.model, true) : ctx.model; return row('Model', `<span class="uc-mono" title="${escHtml(mLabel)}"><bdi>${escHtml(mLabel)}</bdi></span>`); })() : '') + '</div>' : '') + '</section>';
+          + (ctx.model ? (() => { const mLabel = typeof cleanModelLabel === 'function' ? cleanModelLabel(ctx.model, true) : ctx.model; return row('Model', `<span class="uc-mono" title="${escHtml(mLabel)}"><bdi>${escHtml(mLabel)}</bdi></span>`); })() : '') + '</div>' : '')
+        + (ctx.compact ? '<button type="button" class="uc-btn uc-compact" data-act="compact" title="Summarize the earlier messages to free up context">Compact context</button>' : '') + '</section>';
     }
     let right = '';
     if (plan) {
@@ -22628,7 +22714,7 @@
     flow._showingHistoryPreview = preview;
     if (!preview && segs[segs.length - 1]?.harness === 'codex' && hist[hist.length - 1]?.turnState) ws._chatTurnState = hist[hist.length - 1].turnState;
     const lastSeg = hist[hist.length - 1];
-    syncContextRing(threadPart(surface, 'ctx'), lastSeg?.ctx, !!window.electronAPI?.threadHistory && !lastSeg?.unsupported);
+    syncContextRing(threadPart(surface, 'ctx'), lastSeg?.ctx && { ...lastSeg.ctx, ...(COMPACT_HARNESSES.includes(lastSeg.harness) ? { compact: true } : {}) }, !!window.electronAPI?.threadHistory && !lastSeg?.unsupported);
     // A side chat's forked session starts with a copy of the thread's history: like T3 Code, it shows
     // only what was said in the side chat itself (the agent still has the rest).
     if (ws.chat?.side && ws.chat.createdAt) for (const h of hist) h.items = h.items.filter(m => !m.ts || Date.parse(m.ts) >= ws.chat.createdAt - 2000);
@@ -22730,6 +22816,8 @@
     const remaining = pending.filter(pend => {
       const got = inTranscript(pend.text, pend.at, pend.afterTs, Infinity, claimed);
       if (got) claimed.add(got);
+      // Codex keeps no record of a typed /compact: its "Context compacted" line stands for it.
+      if (!got && isCompactCommand(pend.text) && hist.some(h => h.items.some(m => m.kind === 'compact' && Date.parse(m.ts) >= pend.at))) return false;
       if (got && pend.resume) {
         pend.resumeTs = got.ts;
         resumed.add(got.ts);
@@ -22948,7 +23036,7 @@
         const imgs = threadImagesHtml(m.images?.length ? m.images : user?.paths || []);
         return m.role === 'user'
           ? `<div class="${cls}" data-key="${key}" data-ts="${Date.parse(m.ts) || 0}">${m.stopped ? '<span class="thr-pending-kind">Stopped</span>' : (m.steered || t?.steered?.includes(m.ts)) ? '<span class="thr-pending-kind">Steered</span>' : ''}${imgs}${user.html ? `<div class="thr-bubble"><div class="thr-msg-text">${user.html}</div></div>` : ''}${actions}</div>`
-          : `<div class="${cls}" data-key="${key}"${signIn ? ' data-claude-sign-in' : ''}><div class="thr-msg-text">${mdLite(quotaError ? String(m.text).replace(/^\s*⚠\uFE0F?\s*/, '') : m.text)}</div>${extra}${actions}</div>`;
+          : `<div class="${cls}" data-key="${key}"${signIn ? ` data-claude-sign-in="${Date.parse(m.ts) || ''}"` : ''}><div class="thr-msg-text">${mdLite(quotaError ? String(m.text).replace(/^\s*⚠\uFE0F?\s*/, '') : m.text)}</div>${extra}${actions}</div>`;
       };
       // The agent's thinking: "Thought" with a one-line peek, opening to the whole text (rendered lazily when opened).
       const thoughtHtml = (m, key) => `<details class="thr-thought" data-key="${key}"><summary><i class="ph ph-brain" aria-hidden="true"></i>`

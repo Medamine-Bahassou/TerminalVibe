@@ -1847,6 +1847,13 @@ ipcMain.handle('github:login-start', () => new Promise(resolve => {
   child.stdout?.on('data', onData); child.stderr?.on('data', onData);
   child.stdin?.end();
 }));
+// Signing in to an agent from the chat (agent-login.js).
+ipcMain.handle('agent-login:start', (_e, harness, bin) =>
+  require('./agent-login').start(harness, String(bin || harness), providers.envFor(harness, terminalEnv()), loadChatSdk() && chatSdk.resolveLaunch));
+ipcMain.handle('agent-login:wait', () => require('./agent-login').wait());
+ipcMain.handle('agent-login:code', (_e, code) => require('./agent-login').sendCode(code));
+ipcMain.handle('agent-login:cancel', () => require('./agent-login').cancel());
+ipcMain.handle('agent-login:open', () => { const url = require('./agent-login').url(); if (url) return shell.openExternal(url); });
 // The Pull requests page: every open PR of the GitHub repos behind the given project folders (the threads' projects).
 const PR_FIELDS = 'number,title,url,author,isDraft,createdAt,updatedAt,headRefName,labels,reviewDecision,reviewRequests';
 const ISSUE_FIELDS = 'number,title,url,author,createdAt,updatedAt,labels,assignees';
@@ -3306,6 +3313,7 @@ app.on('window-all-closed', () => {
 });
 
 app.on('will-quit', () => {
+  require('./agent-login').cancel();
   if (agentControl) agentControl.close();
   ipcMain.emit('terminal:kill-all');
   if (_cliTempProfile) {

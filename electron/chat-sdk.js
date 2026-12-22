@@ -225,7 +225,9 @@ class Session {
     this.proc.on('error', err => gone(1, err.message));
   }
   write(obj) { if (this.alive) this.proc.stdin.write(JSON.stringify(obj) + '\n'); }
-  setBusy(busy, extra) { if (this.busy === busy && !extra) return; this.busy = busy; this.emit(busy ? 'busy' : 'idle', extra); }
+  // The agent is summarizing its context (asked with /compact, or on its own when it fills up).
+  setCompacting(on) { if (!!this.compacting === on) return; this.compacting = on; this.emit('compacting', { on }); }
+  setBusy(busy, extra) { if (!busy) this.setCompacting(false); if (this.busy === busy && !extra) return; this.busy = busy; this.emit(busy ? 'busy' : 'idle', extra); }
   addAsk(ask, resolve) {
     const id = String(++this.askSeq);
     this.asks.set(id, { ...ask, resolve });
@@ -275,6 +277,10 @@ class ClaudeSession extends Session {
     }
     if (m.type === 'system' && m.subtype === 'init' && m.session_id && m.session_id !== this.sessionId) { this.sessionId = m.session_id; this.emit('session', { sessionId: m.session_id }); }
     if (m.type === 'system' && m.subtype === 'status' && m.status === 'requesting') this.setBusy(true);
+    if (m.type === 'system' && m.subtype === 'status') {
+      if (m.status === 'compacting') this.setBusy(true);
+      this.setCompacting(m.status === 'compacting');
+    }
     if (m.type === 'assistant') this.setBusy(true);
     // Claude echoes each input once it takes it in. A steer that came too late for the running turn becomes its own
     // turn after this result, so the session stays busy until every steer is taken (else the queue sends early).
@@ -461,6 +467,7 @@ class CodexSession extends Session {
       const err = p.turn?.status === 'failed' ? String(p.turn.error?.message || 'The turn failed') : null;
       this.setBusy(false, err ? { error: err } : {});
     }
+    else if ((m.method === 'item/started' || m.method === 'item/completed') && p.item?.type === 'contextCompaction') this.setCompacting(m.method === 'item/started');
     else if (m.method === 'error' && p.willRetry === false) this.lastError = short(p.error?.message || 'Codex error', 400);
     else if (m.method === 'serverRequest/resolved') {
       for (const [id, a] of this.asks) if (a.requestId === p.requestId) { this.asks.delete(id); this.emit('ask-done', { id }); }
@@ -488,6 +495,13 @@ class CodexSession extends Session {
   }
   async send(text, { steer, options, images = [] } = {}) {
     if (options) this.options = options;
+    // As a prompt "/compact" would be plain text: compaction is a request of its own, and runs as a turn.
+    if (/^\s*\/compact\s*$/.test(text)) {
+      if (this.turnId) throw Error('Codex can compact once its turn ends');
+      this.setBusy(true);
+      try { await this.rpc('thread/compact/start', { threadId: this.sessionId }); return true; }
+      catch (err) { this.setBusy(false, { error: err.message }); return true; } // reported by the idle event
+    }
     const input = [{ type: 'text', text, text_elements: [] }, ...images.map(path => ({ type: 'localImage', path }))];
     const revision = this.interruptRevision || 0;
     this.setBusy(true);
@@ -864,6 +878,7 @@ class AcpSession extends Session {
       const token = { steered: false };
       this.activeRun = token;
       this.record({ role: 'user', text });
+      if (/^\s*\/compact\s*$/.test(text)) this.setCompacting(true); // ACP has no compaction event: the turn is it
       try {
         await this.apply(this.options);
         const references = /^\s*\//.test(text) ? [] : [...skillReferences(text)];
@@ -1123,6 +1138,11 @@ class OpenCodeSession extends Session {
       }
     } else if (event.type === 'session.usage') {
       this.recordUsage(p);
+    } else if (event.type === 'session.compacting') {
+      this.setCompacting(true);
+    } else if (event.type === 'session.compacted') {
+      this.setCompacting(false);
+      this.record({ role: 'event', kind: 'compact' });
     } else if (event.type === 'session.job') {
       const job = p.job || {};
       if (job.id && job.status === 'running' && !this.endedJobs.has(job.id)) { this.jobs.set(job.id, { ...this.jobs.get(job.id), ...job }); this.emitTasks(); }
@@ -2284,6 +2304,33 @@ if (require.main === module) {
     };
     assert.equal((await codex.listSkills())[0].source, 'project');
     await codex.send(text);
+    // Compaction: Codex's own request (never a prompt), and each protocol's events as one "compacting" state.
+    {
+      const seen = [], calls = [], log = (_k, e) => seen.push(e.type === 'compacting' ? e.on : e.type);
+      const cx = new CodexSession('compact', 'codex', log);
+      cx.sessionId = 'thread'; cx.rpc = async (method, params) => { calls.push([method, params]); return {}; };
+      await cx.send('/compact');
+      assert.deepStrictEqual(calls, [['thread/compact/start', { threadId: 'thread' }]]);
+      cx.onMessage({ method: 'turn/started', params: { turn: { id: 't' } } });
+      cx.onMessage({ method: 'item/started', params: { item: { type: 'contextCompaction' } } });
+      await assert.rejects(cx.send('/compact'), /once its turn ends/);
+      cx.onMessage({ method: 'item/completed', params: { item: { type: 'contextCompaction' } } });
+      cx.onMessage({ method: 'turn/completed', params: { turn: { id: 't', status: 'completed' } } });
+      assert.deepStrictEqual(seen, ['busy', true, false, 'idle']);
+      seen.length = 0;
+      const cl = new ClaudeSession('compact', 'claude', log);
+      cl.onMessage({ type: 'system', subtype: 'status', status: 'compacting' });
+      cl.onMessage({ type: 'system', subtype: 'status', status: null, compact_result: 'success' });
+      cl.onMessage({ type: 'system', subtype: 'status', status: 'compacting' });
+      cl.onMessage({ type: 'result', result: '' }); // a stop mid-compaction still clears it
+      assert.deepStrictEqual(seen, ['busy', true, false, true, false, 'idle']);
+      seen.length = 0;
+      const oc = new OpenCodeSession('compact', 'opencode', log), rows = [];
+      oc.record = r => rows.push(r);
+      oc.onEvent({ type: 'session.compacting', properties: {} }); oc.onEvent({ type: 'session.compacted', properties: {} });
+      assert.deepStrictEqual([seen, rows], [[true, false], [{ role: 'event', kind: 'compact' }]]);
+      assert.deepStrictEqual(require('./threads').parseAcp(rows).map(r => r.kind), ['compact']);
+    }
     const starting = new CodexSession('stop-first', 'codex', () => {});
     starting.sessionId = 'thread';
     let finishStart;

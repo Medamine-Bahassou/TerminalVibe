@@ -32,6 +32,12 @@ The panel button at the chat's top right (tooltip "Thread details") opens the th
 
 Right-click the card to choose which sections it shows; the choice is remembered. The card stays open while you work and closes on Escape or an outside click. Server and git data refresh whenever you reopen it; quota data is the same cached reading as the sidebar's Usage page.
 
+## Signing in and compacting
+
+**Signing in.** When an agent's error says it is signed out, the error row has a **Sign in** button; `/login` in the message box does the same at any time (also to switch account). Claude Code and Codex sign in from a dialog: `electron/agent-login.js` runs the CLI's own login, which opens your browser, and the dialog takes the code if Claude's page shows one. Other agents open their sign-in in a terminal tab. Afterwards that agent's idle chats restart on their next message, so they use the new login.
+
+**Compacting.** `/compact`, or **Compact context** in the usage meter's card, summarizes the earlier messages (Claude Code, Codex, OpenCode, Antigravity). During a turn it is queued until the turn ends. The chat shows "Compacting context" while it runs, also when the agent compacts by itself, then a "Context compacted" line (not for Antigravity, which reports no such event). For Claude Code and Codex the meter drops at once; for the others at the next reply.
+
 ## Sending messages
 
 **Enter** sends, **Shift+Enter** adds a new line. Your message shows and the box clears at once, even while an agent starts. A row at the end of the chat shows what is happening ("Starting Claude Haiku", then "Thinking · 4s") until the agent's turn ends; each finished prompt then shows how long it took ("Worked for 12s"). If the agent cannot start, your text goes back into the box.

@@ -35,6 +35,10 @@ const now = Date.now();
 const plan = { name: 'Claude Code', bin: 'claude', plan: 'max',
   windows: [{ label: '5-hour', used: 61, resetsAt: now + 134 * 60000, mins: 300 }, { label: 'Weekly', used: 23, resetsAt: now + 2 * 1440 * 60000, mins: 10080 }] };
 
+// Compact: offered only for the agents that can.
+assert.ok(!context.usageCardHtml(ctx, 42, plan).includes('data-act="compact"'));
+assert.ok(context.usageCardHtml({ ...ctx, compact: true }, 42, null).includes('data-act="compact"'));
+
 // Nothing known: hidden.
 const a = el();
 context.syncContextRing(a, null);

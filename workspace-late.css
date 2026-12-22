@@ -1613,6 +1613,16 @@ body dialog.gh-login .gh-login-open:hover:not(:disabled) { background:color-mix(
 body dialog.gh-login .gh-login-open:disabled { opacity:0.5; cursor:default; }
 body dialog.gh-login :is(.prompt-actions button, .gh-login-copy):focus-visible { outline:none; box-shadow:0 0 0 2px var(--ui-surface), 0 0 0 4px color-mix(in srgb,var(--accent) 60%,transparent); }
 @media (prefers-reduced-motion: reduce) { dialog.gh-login .gh-spin { animation:none; } }
+/* Agent sign-in: the same dialog, with a field for the code the browser page may show. */
+dialog.agent-login .gh-login-icon :is(img, svg, i) { width:18px; height:18px; }
+dialog.agent-login .agent-login-code { display:flex; gap:8px; margin-top:16px; }
+dialog.agent-login .agent-login-code[hidden] { display:none; }
+body dialog.agent-login .agent-login-code input { flex:1; min-width:0; height:32px; padding:0 12px; background:var(--input-bg); border:1px solid var(--input-border); border-radius:var(--input-radius) !important; color:var(--fg); font:400 13px var(--ui-font); }
+body dialog.agent-login .agent-login-code input:focus { border-color:var(--input-border-focus); box-shadow:var(--input-ring); outline:none; }
+body dialog.agent-login .agent-login-code button { height:32px; padding:0 12px; background:transparent; border:1px solid var(--border); border-radius:var(--control-radius) !important; color:var(--fg); font:500 13px/1 var(--ui-font); cursor:pointer; }
+body dialog.agent-login .agent-login-code button:hover:not(:disabled) { background:var(--ui-hover); }
+body dialog.agent-login .agent-login-code button:disabled { opacity:0.5; cursor:default; }
+body dialog.agent-login .agent-login-code button:focus-visible { outline:none; box-shadow:0 0 0 2px var(--bg), 0 0 0 4px color-mix(in srgb,var(--accent) 60%,transparent); }
 /* A citation in a message sits inline in the text and ellipsizes only at the bubble edge;
    a long one takes its own line. */
 #sbr-thread :not(.thr-cites) > a.thr-cite { max-width:100%; vertical-align:bottom; }
@@ -3675,6 +3685,7 @@ body .uc-pop .uc-icon { display:grid; place-items:center; width:24px; height:24p
 .uc-pop .uc-icon:hover { background:var(--ui-hover); color:var(--fg); }
 .uc-pop .uc-icon:disabled { opacity:.5; cursor:default; }
 body .uc-pop .uc-btn { height:24px; min-height:0; padding:0 10px; background:transparent; border:1px solid var(--border); border-radius:10px !important; color:var(--fg); font:500 13px/1 var(--ui-font); cursor:pointer; transition:background-color 150ms; }
+.uc-pop .uc-compact { width:100%; margin-top:12px; }
 .uc-pop .uc-btn:hover { background:var(--ui-hover); }
 .uc-pop :is(.uc-icon, .uc-btn):focus-visible { outline:none; box-shadow:0 0 0 2px var(--ui-surface), 0 0 0 4px color-mix(in srgb,var(--accent) 60%,transparent); }
 @media (prefers-reduced-motion: reduce) { .uc-pop :is(.uc-icon, .uc-btn) { transition:none; } }
