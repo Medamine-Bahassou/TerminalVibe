@@ -1,0 +1,2 @@
+# Check files out exactly as committed. Windows runners turned LF into CRLF, which broke tests that slice app.js.
+* -text
