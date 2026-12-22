@@ -6,6 +6,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
+const { StringDecoder } = require('string_decoder');
 const { terminalEnv } = require('./terminal-env');
 const { resolveExecutable } = require('./shells');
 
@@ -157,6 +158,25 @@ function buildNeedles(entries) {
   return needles;
 }
 
+// Where to end truncated output so it never stops partway through a secret, which redact() would not recognize.
+function safeEnd(text, needles) {
+  let end = text.length;
+  for (const { needle } of needles) {
+    for (let n = Math.min(needle.length, text.length); n > text.length - end; n--) {
+      if (text.endsWith(needle.slice(0, n))) { end = text.length - n; break; }
+    }
+  }
+  // Moving the end back must not split another secret that overlaps it.
+  for (let prev = -1; prev !== end;) {
+    prev = end;
+    for (const { needle } of needles) {
+      const at = text.indexOf(needle, Math.max(0, end - needle.length + 1));
+      if (at !== -1 && at < end) end = at;
+    }
+  }
+  return end;
+}
+
 function createSecretStore() {
   // scope (paneId || '__unscoped__') -> Map<varName, { value, createdAt }>
   const scopes = new Map();
@@ -296,41 +316,36 @@ function createSecretStore() {
         return;
       }
 
-      let stdout = '', stderr = '', outBytes = 0, errBytes = 0, truncated = false, timedOut = false, settled = false;
-      const append = (which, chunk) => {
-        const text = chunk.toString('utf8');
-        const bytes = Buffer.byteLength(text, 'utf8');
-        if (which === 'out') {
-          if (outBytes < MAX_EXEC_OUTPUT_BYTES) {
-            const room = MAX_EXEC_OUTPUT_BYTES - outBytes;
-            stdout += bytes <= room ? text : Buffer.from(text, 'utf8').subarray(0, room).toString('utf8');
-            outBytes += bytes;
-          }
-          if (outBytes >= MAX_EXEC_OUTPUT_BYTES) truncated = true;
-        } else {
-          if (errBytes < MAX_EXEC_OUTPUT_BYTES) {
-            const room = MAX_EXEC_OUTPUT_BYTES - errBytes;
-            stderr += bytes <= room ? text : Buffer.from(text, 'utf8').subarray(0, room).toString('utf8');
-            errBytes += bytes;
-          }
-          if (errBytes >= MAX_EXEC_OUTPUT_BYTES) truncated = true;
-        }
+      const out = { chunks: [], bytes: 0 }, err = { chunks: [], bytes: 0 };
+      let truncated = false, timedOut = false, settled = false;
+      const append = (stream, chunk) => {
+        const room = MAX_EXEC_OUTPUT_BYTES - stream.bytes;
+        if (room > 0) stream.chunks.push(chunk.subarray(0, room));
+        stream.bytes += chunk.length;
+        if (stream.bytes >= MAX_EXEC_OUTPUT_BYTES) truncated = true;
+      };
+      // Decode the whole output at once: a character split between two chunks would hide a secret from redact().
+      const finalText = stream => {
+        const buf = Buffer.concat(stream.chunks);
+        if (stream.bytes < MAX_EXEC_OUTPUT_BYTES) return redact(buf.toString('utf8'));
+        const text = new StringDecoder('utf8').write(buf); // leaves out a character cut at the limit
+        return redact(text.slice(0, safeEnd(text, buildNeedles(allEntries()))));
       };
 
-      child.stdout.on('data', chunk => append('out', chunk));
-      child.stderr.on('data', chunk => append('err', chunk));
+      child.stdout.on('data', chunk => append(out, chunk));
+      child.stderr.on('data', chunk => append(err, chunk));
 
       const timer = setTimeout(() => {
         timedOut = true;
         killTree(child);
       }, timeoutMs);
 
-      const finish = (err, exitCode, signal) => {
+      const finish = (error, exitCode, signal) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        if (err) {
-          reject(new Error(redact(err.message)));
+        if (error) {
+          reject(new Error(redact(error.message)));
           return;
         }
         resolve({
@@ -339,8 +354,8 @@ function createSecretStore() {
           timedOut,
           truncated,
           secretsUsed: secrets,
-          stdout: redact(stdout),
-          stderr: redact(stderr),
+          stdout: finalText(out),
+          stderr: finalText(err),
         });
       };
 

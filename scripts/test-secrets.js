@@ -101,6 +101,28 @@ function runTv(args, env = {}) {
     assert(execRes.stdout.includes('B64:[REDACTED:STRIPE_API_KEY]'));
     assert(execRes.stderr.includes('ERR:[REDACTED:STRIPE_API_KEY]'));
 
+    // Output cut at the size limit, or split inside a character, never shows part of a secret
+    const edge = createSecretStore();
+    const LIMIT = 256 * 1024;
+    const edgeRun = (name, code) => edge.exec({ paneId: 'p', secrets: [name], cwd: temp, argv: [process.execPath, '-e', `const v = process.env.${name};${code}`] });
+    edge.set('p', 'LONG_KEY', 'QZJWéKVYQZJWé');
+    edge.set('p', 'SHORT_KEY', 'QZJ'); // starts LONG_KEY: redacting it first must not leave the rest of LONG_KEY
+    const longBytes = Buffer.byteLength('QZJWéKVYQZJWé');
+    await Promise.all(Array.from({ length: longBytes + 1 }, async (_, kept) => {
+      for (const stream of ['stdout', 'stderr']) {
+        const r = await edgeRun('LONG_KEY', `process.${stream}.write('x'.repeat(${LIMIT - kept}) + v + 'tail')`);
+        assert.equal(r.truncated, true);
+        assert.match(r[stream], /^x+$/, `${stream} leaked with ${kept} bytes before the limit`);
+        assert.equal(r[stream].length, LIMIT - kept);
+      }
+    }));
+    const overlap = createSecretStore();
+    overlap.set('p', 'A_KEY', 'QZJWQ');
+    const over = await overlap.exec({ paneId: 'p', secrets: ['A_KEY'], cwd: temp, argv: [process.execPath, '-e', `process.stdout.write('x'.repeat(${LIMIT - 5}) + process.env.A_KEY + 'more')`] });
+    assert.match(over.stdout, /^x+$/, 'a whole secret at the limit whose end looks like its start');
+    const splitRes = await edgeRun('LONG_KEY', 'const b = Buffer.from(v); process.stdout.write(b.subarray(0, 5)); setTimeout(() => process.stdout.write(b.subarray(5)), 200)');
+    assert.equal(splitRes.stdout, '[REDACTED:LONG_KEY]');
+
     // Shell command mode ($VAR_NAME)
     if (process.platform !== 'win32') {
       const shRes = await store.exec({
