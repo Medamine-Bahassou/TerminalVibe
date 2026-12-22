@@ -12277,6 +12277,8 @@
           }).catch(() => {});
         }
         refreshThreadFlow(tab); syncThreadComposer(tab);
+        // While the agent works, look for new messages between ticks too: a check with nothing new costs well under 1ms.
+        if (chatWorking(tab)) for (const ms of [250, 500, 750]) setTimeout(() => { if (curChat() === tab && !document.hidden) refreshThreadFlow(tab); }, ms);
       }
       // A chat shown beside this one (a thread and its side chat panel) lives in a snapshot: keep it live while it
       // works and refresh it once more when it finishes, or it stays on "Thinking" until clicked.
