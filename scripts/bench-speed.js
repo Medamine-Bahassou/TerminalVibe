@@ -60,7 +60,8 @@ if (!process.versions.electron || process.env.ELECTRON_RUN_AS_NODE) {
     let kwin = null;
     if (process.platform === 'linux' && cp.spawnSync('which', ['kwin_wayland']).status === 0) {
       const sock = 'tv-speed-' + process.pid;
-      kwin = cp.spawn('kwin_wayland', ['--virtual', '--width', '1440', '--height', '900', '--no-lockscreen', '--socket', sock], { stdio: 'ignore' });
+      // Off the session bus: on exit a second KWin there deactivates the real one's global shortcuts (Alt+Tab, Meta).
+      kwin = cp.spawn('kwin_wayland', ['--virtual', '--width', '1440', '--height', '900', '--no-lockscreen', '--socket', sock], { stdio: 'ignore', env: { ...process.env, DBUS_SESSION_BUS_ADDRESS: 'disabled:', XDG_CONFIG_HOME: path.join(tmp, 'kwin') } });
       await sleep(2500);
       env.WAYLAND_DISPLAY = sock; delete env.DISPLAY;
     }

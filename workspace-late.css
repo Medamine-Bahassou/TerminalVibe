@@ -4035,6 +4035,7 @@ html body #settings-modal .skills-search > input:is(:hover, :focus) { background
 
 /* ── Secret request modal (prompt-modal shell: --bg body, --ui-surface footer strip, --input-* fields) ── */
 #secret-request-overlay {
+  margin:auto; /* Tailwind's reset drops the browser's own centring */
   padding:0;
   border:0;
   background:transparent;
