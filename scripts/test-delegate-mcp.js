@@ -271,7 +271,11 @@ const codexCtx = home => ({ codexHome: home, env: { ...process.env, CODEX_HOME: 
   } finally {
     server.stdin.end();
     server.kill();
-    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+    // Windows keeps the folder busy until the stopped subagents are gone (rmSync's own maxRetries skips EBUSY here).
+    for (let i = 0; ; i++) {
+      try { fs.rmSync(tmp, { recursive: true, force: true }); break; }
+      catch (err) { if (i >= 75) throw err; await new Promise(r => setTimeout(r, 200)); }
+    }
   }
   console.log('PASS: delegate-mcp model flags, validation/normalization, list_models, and child exit handling.');
 })().catch(error => { console.error(error); process.exitCode = 1; });
