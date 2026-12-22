@@ -18,7 +18,7 @@ const HELPER_RE = /^(conhost|openconsole)$/i;
 const INTERP_RE = /^(node|nodejs|python[\d.]*|ruby|perl|php|deno|bun|lua|java)$/i;
 const APP_RE = /^(electron|terminalvibe)$/i;
 // This listing's own probes (process table, listeners): not something to show.
-const SCAN_RE = /Get-CimInstance Win32_Process|Get-NetTCPConnection|\/proc\/\[0-9\]\*\/stat/;
+const SCAN_RE = /windows-process-worker|Get-CimInstance Win32_Process|Get-NetTCPConnection|\/proc\/\[0-9\]\*\/stat/;
 
 // "[DD-]HH:MM:SS[.cc]" or "MM:SS.cc" (ps cputime) → seconds.
 function parseCpuTime(s) {
@@ -94,6 +94,8 @@ const linuxScan = distro => (process.platform === 'win32'
 
 async function processTable() {
   if (process.platform === 'win32') {
+    const list = await require('./windows-process-snapshot').helperList('tasks').catch(() => null);
+    if (list != null) return parseWin(list);
     const { stdout } = await execute('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
       'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId)|$($_.ParentProcessId)|$($_.WorkingSetSize)|$(($_.KernelModeTime+$_.UserModeTime)/1e7)|$($_.CreationDate.Ticks)|$($_.Name)|$($_.CommandLine)" }'], OPTIONS);
     return parseWin(stdout);

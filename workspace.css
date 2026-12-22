@@ -8,7 +8,7 @@
   --border: #2c343b;
   --dim-text: #87959e;
   --muted-text: #a3afb7;
-  --ui-font: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --ui-font: system-ui, sans-serif;
   --ui-surface: color-mix(in srgb, var(--bg) 96%, var(--fg));
   --ui-hover: color-mix(in srgb, var(--bg) 92%, var(--fg));
   --ui-line: color-mix(in srgb, var(--bg) 86%, var(--fg));
@@ -209,7 +209,7 @@ body .term-group[style*="--group-tab-color"] .term-slot:not(.multi-selected)::af
   color-scheme:dark;
   --bg:#0d1017; --fg:#e8ecf4; --accent:#8b9dff; --border:#2a3240;
   --dim-text:#707b90; --muted-text:#a0a9bb;
-  --ui-font:'Geist Sans',-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;
+  --ui-font:'Geist Sans',system-ui,sans-serif; /* system-ui is Segoe UI / San Francisco; naming those makes Linux search every installed font for them */
   --mono-font:'Geist Mono','Cascadia Code',Consolas,monospace;
   --ui-sidebar:color-mix(in srgb,var(--bg) 97%,var(--fg));
   --ui-surface:color-mix(in srgb,var(--bg) 94%,var(--fg));

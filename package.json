@@ -16,7 +16,7 @@
     "electron:dev": "node electron/dev-server.js & DEV_PID=$!; trap \"kill $DEV_PID 2>/dev/null\" EXIT INT TERM; electron .; kill $DEV_PID 2>/dev/null",
     "test": "node scripts/test-cli.js && node scripts/test-pulls-page.js && node electron/agent-settings.js && node electron/usage-stats.js && node electron/chat-sdk.js && node electron/agent-login.js && node electron/opencode-v2.js && node electron/agent-procs.js && node electron/tasks.js && node electron/chat-complete.js && node electron/usage-limits.js && node electron/providers.js && node scripts/test-skills.js && node scripts/test-secrets.js && node scripts/test-settings-sync.js && node scripts/test-process-startup.js && node scripts/test-agent-control.js && node scripts/test-servers.js && node scripts/test-finish-notify.js && node scripts/test-pty-flow.js && node scripts/test-shell-startup.js && node scripts/test-history-terminal.js && node scripts/test-claude-sessions.js && node scripts/test-threads.js && node scripts/test-openui.js && node scripts/test-opencode-models-cache.js && node scripts/test-mobile-server.js && node scripts/test-delegate-mcp.js && node scripts/test-scene-check.js && node scripts/test-turn-diff-cache.js && node scripts/test-claude-voice.js",
     "test:sessions": "node scripts/test-history-terminal.js && node scripts/test-claude-sessions.js && node scripts/test-session-context.js && node scripts/test-file-drop.js && node scripts/test-workspace-context.js",
-    "test:boot": "node scripts/build-dist.js && node scripts/test-boot.js && node scripts/test-sidebars-swap.js",
+    "test:boot": "node scripts/build-dist.js && node scripts/test-boot.js && node scripts/test-early-shells.js && node scripts/test-sidebars-swap.js",
     "test:browser": "node scripts/test-browser-resizing.js && node scripts/test-browser-snapshot.js && node scripts/test-browser-act.js && node scripts/test-browser-run.js && node scripts/test-browser-logs.js && node scripts/test-browser-agent-focus.js && node scripts/test-terminal-usernames.js",
     "test:chat": "node scripts/test-chat-title.js && node scripts/test-closed-threads.js && node scripts/test-chat-terminal.js && node scripts/test-chat-bottom-terminal.js && node scripts/test-chat-right-panel.js && node scripts/test-chat-panel-history.js && node scripts/test-chat-views.js && node scripts/test-chat-queue.js && node scripts/test-chat-citations.js && node scripts/test-chat-link-drag.js && node scripts/test-chat-message-images.js && node scripts/test-chat-html.js && node scripts/test-mermaid.js && node scripts/test-background-tray.js && node scripts/test-usage-meter.js",
     "test:files": "node scripts/test-file-drop.js",
@@ -32,6 +32,7 @@
     "build:deb": "node scripts/build-vendor.js && node scripts/build-dist.js && electron-builder --linux deb --publish never",
     "build:rpm": "node scripts/build-vendor.js && node scripts/build-dist.js && electron-builder --linux rpm --publish never",
     "build:linux": "node scripts/build-vendor.js && node scripts/build-dist.js && electron-builder --linux AppImage deb rpm --publish never",
+    "build:win-helper": "rustc --edition 2021 -C opt-level=s -C panic=abort -C strip=symbols -C target-feature=+crt-static -o electron/windows-process-worker.exe electron/windows-process-worker.rs && rustc --edition 2021 -C opt-level=s -C panic=abort -C strip=symbols -C target-feature=+crt-static -o electron/mcp-front.exe electron/mcp-front.rs",
     "build:win": "node scripts/build-vendor.js && node scripts/build-dist.js && electron-builder --win --publish never -c.npmRebuild=false",
     "build:win:dir": "node scripts/build-dist.js && electron-builder --win --dir --publish never -c.npmRebuild=false",
     "build:win:fast": "node scripts/build-dist.js && electron-builder --win portable --publish never -c.npmRebuild=false -c.compression=store",
@@ -40,21 +41,27 @@
     "electron:install": "node node_modules/electron/install.js"
   },
   "dependencies": {
+    "@opencode-ai/sdk": "1.19.6",
+    "js-yaml": "^5.3.0",
+    "node-pty": "^1.0.0",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
     "@git-diff-view/core": "^0.1.8",
     "@highlightjs/cdn-assets": "^11.12.0",
     "@melloware/coloris": "^0.25.0",
-    "@opencode-ai/sdk": "1.19.6",
     "@openuidev/lang-core": "^1.3.0",
-    "js-yaml": "^5.3.0",
+    "electron": "^43.5.0",
+    "electron-builder": "^26.15.3",
+    "esbuild": "^0.28.2",
     "katex": "^0.16.47",
     "lucide-static": "^1.77.0",
     "mermaid": "^11.17.2",
-    "node-pty": "^1.0.0",
     "qrcode-generator": "^2.0.4",
     "simple-icons": "^16.28.0",
     "split.js": "^1.6.5",
+    "tailwindcss": "3.4.17",
     "vosk-browser": "^0.0.8",
-    "ws": "^8.18.0",
     "xterm": "^5.3.0",
     "xterm-addon-canvas": "^0.5.0",
     "xterm-addon-fit": "^0.8.0",
@@ -64,12 +71,6 @@
     "xterm-addon-web-links": "^0.9.0",
     "xterm-addon-webgl": "^0.16.0",
     "zod": "^4.6.7"
-  },
-  "devDependencies": {
-    "electron": "^43.5.0",
-    "electron-builder": "^26.15.3",
-    "esbuild": "^0.28.2",
-    "tailwindcss": "3.4.17"
   },
   "build": {
     "afterPack": "scripts/verify-package.js",
@@ -83,6 +84,8 @@
       "electron/browser-harness.js",
       "electron/openui-prompt.js",
       "electron/scene-check.js",
+      "electron/windows-process-worker.exe",
+      "electron/mcp-front.exe",
       "node_modules/node-pty/**"
     ],
     "files": [

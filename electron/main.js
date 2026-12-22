@@ -60,7 +60,7 @@ const runningProcessInfoFresh = (...a) => procMod().runningProcessInfoFresh(...a
 const processWorkingDirectory = (...a) => procMod().processWorkingDirectory(...a);
 const beginProcTick = () => procMod().beginProcTick();
 const endProcTick = () => procMod().endProcTick();
-const { createPtyFlow } = require('./pty-flow');
+const { createPtyFlow, onPtyText } = require('./pty-flow');
 let _agentControlMod = null;
 const agentControlMod = () => _agentControlMod ??= require('./agent-control');
 const startAgentControl = (...a) => agentControlMod().startAgentControl(...a);
@@ -84,12 +84,18 @@ delete process.env.ARGV0;
 // A desktop-launched app doesn't get the PATH that ~/.zshrc etc. build, so agent CLIs (opencode, …) are not found.
 // Merge in the PATH of the user's interactive shell.
 if (process.platform !== 'win32') {
-  // Async: a slow ~/.zshrc (nvm, oh-my-zsh…) used to block the window from opening for up to 4s.
-  require('child_process').execFile(process.env.SHELL || '/bin/sh', ['-ilc', 'echo "__TV_PATH__$PATH"'],
-    { encoding: 'utf8', timeout: 4000, stdio: ['ignore', 'pipe', 'ignore'] }, (_err, out) => {
+  // A slow ~/.zshrc (nvm, oh-my-zsh…) takes a second or more of CPU, right when the app and its first shell start: use
+  // the PATH it gave last time and ask again once the app is up. The first launch ever has nothing to use yet.
+  const file = path.join(require('os').homedir(), '.terminalvibe', 'shell-path'), own = process.env.PATH || '';
+  const use = shellPath => { process.env.PATH = [...new Set([...shellPath.split(':'), ...own.split(':')])].filter(Boolean).join(':'); };
+  const ask = () => require('child_process').execFile(process.env.SHELL || '/bin/sh', ['-ilc', 'echo "__TV_PATH__$PATH"'],
+    { encoding: 'utf8', timeout: 8000, stdio: ['ignore', 'pipe', 'ignore'] }, (_err, out) => {
       const shellPath = /__TV_PATH__(.*)/.exec(out || '')?.[1];
-      if (shellPath) process.env.PATH = [...new Set([...shellPath.split(':'), ...(process.env.PATH || '').split(':')])].filter(Boolean).join(':');
+      if (shellPath) { use(shellPath); fs.writeFile(file, shellPath, () => {}); }
     });
+  let known = '';
+  try { known = fs.readFileSync(file, 'utf8').trim(); } catch {}
+  if (known) { use(known); setTimeout(ask, 8000).unref?.(); } else ask();
 }
 let agentControl = null;
 const agentRequests = new Map();
@@ -1392,6 +1398,7 @@ ipcMain.handle('config:listThemeFiles', () => {
 // ── IPC: native PTY (node-pty runs here in the main process) ──
 const ptys = new Map();
 const ptyFlow = new Map();
+ipcMain.on('terminal:scrollback', (_e, lines) => { scrollbackLines = Number.isInteger(lines) && lines > 0 ? lines : 0; });
 // watchPtyExit/unwatchPtyExit live next to createTerminal (below), their only caller:
 // test-history-terminal.js evaluates that slice standalone and needs them defined there.
 const sendToRenderer = (channel, payload) => {
@@ -1996,8 +2003,27 @@ ipcMain.handle('ssh:save-host', sshSettings((host, oldName) => saveSshHost(host,
 ipcMain.handle('ssh:remove-host', sshSettings(name => removeSshHost(String(name || ''))));
 ipcMain.handle('ssh:test-host', sshSettings(name => testSshHost(String(name || ''))));
 
-function createTerminal(_e, { id, cols, rows, cwd, argv, executable, replaceIdle, replaceClaude, returnToShell, inheritFromId, shell: shellId, restoreOnly, provider, openCodeV2, secretGrant }) {
-  if (restoreOnly === true && ptys.has(id)) return true;
+// At launch: start the shells the page is about to restore, so their startup files run while it loads instead of after.
+// createTerminal hands one over when its tab asks for the same shell in the same folder, else starts the right one.
+function startShellsEarly() {
+  try {
+    const state = readConfigFile(currentStatePath()), ws = state?.workspaces?.find(w => w.id === state.activeWsId);
+    if (!ws) return;
+    if (typeof state.defaultShell === 'string') defaultShellId = state.defaultShell;
+    const visit = node => {
+      if (node?.type === 'split') node.children?.forEach(visit);
+      const tab = node?.type === 'group' && node.terminals?.find(t => t.id === node.activeTermId);
+      if (tab && !tab.type && !tab.threadHistory && !tab.dead && early.size < 4 && !/^ssh:/.test(tab.shell || defaultShellId)) {
+        createTerminal(null, { id: tab.id, cols: 80, rows: 24, cwd: tab.cwd || null, shell: tab.shell || null }, true);
+      }
+    };
+    visit(ws.layout);
+  } catch (err) { console.error('[pty] early start:', err); }
+}
+
+function createTerminal(_e, { id, cols, rows, cwd, argv, executable, replaceIdle, replaceClaude, returnToShell, inheritFromId, shell: shellId, restoreOnly, provider, openCodeV2, secretGrant }, startEarly = false) {
+  const ahead = early.get(id);
+  if (restoreOnly === true && ptys.has(id) && !ahead) return true;
   let startup;
   try {
     let secretEnv = null;
@@ -2006,7 +2032,7 @@ function createTerminal(_e, { id, cols, rows, cwd, argv, executable, replaceIdle
       if (!secretEnv) return false;
     }
     if (replaceIdle && ptys.has(id) && !canReplaceSession(runningProcessInfo(ptys.get(id).pid), replaceClaude === true)) return false;
-    if (ptys.has(id)) {
+    if (ptys.has(id) && !ahead) {
       // Replace old PTY — remove exit listener first to avoid sending
       // terminal:exit to a renderer about to reuse this id
       const old = ptys.get(id);
@@ -2046,6 +2072,19 @@ function createTerminal(_e, { id, cols, rows, cwd, argv, executable, replaceIdle
     const env = agent ? providers.envFor(agent, terminalEnv()) : terminalEnv();
     if (agent) argv = [...(argv || []), ...providers.argsFor(agent)];
     if (agent === 'opencode' && openCodeV2) ({ argv, config: env.OPENCODE_CONFIG_CONTENT } = require('./opencode-v2').tuiLaunch(argv, env.OPENCODE_CONFIG_CONTENT));
+    // The shell this tab restores may have been started at launch, before the page was up (startShellsEarly).
+    const plain = !executable && !argv?.length && !ssh && !secretEnv, key = plain ? `${shell}\0${spawnCwd}` : null;
+    if (ahead) {
+      early.delete(id);
+      clearTimeout(ahead.timer);
+      const t = ptys.get(id);
+      if (t && ahead.key === key) {
+        if (cols && rows && (t.cols !== cols || t.rows !== rows)) try { t.resize(cols, rows); } catch {}
+        ahead.show();
+        return true;
+      }
+      if (t) { ptys.delete(id); ptyFlow.get(id)?.stop(); ptyFlow.delete(id); ptyIO.delete(id); try { t.kill(); } catch {} }
+    }
     startup = executable || argv?.length || ssh ? { args: [], env: {}, tmpDir: null } : prepareShellStartup(shell, env);
     const shellArgs = ssh ? ssh.args : [...(profile?.args || []), ...(!cwdRequested && profile?.homeArgs || []), ...startup.args];
     pty ??= require('node-pty');
@@ -2062,37 +2101,23 @@ function createTerminal(_e, { id, cols, rows, cwd, argv, executable, replaceIdle
     // Explicit launches can finish without input. An interactive shell has to
     // receive a submitted command before its foreground processes count.
     ptyIO.set(id, { hasCommand: !!(executable || argv?.length) });
-    // Coalesce PTY output: the first chunk goes out immediately (zero-latency
-    // keystroke echo); chunks arriving in the following 5ms batch into one IPC
-    // message, flushed sooner once 32KB has accumulated. Floods (cat, builds)
-    // drop from thousands of IPC messages/sec to ~200 at the timer cadence, and
-    // no single message exceeds ~32KB for the renderer to parse in one write
-    // (the previous timer-only batch could hand it one multi-MB write).
-    // flow.sent() accounts every chunk as it arrives, before any batching, so
-    // sent/ack totals are exactly as before however the sends are grouped.
-    let outBuf = '', outTimer = null;
-    const flow = createPtyFlow(t);
-    ptyFlow.set(id, flow);
-    const stampOut = () => { const io = ptyIO.get(id); if (io) { io.out = Date.now(); io.seq = (io.seq || 0) + 1; } }; // at flush time, not per chunk in a flood; seq lets the notify tick see output that lands in the same ms
-    const flushNow = () => {
-      if (!outBuf) return;
-      stampOut();
-      sendToRenderer('terminal:data', { id, data: outBuf });
-      outBuf = '';
-    };
-    const flushOut = () => { outTimer = null; flushNow(); };
-    t.onData((data) => {
-      if (ptys.get(id) !== t) return;
-      flow.sent(data.length);
-      if (!outBuf && !outTimer) {
-        stampOut();
+    // Batching, flow control and skipping of output nobody can see: pty-flow.js.
+    let waiting = startEarly ? [] : null; // output of a shell whose tab isn't there yet
+    const flow = createPtyFlow(t, {
+      send: data => {
+        if (waiting) { waiting.push(data); return; }
+        const io = ptyIO.get(id);
+        if (io) { io.out = Date.now(); io.seq = (io.seq || 0) + 1; } // seq lets the notify tick see output that lands in the same ms
         sendToRenderer('terminal:data', { id, data });
-        outTimer = setTimeout(flushOut, 5);
-        return;
-      }
-      outBuf += data;
-      if (outBuf.length >= 32768) flushNow();
+      },
+      keepLines: () => scrollbackLines && t.rows + scrollbackLines + 1,
     });
+    ptyFlow.set(id, flow);
+    if (startEarly) {
+      early.set(id, { key, show() { const output = waiting; waiting = null; for (const data of output) sendToRenderer('terminal:data', { id, data }); },
+        timer: setTimeout(() => { early.delete(id); if (ptys.get(id) === t) { ptys.delete(id); try { t.kill(); } catch {} } }, 20000) }); // its tab never came
+    }
+    onPtyText(t, data => { if (ptys.get(id) === t) flow.data(data); });
     let exited = false;
     const finishExit = (exitCode) => {
       if (exited) return;
@@ -2101,11 +2126,8 @@ function createTerminal(_e, { id, cols, rows, cwd, argv, executable, replaceIdle
       if (startup.tmpDir) {
         try { fs.rmSync(startup.tmpDir, { recursive: true, force: true }); } catch {}
       }
-      clearTimeout(outTimer);
-      flow.stop();
+      if (ptys.get(id) === t) flow.end(); else flow.stop();
       if (ptyFlow.get(id) === flow) ptyFlow.delete(id);
-      if (outBuf && ptys.get(id) === t) sendToRenderer('terminal:data', { id, data: outBuf });
-      outBuf = '';
       if (ptys.get(id) !== t) return;
       notifyBusy.delete(id); ptyIO.delete(id); _fgMemo.delete(id);
       ptys.delete(id);
@@ -2139,6 +2161,8 @@ function createTerminal(_e, { id, cols, rows, cwd, argv, executable, replaceIdle
     return false;
   }
 }
+const early = new Map(); // id → a shell started before its tab existed: { key, show, timer }
+let scrollbackLines = 0; // the longest history any terminal keeps; 0 until the renderer says (nothing is skipped then)
 // OpenCode 2.x's TUI flags differ from 1.x's (createTerminal translates them). Cached per binary until it changes.
 const openCodeMajors = new Map();
 async function openCodeIsV2(bin) {
@@ -3183,6 +3207,7 @@ app.whenReady().then(async () => {
     try { setupCliLaunch(cliArgs); } catch (err) { console.error('[cli]', err.message); app.quit(); return; } // e.g. create -f missing.yaml: report, don't die on an unhandled rejection
   }
   createWindow();
+  startShellsEarly();
   require('./claude-voice').setupClaudeVoice({ ipcMain, dir: path.join(CONFIG_DIR, 'voice'), env: () => providers.envFor('claude', terminalEnv()) });
   // Phone companion app (TerminalVibe-mobile): LAN API over the renderer's threads. Off with "enabled": false in mobile.json.
   // Loaded only when enabled (checked by reading the config file, no module load); the pairing handlers

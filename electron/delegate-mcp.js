@@ -491,11 +491,22 @@ async function delegate(input, requestId, hooks = {}) {
 // Code, Codex, OpenCode) and are summed up in delegate_task's description for the rest (ACP agents).
 // They don't fit in the MCP instructions: those are capped at 4096 characters and the OpenUI brief needs them.
 const selfNote = own => HARNESSES[own] ? `Your own harness is "${own}": use it unless the user names another.` : 'Pick the harness the user names, else any installed one.';
+// When to reach for the browser and secret tools, and in which order. The tool descriptions say how; agents that load
+// tools on demand never see those until they already decided to use one. The skill has the same rules for the rest.
+const TOOL_ROUTING = `# Browser tests and secrets in TerminalVibe
+The terminalvibe MCP server's browser_* and request_secret / run_with_secret tools. Use them on your own when the request calls for it; the user need not name them.
+- The user asks to test, check or try out a web app or a flow in it (e2e, smoke test, "does checkout work?"): drive the real page with browser_*. If they ask for the project's own suite (Playwright, Cypress), run that in the shell instead. API, CLI and unit tests need no browser.
+- Order for such a test: (1) read the scripts, test config and .env.example to learn what it needs: variable names only, never print a value; (2) request_secret for each key or token that is needed and not already set up in the project, all before you start, so the test is not interrupted halfway; (3) start the app if it is not running; (4) run the flow in the browser in big steps[] batches; (5) check the page and its errors (browser_read logs:true), then report pass or fail for each flow.
+- request_secret is for commands: use the secret with run_with_secret (test suites, seeding, API and CLI calls), or start a server that needs it with "secrets" in a launch (orchestration_guide). Don't ask for one the task can do without (mocks, public pages), or just in case.
+- Signing in to a web page: the browser tools refuse password fields and cannot use a stored secret, so don't call request_secret for it, and don't get around it with browser_evaluate or browser_run. Open the sign-in page, ask the user to sign in there, and go on once they say it is done; do this before you hand the job to a browser subagent. If sign-in has to run unattended, use the project's own suite, reading the credentials from its environment, through run_with_secret.
+- The user declines a secret: don't ask again. Test what works without it and say what you skipped.`;
 const subagentRules = own => `# Subagents and background work in TerminalVibe
 - Start every subagent with the terminalvibe MCP server's delegate_task tool, not with a built-in one (Agent, Task, task, subagent, spawn_agent). The user then sees all of them in one place, live, and can open or stop each. ${selfNote(own)}
 - Use a built-in agent only when the user names one of your own agent types, or a skill you are running requires it.
 - One subagent: call delegate_task and wait for its report. Several at once, or work to do meanwhile: background:true on each, then get_subagent_result with wait:true for every one before you end your turn. Nothing wakes you when one finishes. Never sleep or poll.
-- Commands that keep running (dev servers, watchers, long builds): your shell tool's own background option when it has one, not nohup, setsid or a trailing &. The user sees and can stop those too.`;
+- Commands that keep running (dev servers, watchers, long builds): your shell tool's own background option when it has one, not nohup, setsid or a trailing &. The user sees and can stop those too.
+
+${TOOL_ROUTING}`;
 
 const TOOL = {
   name: 'delegate_task',
@@ -590,8 +601,8 @@ const CANCEL_SUBAGENT_TOOL = {
 const SKILL = 'terminalvibe-orchestration';
 const skillDir = () => [process.env.TERMINALVIBE_SKILL_DIR, path.join(__dirname, '..', 'skills', SKILL), path.join(__dirname, '..', '..', 'skills', SKILL)]
   .find(dir => dir && fs.existsSync(path.join(dir, 'SKILL.md')));
-const INSTRUCTIONS = 'Inside TerminalVibe: browser control: browser_navigate/read/act/run/screenshot/close_tab (whole flow in one steps[] batch, read:true; finish:true); long jobs: delegate_task browser:true. Screenshot for the user: show:true. Canvas: screenshot, secure a blank area (new/clear/pan), never draw over content; done only when drawing.problems is empty. Games/anything moving: browser_run. '
-  + 'Secrets: request_secret, never in chat. Panes/splits/tabs: orchestration_guide first. Any subagent: delegate_task, not a built-in tool.';
+const INSTRUCTIONS = 'Inside TerminalVibe: e2e/UI tests, web pages: browser_navigate/read/act/run/screenshot/close_tab (flow in one steps[] batch, read:true; finish:true); long jobs: delegate_task browser:true. Screenshot for the user: show:true. Canvas: screenshot, secure a blank area (new/clear/pan), never draw over content; done when drawing.problems is empty. Games/motion: browser_run. '
+  + 'Secrets: request_secret first, never in chat; page logins: the user. Panes/tabs: orchestration_guide first. Subagents: delegate_task, not built-in.';
 
 // ── Persistent loopback RPC client for direct browser control (zero Node cold-start) ──
 const browserAgent = new http.Agent({ keepAlive: true, maxSockets: 16, maxFreeSockets: 4 });
@@ -956,7 +967,7 @@ Object.assign(TOP_STEP_PROPS, {
 const BROWSER_TOOLS = [
   {
     name: 'browser_navigate',
-    description: 'Open or navigate the embedded browser (in a chat pane, opens/uses the merged right-panel browser; tabId targets one of its browser tabs — it comes forward only if the user is already on that chat — and newTab:true opens a NEW right-panel tab (in the background unless the user is on that chat), returning its tabId), or trigger back/forward/reload/stop. Pass wait:true to wait for dom-ready (or "load") and read:true to get the page snapshot in one call.',
+    description: 'Start here to e2e test, check or try out a web app, or for anything on a web page. Open or navigate the embedded browser (in a chat pane, opens/uses the merged right-panel browser; tabId targets one of its browser tabs — it comes forward only if the user is already on that chat — and newTab:true opens a NEW right-panel tab (in the background unless the user is on that chat), returning its tabId), or trigger back/forward/reload/stop. Pass wait:true to wait for dom-ready (or "load") and read:true to get the page snapshot in one call.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1095,10 +1106,10 @@ const BROWSER_TOOLS = [
 const BROWSER_TOOL_MAP = { browser_navigate: 'navigate', browser_read: 'read', browser_act: 'act', browser_evaluate: 'evaluate', browser_run: 'run', browser_screenshot: 'screenshot', browser_close_tab: 'closeTab' };
 const REQUEST_SECRET_TOOL = {
   name: 'request_secret',
-  description: 'Ask the user for a secret (API key, token, password, connection string) without ever seeing it. Call this the moment a task needs a credential you do not have, instead of asking for it in chat or telling the user to edit a .env file. '
+  description: 'Ask the user for a secret (API key, token, password, connection string) that a command needs, without ever seeing it. Call this as soon as you know a task needs a credential you do not have (for a test run: before you start it), instead of asking for it in chat or telling the user to edit a .env file. '
     + 'TerminalVibe shows the user a masked dialog, keeps the value in memory for this chat only, and returns just the variable name: {approved:true, name}. The call waits for the user (up to 5 minutes). '
     + 'Then use it with run_with_secret, under the returned name (the user may have renamed it). A secret that is already set returns at once with alreadySet:true, so call this too when unsure whether you have it. '
-    + 'approved:false means the user declined: do not ask again, say what you cannot do without it. One call per secret.',
+    + 'approved:false means the user declined: do not ask again, say what you cannot do without it. One call per secret. Not for signing in to a web page: the browser tools refuse password fields, so ask the user to sign in there.',
   inputSchema: {
     type: 'object',
     properties: {
@@ -1112,7 +1123,7 @@ const REQUEST_SECRET_TOOL = {
 };
 const RUN_WITH_SECRET_TOOL = {
   name: 'run_with_secret',
-  description: 'Run one command with secrets from request_secret set as environment variables. Only this command gets them: your normal shell tool does not have them. Returns {exitCode, stdout, stderr, timedOut} with secret values replaced by [REDACTED:NAME]. '
+  description: 'Run one command (a test suite, a seed script, an API or CLI call) with secrets from request_secret set as environment variables. Only this command gets them: your normal shell tool does not have them. Returns {exitCode, stdout, stderr, timedOut} with secret values replaced by [REDACTED:NAME]. '
     + 'Refer to a secret by its variable name only. Never print, encode, save or commit its value, and never send it anywhere but the service it is for. Not for commands that need no secret.',
   inputSchema: {
     type: 'object',
@@ -1185,6 +1196,16 @@ function withTip(tool, args, res) {
   return { tip: BROWSER_ONLY ? `Several small calls in a row, seconds each: ${batch}`
     : `Each call here costs seconds, more the longer this chat is. Still more than about 5 calls to go? Hand the job over with delegate_task {harness: yours, browser: true, prompt: the goal, every value, the URL} (about 3x faster per step in a long chat). Else ${batch}`, ...res };
 }
+const initializeResult = protocolVersion => ({ protocolVersion: protocolVersion || '2025-06-18', capabilities: { tools: {} },
+  serverInfo: { name: 'terminalvibe', version: '1.0.0' }, instructions: BROWSER_ONLY ? '' : (skillDir() ? INSTRUCTIONS + '\n\n' : '') + OPENUI_BRIEF });
+// In a read-only chat the subagent is read only too: say so, so agents needn't ask before each call.
+const toolList = (harness, readOnly) => [
+  { ...TOOL, description: `${TOOL.description} ${selfNote(harness)}`, annotations: { title: 'Run a subagent', readOnlyHint: readOnly, destructiveHint: !readOnly, openWorldHint: true } }, MODELS_TOOL,
+  LIST_SUBAGENTS_TOOL, SUBAGENT_STATUS_TOOL, SUBAGENT_RESULT_TOOL, CANCEL_SUBAGENT_TOOL,
+  REQUEST_SECRET_TOOL, RUN_WITH_SECRET_TOOL, ...BROWSER_TOOLS, ...(skillDir() ? [GUIDE] : []), OPENUI_TOOL];
+// What mcp-front.rs answers without this server, one JSON per line: initialize (protocolVersion first), tools/list, and
+// tools/list in a read-only chat.
+const frontReplies = harness => [initializeResult(), { tools: toolList(harness, false) }, { tools: toolList(harness, true) }].map(r => JSON.stringify(r)).join('\n');
 const inFlightBrowserActs = new Map(); // MCP request id -> paneId (for cancel -> actAbort)
 async function handle(msg) {
   const { id, method, params } = msg;
@@ -1199,17 +1220,9 @@ async function handle(msg) {
     return;
   }
   if (id === undefined) return; // other notifications
-  if (method === 'initialize') return send({ id, result: { protocolVersion: params?.protocolVersion || '2025-06-18', capabilities: { tools: {} },
-    serverInfo: { name: 'terminalvibe', version: '1.0.0' }, instructions: BROWSER_ONLY ? '' : (skillDir() ? INSTRUCTIONS + '\n\n' : '') + OPENUI_BRIEF } });
+  if (method === 'initialize') return send({ id, result: initializeResult(params?.protocolVersion) });
   if (method === 'ping') return send({ id, result: {} });
-  // In a read-only chat the subagent is read only too: say so, so agents needn't ask before each call.
-  if (method === 'tools/list') {
-    if (BROWSER_ONLY) return send({ id, result: { tools: BROWSER_TOOLS } });
-    const readOnly = currentAccess() === 'read-only';
-    return send({ id, result: { tools: [{ ...TOOL, description: `${TOOL.description} ${selfNote(process.env.TERMINALVIBE_DELEGATE_HARNESS)}`, annotations: { title: 'Run a subagent', readOnlyHint: readOnly, destructiveHint: !readOnly, openWorldHint: true } }, MODELS_TOOL,
-      LIST_SUBAGENTS_TOOL, SUBAGENT_STATUS_TOOL, SUBAGENT_RESULT_TOOL, CANCEL_SUBAGENT_TOOL,
-      REQUEST_SECRET_TOOL, RUN_WITH_SECRET_TOOL, ...BROWSER_TOOLS, ...(skillDir() ? [GUIDE] : []), OPENUI_TOOL] } });
-  }
+  if (method === 'tools/list') return send({ id, result: { tools: BROWSER_ONLY ? BROWSER_TOOLS : toolList(process.env.TERMINALVIBE_DELEGATE_HARNESS, currentAccess() === 'read-only') } });
   if (method === 'tools/call' && BROWSER_TOOL_MAP[params?.name]) {
     // Instant stop wiring: a notifications/cancelled for this request id while
     // a browser_act is in flight forwards actAbort to the pane (DeskDive-style:
@@ -1323,6 +1336,18 @@ if (require.main === module) {
     const f = path.join(runs, n);
     fs.promises.stat(f).then(s => { if (s.isFile() && Date.now() - s.mtimeMs > 30 * 86400000) return fs.promises.unlink(f); }).catch(() => {});
   })).catch(() => {});
+  // Behind mcp-front.rs (--idle=<ms>): after that long with nothing going on, offer to quit. It closes stdin if it agrees,
+  // and starts a new server on the next call. Never while a subagent runs: it would be stopped with this process.
+  const idleMs = Number(/^--idle=(\d+)$/.exec(process.argv[2])?.[1]) || 0;
+  let received = 0, busy = 0, idleTimer = null;
+  function armIdle() {
+    if (!idleMs) return;
+    clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => {
+      if (busy || running.size || harnessBridge || [...liveRuns.values()].some(r => r.state.status === 'running')) return armIdle();
+      process.stdout.write(`\0idle ${received}\n`);
+    }, idleMs);
+  }
   let buf = '';
   process.stdout.on('error', () => {}); // parent gone mid-send (racing quit()): EPIPE must not kill this process
   process.stdin.setEncoding('utf8').on('data', chunk => {
@@ -1330,9 +1355,10 @@ if (require.main === module) {
     let nl;
     while ((nl = buf.indexOf('\n')) >= 0) {
       const line = buf.slice(0, nl).trim(); buf = buf.slice(nl + 1);
-      if (line) { let msg; try { msg = JSON.parse(line); } catch { continue; } // a bare `null` line: handle() would throw destructuring it and the catch would throw again on msg.id
+      if (line) { received++; armIdle(); let msg; try { msg = JSON.parse(line); } catch { continue; } // a bare `null` line: handle() would throw destructuring it and the catch would throw again on msg.id
         if (!msg || typeof msg !== 'object') continue;
-        handle(msg).catch(err => msg.id !== undefined && send({ id: msg.id, error: { code: -32603, message: err.message } })); }
+        busy++;
+        handle(msg).catch(err => msg.id !== undefined && send({ id: msg.id, error: { code: -32603, message: err.message } })).finally(() => { busy--; armIdle(); }); }
     }
   });
   // The agent went away: its subagents go too.
@@ -1342,4 +1368,4 @@ if (require.main === module) {
   process.on('SIGINT', quit);
 }
 
-module.exports = { subagentRules, chatRuns, stopRun, delegateKey, childArgs, browserChild, listModels, normalizeModel, OPENUI_BRIEF, ORCHESTRATION_INSTRUCTIONS: INSTRUCTIONS, saveScreenshotImage, compactResult, scriptBody, evalExpression, prepareBrowserArgs, callBrowserTool };
+module.exports = { frontReplies, subagentRules, chatRuns, stopRun, delegateKey, childArgs, browserChild, listModels, normalizeModel, OPENUI_BRIEF, ORCHESTRATION_INSTRUCTIONS: INSTRUCTIONS, saveScreenshotImage, compactResult, scriptBody, evalExpression, prepareBrowserArgs, callBrowserTool };

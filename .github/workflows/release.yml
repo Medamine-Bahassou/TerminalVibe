@@ -100,6 +100,9 @@ jobs:
       - name: Run CLI tests
         run: npm test
 
+      - name: Build and test the Rust helpers
+        run: npm run build:win-helper && node scripts/test-windows-process-snapshot.js && node scripts/test-mcp-front.js
+
       - name: Build Windows binaries
         run: npm run build:win
 

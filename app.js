@@ -2210,7 +2210,21 @@
     if (el.hidden || el.style.display === 'none') return true;
     if (result?.ws && result.ws.id !== activeWsId) return true; // inactive workspace container is display:none
     if (entry.float) return false; // floated slots report offsetParent null even when shown
-    return el.offsetParent === null;
+    // offsetParent forces a layout and a flood asks once per chunk (20% of its time, measured): once seen on screen, a
+    // terminal counts as shown for a frame. Only "shown" is remembered: stale, it costs one parse.
+    const now = performance.now();
+    if (now - entry._shownAt < 16) return false;
+    if (el.offsetParent === null) return true;
+    entry._shownAt = now;
+    return false;
+  }
+  // Weak machines: cap the buffer (measured ~2.2MB heap per 1000 lines per terminal); setting still applies on stronger hosts.
+  const newTerminalScrollback = () => _lowPerf ? Math.min(currentScrollback, 2000) : currentScrollback;
+  // Main drops flood output that has scrolled out of the longest history before it is even parsed (electron/pty-flow.js).
+  function syncScrollbackLimit() {
+    let lines = newTerminalScrollback();
+    for (const ws of workspaces) for (const t of getWorkspaceTerminals(ws)) lines = Math.max(lines, t.term?.options.scrollback || 0);
+    window.electronAPI?.terminalScrollback?.(lines);
   }
   // Write into an entry's terminal, buffering instead while it does not exist yet
   // or is hidden off screen.
@@ -2339,6 +2353,7 @@
       api.onTerminalExit(({ id, code }) => handleExit(id, code));
       if (api.onTerminalAgentExit) api.onTerminalAgentExit(handleAgentExit);
       if (api.onTerminalFinished) api.onTerminalFinished(onTerminalFinished);
+      syncScrollbackLimit();
       restoreOrCreateInitial();
       return;
     }
@@ -3886,7 +3901,8 @@
   // Boot gate: >1 profile → always show the picker and wait for a choice.
   // Single profile (or legacy state.json) auto-activates with no UI.
   async function profileGate() {
-    await document.fonts.load('14px "Geist Mono"');
+    // Before the first layout: a weight still loading is laid out in a fallback, a search through every installed font.
+    await Promise.all(['14px "Geist Mono"', '13px "Geist Sans"', '500 13px "Geist Sans"', '600 13px "Geist Sans"'].map(f => document.fonts.load(f)));
     const res = await initActiveProfile();
     if (!res) return; // profile storage unavailable
     const { meta, current } = res;
@@ -5744,7 +5760,7 @@
       lineHeight: currentLineHeight,
       cursorBlink: currentCursorBlink,
       cursorStyle: currentCursorStyle,
-      scrollback: _lowPerf ? Math.min(currentScrollback, 2000) : currentScrollback, // weak machines: cap the buffer (measured ~2.2MB heap per 1000 lines per terminal); setting still applies on stronger hosts
+      scrollback: newTerminalScrollback(),
       allowTransparency: entry._bgTransparent, // opaque unless a bg image shows through: alpha blending every cell costs frames on weak iGPUs
       allowProposedApi: true,
       macOptionIsMeta: true,
@@ -12277,6 +12293,8 @@
           }).catch(() => {});
         }
         refreshThreadFlow(tab); syncThreadComposer(tab);
+        // While the agent works, look for new messages between ticks too: a check with nothing new costs well under 1ms.
+        if (chatWorking(tab)) for (const ms of [250, 500, 750]) setTimeout(() => { if (curChat() === tab && !document.hidden) refreshThreadFlow(tab); }, ms);
       }
       // A chat shown beside this one (a thread and its side chat panel) lives in a snapshot: keep it live while it
       // works and refresh it once more when it finishes, or it stays on "Thinking" until clicked.
@@ -29468,6 +29486,7 @@
       }
       fitTerm(t);
     }
+    syncScrollbackLimit();
     saveState();
   }
 
@@ -30380,7 +30399,8 @@
       }
     });
     updateAll.addEventListener('click', () => void updateAgents(rows.filter(row => row.status === 'available' && !row.managed)));
-    void checkAgentUpdates();
+    // Not during startup: this runs every agent's --version and asks npm, on the cores the first terminal needs.
+    setTimeout(() => { if (!updating && !agentUpdatesDialog.open) void checkAgentUpdates(); }, 5000);
     // The button is hidden while everything is current, so new releases need a check of their own.
     setInterval(() => { if (!updating && !agentUpdatesDialog.open) void checkAgentUpdates(); }, 60 * 60 * 1000);
   }

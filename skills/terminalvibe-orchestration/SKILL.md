@@ -1,6 +1,6 @@
 ---
 name: terminalvibe-orchestration
-description: Open agents or browser tabs in existing TerminalVibe splits or new splits, navigate browser panes, arrange panes, inspect terminal output and browser content, send follow-up input, and securely request user secrets (API keys, tokens, passwords) as environment variable names without revealing plaintext values. Use when coordinating TerminalVibe panes/tabs or whenever you need a secret or credential from the user.
+description: Open agents or browser tabs in existing TerminalVibe splits or new splits, navigate browser panes, arrange panes, inspect terminal output and browser content, send follow-up input, and securely request user secrets (API keys, tokens, passwords) as environment variable names without revealing plaintext values. Use when coordinating TerminalVibe panes/tabs, when the user asks to e2e test, check or try out a web app in the browser, or whenever a command needs a secret or credential from the user.
 ---
 
 Use the bundled Node.js client `scripts/tv.js` relative to this skill directory.
@@ -8,9 +8,40 @@ TerminalVibe must be running with agent control support, either the Electron app
 or `npm run dev` with one TerminalVibe browser tab open. The client needs Node.js
 18+. After updating the server, restart dev mode and refresh the browser tab.
 
+## Browser tests and secrets: which tool, and when
+
+Use these on your own when the request calls for them; the user need not name them.
+
+| The task | Use |
+|---|---|
+| Test, check or try out a web app or a flow in it (e2e, smoke test) | `browser_*` tools, or `navigate` / `act` / `read` below |
+| Run the project's own suite (Playwright, Cypress) | Your shell; `run_with_secret` if it needs a credential |
+| API, CLI or unit tests | Your shell or `run_with_secret`, no browser |
+| A server that needs a key to start | `launch` with `"secrets"` on its terminal leaf |
+| Sign in to a web page | The user does it in the browser pane, not `request_secret` |
+
+Order for a browser test:
+
+1. Read the scripts, test config and `.env.example` to learn what it needs:
+   variable names only, never print a value.
+2. Request each key or token that is needed and not already set up in the
+   project, all before you start, so the test is not interrupted halfway. Skip
+   what the test can do without (mocks, public pages).
+3. Start the app if it is not running.
+4. If the flow needs a login, open the sign-in page, ask the user to sign in
+   there, and go on once they say it is done. The browser tools refuse password
+   fields and cannot use a stored secret; do not get around that with `evaluate`
+   or `run`. Do this before handing the job to a browser subagent. If sign-in has
+   to run unattended, use the project's own suite through `run_with_secret`.
+5. Run the flow in big `steps` batches, check the page and its errors
+   (`"logs":true` on a read), then report pass or fail for each flow.
+
+If the user declines a secret, do not ask again: test what works without it and
+say what you skipped.
+
 ## Request secrets safely (never ask for plaintext secrets in chat)
 
-Whenever you need an API key, token, password, or other credential from the user,
+Whenever a command needs an API key, token, password, or other credential from the user,
 **NEVER ask the user to type or paste the plaintext secret into chat.** Use
 TerminalVibe's secret request flow instead: TerminalVibe prompts the user in a
 masked dialog, stores the value only in main-process memory for this session

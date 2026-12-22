@@ -104,6 +104,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
 
   // Native PTY (node-pty runs in the main process)
   terminalCreate: (o) => ipcRenderer.invoke('terminal:create', o),
+  terminalScrollback: (lines) => ipcRenderer.send('terminal:scrollback', lines),
   terminalResize: (o) => ipcRenderer.send('terminal:resize', o),
   terminalWrite: (o) => ipcRenderer.send('terminal:write', o),
   terminalClose: (id) => ipcRenderer.send('terminal:close', id),

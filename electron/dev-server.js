@@ -40,7 +40,12 @@ http.createServer((req, res) => {
   if (!filePath.startsWith(ROOT + path.sep)) { res.writeHead(403); return res.end('Forbidden'); }
   fs.readFile(filePath, (err, data) => {
     if (err) { res.writeHead(404); return res.end('Not found'); }
-    res.writeHead(200, { 'Content-Type': MIME[path.extname(filePath)] || 'application/octet-stream' });
+    // Always asked again (no-cache), but an unchanged file keeps its place in Chromium's cache, and with it the compiled
+    // bytecode of app.js and xterm.js: without a validator they were compiled from scratch on every launch.
+    const etag = `"${require('crypto').createHash('sha1').update(data).digest('base64')}"`;
+    const headers = { 'Content-Type': MIME[path.extname(filePath)] || 'application/octet-stream', 'Cache-Control': 'no-cache', ETag: etag };
+    if (req.headers['if-none-match'] === etag) { res.writeHead(304, headers); return res.end(); }
+    res.writeHead(200, headers);
     res.end(data);
   });
 }).listen(PORT, HOST, () => console.log(`[dev-server] Serving ${ROOT} on http://${HOST}:${PORT}`));
