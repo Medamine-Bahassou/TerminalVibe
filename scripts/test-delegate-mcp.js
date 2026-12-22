@@ -271,7 +271,7 @@ const codexCtx = home => ({ codexHome: home, env: { ...process.env, CODEX_HOME: 
   } finally {
     server.stdin.end();
     server.kill();
-    fs.rmSync(tmp, { recursive: true, force: true });
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
   console.log('PASS: delegate-mcp model flags, validation/normalization, list_models, and child exit handling.');
 })().catch(error => { console.error(error); process.exitCode = 1; });
