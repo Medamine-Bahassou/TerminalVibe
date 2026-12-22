@@ -22,7 +22,10 @@ if (!process.versions.electron) {
     console.log(' - code: expressions, statements, returns and functions all give their value');
     const fs = require('fs'), profile = fs.mkdtempSync(path.join(require('os').tmpdir(), 'tv-run-test-'));
     const env = { ...process.env, ELECTRON_RUN_AS_NODE: undefined, TV_TEST_PROFILE: profile };
-    const status = require('child_process').spawnSync(require('electron'), [__filename, '--no-sandbox', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist', ...process.argv.slice(2)], { stdio: 'inherit', env }).status ?? 1;
+    const cp = require('child_process'), args = [require('electron'), __filename, '--no-sandbox', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist', ...process.argv.slice(2)];
+    // Its own display: on the desktop, whatever the user does decides whether the window gets frames.
+    if (process.platform === 'linux' && cp.spawnSync('which', ['xvfb-run']).status === 0) { delete env.WAYLAND_DISPLAY; args.unshift('xvfb-run', '-a', '-s', '-screen 0 1440x900x24'); args.push('--ozone-platform=x11'); }
+    const status = cp.spawnSync(args[0], args.slice(1), { stdio: 'inherit', env }).status ?? 1;
     fs.rmSync(profile, { recursive: true, force: true, maxRetries: 5 });
     process.exit(status);
   })().catch(err => { console.error(err); process.exit(1); });

@@ -41,6 +41,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   listRunningServers: () => ipcRenderer.invoke('servers:list'),
   chatBgProcs: (id, working) => ipcRenderer.invoke('chat:bg-procs', id, !!working),
   chatBusyElsewhere: (id, sessionIds) => ipcRenderer.invoke('chat:busy-elsewhere', id, sessionIds),
+  chatRuns: id => ipcRenderer.invoke('chat:runs', id),
+  chatRunStop: (id, run) => ipcRenderer.invoke('chat:run-stop', id, run),
   chatBgStop: (id, pid) => ipcRenderer.invoke('chat:bg-stop', id, pid),
   killRunningServer: (pid, port) => ipcRenderer.invoke('servers:kill', { pid, port }),
   listTasks: () => ipcRenderer.invoke('tasks:list'),
@@ -157,6 +159,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
   gitBranches: (cwd) => ipcRenderer.invoke('git:branches', cwd),
   gitPullRequests: (cwd) => ipcRenderer.invoke('git:pull-requests', cwd),
   githubAllPullRequests: (cwds, kind) => ipcRenderer.invoke('github:all-pull-requests', cwds, kind),
+  agentLoginStart: (harness, bin) => ipcRenderer.invoke('agent-login:start', harness, bin),
+  agentLoginWait: () => ipcRenderer.invoke('agent-login:wait'),
+  agentLoginCode: (code) => ipcRenderer.invoke('agent-login:code', code),
+  agentLoginCancel: () => ipcRenderer.invoke('agent-login:cancel'),
+  agentLoginOpen: () => ipcRenderer.invoke('agent-login:open'),
   githubLoginStart: () => ipcRenderer.invoke('github:login-start'),
   githubLoginWait: () => ipcRenderer.invoke('github:login-wait'),
   githubLoginCancel: () => ipcRenderer.invoke('github:login-cancel'),
@@ -240,12 +247,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   browserRun: (target, req) => ipcRenderer.invoke('browser:run', target, req),
   browserFrames: (target, opts) => ipcRenderer.invoke('browser:frames', target, opts),
   browserLogs: (target) => ipcRenderer.invoke('browser:logs', target),
+  browserTargetId: (target) => ipcRenderer.invoke('browser:targetId', target),
   browserInputAbort: (target) => ipcRenderer.invoke('browser:input-abort', target),
-  onBrowserTakeover: (cb) => {
-    const l = (_e, data) => cb(data);
-    ipcRenderer.on('browser:takeover', l);
-    return () => ipcRenderer.removeListener('browser:takeover', l);
-  },
   browserAgentLock: (target, blocked) => ipcRenderer.send('browser:agent-lock', target, blocked),
   onBrowserCursorEvent: (cb) => {
     const l = (_e, data) => cb(data);

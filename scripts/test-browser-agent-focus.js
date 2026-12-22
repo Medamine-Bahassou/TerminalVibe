@@ -19,7 +19,8 @@ if (!process.versions.electron) {
         if (process.platform === 'linux' && has('xvfb-run')) { delete env.WAYLAND_DISPLAY; args.unshift('xvfb-run', '-a', '-s', '-screen 0 1600x1000x24'); args.push('--ozone-platform=x11'); }
         const r = cp.spawnSync(args[0], args.slice(1), { stdio: 'inherit', env });
         server.kill();
-        fs.rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+        // Shells of the closed app may still be writing here; leftovers in /tmp are not a test failure.
+        try { fs.rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch {}
         process.exit(r.status ?? 1);
       });
     });
@@ -45,8 +46,27 @@ async function check(name, fn) {
   try { await fn(); results.push(true); console.log('  ok   ' + name); }
   catch (e) { results.push(false); console.log('  FAIL ' + name + ': ' + String(e.message).split('\n').slice(0, 6).join(' ')); }
 }
+// A database page that behaves like Notion's: a selected cell has no focus and opens on the first key, the popover and
+// the menu come late and slide in, and the menu item is new each time.
+const DB = `<title>DB</title><style>body{font:14px sans-serif}td{border:1px solid #999;width:150px;height:28px}.sel{outline:2px solid blue}.pop{position:fixed;left:10px;background:#fff;border:1px solid #333;padding:8px;animation:in .15s}@keyframes in{from{transform:translateY(90px)}}</style>
+<h3>Books</h3><button id="view">Add a view</button><table id="tb"></table><button id="add">New page</button><div id="gal"></div><script>
+let sel = null, ed = null; const later = (ms, f) => setTimeout(f, ms);
+const close = () => { if (ed) { const v = ed.textContent, c = ed.parentNode; ed = null; c.textContent = v; } };
+const pick = c => { close(); sel?.classList.remove('sel'); sel = c; c?.classList.add('sel'); };
+const edit = first => { const c = sel; later(60, () => { c.innerHTML = '<div contenteditable="true" role="textbox"></div>'; ed = c.firstChild; ed.textContent = first; ed.focus(); getSelection().collapse(ed, ed.childNodes.length); }); };
+const pop = html => { document.querySelector('.pop')?.remove(); const p = document.createElement('div'); p.className = 'pop'; p.style.top = '60px'; p.innerHTML = html; document.body.append(p); return p; };
+addEventListener('keydown', e => { if (e.key === 'Escape') { document.querySelector('.pop')?.remove(); pick(null); }
+  else if (e.key === 'Tab' && sel) { e.preventDefault(); pick(sel.nextElementSibling); }
+  else if (sel && !ed && e.key.length === 1) { e.preventDefault(); edit(e.key); } });
+add.onclick = () => later(200, () => { const r = tb.insertRow(); for (let i = 0; i < 4; i++) r.insertCell(); pick(r.cells[0]); edit(''); r.cells[3].setAttribute('role', 'button'); r.cells[3].setAttribute('aria-label', 'Cover ' + tb.rows.length);
+  r.cells[3].onclick = () => { pick(null); later(250, () => { const p = pop('<button>Upload</button> <button>Link</button>'); p.lastChild.onclick = () => later(150, () => { p.innerHTML = '<input type="url" aria-label="Paste URL"> <button>Create link</button>'; p.lastChild.onclick = () => { r.cells[3].textContent = p.firstChild.value; p.remove(); }; }); }); }; });
+view.onclick = () => later(300, () => { pop('<div role="menuitem">Board</div><div role="menuitem">Gallery</div>').onclick = e => later(400, () => { gal.innerHTML = '<h4>' + e.target.textContent + ' view</h4>'; document.querySelector('.pop').remove(); }); });
+</script>`;
+// A card form in a frame from another site, like every payment page has.
+const PAY = port => `<title>Pay</title><h3>Invoice</h3><iframe src="http://127.0.0.1:${port}/card" style="width:180px;height:150px"></iframe>`;
+const CARD = '<input aria-label="Card" style="width:120px"><input aria-label="CVC" style="width:120px"><input type="password" aria-label="PIN" style="width:120px"><button onclick="document.title = 1; paid.textContent = document.querySelector(`input`).value + `/` + document.querySelectorAll(`input`)[1].value">Pay</button><p id="paid"></p>';
 app.whenReady().then(async () => {
-  const page = http.createServer((_q, r) => { r.setHeader('content-type', 'text/html'); r.end('<title>Page</title><button onclick="out.textContent = ++n">Press</button><output id="out"></output><input aria-label="Field"><script>n=0</script>'); });
+  const page = http.createServer((q, r) => { r.setHeader('content-type', 'text/html'); r.end(q.url === '/db' ? DB : q.url === '/pay' ? PAY(page.address().port) : q.url === '/card' ? CARD : '<title>Page</title><button onclick="out.textContent = ++n">Press</button><output id="out"></output><input aria-label="Field"><script>n=0</script>'); });
   await new Promise(r => page.listen(0, '127.0.0.1', r));
   const win = await until('main window', () => BrowserWindow.getAllWindows().find(w => w.webContents.getURL().includes(':' + process.env.TV_DEV_PORT)));
   const ev = code => win.webContents.executeJavaScript(code);
@@ -289,6 +309,133 @@ app.whenReady().then(async () => {
     await clickA(); await clickA(); await quiet();
     assert.equal(await guestA.executeJavaScript('n'), n + 2, 'the clicks did not reach the background page');
     assert.deepEqual(await shown(), [tabs[1].tabId], 'the agent took the panel back');
+  });
+  // ── The lock: while the agent works, nothing the user does gets to the page ──
+  const real = (type, at, extra = {}) => win.webContents.sendInputEvent({ type, ...at, button: 'left', clickCount: 1, ...extra });
+  const locked = () => ev(`(() => { const r = [...document.querySelectorAll('.browser-container, .browser-slot:not(.agent-ghost)')].filter(b => b.querySelector('.browser-toolbar') && b.checkVisibility({ visibilityProperty: true })).map(b => b.querySelector('.browser-agent-lock.is-blocking')?.getBoundingClientRect()).find(r => r?.width && r.height); return r && { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height * .7) }; })()`);
+  const bar = sel => `[...document.querySelectorAll('.browser-toolbar')].find(b => b.checkVisibility({ visibilityProperty: true })).querySelector('${sel}')`;
+  await check('a locked page gets no click, wheel, key, back or address from the user', async () => {
+    await pick(pane); await press({ paneId: pane });
+    await guest.executeJavaScript(`window.got = []; for (const t of ['pointerdown', 'mousedown', 'wheel', 'mousemove', 'keydown', 'contextmenu', 'drop']) addEventListener(t, () => got.push(t), true); 0`);
+    const at = await locked(), url = guest.getURL(); assert(at, 'no cover over the page');
+    for (const button of ['left', 'right', 'middle']) for (const type of ['mouseMove', 'mouseDown', 'mouseUp']) real(type, at, { button });
+    real('mouseWheel', at, { deltaX: 0, deltaY: -200 });
+    real('mouseWheel', at, { deltaX: 0, deltaY: -200, modifiers: ['control'] });
+    guest.focus(); for (const type of ['keyDown', 'char', 'keyUp']) guest.sendInputEvent({ type, keyCode: 'z' }); // as if the page had the keyboard
+    for (const type of ['mouseDown', 'mouseUp']) guest.sendInputEvent({ type, x: 30, y: 90, button: 'left', clickCount: 1 }); // as if nothing covered it (fullscreen)
+    await quiet();
+    assert.deepEqual((await guest.executeJavaScript('got')).filter(t => t !== 'mousemove'), []);
+    assert.equal(guest.getZoomFactor(), 1);
+    assert.deepEqual(await ev(`[${bar('.browser-btn')}, ${bar('.browser-btn:nth-child(3)')}, ${bar('.browser-url')}].map(e => e.inert)`), [true, true, true]);
+    await ev(`${bar('.browser-url')}.focus()`); assert.equal(await ev(`document.activeElement.className`).then(c => /browser-url/.test(c)), false, 'the address bar took focus');
+    assert.equal(guest.getURL(), url); assert(await locked(), 'a stray click ended the lock');
+    const n = await presses(); await press({ paneId: pane }); assert.equal(await presses(), n + 1, 'the agent was blocked too');
+    await press({ paneId: pane, finish: true });
+    assert.deepEqual(await ev(`[${bar('.browser-btn')}, ${bar('.browser-url')}].map(e => e.inert)`), [false, false], 'the toolbar stayed locked');
+  });
+  await check('locked from the moment the agent opens a page, and still locked on the new page', async () => {
+    await request('navigate', { paneId: pane, url: `http://localhost:${page.address().port}/?opened`, wait: 'load' });
+    assert(await locked(), 'not locked while the agent looks at the page it opened');
+    await guest.executeJavaScript(`window.got = 0; addEventListener('keydown', () => got++, true); 0`);
+    guest.sendInputEvent({ type: 'keyDown', keyCode: 'z' }); await quiet();
+    assert.equal(await guest.executeJavaScript('got'), 0, 'keys reached the new page');
+    await press({ paneId: pane, finish: true }); await until('unlocked', async () => !(await locked()), 3000);
+  });
+  await check('a page the agent put in fullscreen is locked too, and Escape gets out', async () => {
+    await press({ paneId: pane });
+    await guest.executeJavaScript('document.documentElement.requestFullscreen().then(() => 1)', true);
+    await until('fullscreen', () => ev('!!document.fullscreenElement'));
+    const n = await presses();
+    const b = await guest.executeJavaScript(`(r => ({ x: Math.round(r.x + 5), y: Math.round(r.y + 5) }))(document.querySelector('button').getBoundingClientRect())`);
+    for (const type of ['mouseDown', 'mouseUp']) guest.sendInputEvent({ type, ...b, button: 'left', clickCount: 1 });
+    await quiet(); assert.equal(await presses(), n, 'a click got through');
+    await press({ paneId: pane }); assert.equal(await presses(), n + 1);
+    guest.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' });
+    await until('out of fullscreen', () => ev('!document.fullscreenElement'), 3000);
+    await press({ paneId: pane, finish: true });
+  });
+  await check('"Take control" stops a running stroke, and the page is the user\'s until handed back', async () => {
+    await pick(pane); await press({ paneId: pane });
+    await guest.executeJavaScript(`window.ups = 0; window.moves = 0; addEventListener('mouseup', () => ups++); addEventListener('mousemove', e => { if (e.buttons) moves++; }); 0`);
+    const before = await presses();
+    const run = request('act', { paneId: pane, steps: [{ action: 'drag', points: [{ x: 20, y: 80 }, { x: 180, y: 160 }], segments: 100, durationMs: 4000 }, { action: 'click', target: { text: 'Press' } }] });
+    await until('the stroke is under way', () => guest.executeJavaScript('moves > 3'), 5000);
+    const t0 = Date.now();
+    await ev(`[...document.querySelectorAll('.browser-agent-lock.is-blocking')].find(e => e.getBoundingClientRect().width && e.closest('.browser-content')).querySelector('.tv-take-btn').click()`);
+    const r = await run, ms = Date.now() - t0;
+    assert.equal(r.ok, false, JSON.stringify(r)); assert.match(r.reason, /took control/);
+    assert.ok(r.results.every(x => !x.acted), 'a cut-short stroke was reported as done: ' + JSON.stringify(r.results));
+    assert.ok(ms < 1000, `the agent went on for ${ms}ms`);
+    await until('the button is let go', () => guest.executeJavaScript('ups > 0'), 2000);
+    assert.equal(await presses(), before, 'the next step still ran');
+    const single = await request('act', { paneId: pane, action: 'click', target: { text: 'Press' } });
+    assert.equal(single.acted, false); assert.equal(await presses(), before);
+    for (const [m, p] of [['navigate', { url: 'http://localhost:1/' }], ['navigate', { action: 'reload' }], ['evaluate', { expression: 'n = 99' }]]) await assert.rejects(request(m, { paneId: pane, ...p }), /taken control/, m + ' went ahead');
+    assert.equal((await request('read', { paneId: pane })).title, 'Page', 'looking stays allowed');
+    assert.equal(await ev(`${bar('.browser-url')}.inert`), false, 'the user has control but not the toolbar');
+    for (const type of ['mouseDown', 'mouseUp']) guest.sendInputEvent({ type, x: 30, y: 15, button: 'left', clickCount: 1 });
+    await until('the user can click', async () => await presses() === before + 1, 2000);
+    await ev(`[...document.querySelectorAll('.browser-agent-takeover')].find(e => !e.hidden).querySelector('button').click()`);
+    await press({ paneId: pane, finish: true }); assert.equal(await presses(), before + 2, 'handing back did not let the agent go on');
+  });
+  await check('a page that is floated while the agent works comes back locked', async () => {
+    const chat = (await panes()).find(p => p.panelBrowser)?.id; assert(chat, 'needs the chat of the check before');
+    await pick(chat); const tab = (await panes()).find(p => p.id === chat).panelBrowser.tabId;
+    await act({ paneId: chat, tabId: tab, action: 'click', target: { text: 'Press' } });
+    const at = `[...document.querySelectorAll('.cfp-page')].find(p => p.dataset.webTab === '${tab}')`;
+    const old = await ev(`${at}.querySelector('webview').getWebContentsId()`);
+    assert.equal(await ev(`${at}.querySelector('[data-web=back]').inert`), true, 'the panel\'s bar is not locked');
+    await ev(`${at}.querySelector('[data-web=float]').inert = false; ${at}.querySelector('[data-web=float]').click()`);
+    const id = await until('the new guest', () => ev(`(() => { const w = ${at}.querySelector('webview'); const id = w.getWebContentsId(); return id !== ${old} && ${at}._webReady && id; })()`));
+    const moved = webContents.fromId(id); await until('loaded', () => !moved.isLoading()); await quiet();
+    await moved.executeJavaScript(`window.got = 0; addEventListener('keydown', () => got++, true); addEventListener('mousedown', () => got++, true); 0`);
+    moved.sendInputEvent({ type: 'keyDown', keyCode: 'z' }); moved.sendInputEvent({ type: 'mouseDown', x: 30, y: 15, button: 'left', clickCount: 1 });
+    await quiet(); assert.equal(await moved.executeJavaScript('got'), 0, 'the new guest was not locked');
+    await act({ paneId: chat, tabId: tab, action: 'click', target: { text: 'Press' }, finish: true });
+  });
+  await check('a whole table with covers and a gallery view goes in as one call, without a single wait', async () => {
+    await request('navigate', { paneId: pane, url: `http://localhost:${page.address().port}/db`, wait: 'load' });
+    const books = [['The Little Prince', 'Essential is invisible', 'Saint-Exupery', 'https://x.test/1.jpg'], ['Atomic Habits', 'You fall to your systems', 'Clear', 'https://x.test/2.jpg'], ['The Alchemist', 'The universe conspires', 'Coelho', 'https://x.test/3.jpg']];
+    const steps = books.flatMap(([title, quote, author, cover], i) => [
+      { action: 'click', target: { text: 'New page' } }, { action: 'type', target: { selector: '[contenteditable]' }, text: title },
+      { action: 'press', key: 'Tab' }, { action: 'type', text: quote }, { action: 'press', key: 'Tab' }, { action: 'type', text: author }, { action: 'press', key: 'Escape' },
+      { action: 'click', target: { label: 'Cover ' + (i + 1) } }, { action: 'click', target: { text: 'Link', exact: true } }, { action: 'type', target: { label: 'Paste URL' }, text: cover }, { action: 'click', target: { text: 'Create link' } }]);
+    const started = Date.now();
+    const r = await act({ steps: [...steps, { action: 'click', target: { text: 'Add a view' } }, { action: 'click', target: { text: 'Gallery' } }], read: true, screenshot: true });
+    const db = webContents.getAllWebContents().find(w => w.getURL().endsWith('/db'));
+    assert.deepEqual(await db.executeJavaScript('[...tb.rows].map(r => [...r.cells].map(c => c.textContent))'), books);
+    assert.match(r.snapshot.text, /Gallery view/, 'the read came before the page had settled'); assert(r.screenshot?.data);
+    console.log(`       ${steps.length + 2} steps in ${Date.now() - started} ms`);
+  });
+  await check('typing right after a click waits for the field the click brings up', async () => {
+    const db = webContents.getAllWebContents().find(w => w.getURL().endsWith('/db'));
+    await db.executeJavaScript('tb.innerHTML = ""');
+    await act({ steps: [{ action: 'click', target: { text: 'New page' } }, { action: 'type', text: 'Dune' }, { action: 'press', key: 'Escape' }] });
+    assert.equal(await db.executeJavaScript('tb.rows[0].cells[0].textContent'), 'Dune');
+  });
+  await check('an item scrolled out of its list is scrolled to and clicked', async () => {
+    const db = webContents.getAllWebContents().find(w => w.getURL().endsWith('/db'));
+    await db.executeJavaScript(`gal.innerHTML = '<div style="height:60px;overflow:auto">' + ['Peru', 'Chile', 'Spain', 'Japan', 'Kenya', 'Qatar'].map(n => '<div style="height:30px" onclick="got = this.textContent">' + n + '</div>').join('') + '</div>'; 0`);
+    await act({ action: 'click', target: { text: 'Kenya' } }); await quiet();
+    assert.equal(await db.executeJavaScript('window.got'), 'Kenya');
+  });
+  await check('typing with nothing selected is still refused', async () => {
+    await request('act', { paneId: pane, action: 'press', key: 'Escape' });
+    const r = await request('act', { paneId: pane, steps: [{ action: 'press', key: 'Tab' }, { action: 'type', text: 'x' }] });
+    assert.equal(r.ok, false); assert.match(r.reason, /No focused text field/);
+    await request('act', { paneId: pane, action: 'press', key: 'Escape', finish: true });
+  });
+  await check('a card form in another site\'s frame is filled while the user is elsewhere in the app', async () => {
+    await request('navigate', { paneId: pane, url: `http://localhost:${page.address().port}/pay`, wait: 'load' }); await enter();
+    const frame = await until('the frame', async () => (await request('read', { paneId: pane, browser: true })).frames?.[0]);
+    const [card, cvc, , pay] = frame.controls.map(c => ({ ref: c.ref }));
+    await act({ steps: [{ action: 'type', target: card, text: '4242 4242' }, { action: 'click', target: cvc }, { action: 'type', text: '123' }, { action: 'click', target: pay }] });
+    const inFrame = code => webContents.getAllWebContents().find(w => w.getURL().endsWith('/pay')).mainFrame.frames[0].executeJavaScript(code);
+    assert.equal(await inFrame('paid.textContent'), '4242 4242/123');
+    const [x, y, w, h] = frame.controls[2].rect;
+    const secret = await request('act', { paneId: pane, finish: true, steps: [{ action: 'click', target: { x: x + w / 2, y: y + h / 2 } }, { action: 'type', text: 'x' }] });
+    assert.equal(await inFrame('document.activeElement.type'), 'password'); assert.equal(secret.ok, false); assert.match(secret.reason, /password/i); assert.equal(await inFrame('document.querySelector("[type=password]").value'), '');
+    await quiet(); assert.equal(await ev('document.activeElement === fx'), true, 'the user lost the keyboard');
   });
   const failed = results.filter(ok => !ok).length;
   console.log(failed ? `FAIL: ${failed} of ${results.length}` : 'PASS: agent clicks leave the rest of the app alone.');

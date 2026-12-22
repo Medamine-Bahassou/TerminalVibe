@@ -297,7 +297,7 @@ async function main(args) {
   // Pretty-print small results for humans; large browser payloads (snapshots,
   // screenshots) go out compact — agents parse this, indentation is pure bytes.
   const compact = JSON.stringify(result);
-  console.log(compact.length > 8192 ? compact : JSON.stringify(result, null, 2));
+  console.log(compact && compact.length > 8192 ? compact : JSON.stringify(result, null, 2));
 }
 if (require.main === module) main(process.argv.slice(2)).catch(err => { console.error(err.message); process.exitCode = 1; }).finally(() => keepAliveAgent.destroy());
 module.exports = { main, linuxPath, wslInvocation, instances, resolveLauncher, ancestorPids, selectInstance };

@@ -1549,7 +1549,18 @@
     window.electronAPI.onBrowserAudible?.(setPageAudible);
     // A moved or recreated <webview> gets a new guest, whose old one never reported going silent.
     document.addEventListener('dom-ready', e => {
-      try { setPageAudible(e.target.getWebContentsId(), e.target.isCurrentlyAudible()); } catch {}
+      try {
+        const id = e.target.getWebContentsId();
+        if (audioOwnerOfPage(id)?._muted) e.target.setAudioMuted(true); // a new guest starts unmuted
+        setPageAudible(id, e.target.isCurrentlyAudible());
+      } catch {}
+    }, true);
+    // Capture: a press on the speaker mutes, it never switches, drags or maximizes the tab.
+    document.addEventListener('click', e => {
+      const btn = e.target.closest?.('.tab-audio');
+      if (!btn) return;
+      e.preventDefault(); e.stopPropagation();
+      toggleTabMute(btn.parentElement);
     }, true);
     window.electronAPI.onBrowserZoom?.(id => {
       const t = browserTabOfPage(id);
@@ -6280,7 +6291,7 @@
   }
 
   function syncBrowserTabIcon(entry, tab) {
-    syncTabAudioIcon(tab, entry._audible);
+    syncTabAudioIcon(tab, entry._audible, entry._muted);
     const icon = tab.querySelector('.tg-tab-icon');
     if (!icon) return;
     icon.innerHTML = '<svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><circle cx="8" cy="8" r="6.5"/><ellipse cx="8" cy="8" rx="3" ry="6.5"/><line x1="1.5" y1="8" x2="14.5" y2="8"/></svg>';
@@ -6294,36 +6305,68 @@
     icon.replaceChildren(img);
     img.src = src;
   }
-  // The speaker after a tab's name while its page makes sound.
-  function syncTabAudioIcon(tab, on) {
-    const old = tab.querySelector('.tab-audio');
-    if (!on) { old?.remove(); return; }
-    if (old) return;
-    tab.querySelector('.tg-tab-name, .cfp-tab-name')?.insertAdjacentHTML('afterend',
-      '<i class="ph ph-speaker-high tab-audio" role="img" aria-label="Playing audio" title="Playing audio"></i>');
+  // The speaker button on a tab, while its page makes sound or is muted: a click mutes or unmutes it.
+  function syncTabAudioIcon(tab, on, muted = false) {
+    let btn = tab.querySelector('.tab-audio');
+    if (!on && !muted) { btn?.remove(); return; }
+    if (!btn) {
+      btn = document.createElement('button');
+      btn.type = 'button'; btn.className = 'tab-audio'; btn.tabIndex = -1;
+      btn.innerHTML = '<i aria-hidden="true"></i>';
+      // Over the page's icon, or the end of a chat's name: it takes no room, so the tab keeps its width (workspace.css).
+      const at = tab.querySelector(':scope > .tg-tab-icon, :scope > i, :scope > .cfp-tab-favicon') || tab.querySelector('.tg-tab-name');
+      if (!at) return;
+      at.after(btn);
+    }
+    btn.classList.toggle('muted', !!muted);
+    btn.firstElementChild.className = `ph ph-speaker-${muted ? 'x' : 'high'}`;
+    btn.title = muted ? 'Unmute tab' : 'Mute tab';
+    btn.setAttribute('aria-label', btn.title);
   }
-  // `id`: the page's webContents id. It's a browser tab, or a web page in a chat's right panel.
+  // What keeps a page's sound state (_audible, _muted): its browser tab, or its .cfp-page in a chat's right panel.
+  // `id`: the page's webContents id.
+  function audioOwnerOfPage(id) {
+    return browserTabOfPage(id) || [...document.querySelectorAll('webview.cfp-webview')]
+      .find(wv => { try { return wv.getWebContentsId() === id; } catch { return false; } })?.closest('.cfp-page');
+  }
   function setPageAudible(id, on) {
-    const entry = browserTabOfPage(id);
-    if (entry) {
-      entry._audible = on;
+    const owner = audioOwnerOfPage(id);
+    if (!owner) return;
+    owner._audible = on;
+    syncPageAudio(owner);
+  }
+  function syncPageAudio(owner) {
+    if (owner.type === 'browser') {
       document.querySelectorAll('.tg-tab[data-termid]').forEach(tab => {
-        if (tab.dataset.termid === entry.id) syncTabAudioIcon(tab, on);
+        if (tab.dataset.termid === owner.id) syncTabAudioIcon(tab, owner._audible, owner._muted);
       });
       return;
     }
-    const page = [...document.querySelectorAll('webview.cfp-webview')]
-      .find(wv => { try { return wv.getWebContentsId() === id; } catch { return false; } })?.closest('.cfp-page');
-    if (!page?._tab) return;
-    syncTabAudioIcon(page._tab, on);
-    const owner = page.parentElement?._owner;
-    if (!owner) return;
-    refreshChatPanelStrips(owner); // the side chat's copy of the strip
-    syncChatTabAudio(owner);
+    if (!owner._tab) return;
+    syncTabAudioIcon(owner._tab, owner._audible, owner._muted);
+    const chat = owner.parentElement?._owner;
+    if (!chat) return;
+    refreshChatPanelStrips(chat); // the side chat's copy of the strip
+    syncChatTabAudio(chat);
   }
-  // A chat's own tab shows the speaker while any web page in its panel (or floating over it) makes sound.
+  // A chat's own tab shows the speaker for the web pages in its panel (or floating over it): muted once they all are.
   function syncChatTabAudio(chat, tab = document.querySelector(`.tg-tab[data-termid="${chat.id}"]`)) {
-    if (tab) syncTabAudioIcon(tab, chatPanelWebPages(chat).some(p => p._tab?.querySelector('.tab-audio')));
+    if (!tab) return;
+    const pages = chatPanelWebPages(chat).filter(p => p._audible || p._muted);
+    syncTabAudioIcon(tab, pages.length > 0, pages.length > 0 && pages.every(p => p._muted));
+  }
+  // The clicked speaker's tab: a browser tab, a web page's tab in a chat panel, or a chat's tab (all its pages).
+  function toggleTabMute(tab) {
+    const entry = !tab._page && findTermById(tab.dataset.termid)?.term;
+    const owners = tab._page ? [tab._page] : entry?.type === 'browser' ? [entry]
+      : entry ? chatPanelWebPages(entry).filter(p => p._audible || p._muted) : [];
+    const muted = owners.some(o => !o._muted);
+    for (const o of owners) {
+      o._muted = muted;
+      (o.type === 'browser' ? o.browserContainer : o)?.querySelectorAll('webview.browser-surface, webview.cfp-webview')
+        .forEach(wv => { try { wv.setAudioMuted(muted); } catch {} }); // not attached yet: dom-ready applies it
+      syncPageAudio(o);
+    }
   }
   function setBrowserTabFavicon(entry, favicons) {
     entry._favicon = (Array.isArray(favicons) ? favicons : []).find(url =>
@@ -8573,7 +8616,7 @@
             settleBrowserSurfaces();
           };
           entry._toggleDevTools = () => entry._devtools ? entry._closeDevTools() : entry._dockDevTools(browserDevToolsDock);
-          entry._toggleHistory = () => toggleBrowserHistoryDrawer(entry, contentWrap); // Ctrl+H
+          entry._toggleHistory = () => { if (!contentWrap.classList.contains('tv-agent-locked')) toggleBrowserHistoryDrawer(entry, contentWrap); }; // Ctrl+H
           toolbar.appendChild(btnMore);
         }
 
@@ -10726,6 +10769,7 @@
   // (a new session, or one from elsewhere) starts a new thread, the old one stays in the threads list.
   async function adoptThreadAgent(term, h, ws) {
     const r = await window.electronAPI?.agentSettings?.(term.id, h.id).catch(() => null) || {};
+    if (h.id === 'claude') r.model = claudePickId(r.model);
     if (_tabAgent.get(term.id) !== h.id || findTermById(term.id)?.term !== term) return; // that agent is gone
     term.chat ||= { createdAt: Date.now() };
     const segs = threadSegments(term), latest = segs.findLast(x => x.used) || segs.at(-1);
@@ -10929,7 +10973,7 @@
       if (snap && !snap.endAt) { snap.endAt = Date.now(); saveState(); }
     }
     if (!busy && !turn) return null;
-    return { label: turn?.resume ? 'Continuing' : 'Thinking', since: turn ? turn.since : (t._workSince || Date.now()) };
+    return { label: sdk?.compacting ? 'Compacting context' : turn?.resume ? 'Continuing' : 'Thinking', since: turn ? turn.since : (t._workSince || Date.now()) };
   }
   // The user can't switch chat ⇄ terminal mid-turn (a question or lock waiting on them still can).
   function viewSwitchBlocked(tab) {
@@ -11239,7 +11283,9 @@
     syncWorking(entry);
   }
   // The "Thinking · 4s" row at the end of the chat (kept out of the history render so it can tick).
-  function syncWorking(ws, surface = thrPage) {
+  // rendering: called by renderThreadFlow, which restores the scroll position itself (measuring here too would lay the
+  // whole transcript out twice more on every streamed update).
+  function syncWorking(ws, surface = thrPage, rendering = false) {
     const flow = threadPart(surface, 'flow');
     const w = chatWorking(ws);
     // A finished turn may have opened or merged a PR: refetch now instead of waiting out the 2-minute cache.
@@ -11288,7 +11334,7 @@
     const changed = !el || el._html !== html || el.classList.contains('wait') !== !!w.wait || el.classList.contains('lock') !== !!w.lock;
     // An existing timer tick doesn't change the row's height. Reading scroll geometry
     // here would force a layout of the newly selected transcript.
-    const atBottom = (moved || changed) && flow.scrollHeight - flow.scrollTop - flow.clientHeight <= 1;
+    const atBottom = !rendering && (moved || changed) && flow.scrollHeight - flow.scrollTop - flow.clientHeight <= 1;
     if (!el) { el = document.createElement('div'); el.className = 'thr-working'; el.setAttribute('role', 'status'); }
     if (moved) parent.insertBefore(el, inside ? null : queue);
     if (changed) {
@@ -11541,9 +11587,14 @@
   // both: the side chats' own tabs are hidden. Returns the chats shown that way (syncThreadPanel keeps them live).
   // Its width (% of the pane) is one remembered value for every panel, dragged on the sash at its left edge.
   const CHAT_PANEL_MIN = 20, CHAT_PANEL_MAX = 75;
+  // Set by a rule on just the elements that use it (workspace-late.css registers it as not inherited). On :root, every
+  // step of a drag restyled the whole document, hidden chats and terminals included: 300ms a frame.
+  const chatPanelWidthSheet = new CSSStyleSheet();
+  document.adoptedStyleSheets = [...document.adoptedStyleSheets, chatPanelWidthSheet];
+  chatPanelWidthSheet.insertRule('.term-slot, .term-slot > :is(#sbr-thread, .thr-snapshot, .chat-bottom-terminal), .chat-file-panel, .tg-float { --chat-panel-width:40%; }');
   const setChatPanelWidth = pct => {
     const w = Math.max(CHAT_PANEL_MIN, Math.min(CHAT_PANEL_MAX, Math.round(pct * 10) / 10));
-    document.documentElement.style.setProperty('--chat-panel-width', w + '%');
+    chatPanelWidthSheet.cssRules[0].style.setProperty('--chat-panel-width', w + '%');
     return w;
   };
   let _chatPanelWidth = 40;
@@ -11894,7 +11945,8 @@
   // delegated (delegate_task, another harness): that harness's own session, an ordinary one it can resume.
   function openSubagentThread(parent, { subCall: call, subHarness: harness = 'claude', subSession: sessionId, subTitle: title, subModel: model, subDelegated: delegated, subSince: since, subStatus: status }) {
     if (!call || !sessionId) return;
-    const open = allChatTabs().find(t => t.chat?.subagent?.call === call);
+    // (a delegated run is opened by its call from the history, by its session from the Background tray: one thread)
+    const open = allChatTabs().find(t => t.chat?.subagent && (t.chat.subagent.call === call || (delegated && t.chat.segments?.[0]?.sessionId === sessionId)));
     if (open) { openChatTab(open); return; }
     // The row's harness is an id (codex/claude/opencode); normalize spellings like "Claude Code" defensively.
     const hk = String(harness || '').trim().toLowerCase().replace(/[\s_-]+/g, ' ');
@@ -11908,8 +11960,7 @@
       // it resumes (and its model applies) instead of starting a new one with the user's last picks.
       segments: [{ harness, sessionId, ...(delegated ? {} : { subagent: call }), since: Number(since) || Date.now(), model: model || undefined, used: true }] });
     // newChatTab seeded the tab's opts with the last model picks; continuing must keep the delegate's model.
-    // Claude's picker holds family aliases, so a full claude-* id maps to its family.
-    const optModel = harness === 'claude' && model ? (['opus', 'sonnet', 'haiku', 'fable'].find(a => String(model).toLowerCase().includes(a)) || model) : model;
+    const optModel = harness === 'claude' ? claudePickId(model) : model;
     if (optModel) setChatOpts(tab, { harness, model: optModel });
     setChatTabLabel(tab);
     saveState();
@@ -11921,6 +11972,10 @@
   // OpenCode's are their own session. Nothing to open for a background command — its output file is the view.
   function openBgTaskSubagent(parent, task) {
     const sdk = parent?._sdk || {}, harness = sdk.harness;
+    if (task?.delegated) {
+      if (task.sessionId) openSubagentThread(parent, { subCall: task.sessionId, subHarness: task.harness, subSession: task.sessionId, subTitle: task.description, subModel: task.model, subDelegated: '1', subSince: task.startedAt, subStatus: 'running' });
+      return;
+    }
     if (harness === 'claude') {
       if (!task?.toolUseId || !sdk.sessionId) return;
       openSubagentThread(parent, { subCall: task.toolUseId, subHarness: 'claude', subSession: sdk.sessionId, subTitle: task.description, subSince: task.startedAt, subStatus: 'running' });
@@ -12573,11 +12628,17 @@
   const effortLabel = e => EFFORT_NAMES[e] || (e ? String(e).replace(/[-_]+/g, ' ').replace(/\b\w/g, c => c.toUpperCase()) : e);
   const CHAT_AGENTS = {
     claude: {
-      // CLI aliases: each always means that family's latest model.
-      models: [{ id: 'opus', name: 'Claude Opus' }, { id: 'sonnet', name: 'Claude Sonnet' }, { id: 'haiku', name: 'Claude Haiku' }, { id: 'fable', name: 'Claude Fable' }]
+      // The models Claude Code 2.1.354 lists (its `initialize` reply). The first four are CLI aliases: each always
+      // means that family's latest model. Keep in step with CLAUDE_MODELS in electron/delegate-mcp.js.
+      // ponytail: static names, so they need an edit when an alias moves to a new version; read them from that reply if that gets old.
+      models: [...[{ id: 'opus', name: 'Claude Opus 5.6' }, { id: 'sonnet', name: 'Claude Sonnet 5.6' }, { id: 'haiku', name: 'Claude Haiku 5.5' }, { id: 'fable', name: 'Claude Fable 5.2' }]
         // Claude Code 2.1.330's own default for these aliases is medium (its model registry's default_effort; a server
         // setting or the user's effortLevel can override it): that row is marked Default and picking it passes no flag.
         .map(m => ({ ...m, efforts: ['low', 'medium', 'high', 'xhigh', 'max'], defaultEffort: 'medium' })),
+        // Older versions, by full id. Their default effort isn't reported, so they get a plain "Default" row (no flag).
+        ...[['opus-5-5', 'Opus 5.5'], ['opus-5', 'Opus 5'], ['opus-4-8', 'Opus 4.8'], ['opus-4-7', 'Opus 4.7'], ['opus-4-6', 'Opus 4.6', ['low', 'medium', 'high', 'max']],
+          ['sonnet-5-5', 'Sonnet 5.5'], ['sonnet-5', 'Sonnet 5'], ['haiku-4-5', 'Haiku 4.5', []], ['fable-5-1', 'Fable 5.1'], ['fable-5', 'Fable 5']]
+          .map(([id, name, efforts = ['low', 'medium', 'high', 'xhigh', 'max']]) => ({ id: `claude-${id}`, name: `Claude ${name}`, efforts: ['default', ...efforts], defaultEffort: 'default' }))],
       // --permission-mode values (Claude Code 2.1.325); "auto" lets a classifier approve safe actions.
       access: [['default', 'Ask first', 'ph-shield'], ['auto', 'Auto', 'ph-magic-wand'], ['acceptEdits', 'Accept edits', 'ph-pencil-simple'], ['plan', 'Plan only', 'ph-list-checks'], ['bypassPermissions', 'Full access', 'ph-shield-slash']],
       argv: (o, sid, resume, fork, threadsDir) => [...(o.model !== 'default' ? ['--model', o.model] : []), ...(o.effort !== 'default' ? ['--effort', o.effort] : []),
@@ -12626,6 +12687,11 @@
       access: [['build', 'Default', 'ph-shield'], ['plan', 'Plan only', 'ph-list-checks'], ['yolo', 'Full access', 'ph-shield-slash']],
       argv: (o, sid, resume) => ['--mode', o.access || 'yolo', ...(resume && sid ? ['--resume', sid] : [])],
     },
+  };
+  // A Claude model id as the picker's: a listed older version keeps its id (without date or [1m]), anything else is its family's alias.
+  const claudePickId = m => {
+    const id = String(m || '').toLowerCase().replace(/\[.*\]$/, '').replace(/-\d{8}$/, '');
+    return CHAT_AGENTS.claude.models.some(x => x.id === id) ? id : id.match(/opus|sonnet|haiku|fable/)?.[0] || m;
   };
   // Read from ZCode's config files (cheap); at most every 10s. null: nothing new was asked for.
   let zcodeModelsAt = 0;
@@ -12918,15 +12984,9 @@
     }
     else if (ev.type === 'idle') {
       const wasBusy = s.busy; // _turns can be gone by now (queued messages); a run that was busy still finished
-      s.busy = false; s.idleAt = t._idleAt = Date.now(); t._agentWorking = false;
+      s.busy = s.compacting = false; s.idleAt = t._idleAt = Date.now(); t._agentWorking = false;
       if (ev.error) noteChatError(t, `${name}: ${ev.error}`, s.harness);
-      if (s.harness === 'claude' && claudeSignInRequired(ev.error)) {
-        // The next turn must start a fresh Claude process so it reads the new login.
-        s.alive = false; s.ask = null;
-        _tabAgent.set(t.id, null);
-        void window.electronAPI.chatSdkStop(t.id).catch(() => {});
-        refreshWorkspaceProcsSoon();
-      }
+      if (signInRequired(ev.error)) dropChatAgent(t); // the next turn starts a fresh process, which reads the new login
       const completed = !ev.error && (_turns.has(t.id) || !!wasBusy);
       if (completed && threadQuotaError(t.chat)) {
         t.chat.quotaRecoveredAt = Date.now();
@@ -12944,6 +13004,7 @@
       }
     }
     else if (ev.type === 'ask-done') { if (s.ask?.id === ev.id) s.ask = null; }
+    else if (ev.type === 'compacting') { s.compacting = !!ev.on; if (curChat() === t) syncWorking(t); }
     else if (ev.type === 'tasks') { s.bgTasks = ev.tasks || []; } // composer sync is coalesced below
     else if (ev.type === 'mode') { if (t._chatCfg) t._chatCfg.access = ev.mode; setChatOpts(t, { access: ev.mode }); }
     else if (ev.type === 'models' && s.harness === 'antigravity') setAgyModels(ev.models);
@@ -12967,7 +13028,7 @@
     if (short && /^[A-Za-z0-9._ -]{2,24}:\s+/.test(s)) s = s.replace(/^[A-Za-z0-9._ -]{2,24}:\s+/, '');
     return s || raw;
   };
-  // Display names: "Opus" for the chip, "Claude Opus" in the list.
+  // Display names: "Opus 5.6" for the chip, "Claude Opus 5.6" in the list.
   const modelName = (o, short, ws) => {
     const m = chatModels(o.harness, ws).find(x => x.id === o.model);
     let raw = m && o.model !== 'default' ? m.name : o.harness === 'opencode' && o.model !== 'default' ? o.model : harnessOf(o.harness).name;
@@ -13386,6 +13447,7 @@
   const _chatStarting = new Map(); // chat tab id -> { text, wait } while its agent boots (shown in the working row)
   const _gitBranch = new Map(); // cwd -> branch | null
   const _gitBranchChecked = new Map(), _gitBranchPending = new Map();
+  let _branchRedraw = 0;
   const _chatBranchSwitches = new Set();
   const _chatPullRequests = new Map();
   function loadChatPullRequests(cwd) {
@@ -13412,7 +13474,8 @@
       if (!changed) return;
       // Threads follow the project's branch: a checkout (terminal, agent, merge) updates every thread in this folder.
       if (branch) for (const t of allChatTabs()) if (t.chat?.branch && t.chat.branch !== branch && chatCwd(t) === cwd) t.chat.branch = branch;
-      saveState(); syncThreadComposer(curChat()); renderThreadsSidebar();
+      // At launch every project folder answers on its own: redraw once for all of them, not once per folder.
+      _branchRedraw ||= setTimeout(() => { _branchRedraw = 0; saveState(); syncThreadComposer(curChat()); renderThreadsSidebar(); }, 100);
     }).catch(() => {}).finally(() => _gitBranchPending.delete(cwd));
     _gitBranchPending.set(cwd, request);
     return request;
@@ -13507,7 +13570,6 @@
     surface.classList.toggle('thr-new', fresh);
     cwdEl.disabled = !fresh;
     const folderName = chatFolderName(cwd);
-    cwdEl.dataset.projectCwd = folderName === 'No project' ? '' : cwd;
     const icon = projectIconHtml(cwd, 'ph-selection');
     // Runs every poll tick: rewriting unchanged markup re-lays out the whole transcript.
     const cwdHtml = `${folderName === 'No project' || icon.startsWith('<img') ? icon : chatFolderIcon(cwd)}<span>${escHtml(folderName)}</span>${fresh ? '<i class="ph ph-caret-down thr-caret" aria-hidden="true"></i>' : ''}`;
@@ -13524,7 +13586,7 @@
       // A thread's side chats: a header (label + caret) over one row per chat; collapsed, the whole tray
       // goes and a bubble on the composer's edge brings it back (opening it is remembered). A side chat or
       // subagent has no tray here: the bar at the top names its thread, links to it and holds "Use as context".
-      if (sidesEl._owner !== ws) { if (sidesEl._owner) sidesEl._owner._procsOpen = false; sidesEl._owner = ws; }
+      if (sidesEl._owner !== ws) { sidesEl._owner = ws; }
       const store = 'tv-side-chats-expanded';
       let collapsed = true;
       try { collapsed = !localStorage.getItem(store); } catch {}
@@ -13535,17 +13597,16 @@
       const bubble = (icon, count) => `<button type="button" class="thr-sides-toggle thr-sides-bubble" data-store="${store}" aria-expanded="false" aria-label="Show ${what}" data-tip="Side chats">`
         + `<i class="ph ${icon}" aria-hidden="true"></i>${count ? `<span class="thr-sides-count">${count}</span>` : ''}<i class="ph ph-caret-up" aria-hidden="true"></i></button>`;
       const hide = `<button type="button" class="thr-sides-toggle" data-store="${store}" aria-expanded="true" aria-label="Hide ${what}"><i class="ph ph-caret-down" aria-hidden="true"></i></button>`;
-      // Processes the agent left running: a bubble beside the collapsed side-chats bubble (hidden while the tray is open).
-      const { bubble: procs, tray: procsTray } = procsHtml(ws);
-      const { bubble: bg, tray: bgTray } = bgTasksHtml(ws); // the agent's background tasks; it resumes when they end
-      if (procsTray || bgTray) collapsed = false;
-      const html = procsTray || bgTray || (parent || !sides.length ? procs + bg
-        : collapsed ? procs + bg + bubble('ph-chat-circle-dots', sides.length)
+      // What runs in the background: a bubble beside the collapsed side-chats bubble (hidden while the tray is open).
+      const { bubble: bg, tray: bgTray } = backgroundHtml(ws);
+      if (bgTray) collapsed = false;
+      const html = bgTray || (parent || !sides.length ? bg
+        : collapsed ? bg + bubble('ph-chat-circle-dots', sides.length)
         : `<span class="thr-sides-label thr-sides-label-icon"><i class="ph ph-chats-circle" aria-hidden="true"></i>Side chats</span>${sides.map((x, i) => `<div class="thr-side-row" style="--i:${i}">${chip(x, 'ph-chat-circle-dots', i)}`
           + `<button type="button" class="thr-side-del" data-del-side="${escHtml(x.id)}" aria-label="Delete side chat “${escHtml(x.chat?.title || x.label || 'Side chat')}”" data-tip="Delete side chat"><i class="ph ph-trash" aria-hidden="true"></i></button></div>`).join('')}`
           + hide);
       sidesEl.hidden = !html;
-      sidesEl.classList.toggle('collapsed', !procsTray && !bgTray && (collapsed || !sides.length));
+      sidesEl.classList.toggle('collapsed', !bgTray && (collapsed || !sides.length));
       sidesEl.classList.toggle('thr-sides-has-toggle', html.includes('thr-sides-toggle'));
       if (!sidesEl._hotBound) {
         sidesEl._hotBound = true;
@@ -13622,40 +13683,29 @@
   }
   thrChip('sides')?.addEventListener('click', e => {
     const chat = curChat();
-    // Running processes: the bubble, the tray's caret or its header toggles the tray (not remembered).
-    if (chat && (e.target.closest('.thr-procs-bubble') || (chat._procsOpen && e.target.closest('.thr-sides-label')))) {
-      const el = e.currentTarget;
-      chat._procsOpen = !chat._procsOpen;
-      el.classList.remove('anim');
-      syncThreadComposer(chat);
-      void el.offsetWidth; // restart the entry animation, as the side-chats tray does
-      el.classList.add('anim');
-      clearTimeout(el._animEnd); el._animEnd = setTimeout(() => el.classList.remove('anim'), 500);
-      return;
-    }
     // Background tasks: the bubble, the tray's caret or its header toggles the tray (not remembered).
     if (chat && (e.target.closest('.thr-bg-bubble') || (chat._bgOpen && e.target.closest('.thr-bg-label')))) {
       chat._bgOpen = !chat._bgOpen;
       syncThreadComposer(chat);
       return;
     }
-    const bgAct = e.target.closest('.thr-bg-act, .thr-bg-open');
+    const bgAct = e.target.closest('.thr-bg-act[data-task], .thr-bg-open');
     if (chat && bgAct) {
-      const task = (chat._sdk?.bgTasks || []).find(x => x.id === bgAct.dataset.task);
+      const task = chatTasks(chat).find(x => x.id === bgAct.dataset.task);
       if (!task) return;
       if (bgAct.dataset.act === 'open') { chat._bgOpen = false; openBgTaskSubagent(chat, task); return; }
-      if (bgAct.dataset.act === 'stop') { bgAct.disabled = true; window.electronAPI?.chatSdkStopTask?.(chat.id, task.id).catch(() => {}); }
+      if (bgAct.dataset.act === 'stop') { bgAct.disabled = true; stopChatTask(chat, task.id).catch(() => { bgAct.disabled = false; }); }
       else if (task.output) openChatFileLink(chat, task.output, 0, true);
       return;
     }
-    const stop = e.target.closest('.thr-procs-stop');
+    const stop = e.target.closest('.thr-bg-stop[data-pid]');
     if (chat && stop) {
       stop.disabled = true;
       _stoppedByYou.add(Number(stop.dataset.pid)); // the history's "stopped" line says "by you"
       window.electronAPI?.chatBgStop?.(chat.id, Number(stop.dataset.pid)).catch(() => {}).finally(() => refreshAgentProcCards());
       return;
     }
-    if (e.target.closest('.thr-proc-chip')) {
+    if (e.target.closest('.thr-bg-row')) {
       const href = e.target.closest('.thr-link[data-href]')?.dataset.href;
       if (href && /^https?:/i.test(href)) openChatWebLink(href, e.shiftKey);
       return;
@@ -13829,9 +13879,9 @@
   function chatFolderIcon(path, open = false) {
     // Both Windows UNC spellings identify WSL folders; ordinary Linux paths do not.
     if (/^[\\/]{2}wsl(?:\.localhost|\$)[\\/]/i.test(path || '')) {
-      return '<i class="ph ph-linux-logo" aria-hidden="true"></i>';
+      return `<i class="ph ph-linux-logo" data-proj-icon="${escHtml(path)}" aria-hidden="true"></i>`;
     }
-    return `<i class="ph ph-folder${open ? '-open' : ''}" aria-hidden="true"></i>`;
+    return `<i class="ph ph-folder${open ? '-open' : ''}" data-proj-icon="${escHtml(path)}" aria-hidden="true"></i>`;
   }
   function setChatCwd(tab, dir, scratch = false) {
     if (!tab || (!dir && !scratch) || threadHasMessages(tab)) return;
@@ -16967,24 +17017,6 @@
       releaseAndHideCursorHost(entry);
     }
   }
-  // DeskDive-style physical takeover: a non-synthetic mouseDown/keyDown on an
-  // agent-blocked guest (main-process guard) latches takeover on the mapped
-  // host — acts stop at the next step boundary and held inputs release now.
-  if (!SETTINGS_ONLY) window.electronAPI?.onBrowserTakeover?.(data => {
-    const id = data?.webContentsId;
-    if (!Number.isInteger(id)) return;
-    const host = liveAgentCursorTargets.get(`wc:${id}`);
-    if (!host || (host instanceof Node && !host.isConnected)) return;
-    if (host._tvTakeover) return;
-    host._tvTakeover = true;
-    stopBrowserRun(host, 'The user took control of the page');
-    try {
-      const nt = host._agentCursorNativeTarget;
-      if (nt && window.electronAPI?.browserInput) window.electronAPI.browserInput(nt, { op: 'releaseAll', silentCursor: true }).catch(() => {});
-    } catch {}
-    host._setAgentCursorPressed?.(false);
-    host._refreshAgentLock?.();
-  });
   if (!SETTINGS_ONLY) window.electronAPI?.onBrowserCursorEvent?.(ev => {
     const t = ev?.target;
     const key = Number.isInteger(t?.webContentsId) ? `wc:${t.webContentsId}` : t?.viewId ? `view:${t.viewId}` : null;
@@ -17083,16 +17115,27 @@
     let lockPushed = null; // last blocked value sent to main; null = never sent
     const pushAgentBlock = blocked => {
       if (!window.electronAPI?.browserAgentLock || lockPushed === blocked) return;
-      let target = host._agentCursorNativeTarget || null;
+      let target = null; // the page as it is now: a moved or recreated webview has another id than the last act's
       const surf = guestSurface();
-      if (!target && surf?.tagName?.toLowerCase() === 'webview') {
+      if (surf?.tagName?.toLowerCase() === 'webview') {
         try { const id = typeof surf.getWebContentsId === 'function' ? surf.getWebContentsId() : null; if (Number.isInteger(id)) target = { webContentsId: id }; } catch {}
       }
       if (!target && host._viewCreated && host.id) target = { viewId: host.id };
-      if (!target) return; // surface not attached yet; next refresh retries
+      target ||= host._agentCursorNativeTarget;
+      if (!target) return; // surface not attached yet; its dom-ready retries
       lockPushed = blocked;
       try { window.electronAPI.browserAgentLock(target, blocked); } catch {}
     };
+    // The controls that change the page belong to the lock: Back or an address typed now would pull the page
+    // from under the agent, and an element pick swallows its clicks.
+    const lockPageBar = blocked => {
+      const bar = host.browserContainer?.querySelector?.('.browser-toolbar') || container.parentElement?.querySelector?.(':scope > .cfp-web-bar');
+      for (const el of bar?.querySelectorAll('button, input') || []) el.inert = blocked;
+      const pick = blocked && bar?.querySelector('[aria-pressed="true"]');
+      if (pick) { try { guestSurface()?.executeJavaScript('window.__tvPickCancel?.()')?.catch(() => {}); } catch {} }
+    };
+    // A page that moved (float, dock) or was recreated comes back as a new guest, which main hasn't heard is locked.
+    container.addEventListener('dom-ready', () => { lockPushed = null; if (agentBusy || agentWorkflow) refreshAgentLock(); }, true);
     const refreshAgentLock = () => {
       // Locked for the whole workflow (first act step until finish:true / turn end),
       // not just while one act call executes: agentBusy drops between calls while the
@@ -17120,6 +17163,7 @@
         toggleBtn.setAttribute('aria-pressed', String(open));
       }
       container.classList.toggle('tv-agent-user', !!host._tvTakeover);
+      if (blocked !== lockBlocked) lockPageBar(blocked);
       if (blocked && !lockBlocked) { try { guestSurface()?.blur?.(); } catch {} }
       lockBlocked = blocked;
       pushAgentBlock(blocked);
@@ -17133,19 +17177,21 @@
       refreshAgentLock();
       if (host._tvUserUnlocked) { try { guestSurface()?.focus?.({ preventScroll: true }); } catch {} }
     });
-    agentLockEl.querySelector('.tv-take-btn').addEventListener('click', e => {
+    const takeControl = e => {
       e.stopPropagation();
+      if (host._tvTakeover) return;
       host._tvTakeover = true;
       if (typeof stopBrowserRun === 'function') stopBrowserRun(host, 'The user took control of the page');
       interruptMotion();
       agentCursorEl.classList.remove('is-pressed');
       agentCursorLift.style.transform = '';
-      try {
-        const nt = host._agentCursorNativeTarget;
-        if (nt && window.electronAPI?.browserInput) window.electronAPI.browserInput(nt, { op: 'releaseAll', silentCursor: true }).catch(() => {});
-      } catch {}
+      // Abort, not just releaseAll: input is queued per page, so a release would wait behind the
+      // running stroke or batch. The abort stops it at its next event and lets go of what is held.
+      const nt = host._agentCursorNativeTarget;
+      if (nt) window.electronAPI?.browserInputAbort?.(nt)?.catch(() => {});
       refreshAgentLock();
-    });
+    };
+    agentLockEl.querySelector('.tv-take-btn').addEventListener('click', takeControl);
     agentTakeoverEl.querySelector('.browser-agent-lock-btn').addEventListener('click', e => {
       e.stopPropagation();
       host._tvTakeover = false;
@@ -17551,7 +17597,21 @@
     // finishes (finish:true hides it); it never auto-hides between steps, however long
     // the agent pauses. Only the trail line (3s) goes and the card folds to its logo (5s)
     // after arriving (scheduleAgentFade below).
+    // An agent that crashed or never sends finish:true must not keep the page locked for good. The end of a
+    // turn unlocks it (hideAgentCursorsForPane); this covers callers whose turns the app can't see.
+    let agentIdleTimer = 0, agentIdleMs = 0;
+    const armAgentIdle = (ms = agentIdleMs) => {
+      agentIdleMs = ms;
+      clearTimeout(agentIdleTimer);
+      agentIdleTimer = setTimeout(() => {
+        if (!agentWorkflow) return;
+        const ws = host._agentCursorWsId && typeof findWs === 'function' && findWs(host._agentCursorWsId);
+        if (agentBusy || (ws && getWorkspaceTerminals(ws).some(t => t._sdk?.busy || t._agentWorking))) armAgentIdle();
+        else hideAgentCursorNow();
+      }, ms);
+    };
     const endAgentWorkflow = () => {
+      clearTimeout(agentIdleTimer);
       const wasBlocked = (!!agentBusy || agentWorkflow) && !host._tvTakeover && !host._tvUserUnlocked;
       agentWorkflow = false;
       host._tvLeft = false;
@@ -17616,6 +17676,11 @@
       agentLayer.classList.add('show');
       activeAgentCursorHosts.add(host);
       if (agentPos.x === null) placeAgentCursor(w / 2, h / 2, w, h);
+      // Locked from here on, not only from the first click: the agent is about to use this page.
+      const opened = !agentWorkflow;
+      agentWorkflow = true; lockPushed = null;
+      refreshAgentLock();
+      armAgentIdle(opened ? AGENT_OPENED_MS : agentIdleMs);
       setAgentCard(`Opening ${String(name).slice(0, 40)}`);
       const seq = agentShowSeq;
       const loaded = () => {
@@ -17626,6 +17691,7 @@
       surf.addEventListener('did-stop-loading', loaded);
       agentHideTimer = setTimeout(loaded, 15000); // a page that never stops loading
     };
+    const AGENT_OPENED_MS = 20000, AGENT_IDLE_MS = 180000; // unlock after this long without a word from the agent
     const scheduleAgentFade = () => {
       clearTimeout(agentLabelTimer); clearTimeout(agentTrailTimer);
       agentLabelTimer = setTimeout(() => { agentCard.classList.add('is-resting'); measureAgentCard(); }, 5000);
@@ -17937,6 +18003,7 @@
       const wasBusy = agentBusy;
       agentBusy = next;
       if (next) { agentWorkflow = true; activeAgentCursorHosts.add(host); lockPushed = null; clearTimeout(agentHideTimer); agentPendingHide = false; }
+      armAgentIdle(AGENT_IDLE_MS);
       refreshAgentLock();
       if (wasBusy && !next && !agentLayer.hidden && (agentFollowBatch || agentFollow || agentAnnotations.size)) {
         scheduleFollow(16, agentFollowSeq);
@@ -17975,7 +18042,7 @@
     if (tabId) {
       const byId = pages.find(p => agentWebTabId(p) === String(tabId));
       if (!byId) return null;
-      if (byId.hidden && !byId._tvLeft && typeof activateChatPanelTab === 'function' && (typeof panelHostSeen !== 'function' || panelHostSeen(owner))) activateChatPanelTab(byId);
+      if (byId.hidden && !byId._tvLeft && typeof activateChatPanelTab === 'function' && (typeof panelHostSeen !== 'function' || panelHostSeen(owner))) activateChatPanelTab(byId, true);
       return byId;
     }
     return pages.find(p => !p.hidden) || pages[0];
@@ -17987,7 +18054,9 @@
       try { url = wv?.getURL?.() || ''; } catch {}
       if (!url) url = p.querySelector(':scope .cfp-web-url')?.value || '';
       const title = p._tab?.querySelector('.cfp-tab-name')?.textContent || p.getAttribute('aria-label') || url;
-      return { tabId: agentWebTabId(p), title, url, active: !p.hidden };
+      let webContentsId = null;
+      try { const id = wv?.getWebContentsId?.(); if (Number.isInteger(id)) webContentsId = id; } catch {}
+      return { tabId: agentWebTabId(p), title, url, active: !p.hidden, ...(webContentsId ? { webContentsId } : {}) };
     });
   }
   function chatPanelWebUrl(owner) {
@@ -18459,10 +18528,11 @@
       addEventListener('pointermove', onMove); addEventListener('pointerup', onUp); addEventListener('pointercancel', onUp);
     });
   }
-  function activateChatPanelTab(page) {
+  function activateChatPanelTab(page, byAgent = false) {
     for (const p of page.parentElement.querySelectorAll(':scope > .cfp-page')) {
       // Left while the agent works in it: its next action must not pull the panel back (until the workflow ends).
-      p._tvLeft = p !== page && !!p._tvAgentWorkflow && (p._tvLeft || !p.hidden);
+      // Only the user leaves a page; the agent going from one of its tabs to another doesn't count.
+      p._tvLeft = p !== page && (byAgent ? !!p._tvLeft : !!p._tvAgentWorkflow && (p._tvLeft || !p.hidden));
       p.hidden = p !== page;
       p._tab.setAttribute('aria-selected', String(p === page));
       p._tab.tabIndex = p === page ? 0 : -1;
@@ -19604,7 +19674,8 @@
     if (sideAsk) { clearChatDraft(ws); void openSideChat(ws, (sideAsk[1] || '').trim(), files); return; }
     const message = { id: uuid(), text, typed, files, at: Date.now(), after: _turns.get(ws.id)?.sentAt || Date.now() }, working = !!chatWorking(ws);
     // Ctrl+Enter with messages already queued (e.g. a paused queue) adds to the end of that queue.
-    if (((working || ws.chat.queuedMessages?.length) && _chatCtrl) || _chatStarting.has(ws.id) || _chatSending.has(ws.id)) {
+    // A turn can't be steered into compacting: /compact waits for it to end.
+    if (((working || ws.chat.queuedMessages?.length) && _chatCtrl) || (working && isCompactCommand(typed)) || _chatStarting.has(ws.id) || _chatSending.has(ws.id)) {
       if (!ws.chat.queuedMessages?.length) delete ws.chat.queuePaused;
       (ws.chat.queuedMessages ||= []).push(message);
       clearChatDraft(ws); renderChatQueue(ws); saveState();
@@ -19621,6 +19692,16 @@
     }
     if (curChat() === ws) { syncThreadComposer(ws); thrInput.focus({ preventScroll: true }); }
   });
+  const isCompactCommand = text => /^\/compact\b/i.test(text || '');
+  const COMPACT_HARNESSES = ['claude', 'codex', 'opencode', 'antigravity'];
+  // The usage card's Compact button: now, or after the running turn.
+  function compactChat(ws) {
+    if (!ws?.chat || ws.chat.queuedMessages?.some(m => isCompactCommand(m.typed))) return;
+    const message = { id: uuid(), text: '/compact', typed: '/compact', files: [], at: Date.now(), after: _turns.get(ws.id)?.sentAt || Date.now() };
+    if (!chatWorking(ws) && !_chatStarting.has(ws.id) && !_chatSending.has(ws.id)) { void deliverChatMessage(ws, message); return; }
+    (ws.chat.queuedMessages ||= []).push(message);
+    renderChatQueue(ws); saveState();
+  }
   function clearChatDraft(ws) {
     ws._draft = ''; ws._files = [];
     if (ws.chat) ws.chat.draftFiles = [];
@@ -19810,6 +19891,8 @@
   async function deliverChatMessage(ws, message, steer = false) {
     // Every send (composer, slash picker, queue, phone) passes here: /clear never reaches the agent.
     if (/^\/clear$/i.test(String(message.typed ?? message.text ?? '').trim()) && !message.files?.length) return clearChatThread(ws);
+    // /login is the CLIs' own screen, which a chat's agent doesn't have: the chat signs in itself.
+    if (/^\/login$/i.test(String(message.typed ?? message.text ?? '').trim()) && !message.files?.length) { signInAgent(harnessOf(chatOpts(ws).harness)); return true; }
     if (_chatSending.has(ws.id) || _chatStarting.has(ws.id) || !findTermById(ws.id)) return false;
     _chatSending.add(ws.id);
     const { text, typed } = message;
@@ -20111,11 +20194,12 @@
   } catch {}
   const tsProjectKey = x => x.folder === 'No project' ? '' : normalizeThreadProjectPath(x.project || x.cwd || '');
   // A project's own icon (favicon / app icon, found by the main process like T3 Code), else the folder icon.
-  // Looked up once per folder per session; the sidebar and composer update when one arrives.
+  // Looked up once per folder per session. Until it arrives, a folder icon marked data-proj-icon stands in,
+  // and every one on screen (menus, pickers, composer, sidebar) is swapped in place.
   const _projIcons = new Map(); // cwd -> { value: dataUrl | null } (value absent while loading)
   let _tsIconTimer = 0;
   function projectIconHtml(cwd, fallback = 'ph-folder') {
-    const folderIcon = `<i class="ph ${fallback === 'ph-folder' ? 'ph-folder ft-folder' : fallback}" aria-hidden="true"></i>`;
+    const folderIcon = `<i class="ph ${fallback === 'ph-folder' ? 'ph-folder ft-folder' : fallback}"${cwd ? ` data-proj-icon="${escHtml(cwd)}"` : ''} aria-hidden="true"></i>`;
     if (!cwd || chatFolderName(cwd) === 'No project' || !window.electronAPI?.projectIcon) return folderIcon;
     let entry = _projIcons.get(cwd);
     if (!entry) {
@@ -20123,10 +20207,8 @@
       window.electronAPI.projectIcon(cwd).then(v => {
         entry.value = v || null;
         if (!v) return;
-        document.querySelectorAll('.thr-cwd[data-project-cwd]').forEach(button => {
-          if (button.dataset.projectCwd === cwd && button.firstElementChild) {
-            button.firstElementChild.outerHTML = projectIconHtml(cwd);
-          }
+        document.querySelectorAll('i[data-proj-icon]').forEach(i => {
+          if (i.dataset.projIcon === cwd) i.outerHTML = projectIconHtml(cwd);
         });
         if (!_tsIconTimer) _tsIconTimer = setTimeout(() => { _tsIconTimer = 0; renderThreadsSidebar(); }, 50);
       }, () => { entry.value = null; });
@@ -20179,8 +20261,10 @@
     input.addEventListener('blur', () => finish(true));
     for (const ev of ['click', 'dblclick', 'mousedown']) input.addEventListener(ev, e => e.stopPropagation());
   }
+  // One formatter for all: toLocaleDateString builds a new one per call, seconds in total over hundreds of threads.
+  const agoDate = new Intl.DateTimeFormat([], { month: 'short', day: 'numeric' });
   const ago = t => { const m = (Date.now() - t) / 6e4;
-    return !t ? '' : m < 1 ? 'now' : m < 60 ? `${m | 0}m` : m < 1440 ? `${m / 60 | 0}h` : m < 10080 ? `${m / 1440 | 0}d` : new Date(t).toLocaleDateString([], { month: 'short', day: 'numeric' }); };
+    return !t ? '' : m < 1 ? 'now' : m < 60 ? `${m | 0}m` : m < 1440 ? `${m / 60 | 0}h` : m < 10080 ? `${m / 1440 | 0}d` : Number.isNaN(m) ? 'Invalid Date' : agoDate.format(t); };
   // A thread shows once it has messages (or one is on its way); before that only as a draft, if text is typed.
   function threadHasMessages(t) { return !!t.chat?.title || !!t.chat?.stopped?.length || !!t.chat?.queuedMessages?.length || threadSegments(t).some(s => s.used) || _pendingMsgs.has(t.id) || !!chatWorking(t); }
   function threadDraft(t) { return threadHasMessages(t) ? '' : (t.chat?.draft || '').trim(); }
@@ -21031,7 +21115,7 @@
     if (node.nodeType === Node.DOCUMENT_FRAGMENT_NODE) return kids(node);
     if (node.nodeType !== Node.ELEMENT_NODE) return '';
     const el = node, tag = el.nodeName;
-    if (tag === 'I' || tag === 'IMG' || el.matches('.thr-actions, .thr-table-copy, .thr-code-copy, .thr-code-run, .thr-svg-toggle, .thr-svg-preview, .thr-pending-kind, .thr-seg, .thr-worked, .thr-tools > summary, .thr-tool > summary, .thr-turn > summary, button[data-act]')) return ''; // icons, chrome
+    if (tag === 'I' || tag === 'IMG' || el.matches('.thr-actions, .thr-table-copy, .thr-code-copy, .thr-code-run, .thr-svg-toggle, .thr-svg-zoom, .thr-svg-preview, .thr-pending-kind, .thr-seg, .thr-worked, .thr-tools > summary, .thr-tool > summary, .thr-turn > summary, button[data-act]')) return ''; // icons, chrome
     if (el.matches('.thr-math[data-tex]')) return el.matches('.thr-math-display') ? block('$$\n' + el.dataset.tex + '\n$$') : '$' + el.dataset.tex + '$';
     if (el.matches('.thr-msg-text, .thr-queued-text') || tag === 'P') return block(kids(el).trim());
     if (tag === 'BR') return '\n';
@@ -21107,33 +21191,55 @@
   // SVG's scripts or loads its external resources, so the markup is safe to show.
   // Mermaid is ~3.5MB: loaded the first time a reply has a diagram. Drawn SVGs are cached by source, since the flow re-renders often.
   // Shown as an <img> (scripts and links in the SVG never run); htmlLabels off so labels are plain SVG text an <img> can draw.
-  const _mermaidSvg = new Map();
+  // It runs in an empty hidden frame: it measures every label, and in the app's page each measure lays out the whole chat again.
+  const _mermaidSvg = new Map(); // source -> { svg } once drawn, { failed } if invalid, { drawing } until then
   let _mermaidLib = null;
   function loadMermaid() {
     return _mermaidLib ||= new Promise((resolve, reject) => {
-      const s = Object.assign(document.createElement('script'), { src: 'vendor/mermaid.min.js' });
-      s.onload = () => {
-        window.mermaid.initialize({ startOnLoad: false, securityLevel: 'strict', theme: 'dark', htmlLabels: false, flowchart: { htmlLabels: false },
-          fontFamily: getComputedStyle(document.body).getPropertyValue('--ui-font') || 'sans-serif' });
-        resolve(window.mermaid);
+      const frame = document.createElement('iframe');
+      frame.tabIndex = -1;
+      frame.setAttribute('aria-hidden', 'true');
+      // As wide as the window: some diagrams (gantt) size themselves to the page.
+      frame.style.cssText = 'position:fixed; left:-200vw; top:0; width:100vw; height:100vh; border:0; visibility:hidden; pointer-events:none;';
+      frame.srcdoc = '<!doctype html><body style="margin:0">';
+      frame.onload = () => {
+        const win = frame.contentWindow, fontFamily = getComputedStyle(document.body).getPropertyValue('--ui-font') || 'sans-serif';
+        const fonts = [...document.fonts].filter(f => fontFamily.includes(f.family.replace(/["']/g, '')));
+        for (const f of fonts) win.document.fonts.add(f); // labels are measured in the app's font
+        const s = Object.assign(win.document.createElement('script'), { src: new URL('vendor/mermaid.min.js', document.baseURI).href });
+        s.onload = () => {
+          win.mermaid.initialize({ startOnLoad: false, securityLevel: 'strict', theme: 'dark', htmlLabels: false, flowchart: { htmlLabels: false }, fontFamily });
+          Promise.allSettled(fonts.map(f => f.load())).then(() => resolve(win.mermaid));
+        };
+        s.onerror = () => { _mermaidLib = null; frame.remove(); reject(new Error('mermaid failed to load')); };
+        win.document.head.appendChild(s);
       };
-      s.onerror = () => { _mermaidLib = null; reject(new Error('mermaid failed to load')); };
-      document.head.appendChild(s);
+      document.body.appendChild(frame);
     });
   }
-  let _mermaidSeq = 0;
+  let _mermaidSeq = 0, _mermaidQueue = Promise.resolve();
+  // One drawing per source, however often the flow re-renders meanwhile. A pause before each lets clicks and paints through.
+  function drawMermaid(src) {
+    const entry = { drawing: _mermaidQueue = _mermaidQueue.then(() => new Promise(r => setTimeout(r))).then(loadMermaid).then(m =>
+      m.render(`thr-mermaid-${++_mermaidSeq}`, src).then(({ svg }) => { entry.svg = svg; }, () => { entry.failed = true; }),
+    () => { entry.failed = true; _mermaidSvg.delete(src); }) }; // the library didn't load: try again next time
+    _mermaidSvg.set(src, entry);
+    if (_mermaidSvg.size > 50) _mermaidSvg.delete(_mermaidSvg.keys().next().value);
+    return entry;
+  }
   function renderMermaidBlocks(root) {
-    for (const el of root.querySelectorAll('.thr-mermaid[data-src]:not([data-drawn])')) {
+    // Last first: a chat opens at its end.
+    for (const el of [...root.querySelectorAll('.thr-mermaid[data-src]:not([data-drawn])')].reverse()) {
       el.setAttribute('data-drawn', '');
-      const src = el.dataset.src;
-      const show = svg => { el.innerHTML = `<img class="thr-rimg" src="data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}" alt="Mermaid diagram">`; };
-      if (_mermaidSvg.has(src)) { show(_mermaidSvg.get(src)); continue; }
-      loadMermaid().then(m => m.render(`thr-mermaid-${++_mermaidSeq}`, src)).then(({ svg }) => { _mermaidSvg.set(src, svg); if (_mermaidSvg.size > 50) _mermaidSvg.delete(_mermaidSvg.keys().next().value); show(svg); })
-        .catch(() => { // invalid diagram: fall back to the code, with no toggle to a broken picture
-          const wrap = el.closest('.thr-svg-wrap');
-          if (wrap) { wrap.dataset.view = 'code'; wrap.querySelector('.thr-svg-toggle')?.remove(); }
-          el.remove();
-        });
+      const entry = _mermaidSvg.get(el.dataset.src) || drawMermaid(el.dataset.src);
+      const show = () => {
+        if (entry.svg) { el.innerHTML = `<img class="thr-rimg" src="data:image/svg+xml;charset=utf-8,${encodeURIComponent(entry.svg)}" alt="Mermaid diagram">`; return; }
+        // invalid diagram: fall back to the code, with no toggle to a broken picture
+        const wrap = el.closest('.thr-svg-wrap');
+        if (wrap) { wrap.dataset.view = 'code'; wrap.querySelector('.thr-svg-toggle')?.remove(); }
+        el.remove();
+      };
+      if (entry.svg || entry.failed) show(); else entry.drawing.then(show);
     }
   }
   // KaTeX (~270KB + fonts): loaded the first time a reply has math. mdLite leaves .thr-math[data-tex] holding the raw TeX,
@@ -21174,7 +21280,12 @@
     return `<div class="thr-code-wrap${preview ? ' thr-svg-wrap' : ''}${SHELL_FENCE.test(label) && code.trim() ? ' thr-code-has-run' : ''}"${preview ? ' data-view="preview"' : ''}>${preview}<pre class="thr-code" data-lang="${escHtml(tag)}" data-label="${escHtml(label.toLowerCase())}"><code class="hljs">${hlFence(code.replace(/\n$/, ''), tag)}</code></pre>`
       + '<button type="button" class="thr-code-copy" title="Copy code" aria-label="Copy code"><i class="ph ph-copy" aria-hidden="true"></i></button>'
       + (SHELL_FENCE.test(label) && code.trim() ? '<button type="button" class="thr-code-run" title="Run in terminal" aria-label="Run in terminal"><i class="ph ph-play" aria-hidden="true"></i></button>' : '')
-      + (preview ? '<button type="button" class="thr-svg-toggle" title="Show code" aria-label="Show code"><i class="ph ph-code" aria-hidden="true"></i></button>' : '') + '</div>';
+      + (preview ? '<button type="button" class="thr-svg-toggle" title="Show code" aria-label="Show code"><i class="ph ph-code" aria-hidden="true"></i></button>'
+        + '<span class="thr-svg-zoom" role="toolbar" aria-label="Preview zoom">'
+        + '<button type="button" data-zoom="out" title="Zoom out" aria-label="Zoom out"><i class="ph ph-magnifying-glass-minus" aria-hidden="true"></i></button>'
+        + '<button type="button" data-zoom="in" title="Zoom in" aria-label="Zoom in"><i class="ph ph-magnifying-glass-plus" aria-hidden="true"></i></button>'
+        + '<button type="button" data-zoom="reset" title="Reset view" aria-label="Reset view"><i class="ph ph-corners-in" aria-hidden="true"></i></button>'
+        + '</span>' : '') + '</div>';
   }
   // Escape first, then the markdown agents use: fences (highlighted by their language tag), `code`, **bold**,
   // *italic*, ~~strike~~, links, headings, lists, > quotes, tables and --- rules.
@@ -21478,6 +21589,8 @@
         last = end;
         continue;
       }
+      // Still being written: load the library meanwhile, so the diagram shows as soon as the block closes.
+      if (/^mermaid$/i.test(m[1].trim()) && !closed && typeof loadMermaid === 'function') loadMermaid().catch(() => {});
       // A complete ```mermaid block shows its diagram first (renderMermaidBlocks draws it after render), like an SVG block.
       const svg = /^mermaid$/i.test(m[1].trim()) && closed && m[2].trim() ? `<div class="thr-svg-preview thr-mermaid" data-src="${escHtml(m[2])}"></div>` : svgPreviewHtml(m[1].trim(), m[2]);
       out += inline(text.slice(last, m.index)) + codeBlockHtml(m[2], m[1].trim(), svg);
@@ -21557,13 +21670,11 @@
       if (c === '"' || c === "'" || c === '`') { quote = c; masked[i] = 1; }
     }
     const CALL = /tools\.terminalvibe(?:\.(browser_\w+)|\[\s*["'`](browser_\w+)["'`]\s*\])\s*(?:\?\.)?\s*\(/g;
-    let m = null, mm;
-    while ((mm = CALL.exec(src))) if (!masked[mm.index]) { m = mm; break; }
-    if (!m && src.includes('terminalvibe')) { // aliased receiver: const t = tools.terminalvibe; t.browser_act(…)
-      const BARE = /\b(browser_\w+)\s*(?:\?\.)?\s*\(/g;
-      while ((mm = BARE.exec(src))) if (!masked[mm.index]) { m = mm; break; }
-    }
-    if (!m) return null;
+    const collect = re => { const out = []; let hit; re.lastIndex = 0; while ((hit = re.exec(src))) if (!masked[hit.index]) out.push(hit); return out; };
+    let hits = collect(CALL);
+    if (!hits.length && src.includes('terminalvibe')) hits = collect(/\b(browser_\w+)\s*(?:\?\.)?\s*\(/g); // aliased receiver: const t = tools.terminalvibe; t.browser_act(…)
+    if (!hits.length) return null;
+    const m = hits[0];
     const name = m[1] || m[2];
     const open = src.indexOf('(', m.index);
     let depth = 0, q = null, e2 = false, end = -1;
@@ -21588,27 +21699,43 @@
       }
       return out;
     };
+    // String literals bound above the call, for bare-identifier arguments (expression: CNT, url: U).
+    const literals = {};
+    for (const lm of src.matchAll(/(?:const|let|var)\s+([\w$]+)\s*=\s*(["'`])((?:\\.|(?!\2)[\s\S])*?)\2/g)) if (!masked[lm.index]) literals[lm[1]] = lm[3];
+    const argOf = keys => {
+      for (const k of keys) {
+        const s = strArg(k);
+        if (s) return s;
+        const im = args.match(new RegExp('\\b' + k + '\\s*:\\s*([\\w$]+)'));
+        if (im && literals[im[1]] !== undefined) return literals[im[1]];
+      }
+      return '';
+    };
     let summary = '';
-    if (name === 'browser_navigate') summary = strArg('url') || args;
+    if (name === 'browser_navigate') summary = argOf(['url']) || args;
     else if (name === 'browser_act') {
       const act = (args.match(/action\s*:\s*["'](\w+)["']/) || [])[1] || '';
       const xy = args.match(/\bx\s*:\s*(\d+)\s*,\s*y\s*:\s*(\d+)/);
-      const txt = strArg('text');
-      summary = [act, xy ? `${xy[1]}, ${xy[2]}` : '', txt ? `"${txt}"` : ''].filter(Boolean).join(' ') || args;
+      const xy2 = args.match(/\bx2\s*:\s*(\d+)\s*,\s*y2\s*:\s*(\d+)/);
+      const coords = xy ? `${xy[1]}, ${xy[2]}${xy2 ? ` → ${xy2[1]}, ${xy2[2]}` : ''}` : '';
+      const txt = argOf(['text']);
+      summary = [act, coords, txt ? `"${txt}"` : ''].filter(Boolean).join(' ') || args;
     }
-    else if (name === 'browser_evaluate' || name === 'browser_run') summary = strArg('expression') || strArg('expr') || strArg('code') || strArg('script') || args;
+    else if (name === 'browser_evaluate' || name === 'browser_run') summary = argOf(['expression', 'expr', 'code', 'script']) || args;
     else summary = args;
     summary = summary.replace(/\s+/g, ' ').trim();
+    if (summary === '{}') summary = '';
     if (summary.length > 72) summary = summary.slice(0, 71) + '…';
-    let extra = 0;
-    CALL.lastIndex = 0;
-    while ((mm = CALL.exec(src))) if (!masked[mm.index] && mm.index !== m.index) extra++;
+    const extra = hits.length - 1;
     if (extra > 0) summary = (summary ? summary + ' · ' : '') + `+${extra} more`;
     return { name, summary };
   };
   // The row as shown: an execute/browser-X call read as its browser call; anything else unchanged.
   const toolDisplayOf = x => {
     if (!x || /^browser_/i.test(x.name || '')) return x;
+    // Only code-execution wrappers derive: a plain edit/bash row that merely mentions a
+    // browser call in its text must keep its own name (mega-test finding 1).
+    if (x.name && !/execute|^(code_exec|exec_code|run_code|code_mode)$/i.test(x.name)) return x;
     const bc = browserCallOf(x.detail) || browserCallOf(x.summary);
     return bc ? { ...x, name: bc.name, summary: bc.summary } : x;
   };
@@ -21625,6 +21752,7 @@
     return `<div class="thr-tool-image" data-path="${escHtml(m[1])}"><span class="thr-img-wrap thr-md-img thr-img-loading"><img class="thr-img" data-path="${escHtml(chatLinkPath(m[1]).path)}" alt="">`
       + '<span class="thr-img-actions"><button type="button" data-act="copy" title="Copy image" aria-label="Copy image"><i class="ph ph-copy" aria-hidden="true"></i></button></span></span></div>';
   };
+  const screenshotForUser = x => /\bshow\\?["']?\s*:\s*(true|!0)\b/.test(`${x.detail || ''}\n${x.output || ''}`);
   const threadClock = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' });
   const clockTime = ts => {
     if (!ts) return '';
@@ -21797,7 +21925,8 @@
 
   // The start of an error without its "Agent: " prefix or a trailing "…", to find the same text in a reply.
   const chatErrorNeedle = message => String(message).replace(/^[^:]*?: /, '').replace(/…$/, '').replace(/\s+/g, ' ').trim().slice(0, 120);
-  const isChatQuotaError = message => /^\s*(?:API Error:\s*)?(?:⚠\uFE0F?\s*)?(?:You['’]ve hit your usage limit\b|You['’]ve hit your (?:[\w-]+ )?limit\s*(?:·\s*)?resets\b|(?:(?:individual|weekly|session|daily)\s+)?quota (?:reached|exceeded)\b|(?:usage|rate) limit (?:reached|exceeded)\b)/i.test(message || '');
+  // Antigravity sends its limits as a reply starting with ⚠ ("⚠ 5-hour third-party usage limit reached. …"): any wording counts there.
+  const isChatQuotaError = message => /^\s*(?:API Error:\s*)?(?:⚠\uFE0F?\s*(?:[\w-]+\s+){0,4}(?:quota|limit) (?:reached|exceeded)\b|(?:⚠\uFE0F?\s*)?(?:You['’]ve hit your usage limit\b|You['’]ve hit your (?:[\w-]+ )?limit\s*(?:·\s*)?resets\b|(?:(?:individual|weekly|session|daily)\s+)?quota (?:reached|exceeded)\b|(?:usage|rate) limit (?:reached|exceeded)\b))/i.test(message || '');
   function threadQuotaEvent(chat) {
     const saved = chat?.errors?.at(-1);
     const reply = chat?.quotaReply;
@@ -21906,21 +22035,96 @@
       if (curChat() === tab) renderQuotaResume(tab);
     }
   }
-  const claudeSignInRequired = message => /^\s*(?:API Error:\s*)?(?:Failed to authenticate:\s*OAuth session expired\b|Not logged in\b)/i.test(message || '');
-  function addClaudeSignIn(container) {
-    if (container.querySelector(':scope > .thr-claude-sign-in')) return;
+  // Claude Code writes these as replies too, so they are matched from the start of the text.
+  const claudeSignInRequired = message => /^\s*(?:API Error:\s*)?(?:Failed to authenticate\b|401\b.*authentication_error|OAuth token (?:has expired|revoked)\b|Not logged in\b|[^\n]{0,160}· Please run \/login\s*$)/i.test(message || '');
+  // An agent's error that a sign-in fixes.
+  const signInRequired = message => claudeSignInRequired(message)
+    || /\bnot (?:logged|signed) in\b|\b(?:authentication|login|sign-in) (?:is )?required\b|unexpected status 401\b|\b401 unauthorized\b|\btoken (?:has expired|could not be refreshed)\b|\b(?:log|sign) in again\b/i.test(message || '');
+  const signInName = h => h.id === 'claude' ? 'Claude' : h.name;
+  // When each agent was last signed in from here: errors from before it no longer offer it.
+  const _signedInAt = (() => { try { return JSON.parse(localStorage.getItem('tv-signed-in')) || {}; } catch { return {}; } })();
+  // End a chat's idle agent process; its next message resumes the session in a new one.
+  function dropChatAgent(t) {
+    t._sdk.alive = false; t._sdk.ask = null;
+    _tabAgent.set(t.id, null);
+    void window.electronAPI.chatSdkStop(t.id).catch(() => {});
+    refreshWorkspaceProcsSoon();
+  }
+  function agentSignedIn(h) {
+    _signedInAt[h.id] = Date.now();
+    try { localStorage.setItem('tv-signed-in', JSON.stringify(_signedInAt)); } catch {}
+    for (const t of allChatTabs()) if (t._sdk?.alive && !t._sdk.busy && t._sdk.harness === h.id) dropChatAgent(t); // still on the old login
+    zoomBadge(`Signed in to ${signInName(h)}`);
+    void refreshUsageLimits(true, true);
+    document.querySelectorAll(`.thr-claude-sign-in[data-harness="${CSS.escape(h.id)}"]`).forEach(b => b.remove()); // a redraw keeps the rows it has
+  }
+  // Claude Code and Codex sign in from a dialog (agent-login.js); the others in a terminal tab.
+  let _agentLoginDialog = null;
+  function signInAgent(h) {
+    const api = window.electronAPI;
+    if (!h || (!PROV_LOGIN[h.id] && !h.acp)) { zoomBadge.error(`${h?.name || 'This agent'} has no sign-in command`); return; }
+    if (!api?.agentLoginStart || !['claude', 'codex'].includes(h.id)) { void startProviderLogin(h); return; }
+    if (_agentLoginDialog?.open) return;
+    const name = signInName(h), d = _agentLoginDialog ||= document.body.appendChild(Object.assign(document.createElement('dialog'), { className: 'gh-login agent-login' }));
+    d.setAttribute('aria-labelledby', 'agent-login-title');
+    d.innerHTML = `<div class="gh-login-icon">${procIconHtml(h.bin, 'ph-robot')}</div>
+      <h2 id="agent-login-title">Sign in to ${escHtml(name)}</h2>
+      <p class="gh-login-text">Finish signing in in your browser, then come back here.</p>
+      <form class="agent-login-code" hidden><input type="text" aria-label="Sign-in code" placeholder="If the page shows a code, paste it here" spellcheck="false" autocomplete="off"><button type="submit" disabled>Submit</button></form>
+      <div class="gh-login-status" role="status"></div>
+      <div class="prompt-actions"><button type="button" class="gh-login-cancel">Cancel</button><button type="button" class="gh-login-open" disabled>Open browser again</button></div>`;
+    const q = s => d.querySelector(s), form = q('form'), input = q('input'), main = q('.gh-login-open');
+    const status = (icon, text, error) => {
+      q('.gh-login-status').classList.toggle('error', !!error);
+      q('.gh-login-status').innerHTML = `<i class="ph ${icon}" aria-hidden="true"></i><span>${escHtml(text)}</span>`;
+    };
+    let live = true;
+    d.onclose = () => { if (live) { live = false; void api.agentLoginCancel(); } }; // Cancel, Esc
+    q('.gh-login-cancel').onclick = () => d.close();
+    input.oninput = () => { form.querySelector('button').disabled = !input.value.trim(); };
+    form.onsubmit = e => {
+      e.preventDefault();
+      if (!input.value.trim()) return;
+      void api.agentLoginCode(input.value);
+      form.querySelector('button').disabled = true;
+      status('ph-circle-notch gh-spin', 'Checking the code…');
+    };
+    const ended = r => {
+      if (!live) return;
+      if (r.ok) { live = false; d.close(); agentSignedIn(h); return; }
+      form.hidden = true; input.value = '';
+      status('ph-warning-circle', r.error, true);
+      main.textContent = 'Try again'; main.disabled = false; main.onclick = run;
+    };
+    const run = async () => {
+      main.textContent = 'Open browser again'; main.disabled = true;
+      status('ph-circle-notch gh-spin', 'Opening your browser…');
+      const r = await api.agentLoginStart(h.id, _prov?.agents[h.bin]?.path || _chatAgentsFound?.[h.bin] || h.bin).catch(err => ({ error: err.message }));
+      if (!live) return;
+      if (!r.url) return ended(r);
+      form.hidden = !r.code;
+      main.disabled = false; main.onclick = () => { void api.agentLoginOpen(); };
+      status('ph-circle-notch gh-spin', 'Waiting for you to sign in…');
+      ended(await api.agentLoginWait());
+    };
+    d.showModal();
+    void run();
+  }
+  function addSignIn(container, h, at) {
+    if (at < (_signedInAt[h.id] || 0) || container.querySelector(':scope > .thr-claude-sign-in')) return;
     const button = document.createElement('button');
     button.type = 'button';
     button.className = 'thr-claude-sign-in';
-    button.innerHTML = '<i class="ph ph-sign-in" aria-hidden="true"></i>Sign in to Claude';
-    button.title = 'Opens Claude sign-in in a terminal tab';
-    button.addEventListener('click', () => startProviderLogin(harnessOf('claude')));
+    button.dataset.harness = h.id;
+    button.innerHTML = '<i class="ph ph-sign-in" aria-hidden="true"></i>';
+    button.append(`Sign in to ${signInName(h)}`);
+    button.addEventListener('click', () => signInAgent(h));
     container.append(button);
     container.classList.add('thr-chat-error-signin');
   }
   function renderChatErrors(tab, flow) {
     flow.querySelectorAll('.thr-chat-error').forEach(el => el.remove());
-    flow.querySelectorAll('.thr-msg[data-claude-sign-in]').forEach(addClaudeSignIn);
+    flow.querySelectorAll('.thr-msg[data-claude-sign-in]').forEach(el => addSignIn(el, harnessOf('claude'), Number(el.dataset.claudeSignIn) || Date.now()));
     const boundaries = [...flow.querySelectorAll(':is(.thr-msg.user, .thr-resumed, .thr-merge-status)[data-ts], .thr-interruption-status')];
     const olderPill = flow.querySelector('.thr-load-older-wrap');
     const firstVisibleTs = olderPill ? (Number(boundaries.find(el => el.dataset.ts)?.dataset.ts) || 0) : 0;
@@ -21935,18 +22139,20 @@
       if (olderPill && next === olderPill) next = olderPill.nextElementSibling;
       // Claude Code also writes an API error into the transcript as a reply: show that reply in red, not the error twice.
       const reply = [...flow.querySelectorAll('.thr-msg.assistant')].filter(el => !next || el.compareDocumentPosition(next) & Node.DOCUMENT_POSITION_FOLLOWING).at(-1);
-      const signIn = /^Claude Code: /i.test(error.message) && claudeSignInRequired(error.message.replace(/^Claude Code: /i, ''));
+      // "Codex: …": the agent's own error, not one of the app's (a git push's failed login, say).
+      const from = THREAD_HARNESSES.find(h => error.message.startsWith(h.name + ': '));
+      const signIn = from && signInRequired(error.message.slice(from.name.length + 2)) ? from : null;
       let needle = chatErrorNeedle(error.message);
       if (signIn) needle = needle.replace(/^API Error:\s*/i, '');
       if (needle && reply?.querySelector(':scope > .thr-msg-text')?.textContent.replace(/\s+/g, ' ').includes(needle)) {
         reply.classList.add('thr-msg-error');
-        if (signIn) addClaudeSignIn(reply);
+        if (signIn) addSignIn(reply, signIn, error.at);
         continue;
       }
       const row = document.createElement('div'); row.className = 'thr-chat-error'; row.setAttribute('role', 'alert');
       row.innerHTML = '<i class="ph ph-warning-circle" aria-hidden="true"></i><span></span>';
       row.querySelector('span').textContent = error.message;
-      if (signIn) addClaudeSignIn(row);
+      if (signIn) addSignIn(row, signIn, error.at);
       flow.insertBefore(row, next || flow.querySelector(':scope > :is(.thr-working, .thr-queue)'));
     }
   }
@@ -22065,6 +22271,7 @@
     pop.addEventListener('click', async ev => {
       const btn = ev.target.closest('[data-act]');
       if (btn?.dataset.act === 'usage') { _skillPop?.close(); openUsageModal(); }
+      else if (btn?.dataset.act === 'compact') { _skillPop?.close(); compactChat(curChat()); }
       else if (btn?.dataset.act === 'refresh') {
         btn.disabled = true;
         await refreshUsageLimits(true, true);
@@ -22094,7 +22301,8 @@
       left = `<section class="uc-col"><div class="uc-head"><span class="uc-title">Context window</span><span class="uc-sub">${fmtTokens(ctx.used)} / ${fmtTokens(ctx.max)}</span></div>`
         + `${cells(kinds)}<div class="uc-rows">${legend}</div>`
         + (s || ctx.model ? `<div class="uc-rows uc-meta">${s ? row('Session', `${fmtTokens(sTotal)} tokens${s.cost != null ? ` · $${s.cost.toFixed(2)}` : ''}`) : ''}`
-          + (ctx.model ? (() => { const mLabel = typeof cleanModelLabel === 'function' ? cleanModelLabel(ctx.model, true) : ctx.model; return row('Model', `<span class="uc-mono" title="${escHtml(mLabel)}"><bdi>${escHtml(mLabel)}</bdi></span>`); })() : '') + '</div>' : '') + '</section>';
+          + (ctx.model ? (() => { const mLabel = typeof cleanModelLabel === 'function' ? cleanModelLabel(ctx.model, true) : ctx.model; return row('Model', `<span class="uc-mono" title="${escHtml(mLabel)}"><bdi>${escHtml(mLabel)}</bdi></span>`); })() : '') + '</div>' : '')
+        + (ctx.compact ? '<button type="button" class="uc-btn uc-compact" data-act="compact" title="Summarize the earlier messages to free up context">Compact context</button>' : '') + '</section>';
     }
     let right = '';
     if (plan) {
@@ -22153,6 +22361,15 @@
     } finally {
       if (flow._historyLoad === load) delete flow._historyLoad;
     }
+  }
+  const copyHistory = segments => segments.map(s => ({ ...s, items: s.items.map(m => ({ ...m })) }));
+  // A streaming reply sends only the items that changed (threadHistorySince in electron/threads.js).
+  function patchHistory(segments, patch) {
+    return patch.map(({ count, changed, ...s }, i) => {
+      const items = segments[i].items.slice(0, count);
+      for (const [j, item] of changed) items[j] = item;
+      return { ...s, items };
+    });
   }
   let _bootChatPrefetch = null;
   let _historySinceUnsupported = false;
@@ -22380,8 +22597,12 @@
       const isWarmPoll = !!flow.dataset.seen && !pref && !!api.threadHistorySince && !_historySinceUnsupported
         && flow._historyRev && flow._historyRevTab === ws && flow._historyRevStore === storeId;
       if (isWarmPoll) {
-        const res = await invokeThreadHistorySince(meta, flow._historyRev).catch(() => null);
+        const base = flow._historyBase?.rev === flow._historyRev ? flow._historyBase : null;
+        const res = await invokeThreadHistorySince(meta, base ? { rev: base.rev, patch: true } : flow._historyRev).catch(() => null);
         if (!current()) return;
+        if (res?.patch) res.segments = patchHistory(base.segments, res.patch);
+        // Kept as received: rendering edits its segments (stopped prompts are spliced in), so it gets its own copy.
+        if (res?.segments) { flow._historyBase = { rev: res.rev, segments: res.segments }; res.segments = copyHistory(res.segments); }
         if (res?.unchanged) {
           const hasSig = surface === thrPage ? !!_flowSig : !!flow.dataset.signature;
           if (hasSig) {
@@ -22493,7 +22714,7 @@
     flow._showingHistoryPreview = preview;
     if (!preview && segs[segs.length - 1]?.harness === 'codex' && hist[hist.length - 1]?.turnState) ws._chatTurnState = hist[hist.length - 1].turnState;
     const lastSeg = hist[hist.length - 1];
-    syncContextRing(threadPart(surface, 'ctx'), lastSeg?.ctx, !!window.electronAPI?.threadHistory && !lastSeg?.unsupported);
+    syncContextRing(threadPart(surface, 'ctx'), lastSeg?.ctx && { ...lastSeg.ctx, ...(COMPACT_HARNESSES.includes(lastSeg.harness) ? { compact: true } : {}) }, !!window.electronAPI?.threadHistory && !lastSeg?.unsupported);
     // A side chat's forked session starts with a copy of the thread's history: like T3 Code, it shows
     // only what was said in the side chat itself (the agent still has the rest).
     if (ws.chat?.side && ws.chat.createdAt) for (const h of hist) h.items = h.items.filter(m => !m.ts || Date.parse(m.ts) >= ws.chat.createdAt - 2000);
@@ -22595,6 +22816,8 @@
     const remaining = pending.filter(pend => {
       const got = inTranscript(pend.text, pend.at, pend.afterTs, Infinity, claimed);
       if (got) claimed.add(got);
+      // Codex keeps no record of a typed /compact: its "Context compacted" line stands for it.
+      if (!got && isCompactCommand(pend.text) && hist.some(h => h.items.some(m => m.kind === 'compact' && Date.parse(m.ts) >= pend.at))) return false;
       if (got && pend.resume) {
         pend.resumeTs = got.ts;
         resumed.add(got.ts);
@@ -22813,7 +23036,7 @@
         const imgs = threadImagesHtml(m.images?.length ? m.images : user?.paths || []);
         return m.role === 'user'
           ? `<div class="${cls}" data-key="${key}" data-ts="${Date.parse(m.ts) || 0}">${m.stopped ? '<span class="thr-pending-kind">Stopped</span>' : (m.steered || t?.steered?.includes(m.ts)) ? '<span class="thr-pending-kind">Steered</span>' : ''}${imgs}${user.html ? `<div class="thr-bubble"><div class="thr-msg-text">${user.html}</div></div>` : ''}${actions}</div>`
-          : `<div class="${cls}" data-key="${key}"${signIn ? ' data-claude-sign-in' : ''}><div class="thr-msg-text">${mdLite(quotaError ? String(m.text).replace(/^\s*⚠\uFE0F?\s*/, '') : m.text)}</div>${extra}${actions}</div>`;
+          : `<div class="${cls}" data-key="${key}"${signIn ? ` data-claude-sign-in="${Date.parse(m.ts) || ''}"` : ''}><div class="thr-msg-text">${mdLite(quotaError ? String(m.text).replace(/^\s*⚠\uFE0F?\s*/, '') : m.text)}</div>${extra}${actions}</div>`;
       };
       // The agent's thinking: "Thought" with a one-line peek, opening to the whole text (rendered lazily when opened).
       const thoughtHtml = (m, key) => `<details class="thr-thought" data-key="${key}"><summary><i class="ph ph-brain" aria-hidden="true"></i>`
@@ -22827,7 +23050,8 @@
           : '<div class="thr-qa-a none">Not answered</div>') + '</details>').join('');
       // A subagent (Claude's Agent tool): its status icon, task and one line of progress or report; opens to its
       // prompt and its own steps. A subagent still "running" in a finished turn was stopped with it.
-      const subState = (a, done) => a.status === 'running' ? (done ? 'stopped' : 'running') : a.status === 'completed' ? 'done' : a.status === 'stopped' ? 'stopped' : 'failed';
+      // (A delegated one's status comes from its own process, checked alive: in the background it outlives the turn.)
+      const subState = (a, done) => a.status === 'running' ? (done && !a.harness ? 'stopped' : 'running') : a.status === 'completed' ? 'done' : a.status === 'stopped' ? 'stopped' : 'failed';
       const SUB_ICON = { running: 'ph-circle-notch thr-sub-spin', done: 'ph-check-circle', failed: 'ph-warning-circle', stopped: 'ph-stop-circle' };
       const oneLine = s => String(s || '').replace(/[`*_#>]/g, '').replace(/\s+/g, ' ').trim();
       // The harness logo with the subagent's status icon at its bottom-right.
@@ -22973,9 +23197,9 @@
         // Undo only on the latest finished turn: once another response starts, older turns lose it.
         const latest = !working && !pendingMessages(ws).length && i === segs.length - 1 && e === list.length;
         const changes = changesHtml(changedFiles, 'chg:' + i + ':' + prompt.j, latest ? git?.range : null);
-        // A standalone screenshot call (direct or execute-wrapped) is meant for the user: its picture shows in the
-        // reply, not only inside the folded steps. The latest one only, so verification loops don't flood it.
-        const shotTool = fin >= 0 && steps.map(x => x.m).reverse().find(m => m.role === 'tool' && /browser_screenshot$/i.test(toolDisplayOf(m).name || ''));
+        // A screenshot the agent took for the user (show:true) has its picture in the reply; the ones it took to
+        // check its own work stay inside the folded steps. The latest one only.
+        const shotTool = fin >= 0 && steps.map(x => x.m).reverse().find(m => m.role === 'tool' && /browser_screenshot$/i.test(toolDisplayOf(m).name || '') && screenshotForUser(m));
         const shot = shotTool ? toolImageHtml(shotTool) : '';
         html += fin >= 0 ? msgHtml(rest[fin].m, i + ':' + rest[fin].j, true, shot + changes) : changes;        // A turn the user stopped ends with a status line (Claude Code's "[Request interrupted by user]").
         const stopped = !live && (prompt.m.interrupted || rest.find(x => x.m.interrupted)?.m.interrupted);
@@ -23039,13 +23263,13 @@
     lockPassedOpenui(flow);
     refreshAgentProcCards();
     renderChatErrors(ws, flow);
-    syncWorking(ws, surface);
+    syncWorking(ws, surface, true);
     if (surface !== thrPage) disableSnapshotHistoryFocus(flow);
     if (surface === thrPage && thrFind.q) thrFindRun(true);
     if (listScroll.size) for (const el of flow.querySelectorAll('.thr-tool-list, .thr-turn-steps, .thr-turn-scroll')) {
       const k = listKey(el);
       const saved = k && listScroll.get(k);
-      if (saved != null) el.scrollTop = saved;
+      if (saved) el.scrollTop = saved; // 0 is where a rebuilt list starts; setting it would only force a layout
     }
     if (outputScroll.size) for (const el of newOutputs) {
       const saved = outputScroll.get(el.parentElement.dataset.key);
@@ -23290,30 +23514,32 @@
     });
     if (typeof renderMermaidBlocks === 'function') renderMermaidBlocks(root);
     if (typeof renderMathBlocks === 'function') renderMathBlocks(root);
-    // A diagram/SVG preview pans by dragging, zooms with the wheel (toward the cursor), and resets on double-click.
+    // A diagram/SVG preview pans by dragging, zooms with the wheel (toward the cursor) or the corner
+    // buttons, and resets on double-click or the reset button. The view lives on the box, so the
+    // buttons (handled in bindThreadFlowClicks) share it with the drag/wheel here.
     root.querySelectorAll('.thr-svg-wrap > .thr-svg-preview').forEach(box => {
       if (box._svgBound) return;
       box._svgBound = true;
-      let x = 0, y = 0, z = 1;
-      const apply = () => { const img = box.querySelector('img'); if (img) img.style.transform = `translate(${x}px, ${y}px) scale(${z})`; };
+      const view = box._svgView ||= { x: 0, y: 0, z: 1 };
+      const apply = () => { const img = box.querySelector('img'); if (img) img.style.transform = `translate(${view.x}px, ${view.y}px) scale(${view.z})`; };
       box.addEventListener('pointerdown', e => {
         if (e.button !== 0) return;
         e.preventDefault();
-        const sx = e.clientX - x, sy = e.clientY - y;
+        const sx = e.clientX - view.x, sy = e.clientY - view.y;
         box.setPointerCapture(e.pointerId);
         box.classList.add('dragging');
-        const move = ev => { x = ev.clientX - sx; y = ev.clientY - sy; apply(); };
+        const move = ev => { view.x = ev.clientX - sx; view.y = ev.clientY - sy; apply(); };
         box.addEventListener('pointermove', move);
         box.addEventListener('pointerup', () => { box.removeEventListener('pointermove', move); box.classList.remove('dragging'); }, { once: true });
       });
       box.addEventListener('wheel', e => {
         e.preventDefault();
         const r = box.getBoundingClientRect(), cx = e.clientX - r.left - r.width / 2, cy = e.clientY - r.top - r.height / 2;
-        const nz = Math.min(8, Math.max(0.25, z * Math.exp(-e.deltaY * 0.002)));
-        x = cx - (cx - x) * nz / z; y = cy - (cy - y) * nz / z; z = nz;
+        const nz = Math.min(8, Math.max(0.25, view.z * Math.exp(-e.deltaY * 0.002)));
+        view.x = cx - (cx - view.x) * nz / view.z; view.y = cy - (cy - view.y) * nz / view.z; view.z = nz;
         apply();
       }, { passive: false });
-      box.addEventListener('dblclick', () => { x = y = 0; z = 1; apply(); });
+      box.addEventListener('dblclick', () => { view.x = view.y = 0; view.z = 1; apply(); });
     });
     if (ws && typeof mountOpenui === 'function') {
       const ouiClaimed = new Set();
@@ -23402,6 +23628,21 @@
         const label = code ? 'Preview' : 'Show code';
         svgToggle.title = label; svgToggle.setAttribute('aria-label', label);
         svgToggle.innerHTML = `<i class="ph ${code ? 'ph-eye' : 'ph-code'}" aria-hidden="true"></i>`;
+        return;
+      }
+      const svgZoom = target.closest?.('.thr-svg-zoom button');
+      if (svgZoom && flow.contains(svgZoom)) {
+        const box = svgZoom.closest('.thr-svg-wrap')?.querySelector(':scope > .thr-svg-preview');
+        if (box) {
+          const view = box._svgView ||= { x: 0, y: 0, z: 1 };
+          if (svgZoom.dataset.zoom === 'reset') { view.x = view.y = 0; view.z = 1; }
+          else {
+            const nz = Math.min(8, Math.max(0.25, view.z * (svgZoom.dataset.zoom === 'in' ? 1.25 : 1 / 1.25)));
+            view.x *= nz / view.z; view.y *= nz / view.z; view.z = nz; // zoom about the centre (the wheel's cx/cy = 0)
+          }
+          const img = box.querySelector('img');
+          if (img) img.style.transform = `translate(${view.x}px, ${view.y}px) scale(${view.z})`;
+        }
         return;
       }
       const codeRun = target.closest?.('.thr-code-run');
@@ -23659,7 +23900,7 @@
         bringBack: w.chat?.bringBack ? { title: w.chat.bringBack.title } : null,
         subagent: w.chat?.subagent ? { parentId: w.chat.subagent.parentId, parentTitle: findThreadByKey(w.chat.subagent.parentId)?.chat?.title || 'Main thread' } : null,
         // Background tasks (Claude's run_in_background) and processes still running from the chat (the composer's bubbles).
-        tasks: (w._sdk?.alive ? w._sdk.bgTasks || [] : []).map(x => ({ id: x.id, description: x.description, startedAt: x.startedAt, kind: x.kind || null, sessionId: x.sessionId || null, toolUseId: x.toolUseId || null })),
+        tasks: chatTasks(w).map(x => ({ id: x.id, description: x.description, ...(x.delegated ? { delegated: true, harness: x.harness, last: x.last } : {}), startedAt: x.startedAt, kind: x.kind || null, sessionId: x.sessionId || null, toolUseId: x.toolUseId || null })),
         procs: (_chatProcs.get(w.id)?.procs || []).map(p => ({ pid: p.pid, command: p.command, urls: p.urls || [] })),
         segments: hist.map(s => ({ harness: s.harness, sessionId: s.sessionId || '', trimmed: s.trimmed || 0, items: s.items.map(m => m.output?.length > 4000 ? { ...m, output: m.output.slice(0, 4000) + '…' } : m) })),
       };
@@ -23937,7 +24178,7 @@
     // Side chats: start one from this thread, or share one with its main thread (the desktop's "Use as context").
     async sideChat(id, question) { const tab = await openSideChat(mobileThread(id), String(question || '')); if (!tab) throw new Error('Could not start a side chat'); return threadKey(tab); },
     async bringBack(id) { const w = mobileThread(id); if (!w.chat?.side) throw new Error('Not a side chat'); await bringBackSideChat(w); return true; },
-    stopTask(id, taskId) { const w = mobileThread(id); return window.electronAPI.chatSdkStopTask(w.id, String(taskId)).then(() => true); },
+    stopTask(id, taskId) { const w = mobileThread(id); return stopChatTask(w, String(taskId)).then(() => true); },
     stopProc(id, pid) { const w = mobileThread(id); _stoppedByYou.add(Number(pid)); return window.electronAPI.chatBgStop(w.id, Number(pid)).then(() => { refreshAgentProcCards(); return true; }); },
     // A subagent's own thread (the desktop's subagent row): opens or reuses it; returns its key.
     openSubagent(id, sub) {
@@ -24302,7 +24543,7 @@
   // same surface, plus a Stop action per row. Runs in the renderer only (Electron); browser mode has no
   // electronAPI.chatBgProcs so it's a no-op there.
   // Shown as a bubble on the composer's edge (next to the side-chats bubble) that opens a dropdown; see
-  // procsHtml in syncThreadComposer. Only the open chat is polled.
+  // backgroundHtml in syncThreadComposer. Only the open chat is polled.
   let _bgProcsBusy = false;
   let _bgProcsLastAt = 0, _bgProcsWorking = true; // a turn in any polled chat re-checks every 2s, idle every 5s
   const _chatProcs = new Map(); // chat id → { sig, procs }
@@ -24317,9 +24558,20 @@
     chat._elsewhere = next;
     if (curChat() === chat) syncThreadComposer(chat);
   }
+  // The chat's delegate_task subagents running in the background, whichever harness each one runs on.
+  const _chatRuns = new Map(); // chat id → [{ id, harness, sessionId, description, last, startedAt }]
+  async function refreshChatRuns(chat) {
+    if (!window.electronAPI?.chatRuns) return;
+    let runs; try { runs = await window.electronAPI.chatRuns(chat.id) || []; } catch { return; }
+    const old = _chatRuns.get(chat.id) || [], sig = list => JSON.stringify(list.map(x => [x.id, x.sessionId]));
+    if (runs.length) _chatRuns.set(chat.id, runs); else _chatRuns.delete(chat.id);
+    if (curChat() !== chat || sig(old) === sig(runs)) return;
+    syncThreadComposer(chat);
+    if (old.some(x => !runs.some(r => r.id === x.id))) refreshThreadFlow(chat); // one ended: its row shows the report
+  }
   async function refreshAgentProcCards() {
     if (!window.electronAPI?.chatBgProcs || _bgProcsBusy) return;
-    const chats = new Set([curChat(), ...[..._chatProcs.keys()].map(findChatThread)].filter(t => t?.chat));
+    const chats = new Set([curChat(), ...[..._chatProcs.keys(), ..._chatRuns.keys()].map(findChatThread)].filter(t => t?.chat));
     if (!chats.size) return;
     const now = Date.now();
     if (now - _bgProcsLastAt < (_bgProcsWorking ? 2000 : 5000)) return; // a /proc scan each: every 2s in a turn, 5s idle
@@ -24334,6 +24586,7 @@
         try { procs = await window.electronAPI.chatBgProcs(chat.id, chatIsWorking) || []; } catch { continue; }
         if (chat === curChat() && window.electronAPI.chatBusyElsewhere) await refreshChatElsewhere(chat);
         logProcEvents(chat, procs);
+        await refreshChatRuns(chat);
         const sig = JSON.stringify(procs.map(p => [p.pid, p.command, p.urls]));
         if (_chatProcs.get(chat.id)?.sig === sig) continue;
         if (procs.length) _chatProcs.set(chat.id, { sig, procs }); else _chatProcs.delete(chat.id);
@@ -24368,57 +24621,57 @@
     saveState();
     if (curChat() === chat) refreshThreadFlow(chat);
   }
-  // Collapsed: a bubble. Open: the same tray as the side chats (header + one row per process), which replaces them.
-  function procsHtml(ws) {
-    const procs = _chatProcs.get(ws.id)?.procs || [];
-    if (!procs.length) { ws._procsOpen = false; return { bubble: '', tray: '' }; }
-    const label = `${procs.length} running process${procs.length === 1 ? '' : 'es'}`;
-    const bubble = `<button type="button" class="thr-sides-bubble thr-procs-bubble" aria-expanded="false" aria-label="Show ${label}" data-tip="Running processes">`
-      + `<i class="ph ph-play thr-shimmer thr-procs-play" aria-hidden="true"></i><span class="thr-sides-count">${procs.length}</span><i class="ph ph-caret-up" aria-hidden="true"></i></button>`;
-    if (!ws._procsOpen) return { bubble, tray: '' };
-    const rows = procs.map((p, i) => {
+  // Everything a chat has running in the background, whichever agent started it: subagents (the agent's own and
+  // delegate_task's), commands (Claude's run_in_background, OpenCode's background jobs) and servers left running.
+  function chatTasks(ws) {
+    const sdk = ws?._sdk || {}, own = sdk.alive ? sdk.bgTasks || [] : [];
+    return [...(_chatRuns.get(ws?.id) || []).map(x => ({ ...x, kind: 'subagent', delegated: true })), ...own.filter(x => x.kind === 'subagent'), ...own.filter(x => x.kind !== 'subagent')];
+  }
+  function stopChatTask(ws, id) {
+    const run = (_chatRuns.get(ws.id) || []).some(x => x.id === id);
+    return run ? window.electronAPI.chatRunStop(ws.id, id).then(() => { _bgProcsLastAt = 0; return refreshAgentProcCards(); }) : window.electronAPI.chatSdkStopTask(ws.id, id);
+  }
+  function bgElapsed(since) { const s = Math.max(0, Math.floor((Date.now() - since) / 1000)); return s < 60 ? `${s}s` : s < 3600 ? `${Math.floor(s / 60)}m ${s % 60}s` : `${Math.floor(s / 3600)}h ${Math.floor(s / 60) % 60}m`; }
+  // Collapsed: one bubble with a count per kind and the oldest one's time. Open: the side-chats tray, one row each:
+  // who or what, its latest step or URL, its time, its output and Stop. A subagent row opens its own thread.
+  function backgroundHtml(ws) {
+    const tasks = chatTasks(ws), procs = _chatProcs.get(ws?.id)?.procs || [], sdk = ws?._sdk || {};
+    if (!tasks.length && !procs.length) { if (ws) ws._bgOpen = false; return { bubble: '', tray: '' }; }
+    const agents = tasks.filter(x => x.kind === 'subagent'), kinds = [['ph-robot', agents.length, 'subagent'], ['ph-terminal', tasks.length - agents.length, 'command'], ['ph-hard-drives', procs.length, 'server']].filter(x => x[1]);
+    const label = kinds.map(([, n, what]) => `${n} ${what}${n === 1 ? '' : 's'}`).join(', ');
+    const starts = [...tasks, ...procs].map(x => x.startedAt).filter(Boolean), time = t => t ? `<span class="thr-bg-time" data-since="${t}"></span>` : '';
+    const bubble = `<button type="button" class="thr-sides-toggle thr-sides-bubble thr-bg-bubble" aria-expanded="false" aria-label="Show background: ${label}" data-tip="Running in the background">`
+      + kinds.map(([icon, n]) => `<i class="ph ${icon} thr-shimmer" aria-hidden="true"></i><span class="thr-sides-count">${n}</span>`).join('')
+      + `${starts.length ? time(Math.min(...starts)) : ''}<i class="ph ph-caret-up" aria-hidden="true"></i></button>`;
+    if (!ws._bgOpen) return { bubble, tray: '' };
+    const stop = (attr, what) => `<button type="button" class="thr-bg-act thr-bg-stop" ${attr} aria-label="Stop ${what}" data-tip="Stop"><i class="ph ph-stop-circle" aria-hidden="true"></i></button>`;
+    let i = 0;
+    const row = html => `<div class="thr-side-row thr-bg-row" style="--i:${i++}">${html}</div>`;
+    const rows = tasks.map(x => {
+      const sub = x.kind === 'subagent', name = escHtml(x.description), harness = x.harness || sdk.harness;
+      const openable = sub && (x.delegated ? x.sessionId : sdk.harness === 'claude' ? x.toolUseId && sdk.sessionId : x.sessionId || x.id);
+      return row(`<span class="thr-bg-icon">${sub ? procIconHtml(harnessOf(harness)?.bin || '', 'ph-robot') : '<i class="ph ph-terminal" aria-hidden="true"></i>'}</span>`
+        + (openable ? `<button type="button" class="thr-bg-desc thr-bg-open" data-act="open" data-task="${escHtml(x.id)}" title="Open subagent" aria-label="Open subagent ${name}">${name}</button>` : `<span class="thr-bg-desc" title="${name}">${name}</span>`)
+        + `<span class="thr-bg-now-text"${x.delegated ? ` data-run="${escHtml(x.id)}"` : ''}></span>` + time(x.startedAt)
+        + (x.output ? `<button type="button" class="thr-bg-act" data-act="details" data-task="${escHtml(x.id)}" aria-label="Show output" data-tip="Show output"><i class="ph ph-file-text" aria-hidden="true"></i></button>` : '')
+        + stop(`data-act="stop" data-task="${escHtml(x.id)}"`, sub ? 'subagent' : 'command'));
+    }).join('') + procs.map(p => {
       const cmd = escHtml(p.command || 'Process');
       const urls = (p.urls || []).map(u => `<button type="button" class="thr-link${NON_LOCAL_IP_RE.test(u) ? ' streamer-secret' : ''}" draggable="true" data-href="${escHtml(u)}" title="${escHtml(u)}">${escHtml(u)}</button>`).join('');
-      return `<div class="thr-side-row thr-proc-row" style="--i:${i}"><div class="thr-side-chip thr-proc-chip" style="--i:${i}"><i class="ph ph-terminal" aria-hidden="true"></i><span title="${cmd}">${cmd}</span>${urls}</div>`
-        + `<button type="button" class="thr-side-del thr-procs-stop" data-pid="${p.pid}" aria-label="Stop process" data-tip="Stop"><i class="ph ph-stop-circle" aria-hidden="true"></i></button></div>`;
+      return row(`<span class="thr-bg-icon"><i class="ph ph-hard-drives" aria-hidden="true"></i></span><span class="thr-bg-desc thr-bg-mono" title="${cmd}">${cmd}</span><span class="thr-bg-now-text">${urls}</span>${time(p.startedAt)}`
+        + stop(`data-pid="${p.pid}"`, 'server'));
     }).join('');
-    const tray = `<span class="thr-sides-label thr-procs-label"><i class="ph ph-play thr-shimmer" aria-hidden="true"></i><span class="thr-shimmer">Still running</span></span>${rows}`
-      + `<button type="button" class="thr-sides-toggle thr-procs-bubble" aria-expanded="true" aria-label="Hide ${label}"><i class="ph ph-caret-down" aria-hidden="true"></i></button>`;
+    const tray = `<span class="thr-sides-label thr-bg-label"><span class="thr-shimmer">Running in the background</span><span class="thr-bg-sum">${label}</span></span>${rows}`
+      + `<button type="button" class="thr-sides-toggle thr-bg-bubble" aria-expanded="true" aria-label="Hide background: ${label}"><i class="ph ph-caret-down" aria-hidden="true"></i></button>`;
     return { bubble, tray };
   }
-
-  // Background tasks the chat's agent started (Claude's run_in_background, OpenCode's background jobs): one row
-  // each on the composer's edge with its elapsed time, the output and Stop. A subagent row opens its own thread
-  // (what it is working on, live), like its history row does. The agent picks up by itself when one ends.
-  function bgElapsed(since) { const s = Math.max(0, Math.floor((Date.now() - since) / 1000)); return s < 60 ? `${s}s` : s < 3600 ? `${Math.floor(s / 60)}m ${s % 60}s` : `${Math.floor(s / 3600)}h ${Math.floor(s / 60) % 60}m`; }
-  // Collapsed: a bubble (spinner, count, the oldest one's time) beside the processes bubble. Open: the side-chats tray.
-  function bgTasksHtml(ws) {
-    const sdk = ws?._sdk || {}, tasks = sdk.alive ? sdk.bgTasks || [] : [];
-    if (!tasks.length) { if (ws) ws._bgOpen = false; return { bubble: '', tray: '' }; }
-    const label = `${tasks.length} background task${tasks.length === 1 ? '' : 's'}`, since = Math.min(...tasks.map(x => x.startedAt));
-    const bubble = `<button type="button" class="thr-sides-toggle thr-sides-bubble thr-bg-bubble" aria-expanded="false" aria-label="Show ${label}" data-tip="Background tasks">`
-      + `<i class="ph ph-terminal thr-shimmer" aria-hidden="true"></i><span class="thr-sides-count">${tasks.length}</span><span class="thr-bg-time" data-since="${since}"></span>`
-      + `<i class="ph ph-caret-up" aria-hidden="true"></i></button>`;
-    if (!ws._bgOpen) return { bubble, tray: '' };
-    const rows = tasks.map((x, i) => {
-      const sub = x.kind === 'subagent';
-      const openable = sub && (sdk.harness === 'claude' ? x.toolUseId && sdk.sessionId : x.sessionId || x.id);
-      const desc = openable
-        ? `<button type="button" class="thr-bg-desc thr-bg-open" data-act="open" data-task="${escHtml(x.id)}" title="Open subagent" aria-label="Open subagent ${escHtml(x.description)}">${escHtml(x.description)}</button>`
-        : `<span class="thr-bg-desc" title="${escHtml(x.description)}">${escHtml(x.description)}</span>`;
-      return `<div class="thr-side-row thr-bg-row" style="--i:${i}"><i class="ph ${sub ? 'ph-robot' : 'ph-terminal'} thr-bg-icon" aria-hidden="true"></i>`
-        + desc
-        + `<span class="thr-bg-time" data-since="${x.startedAt}"></span>`
-        + (x.output ? `<button type="button" class="thr-bg-act" data-act="details" data-task="${escHtml(x.id)}" aria-label="Show output" data-tip="Show output"><i class="ph ph-file-text" aria-hidden="true"></i></button>` : '')
-        + `<button type="button" class="thr-bg-act thr-bg-stop" data-act="stop" data-task="${escHtml(x.id)}" aria-label="Stop task" data-tip="Stop task"><i class="ph ph-stop-circle" aria-hidden="true"></i></button></div>`;
-    }).join('');
-    const tray = `<span class="thr-sides-label thr-bg-label"><i class="ph ph-terminal thr-shimmer" aria-hidden="true"></i><span class="thr-shimmer">Background tasks</span></span>${rows}`
-      + `<button type="button" class="thr-sides-toggle thr-bg-bubble" aria-expanded="true" aria-label="Hide ${label}"><i class="ph ph-caret-down" aria-hidden="true"></i></button>`;
-    return { bubble, tray };
-  }
-  // Times are filled in place, never part of the markup: a changing string would rebuild the tray on every composer
+  // Times and a subagent's latest step are filled in place, never part of the markup: a changing string would rebuild the tray on every composer
   // sync, recreating its buttons (hover and tooltips blink).
-  function tickBgTimes(root = document) { for (const el of root.querySelectorAll('.thr-bg-time[data-since]')) { const txt = bgElapsed(Number(el.dataset.since)); if (el.textContent !== txt) el.textContent = txt; } }
+  function tickBgTimes(root = document) { for (const el of root.querySelectorAll('.thr-bg-time[data-since]')) { const txt = bgElapsed(Number(el.dataset.since)); if (el.textContent !== txt) el.textContent = txt; }
+    for (const el of root.querySelectorAll('.thr-bg-now-text[data-run]')) {
+      const run = (_chatRuns.get(curChat()?.id) || []).find(x => x.id === el.dataset.run), txt = run && (run.last || 'Starting');
+      if (txt && el.textContent !== txt) el.textContent = el.title = txt;
+    } }
   // Skipped entirely while no background-task clock is on screen (the common case).
   poll1s(() => tickBgTimes(), { when: () => document.querySelector('.thr-bg-time[data-since]') !== null });
 
@@ -30538,6 +30791,12 @@
     return url.href;
   }
 
+  // While the user has control, nothing else may change the page either (act and run say so themselves).
+  // Looking (read, screenshot) and opening another tab stay allowed.
+  function refuseWhileUserHasControl(t, p) {
+    const pages = t.type === 'browser' ? [t] : typeof chatPanelWebPages !== 'function' ? [] : p.all === true ? chatPanelWebPages(t) : [chatPanelWebPage(t, p.tabId)];
+    if (pages.some(pg => pg?._tvTakeover)) throw new Error('User has taken control of this browser. Nothing was done. Ask them to press "Hand back" in the browser area before retrying.');
+  }
   async function handleAgentRequest({ method, params: p = {} }) {
     if (_agentSettling.has(p?.paneId)) await _agentSettling.get(p.paneId);
     const describe = wsp => ({ id: wsp.id, name: wsp.label, layout: serializeLayout(wsp.layout),
@@ -30556,10 +30815,10 @@
           bounds: rect ? { x: rect.x, y: rect.y, width: rect.width, height: rect.height } : null };
       }) });
     if (method === 'list' && p.capsOnly === true) return {
-      capabilities: { launchAsTab: true, launchIntoWorkspace: true, launchBesidePane: true, paneSizing: true, panePlacement: true, compactPanes: true, browserRead: true, browserLaunch: true, browserNavigate: true, browserAct: true, browserBatch: true, browserNativeInput: true, browserScreenshot: true, browserEvaluate: true, browserRun: true, browserCloseTab: true, browserUpload: true, secretRequest: true },
+      capabilities: { launchAsTab: true, launchIntoWorkspace: true, launchBesidePane: true, paneSizing: true, panePlacement: true, compactPanes: true, browserRead: true, browserLaunch: true, browserNavigate: true, browserAct: true, browserBatch: true, browserNativeInput: true, browserScreenshot: true, browserEvaluate: true, browserRun: true, browserCloseTab: true, browserUpload: true, secretRequest: true, browserHarness: typeof window !== 'undefined' && typeof window.electronAPI?.browserTargetId === 'function' },
     };
     if (method === 'list') return {
-      capabilities: { launchAsTab: true, launchIntoWorkspace: true, launchBesidePane: true, paneSizing: true, panePlacement: true, compactPanes: true, browserRead: true, browserLaunch: true, browserNavigate: true, browserAct: true, browserBatch: true, browserNativeInput: true, browserScreenshot: true, browserEvaluate: true, browserRun: true, browserCloseTab: true, browserUpload: true, secretRequest: true },
+      capabilities: { launchAsTab: true, launchIntoWorkspace: true, launchBesidePane: true, paneSizing: true, panePlacement: true, compactPanes: true, browserRead: true, browserLaunch: true, browserNavigate: true, browserAct: true, browserBatch: true, browserNativeInput: true, browserScreenshot: true, browserEvaluate: true, browserRun: true, browserCloseTab: true, browserUpload: true, secretRequest: true, browserHarness: typeof window !== 'undefined' && typeof window.electronAPI?.browserTargetId === 'function' },
       minimumPaneSize: { width: SPLIT_MIN_PX, height: SPLIT_MIN_PX },
       activeWorkspaceId: activeWsId,
       activePaneId: findWs(activeWsId)?.activeTermId || null,
@@ -30675,7 +30934,7 @@
     const found = p.paneId ? findTermById(p.paneId) : (curChat() ? { term: curChat() } : null); // omitted paneId = current chat, so browser tools default to its right panel first
     if (!found) throw new Error('Unknown paneId');
     const t = found.term;
-    if (t.type === 'browser' && ['act', 'read', 'evaluate', 'run', 'screenshot', 'navigate'].includes(method)) await holdBrowserForAgent(t);
+    if (t.type === 'browser' && ['act', 'read', 'evaluate', 'run', 'screenshot', 'navigate', 'browserTarget'].includes(method)) await holdBrowserForAgent(t);
     const wsp = workspaces.find(w => getWorkspaceTerminals(w).some(entry => entry.id === t.id));
     if (method === 'resize' || method === 'place') {
       const group = findGroupContainingTerm(wsp.layout, t.id);
@@ -30723,6 +30982,28 @@
       activateTerminal(wsp.id, t.id);
       return { paneId: t.id };
     }
+    if (method === 'browserTarget') {
+      // Resolve this pane's browser page (right-panel tab or standalone browser tab) to its
+      // CDP targetId, so browser-harness can drive that exact page. No page is created here:
+      // the embedded tab's lifecycle stays with the app (harness cannot create Electron targets).
+      if (p.tabId !== undefined && (typeof p.tabId !== 'string' || !p.tabId.trim() || p.tabId.length > 64)) throw new Error('tabId must be a tab id string from list panelBrowser.tabs (e.g. "wt1")');
+      const panelPage = t.type !== 'browser' && t.threadHistory && typeof chatPanelWebPage === 'function' ? chatPanelWebPage(t, p.tabId) : null;
+      const surface = panelPage ? panelPage.querySelector('.cfp-webview') : t.browserContainer?.querySelector('.browser-surface');
+      let target = null;
+      try {
+        if (surface?.tagName?.toLowerCase() === 'webview' && typeof surface.getWebContentsId === 'function' && Number.isInteger(surface.getWebContentsId())) target = { webContentsId: surface.getWebContentsId() };
+        else if (!panelPage && t._viewCreated) target = { viewId: t.id };
+      } catch {}
+      if (!target || typeof window.electronAPI?.browserTargetId !== 'function') throw new Error('No browser page is open here for browser-harness to drive (open one with browser_navigate first)');
+      const { targetId } = await window.electronAPI.browserTargetId(target);
+      let url = '', title = '';
+      try { url = surface?.getURL?.() || ''; } catch {}
+      try { title = surface?.getTitle?.() || ''; } catch {}
+      return { paneId: t.id, type: panelPage ? 'chat' : 'browser', ...(panelPage ? { via: 'chat-panel', tabId: agentWebTabId(panelPage) } : {}),
+        ...(target.webContentsId ? { webContentsId: target.webContentsId } : {}), targetId,
+        url: url || (panelPage ? (typeof chatPanelWebUrl === 'function' ? chatPanelWebUrl(t) : '') || '' : t.url || ''), title };
+    }
+    if (method === 'closeTab' || method === 'evaluate' || (method === 'navigate' && p.newTab !== true && (p.url !== undefined || p.action !== undefined))) refuseWhileUserHasControl(t, p);
     if (method === 'closeTab') {
       // Remove right-panel tab(s) at an agent's request ("remove all tabs in the right panel"):
       // works in the background — never switches the user's workspace, tab, or inner panel tab to do it.
@@ -30814,7 +31095,9 @@
         if (p.tabId !== undefined && (typeof p.tabId !== 'string' || !p.tabId.trim() || p.tabId.length > 64)) throw new Error('navigate tabId must be a tab id string from list/describe panelBrowser.tabs (e.g. "wt1")');
         if (p.newTab !== undefined && typeof p.newTab !== 'boolean') throw new Error('navigate newTab must be boolean (true opens a NEW right-panel browser tab)');
         const tabMetaOf = pg => pg && typeof agentWebTabId === 'function' ? { tabId: agentWebTabId(pg) } : (pg?._webTabId ? { tabId: pg._webTabId } : {});
+        const userLeft = p.newTab === true ? chatPanelWebPages(t).filter(pg => pg._tvLeft) : [];
         let page = p.newTab === true && !navAction ? openChatBrowserPanel(t, url) : chatPanelWebPage(t, p.tabId);
+        if (p.newTab === true) for (const pg of chatPanelWebPages(t)) pg._tvLeft = userLeft.includes(pg); // the agent opened it, the user left nothing
         if (p.tabId && !page && p.newTab !== true) throw new Error(`No right-panel browser tab "${p.tabId}" on this chat pane (see list panelBrowser.tabs)`);
         if (navAction) {
           if (!page) throw new Error('Chat pane has no open right-panel browser');
@@ -30862,7 +31145,7 @@
           _agentGuestReady.delete(wv);
           if (wantWait) waitPromise = waitWebviewNav(wv, p.wait, p.timeoutMs);
           try { if (page._webReady && wv.loadURL) wv.loadURL(url)?.catch(() => {}); else wv.src = url; } catch { try { wv.src = url; } catch {} }
-          if (page.hidden !== false && !page._tvLeft && typeof activateChatPanelTab === 'function' && (typeof panelHostSeen !== 'function' || panelHostSeen(t))) activateChatPanelTab(page);
+          if (page.hidden !== false && !page._tvLeft && typeof activateChatPanelTab === 'function' && (typeof panelHostSeen !== 'function' || panelHostSeen(t))) activateChatPanelTab(page, true);
         } else {
           page = openChatBrowserPanel(t, url) || chatPanelWebPage(t);
           if (wantWait && page) waitPromise = waitWebviewNav(page.querySelector('.cfp-webview'), p.wait, p.timeoutMs);
@@ -31108,7 +31391,7 @@
       if (typeof actOnBrowserPage !== 'function') return { paneId: t.id, ...(isBatch ? { ok: false, results: [] } : { action: steps[0].action, acted: false }), reason: 'The running page lacks browserAct support; refresh the page or restart Electron to load the update.' };
       // Background by default: agent browser work never switches the user's workspace or tab.
       // The live preview comes forward only when the user is already on the concerned chat.
-      if (panelPage && panelPage.hidden !== false && !panelPage._tvLeft && typeof activateChatPanelTab === 'function' && (typeof panelHostSeen !== 'function' || panelHostSeen(t))) activateChatPanelTab(panelPage);
+      if (panelPage && panelPage.hidden !== false && !panelPage._tvLeft && typeof activateChatPanelTab === 'function' && (typeof panelHostSeen !== 'function' || panelHostSeen(t))) activateChatPanelTab(panelPage, true);
       const cursorHost = panelPage || t;
       if (cursorHost) cursorHost._agentCursorWsId = wsp.id;
       if (cursorHost && typeof agentCardIcon === 'function') cursorHost._agentIconHtml = agentCardIcon(p.callerPaneId, t);
@@ -31180,21 +31463,31 @@
         throw new Error('Browser page has not been opened or loaded');
       };
       const unseen = () => panelPage ? panelPage.hidden === true || (typeof panelHostSeen === 'function' && !panelHostSeen(t)) : !!t.browserContainer?.classList?.contains('agent-ghost');
+      // Why input must not go on (or was cut short), or ''. Checked right before each dispatch, so a step
+      // caught between looking and clicking stays put, and an interrupted one is never reported as done.
+      const haltReason = err => cursorHost._tvTakeover ? 'User took control of the browser (lock released via "Take control"); the action was not completed'
+        : actAborted() || /Aborted \(actAbort/.test(err?.message || '') ? 'Aborted (actAbort/stop requested); held inputs released' : '';
+      // Refused before anything was sent: a failed step, not one whose page went away under it.
+      const neverSent = err => /Refusing|takes no input|trailing|modifier|button|Unknown|Invalid|batch/i.test(err?.message || '');
+      const sendNative = async (nt, op) => {
+        if (haltReason()) throw new Error(haltReason());
+        return window.electronAPI.browserInput(nt, op);
+      };
       const runNative = (op) => {
         const nt = getNativeTarget();
-        return nt ? window.electronAPI.browserInput(nt, op) : null;
+        return nt ? sendNative(nt, op) : null;
       };
       // Chromium's InputRouter is FIFO, so consecutive native sendInputEvent calls need 0ms
       // between them. Only needed where no guest call follows to carry `unsettled`:
       // before a screenshot, an evaluate, a navigation or the return.
       let lastZoom = t._tvVp?.zoom || 1, lastViewport = null, lastUrl = null, lastTitle = '';
-      const flushIfDirty = async () => {
+      const flushIfDirty = async (maxMs = 75) => {
         if (!unsettled) return;
         // The race only bounds a wedged or navigating guest: __tvSettle caps itself at 40ms.
         try {
           const ht = await Promise.race([
             runGuest({ phase: 'hitTest', points: [] }, false),
-            new Promise(resolve => setTimeout(() => resolve(null), 75)),
+            new Promise(resolve => setTimeout(() => resolve(null), maxMs)),
           ]);
           if (ht?.viewport?.w > 0 && ht?.viewport?.h > 0) lastViewport = { w: ht.viewport.w, h: ht.viewport.h };
           noteRevision(ht?.revision);
@@ -31214,7 +31507,9 @@
         const c = revHost._tvRefsCache;
         if (!c || Date.now() - c.at > 60000) return tgt;
         const hit = c.refs?.[tgt.ref];
-        if (!hit) return tgt;
+        // The element itself says where it is now; the point from the read may have moved since (a row was
+        // added, a menu slid in). Only a frame's controls, out of the page's reach, and fast steps use the point.
+        if (!hit || (!hit.frame && !fastGlobal)) return tgt;
         try {
           const surf = getSurface();
           if (surf?.tagName?.toLowerCase() === 'webview') {
@@ -31468,7 +31763,7 @@
         const payload = ops.length === 1 ? ops[0] : { op: 'batch', ops };
         let res;
         try {
-          res = await window.electronAPI.browserInput(nativeTarget, payload);
+          res = await sendNative(nativeTarget, payload);
         } catch (err) {
           if ((live || canPreAnimate) && (pressedState === true || runSteps.some(st => st.action === 'drag'))) cursorHost._setAgentCursorPressed?.(false);
           const m = /\[batch:(\d+)\]\s*/.exec(String(err.message || ''));
@@ -31553,9 +31848,29 @@
         cursorHost._agentCursorPulse?.(pulseKind);
         return awaitAnim ? anim : null;
       };
+      // A target named by text, label, role or selector may only be on its way (the menu the step before
+      // opened): look again for a moment, so one batch can go through a whole menu or dialog.
+      const runGuestWhenThere = async (step, params, userGesture = false) => {
+        const at = steps.indexOf(step), named = !step.target?.ref && !step.s.optional;
+        const end = Date.now() + (named ? (at > 0 ? 3000 : 1000) : 0);
+        for (;;) {
+          const res = await runGuest(params, userGesture);
+          if (res?.found || Date.now() >= end || haltReason() || !/^(No visible (element|control)|Selector matched no)/.test(res?.reason || '')) return res;
+          await new Promise(resolve => setTimeout(resolve, 60));
+        }
+      };
+      // Typing on after Tab, Enter or an arrow left the field being typed in: a table cell that is selected
+      // but not open yet (Notion, spreadsheets) takes the keys, although nothing is focused.
+      const movedOnFromTyping = step => {
+        let i = steps.indexOf(step) - 1;
+        const moved = i >= 0 && steps[i].action === 'press';
+        while (i >= 0 && (steps[i].action === 'wait' || (steps[i].action === 'press' && /^(Tab|Shift\+Tab|Enter|Arrow(Up|Down|Left|Right))$/i.test(steps[i].s.key)))) i--;
+        return moved && i >= 0 && steps[i].action === 'type';
+      };
       const executeStep = async (step) => {
         convertStepRefs(step);
-        const { s, action, target, hasTarget, waitMs } = step;
+        let { s } = step;
+        const { action, target, hasTarget, waitMs } = step;
         if (actAborted()) {
           return { paneId: t.id, action, acted: false, ...(s.optional === true ? { skipped: true } : {}), reason: 'Aborted (actAbort/stop requested); held inputs released', ...via, url: aimUrl() };
         }
@@ -31724,7 +32039,8 @@
           try {
             return (await runFastNativeRun([step], nativeTarget))[0];
           } catch (error) {
-            if (!['click', 'dblclick', 'drag', 'press'].includes(action) || /trailing|modifier|button|Unknown|batch/i.test(error.message)) {
+            if (haltReason(error)) return { paneId: t.id, action, acted: false, reason: haltReason(error), ...via, url: aimUrl() };
+            if (!['click', 'dblclick', 'drag', 'press'].includes(action) || neverSent(error)) {
               return { paneId: t.id, action, acted: false, reason: error.message, ...via, url: aimUrl() };
             }
             return { paneId: t.id, action, acted: true, dispatched: true, trusted: true, note: `Action dispatched; the page navigated during it (${error.message}).`, ...via, url: aimUrl() };
@@ -31732,13 +32048,25 @@
         }
         if (nativeTarget && !(action === 'drag' && s.html5 === true)) {
           const wantFocus = (action === 'type' || action === 'paste' || action === 'press' || action === 'keyDown') && isElementTarget;
-          const prep = await runGuest({
+          const prepParams = {
             ...guestParams, phase: 'prepare',
             focusEl: wantFocus,
             selectAllOnFocus: action === 'type' && clearFlag,
             appendCaret: action === 'type' && hasTarget && !clearFlag,
             trackSubmit: action === 'type' && s.submit === true,
-          }, false);
+          };
+          let prep = await runGuestWhenThere(step, prepParams);
+          // Mid-batch the target may still be sliding into place: aim once it holds still.
+          if (prep?.found && isElementTarget && !fastStep && ['click', 'dblclick', 'hover', 'drag'].includes(action) && steps.indexOf(step) > 0) {
+            for (let n = 0; n < 12; n++) {
+              await new Promise(resolve => setTimeout(resolve, 20));
+              const again = await runGuest(prepParams, false);
+              if (!again?.found) break;
+              const still = Math.abs(again.x - prep.x) < 1 && Math.abs(again.y - prep.y) < 1;
+              prep = again;
+              if (still) break;
+            }
+          }
           if (prep?.viewport) lastViewport = prep.viewport;
           if (prep?.url) lastUrl = prep.url;
           if (typeof prep?.title === 'string') lastTitle = prep.title;
@@ -31748,6 +32076,30 @@
           if (action === 'type' || action === 'paste') {
             if (prep.isPassword || (!hasTarget && prep.activeIsPassword)) {
               return { paneId: t.id, action, acted: false, reason: `Refusing to ${action} into a password field; the user enters credentials themselves`, ...via, url: prep.url || aimUrl() };
+            }
+            let opened = false;
+            // A click may bring the field into focus a moment later (a new row, a dialog): wait for it.
+            const before = steps[steps.indexOf(step) - 1];
+            if (action === 'type' && !hasTarget && !prep.editable && prep.tag !== 'iframe' && !fastStep && before && !['type', 'paste'].includes(before.action) && !movedOnFromTyping(step)) {
+              for (const end = Date.now() + 1500; Date.now() < end && !prep.editable && !haltReason();) {
+                await new Promise(resolve => setTimeout(resolve, 40));
+                const now = await runGuest(prepParams, false);
+                if (now?.found) prep = now;
+              }
+              if (prep.activeIsPassword) return { paneId: t.id, action, acted: false, reason: 'Refusing to type into a password field; the user enters credentials themselves', ...via, url: prep.url || aimUrl() };
+            }
+            if (action === 'type' && !hasTarget && !prep.editable && prep.tag !== 'iframe' && s.text && movedOnFromTyping(step)) {
+              // The first character, as a real key press, opens the cell; the rest waits for its editor, so none is lost.
+              const first = Array.from(s.text)[0];
+              noteInput(await runNative({ op: 'type', text: first, delayMs: 1, label: verb, silentCursor: true }));
+              for (const end = Date.now() + 800; Date.now() < end && !opened && !haltReason();) {
+                const now = await runGuest({ ...prepParams, selectAllOnFocus: false }, false);
+                opened = !!now?.editable && !now.activeIsPassword;
+                if (opened) prep = now; else await new Promise(resolve => setTimeout(resolve, 20));
+              }
+              if (!opened) return { paneId: t.id, action, acted: false, reason: `Typed only "${first}": no text field opened for it. Read the page, then click the field you want`, ...via, url: aimUrl() };
+              s = { ...s, text: s.text.slice(first.length) };
+              if (!s.text && s.submit !== true) return { paneId: t.id, action, acted: true, dispatched: true, trusted: true, valueLength: first.length, ...via, url: aimUrl() };
             }
             if (action === 'type' && !prep.editable && !(prep.tag === 'iframe' && (!hasTarget || step.refKind === 'frame'))) {
               return { paneId: t.id, action, acted: false, reason: hasTarget ? `Target <${prep.tag || 'element'}> is not a text field` : 'No focused text field; pass a target or click an input first', ...via, url: prep.url || aimUrl() };
@@ -31793,7 +32145,11 @@
             if (fastStep && nativeOp) nativeOp.fast = true;
             if (hasTarget && (action === 'type' || action === 'paste' || action === 'press') && !isElementTarget) {
               // Coordinate target on type/paste/press: click there first so the page focuses it.
-              noteInput(await runNative({ op: 'click', x: prep.x, y: prep.y, button: 'left', clickCount: 1, silentCursor: true, ...(fastStep ? { fast: true } : {}) }));
+              try { noteInput(await runNative({ op: 'click', x: prep.x, y: prep.y, button: 'left', clickCount: 1, silentCursor: true, ...(fastStep ? { fast: true } : {}) })); }
+              catch (error) {
+                if (haltReason(error)) return { paneId: t.id, action, acted: false, reason: haltReason(error), ...via, url: aimUrl() };
+                throw error;
+              }
             }
             let extra = {};
             try {
@@ -31822,7 +32178,8 @@
               }
             } catch (error) {
               if (action === 'drag' || action === 'mouseDown') cursorHost._setAgentCursorPressed?.(false);
-              if (!['click', 'dblclick', 'drag', 'press', 'type'].includes(action)) {
+              if (haltReason(error)) return { paneId: t.id, action, acted: false, reason: haltReason(error), ...via, url: aimUrl() };
+              if (!['click', 'dblclick', 'drag', 'press', 'type'].includes(action) || neverSent(error)) {
                 return { paneId: t.id, action, acted: false, reason: error.message, ...via, url: aimUrl() };
               }
               extra.note = `Action dispatched; the page navigated during it (${error.message}).`;
@@ -31884,7 +32241,7 @@
             }
           }
           try {
-            performed = await runGuest({ ...guestParams, phase: 'run' }, useUserGesture);
+            performed = await runGuestWhenThere(step, { ...guestParams, phase: 'run' }, useUserGesture);
             aim = performed;
           } catch (error) {
             if (!['click', 'dblclick', 'drag'].includes(action)) return { paneId: t.id, action, acted: false, reason: error.message, ...via, url: aimUrl() };
@@ -31944,7 +32301,10 @@
       };
       const captureFeedback = async (feedbackReadOpts, feedbackShotOpts) => {
         const out = {};
-        if (feedbackShotOpts) await flushIfDirty();
+        if (unsettled && !fastGlobal && (feedbackReadOpts || feedbackShotOpts)) {
+          unsettled.quiet = true;
+          await flushIfDirty(2300);
+        } else if (feedbackShotOpts) await flushIfDirty();
         const [snapRes, shotRes] = await Promise.all([
           feedbackReadOpts ? readBrowserSurface(t, panelPage, feedbackReadOpts, takeUnsettled()).then(v => ({ v })).catch(e => ({ error: e.message })) : Promise.resolve(null),
           feedbackShotOpts ? captureBrowserSurface(t, panelPage, feedbackShotOpts).then(v => ({ v })).catch(e => ({ error: e.message })) : Promise.resolve(null),
@@ -32189,7 +32549,7 @@
                   continue;
                 } catch (error) {
                   const off = Number.isInteger(error.stepOffset) ? error.stepOffset : 0;
-                  const failRes = { paneId: t.id, action: steps[i + off].action, acted: false, reason: error.message, ...via, url: aimUrl() };
+                  const failRes = { paneId: t.id, action: steps[i + off].action, acted: false, reason: haltReason(error) || error.message, ...via, url: aimUrl() };
                   pushRes(failRes);
                   failedIndex = i + off;
                   break;
@@ -33138,14 +33498,20 @@
     if (fsEl && fsEl.tagName === 'WEBVIEW') {
       _lastFullscreenWebview = fsEl;
       try { browserTabOfPage(fsEl.getWebContentsId())?._applyAutoZoom?.(window.innerWidth); } catch {}
-      requestAnimationFrame(() => { if (document.fullscreenElement === fsEl) { try { fsEl.focus({ preventScroll: true }); } catch {} } });
+      requestAnimationFrame(() => { if (document.fullscreenElement === fsEl && !agentLockedGuest(fsEl)) { try { fsEl.focus({ preventScroll: true }); } catch {} } });
     } else if (!fsEl && _lastFullscreenWebview?.isConnected) {
       const wv = _lastFullscreenWebview;
       _lastFullscreenWebview = null;
       try { browserTabOfPage(wv.getWebContentsId())?._applyAutoZoom?.(); } catch {}
-      requestAnimationFrame(() => { if (wv.isConnected) { try { wv.focus({ preventScroll: true }); } catch {} } });
+      requestAnimationFrame(() => { if (wv.isConnected && !agentLockedGuest(wv)) { try { wv.focus({ preventScroll: true }); } catch {} } });
     }
   });
+
+  // The agent put a page in fullscreen: it covers the whole app, "Take control" included, and takes no input
+  // from the user (main.js blockedGuestMouseGuard). Escape always gets out.
+  window.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && agentLockedGuest(document.fullscreenElement)) { e.preventDefault(); e.stopImmediatePropagation(); document.exitFullscreen().catch(() => {}); }
+  }, true);
 
   // Suppress ResizeObserver during window maximize/minimize animation
   let _winResizeTimer = null;
@@ -33394,7 +33760,7 @@
     scheduleIdleWarmup(); // after first interaction: hidden xterms / pre-render chats during idle, MRU workspace only
     // Agent proc cards: only when a chat is open or known procs are still
     // running; the poll's own per-chat signature + idle throttle still apply.
-    poll1s(() => refreshAgentProcCards(), { when: () => !!window.electronAPI?.chatBgProcs && (!!_chatProcs.size || !!curChat()?.chat) });
+    poll1s(() => refreshAgentProcCards(), { when: () => !!window.electronAPI?.chatBgProcs && (!!_chatProcs.size || !!_chatRuns.size || !!curChat()?.chat) });
 
     // Save on close (browser): flushed synchronously here so a pending
     // coalesced save is never lost on quit.

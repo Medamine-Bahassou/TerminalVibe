@@ -5,7 +5,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { validateSecretNames } = require('./secrets');
 
-async function startAgentControl({ directory, dispatch }) {
+async function startAgentControl({ directory, dispatch, cdpPort }) {
   const token = crypto.randomBytes(32).toString('hex');
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
   const file = path.join(directory, `instance-${process.pid}.json`);
@@ -35,7 +35,9 @@ async function startAgentControl({ directory, dispatch }) {
     server.once('error', reject);
     server.listen(0, '127.0.0.1', resolve);
   });
-  const descriptor = { version: 1, pid: process.pid, url: `http://127.0.0.1:${server.address().port}/rpc`, token };
+  const descriptor = { version: 1, pid: process.pid, url: `http://127.0.0.1:${server.address().port}/rpc`, token,
+    // Loopback CDP port of this Electron instance when it has one (browser-harness driver).
+    ...(Number.isInteger(cdpPort) && cdpPort > 0 ? { cdpPort } : {}) };
   fs.writeFileSync(file, JSON.stringify(descriptor), { mode: 0o600, flag: 'wx' });
   return { file, close() { server.close(); server.closeAllConnections?.(); try { fs.unlinkSync(file); } catch {} } };
 }

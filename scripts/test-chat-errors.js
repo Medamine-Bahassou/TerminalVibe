@@ -24,7 +24,9 @@ app.whenReady().then(async () => {
     const settingsOverlay = document.createElement('div'), activeWsId = 'workspace', _prov = null;
     const terminalBackendPlatform = 'linux', _chatAgentsFound = { claude: '/CLI tools/claude' };
     const closeSettings = () => { throw Error('Chat sign-in must work without Settings open'); };
-    const harnessOf = id => ({ id, bin: id, name: 'Claude Code' });
+    const THREAD_HARNESSES = [{ id: 'claude', bin: 'claude', name: 'Claude Code' }, { id: 'codex', bin: 'codex', name: 'Codex' }];
+    const harnessOf = id => THREAD_HARNESSES.find(h => h.id === id);
+    const findTermById = () => null, syncTabAgentIcon = () => {}, renderThreadsSidebar = () => {}, chatWorking = () => null, chatOpts = () => ({ harness: 'claude' }), _usageLimits = null, pendingMessages = () => [], escHtml = s => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;');
     const launches = [], addTerminal = (...args) => launches.push(args);
     ${quoteCode}
     ${loginCode}
@@ -53,6 +55,10 @@ app.whenReady().then(async () => {
     check(!styled.includes('⚠') && !styled.includes('️'), 'The warning glyph must not appear twice beside the error icon');
     const emojiQuota = msgHtml({ role: 'assistant', text: '⚠️ Quota reached. Resets soon.', ts: new Date().toISOString() }, '0:3');
     check(emojiQuota.includes('thr-msg-error') && !emojiQuota.includes('⚠'), 'An emoji warning glyph must be styled as an error too');
+    for (const text of ['⚠ Third-party quota reached. Please switch to Gemini models. Resets in 167h52m49s.', '⚠ 5-hour third-party usage limit reached. Switch to Gemini models or wait. Resets in 4h52m0s.']) {
+      check(msgHtml({ role: 'assistant', text, ts: new Date().toISOString() }, '0:8').includes('thr-msg-error'), 'Every Antigravity limit must be styled as an error: ' + text);
+    }
+    check(!isChatQuotaError('⚠ I added a check for when the quota is reached.') && !isChatQuotaError('Third-party quota reached is the message to match.'), 'A reply about quotas is not an error');
     check(!msgHtml({ role: 'assistant', text: 'All done', ts: new Date().toISOString() }, '0:2').includes('thr-msg-error'), 'Normal replies must not be styled as errors');
     const expired = 'Failed to authenticate: OAuth session expired and could not be refreshed';
     flow.replaceChildren();
@@ -76,6 +82,13 @@ app.whenReady().then(async () => {
     check(flow.querySelector('.thr-msg-error > ' + signIn), 'Transcript-only OAuth errors must offer sign-in');
     renderChatErrors(tab, flow);
     check(flow.querySelectorAll(signIn).length === 1 && !flow.querySelector('.thr-chat-error'), 'A saved error and matching reply must share one sign-in action');
+    const row = message => { flow.replaceChildren(); renderChatErrors({ chat: { errors: [{ at: Date.now(), message }] } }, flow); return flow.querySelector(signIn)?.textContent; };
+    check(row('Codex: unexpected status 401 Unauthorized: Missing bearer or basic authentication in header') === 'Sign in to Codex', 'A signed-out Codex must offer its sign-in');
+    check(!row('fatal: Authentication required for origin'), "The app's own errors must not offer an agent sign-in");
+    check(row('Claude Code: Invalid API key · Please run /login') === 'Sign in to Claude', 'A /login hint must offer sign-in');
+    _signedInAt.claude = Date.now() + 1;
+    check(!row('Claude Code: Not logged in · Please run /login'), 'An error from before the last sign-in must not offer it again');
+    check(!claudeSignInRequired('To fix this, open the CLI and run /login, then retry.'), 'A normal reply that mentions /login is not an error');
     return 'PASS: chat errors keep their order and deduplicate; Claude OAuth errors open terminal sign-in';
   })()`)); clearTimeout(timer); app.exit(0);
 }).catch(error => { console.error(error); app.exit(1); });

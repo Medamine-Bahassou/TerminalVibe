@@ -57,6 +57,8 @@ function translator(asks = new Map()) {
     if (type === 'session.step.started') { if (d.model) models.set(sessionID, `${d.model.providerID}/${d.model.id}`); return []; }
     if (type === 'session.step.ended') return [{ type: 'session.usage', properties: { sessionID, tokens: d.tokens, model: models.get(sessionID) } }];
     if (type === 'session.usage.updated') return [{ type: 'session.usage', properties: { sessionID, cost: d.cost } }];
+    if (type === 'session.compaction.started') return [{ type: 'session.compacting', properties: { sessionID } }];
+    if (type === 'session.compaction.ended') return [{ type: 'session.compacted', properties: { sessionID } }];
     if (type === 'session.compaction.failed') return [{ type: 'session.error', properties: { sessionID, error: d.error } }];
     if (type === 'permission.asked') {
       asks.set(d.id, { sessionID });
@@ -277,6 +279,8 @@ if (require.main === module) {
   const tokens = { input: 224, output: 10, reasoning: 4, cache: { read: 11508, write: 0 } };
   assert.deepStrictEqual(run('session.step.ended', { tokens })[0].properties, { sessionID: 's', tokens, model: 'opencode/big-pickle' });
   assert.deepStrictEqual(run('session.usage.updated', { cost: 0.5, tokens })[0].properties, { sessionID: 's', cost: 0.5 }, 'the running cost alone: the step was counted');
+  assert.strictEqual(run('session.compaction.started', {})[0].type, 'session.compacting');
+  assert.strictEqual(run('session.compaction.ended', {})[0].type, 'session.compacted');
   assert.strictEqual(run('session.compaction.failed', { error: { message: 'Nothing to compact yet' } })[0].type, 'session.error');
   assert.deepStrictEqual(formAnswer([{ key: 'q0', type: 'string', options: [{ label: 'Tea', value: 't' }] }, { key: 'q1', type: 'multiselect' }], [['Tea'], ['a', 'b']]),
     { q0: 't', q1: ['a', 'b'] });

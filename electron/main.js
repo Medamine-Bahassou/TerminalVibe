@@ -19,6 +19,19 @@ const { app, BaseWindow, BrowserWindow, WebContentsView, ipcMain, shell, clipboa
 if (process.platform === 'linux') {
   app.commandLine.appendSwitch('enable-features', 'NetworkServiceInProcess,NetworkServiceInProcess2');
 }
+// Opt-in (TERMINALVIBE_BROWSER_HARNESS=on): a loopback CDP endpoint so browser-harness can drive the
+// embedded right-pane pages. Off by default: the endpoint has no authentication, so any local process
+// could drive the whole app (terminals included) through it, and the built-in driver is faster.
+// Port '0' picks a free one, learned afterwards from
+// DevToolsActivePort (see cdpPort below). A user/test-supplied --remote-debugging-port wins.
+if (!app.commandLine.hasSwitch('remote-debugging-port') && process.env.TERMINALVIBE_BROWSER_HARNESS === 'on') {
+  app.commandLine.appendSwitch('remote-debugging-port', process.env.TERMINALVIBE_CDP_PORT || '0');
+}
+function cdpPort() {
+  const flag = app.commandLine.getSwitchValue('remote-debugging-port');
+  if (flag && flag !== '0') { const n = Number(flag); return Number.isInteger(n) && n > 0 ? n : null; }
+  try { const n = Number(fs.readFileSync(path.join(app.getPath('userData'), 'DevToolsActivePort'), 'utf8').split(/\r?\n/)[0]); return Number.isInteger(n) && n > 0 ? n : null; } catch { return null; }
+}
 // Weak machines (renderer-side twin: _detectLowPerf in app.js): the spellcheck
 // service costs CPU/memory on every keystroke in chat inputs — off there.
 const _lowCpuMain = (require('os').cpus().length || 8) <= 4;
@@ -119,7 +132,7 @@ function clearPendingSecrets(reason = 'Secret request cancelled') {
   }
 }
 async function dispatchAgentRequest(request) {
-  if (!request || !['list', 'launch', 'read', 'send', 'focus', 'arrange', 'resize', 'place', 'navigate', 'act', 'actAbort', 'evaluate', 'run', 'screenshot', 'closeTab', 'secret-request', 'secret-list', 'secret-exec'].includes(request.method)) throw new Error('Unknown method');
+  if (!request || !['list', 'launch', 'read', 'send', 'focus', 'arrange', 'resize', 'place', 'navigate', 'act', 'actAbort', 'evaluate', 'run', 'screenshot', 'closeTab', 'browserTarget', 'secret-request', 'secret-list', 'secret-exec'].includes(request.method)) throw new Error('Unknown method');
   if (request.method === 'secret-list') {
     const paneId = typeof request.params?.paneId === 'string' && request.params.paneId.trim() ? request.params.paneId.trim() : null;
     return { secrets: getSecretStore().listNames(paneId) };
@@ -867,6 +880,9 @@ ipcMain.handle('chat:bg-procs', async (_e, id, working) => {
   return require('./agent-procs').agentProcesses(id, chatRoots(id), listeners, true, !working).catch(() => []);
 });
 ipcMain.handle('chat:busy-elsewhere', (_e, id, sessionIds) => typeof id === 'string' && Array.isArray(sessionIds) ? require('./agent-procs').sessionElsewhere(id, sessionIds.filter(x => typeof x === 'string').slice(0, 20)).catch(() => []) : []);
+// The chat's background subagents (delegate-mcp.js): what each one is doing now, and Stop.
+ipcMain.handle('chat:runs', (_e, id) => typeof id === 'string' ? require('./delegate-mcp').chatRuns(id) : []);
+ipcMain.handle('chat:run-stop', (_e, id, run) => require('./delegate-mcp').stopRun(String(id), String(run)));
 ipcMain.handle('chat:bg-stop', (_e, id, pid) => require('./agent-procs').stopAgentProcess(String(id), pid, chatRoots(String(id))));
 
 let _skillManager = null;
@@ -1831,6 +1847,13 @@ ipcMain.handle('github:login-start', () => new Promise(resolve => {
   child.stdout?.on('data', onData); child.stderr?.on('data', onData);
   child.stdin?.end();
 }));
+// Signing in to an agent from the chat (agent-login.js).
+ipcMain.handle('agent-login:start', (_e, harness, bin) =>
+  require('./agent-login').start(harness, String(bin || harness), providers.envFor(harness, terminalEnv()), loadChatSdk() && chatSdk.resolveLaunch));
+ipcMain.handle('agent-login:wait', () => require('./agent-login').wait());
+ipcMain.handle('agent-login:code', (_e, code) => require('./agent-login').sendCode(code));
+ipcMain.handle('agent-login:cancel', () => require('./agent-login').cancel());
+ipcMain.handle('agent-login:open', () => { const url = require('./agent-login').url(); if (url) return shell.openExternal(url); });
 // The Pull requests page: every open PR of the GitHub repos behind the given project folders (the threads' projects).
 const PR_FIELDS = 'number,title,url,author,isDraft,createdAt,updatedAt,headRefName,labels,reviewDecision,reviewRequests';
 const ISSUE_FIELDS = 'number,title,url,author,createdAt,updatedAt,labels,assignees';
@@ -2248,7 +2271,7 @@ function loadChatSdk() {
   if (!chatSdk) {
     chatSdk = require('./chat-sdk');
     chatSdk.register({ handle: (channel, fn) => chatHandlers.set(channel, fn) }, {
-      send: sendToRenderer, version: app.getVersion(), dataDir: CONFIG_DIR,
+      send: sendToRenderer, version: app.getVersion(), dataDir: CONFIG_DIR, openCodeIsV2,
       env: (key, harness) => { const env = providers.envFor(harness, terminalEnv()); return { ...env, ...paneEnv(key, env) }; },
       args: harness => providers.argsFor(harness),
     });
@@ -2522,7 +2545,6 @@ function deliverForwardedGuestKey(wc, input) {
     try { host.sendInputEvent({ type: 'char', keyCode: text, modifiers: mods }); } catch {}
   }
 }
-const takeoverSignalAt = new WeakMap();
 function blockedGuestKeyGuard(wc, event, input) {
   const mod = _browserInputMod;
   if (mod?.isSyntheticDispatch?.(wc)) return false; // agent's own keys: pass
@@ -2531,20 +2553,12 @@ function blockedGuestKeyGuard(wc, event, input) {
     forwardGuestKeyToHost(wc, input);
     return true;
   }
-  // Physical takeover (DeskDive): a real mouse press on an agent-blocked guest
-  // means the user's hands are on the page — signal the renderer to latch
-  // takeover + release held agent inputs. The click itself still reaches the
-  // page (not prevented); agent acts stop at the next step boundary.
-  if (mod?.isAgentBlocked?.(wc) && input.type === 'mouseDown') {
-    const now = Date.now();
-    if (now - (takeoverSignalAt.get(wc) || 0) > 1000) {
-      takeoverSignalAt.set(wc, now);
-      let host = wc.hostWebContents;
-      if (!host || host.isDestroyed()) { try { host = BrowserWindow.fromWebContents(wc)?.webContents; } catch {} }
-      if (host && !host.isDestroyed()) host.send('browser:takeover', { webContentsId: wc.id });
-    }
-  }
   return false;
+}
+// The app's cover takes the user's mouse before it gets to a locked page. A page in fullscreen is above the cover.
+function blockedGuestMouseGuard(wc, event) {
+  const mod = _browserInputMod;
+  if (mod?.isAgentBlocked?.(wc) && !mod.isSyntheticDispatch(wc) && !mod.isAgentInputRunning(wc)) event.preventDefault();
 }
 let _browserInputMod = null;
 const browserInputMod = () => _browserInputMod ??= require('./browser-input');
@@ -2637,6 +2651,25 @@ ipcMain.handle('browser:frames', async (event, target) => {
   return out;
 });
 ipcMain.handle('browser:logs', (event, target) => require('./browser-logs').readLogs(resolveAgentGuest(event, target)));
+// CDP targetId of an embedded page, for browser-harness: Electron exposes no direct
+// webContents->targetId mapping, but attaching our debugger to the guest marks exactly
+// its target attached:true in Target.getTargets (verified). Cached per guest lifetime.
+const harnessTargetIds = new Map();
+ipcMain.handle('browser:targetId', async (event, target) => {
+  const wc = resolveAgentGuest(event, target);
+  const cached = harnessTargetIds.get(wc.id);
+  if (cached) return { targetId: cached, webContentsId: wc.id };
+  const wasAttached = wc.debugger.isAttached();
+  if (!wasAttached) wc.debugger.attach('1.3');
+  try {
+    const { targetInfos } = await wc.debugger.sendCommand('Target.getTargets');
+    const self = (targetInfos || []).find(t => t.attached);
+    if (!self?.targetId) throw new Error('Browser page target not found over CDP');
+    harnessTargetIds.set(wc.id, self.targetId);
+    wc.once('destroyed', () => harnessTargetIds.delete(wc.id));
+    return { targetId: self.targetId, webContentsId: wc.id };
+  } finally { if (!wasAttached) { try { wc.debugger.detach(); } catch {} } }
+});
 // browser_run: start a script on the page, wait for one that is going, or stop it (browser-run.js).
 ipcMain.handle('browser:run', async (event, target, req = {}) => {
   const wc = resolveAgentGuest(event, target);
@@ -2687,7 +2720,7 @@ async function captureBrowserPageNow(event, target, opts = {}) {
   // Back/forward and fast navigations briefly race Viz surface swap (UnknownVizError /
   // unavailable display surface / empty frame); retry up to 3 times with 30ms backoff.
   // A wedged guest makes capturePage hang forever: bound the whole capture by a deadline.
-  const timeoutMs = Math.max(1000, Math.min(60000, Number.isFinite(Number(opts?.timeoutMs)) && opts.timeoutMs !== undefined ? Number(opts.timeoutMs) : 12000));
+  const timeoutMs = Math.max(1000, Math.min(60000, Number.isFinite(Number(opts?.timeoutMs)) && opts.timeoutMs !== undefined ? Number(opts.timeoutMs) : 5000));
   // Viewport/DPR probe fired NOW (guest-side, concurrent with capture+encode in
   // main) instead of as a sequential round-trip after the encode. The 600ms
   // race is applied at AWAIT time below (not from creation): capture retries
@@ -2696,29 +2729,23 @@ async function captureBrowserPageNow(event, target, opts = {}) {
   const vpPromise = typeof wc.executeJavaScript === 'function'
     ? wc.executeJavaScript('({ w: window.innerWidth, h: window.innerHeight, dpr: window.devicePixelRatio || 1 })').catch(() => null)
     : Promise.resolve(null);
-  let deadline = Date.now() + timeoutMs;
-  let timeoutRetried = false;
+  const deadline = Date.now() + timeoutMs;
   let img;
   for (let attempt = 0; ; attempt++) {
     const remain = deadline - Date.now();
     if (remain <= 0) throw new Error(`Screenshot timed out after ${timeoutMs}ms`);
     try {
-      img = await Promise.race([
-        captureRect ? wc.capturePage(captureRect) : wc.capturePage(),
-        new Promise((_, rej) => setTimeout(() => rej(new Error(`Screenshot timed out after ${timeoutMs}ms`)), remain)),
-      ]);
+      // A copy request can get stuck while the page isn't being painted. Asking again after a forced
+      // repaint usually answers at once, so ask anew every second and take whichever comes first.
+      img = await new Promise((resolve, reject) => {
+        const ask = () => { (captureRect ? wc.capturePage(captureRect) : wc.capturePage()).then(v => { stop(); resolve(v); }, err => { stop(); reject(err); }); };
+        const again = setInterval(() => { try { wc.invalidate?.(); ask(); } catch {} }, 1000);
+        const timer = setTimeout(() => { stop(); reject(new Error(`Screenshot timed out after ${timeoutMs}ms`)); }, remain);
+        const stop = () => { clearInterval(again); clearTimeout(timer); };
+        try { ask(); } catch (err) { stop(); reject(err); }
+      });
       if (!img.isEmpty() || attempt >= 3) break;
     } catch (err) {
-      // One timeout retry at half budget and reduced size: a transiently wedged
-      // surface often recovers; a truly wedged guest then fails degraded-fast
-      // instead of hanging the agent for the full budget twice over.
-      if (/Screenshot timed out/.test(err?.message || '') && !timeoutRetried) {
-        timeoutRetried = true;
-        maxWidth = Math.max(100, Math.floor(maxWidth / 2));
-        deadline = Date.now() + Math.floor(timeoutMs / 2);
-        await new Promise(r => setTimeout(r, Math.min(300, Math.max(0, deadline - Date.now()))));
-        continue;
-      }
       if (/Screenshot timed out/.test(err?.message || '')) throw err;
       if (attempt >= 3 || !/UnknownVizError|display surface not available/i.test(err?.message || '')) throw err;
     }
@@ -2739,7 +2766,7 @@ async function captureBrowserPageNow(event, target, opts = {}) {
   } catch { guestVp = null; }
   // A full-page shot comes out at one image pixel per CSS pixel, whatever the page zoom or display scale: agents
   // read a position off the picture and click it. (Very wide pages, and an explicit maxWidth, still scale down.)
-  if (!captureRect && opts?.maxWidth === undefined && !timeoutRetried && guestVp && guestVp.w >= 100) maxWidth = Math.min(1440, guestVp.w);
+  if (!captureRect && opts?.maxWidth === undefined && guestVp && guestVp.w >= 100) maxWidth = Math.min(1440, guestVp.w);
   if (orig.width > maxWidth || (guestVp && orig.width < maxWidth && maxWidth === guestVp.w && !captureRect && opts?.maxWidth === undefined)) img = img.resize({ width: maxWidth, quality: 'good' });
   let sz = img.getSize();
   let buf = format === 'png' ? img.toPNG() : img.toJPEG(quality);
@@ -3143,7 +3170,7 @@ app.whenReady().then(async () => {
   }
   if (cliArgs.cmd === 'attach') {
     if (headlessAttach(cliArgs)) {
-      try { agentControl = await startAgentControl({ directory: path.join(CONFIG_DIR, 'control'), dispatch: dispatchAgentRequest }); }
+      try { agentControl = await startAgentControl({ directory: path.join(CONFIG_DIR, 'control'), dispatch: dispatchAgentRequest, cdpPort: cdpPort() }); }
       catch (err) { console.error('[agent-control]', err); }
       createWindow();
   require('./claude-voice').setupClaudeVoice({ ipcMain, dir: path.join(CONFIG_DIR, 'voice'), env: () => providers.envFor('claude', terminalEnv()) });
@@ -3192,7 +3219,7 @@ app.whenReady().then(async () => {
   const startDeferredBootTasks = () => {
     if (deferredBootStarted) return;
     deferredBootStarted = true;
-    startAgentControl({ directory: path.join(CONFIG_DIR, 'control'), dispatch: dispatchAgentRequest })
+    startAgentControl({ directory: path.join(CONFIG_DIR, 'control'), dispatch: dispatchAgentRequest, cdpPort: cdpPort() })
       .then(ctl => { agentControl = ctl; })
       .catch(err => console.error('[agent-control]', err));
     try { if (JSON.parse(fs.readFileSync(path.join(CONFIG_DIR, 'mobile.json'), 'utf8')).enabled !== false) loadMobile(); }
@@ -3238,6 +3265,7 @@ app.whenReady().then(async () => {
         if (host && !host.isDestroyed()) host.send('browser:audible', wc.id, e.audible);
       });
       wc.on('zoom-changed', (_e, dir) => zoomBy(dir === 'in' ? 0.5 : -0.5));
+      wc.on('before-mouse-event', event => blockedGuestMouseGuard(wc, event));
       wc.on('before-input-event', (event, input) => {
         if (blockedGuestKeyGuard(wc, event, input)) return;
         if (_browserInputMod?.isAgentInputActive(wc)) return;
@@ -3285,6 +3313,7 @@ app.on('window-all-closed', () => {
 });
 
 app.on('will-quit', () => {
+  require('./agent-login').cancel();
   if (agentControl) agentControl.close();
   ipcMain.emit('terminal:kill-all');
   if (_cliTempProfile) {

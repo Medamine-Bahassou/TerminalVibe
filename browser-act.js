@@ -26,7 +26,22 @@
       let seen = 0, synced = 0, wake = null;
       const onUp = e => { if (e.isTrusted) { seen++; wake?.(); } };
       for (const type of ['pointerup', 'keyup']) win.addEventListener(type, onUp, { capture: true, passive: true });
-      win.__tvSettle = ({ ups = 0, frame = false } = {}) => new Promise(resolve => {
+      // quiet: also wait until the page stops adding and removing elements (a menu opening, a list
+      // coming in), so the read after a step shows its result and nobody has to guess a pause.
+      const quietDown = () => new Promise(resolve => {
+        const start = Date.now();
+        let timer = 0;
+        const done = () => { clearTimeout(timer); obs.disconnect(); resolve(); };
+        const arm = ms => { clearTimeout(timer); timer = setTimeout(done, Math.min(ms, Math.max(0, start + 2000 - Date.now()))); };
+        // Text-only changes don't count: a clock or a counter never stops.
+        const obs = new win.MutationObserver(list => {
+          if (list.some(m => m.type === 'attributes' || [...m.addedNodes, ...m.removedNodes].some(n => n.nodeType === 1))) arm(300);
+        });
+        obs.observe(doc, { childList: true, subtree: true, attributes: true, attributeFilter: ['hidden', 'aria-expanded', 'aria-hidden', 'aria-busy', 'open'] });
+        arm(600); // a server answer takes a moment; missing it costs the agent a whole extra call
+      });
+      win.__tvSettle = ({ quiet = false, ...input } = {}) => quiet ? handledInput(input).then(quietDown) : handledInput(input);
+      const handledInput = ({ ups = 0, frame = false } = {}) => new Promise(resolve => {
         const target = synced + ups;
         let done = false;
         const timer = setTimeout(() => finish(), ups ? 40 : 25);
@@ -914,9 +929,19 @@
       return {};
     }
 
-    function bringIntoView(el, force = false) {
+    // The point that gets clicked (measure) has to be on screen, not just an edge of the element.
+    function bringIntoView(el, force = false, offset = null) {
       const r = el.getBoundingClientRect();
-      const inView = r.bottom > 0 && r.right > 0 && r.top < win.innerHeight && r.left < win.innerWidth;
+      const x = r.left + r.width / 2 + (Number(offset?.x) || 0), y = r.top + r.height / 2 + (Number(offset?.y) || 0);
+      let inView = x >= 0 && y >= 0 && x < win.innerWidth && y < win.innerHeight;
+      // Scrolled out of a list or panel: on screen by its numbers, but hidden, and the click would land elsewhere.
+      for (let p = el.parentElement; inView && p && p !== doc.body && p !== doc.documentElement; p = p.parentElement) {
+        const cs = win.getComputedStyle(p);
+        if (cs.position === 'fixed') break;
+        if (cs.overflowX === 'visible' && cs.overflowY === 'visible') continue;
+        const c = p.getBoundingClientRect();
+        inView = x >= c.left && y >= c.top && x < c.right && y < c.bottom;
+      }
       if (force || !inView) {
         el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
         follow.movingUntil = nowMs() + 200;
@@ -991,7 +1016,7 @@
       if (action === 'drag' && Array.isArray(act.points) && act.points.length >= 2) {
         const first = resolveTarget(act.points[0]);
         if (first.error) return { found: false, reason: `${first.error} (points[0])`, ...state() };
-        if (first.el) bringIntoView(first.el);
+        if (first.el) bringIntoView(first.el, false, first.offset);
         const pr = resolvePointsList(act.points);
         if (pr.error) return { found: false, reason: pr.error, ...state() };
         resolvedPoints = pr.points;
@@ -1008,7 +1033,7 @@
       }
       const { el, point, offset, error } = resolveTarget();
       if (error) return { found: false, reason: error, ...state() };
-      const preRect = el ? bringIntoView(el) : null;
+      const preRect = el ? bringIntoView(el, false, offset) : null;
       const at = el ? measure(el, true, offset, preRect) : null;
       const x = at?.x ?? point?.x ?? inp.x ?? vw / 2;
       const y = at?.y ?? point?.y ?? inp.y ?? vh / 2;
@@ -1030,7 +1055,9 @@
           coveredBy = { tag: top.tagName.toLowerCase(), label: top.tagName === 'IFRAME' ? String(top.title || top.src || '').slice(0, 120) : labelOf(top) };
         }
       }
-      const aimEl = el || ((action === 'type' || action === 'paste' || action === 'press') ? active : deepElementFromPoint(x, y));
+      // Text aimed at a point is clicked in first: the field (or frame) there counts, not what has the focus now.
+      const typing = action === 'type' || action === 'paste', under = !el && (point || !typing) ? deepElementFromPoint(x, y) : null;
+      const aimEl = el || (action === 'press' || (typing && !(under && (under.tagName === 'IFRAME' || isEditable(under) || under.type === 'password'))) ? active : under);
       const isPassword = !!(aimEl && aimEl.tagName === 'INPUT' && aimEl.type === 'password');
       const editable = isEditable(aimEl);
       const specialValue = usesDomValueSetter(aimEl);
@@ -1047,13 +1074,13 @@
         } else if (act.appendCaret) {
           placeCaretAtEnd(el);
         }
-      } else if (act.selectAllOnFocus && aimEl && !isPassword && isEditable(aimEl) && !specialValue) {
+      } else if (act.selectAllOnFocus && aimEl && aimEl === active && !isPassword && isEditable(aimEl) && !specialValue) {
         if (aimEl.isContentEditable) {
           preSelected = !!doc.execCommand?.('selectAll', false, null);
         } else if (typeof aimEl.select === 'function') {
           try { aimEl.select(); preSelected = true; } catch {}
         }
-      } else if (act.appendCaret && aimEl && !isPassword && isEditable(aimEl)) {
+      } else if (act.appendCaret && aimEl && aimEl === active && !isPassword && isEditable(aimEl)) {
         placeCaretAtEnd(aimEl);
       }
       if (act.trackSubmit && aimEl?.form) {

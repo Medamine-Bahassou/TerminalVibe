@@ -89,6 +89,7 @@ app.whenReady().then(async () => {
     const findTermById = id => id === entry.id ? {term:entry, ws:workspace} : id === chatEntry.id ? {term:chatEntry, ws:workspace} : null;
     const getWorkspaceTerminals = ws => ws.terminals;
     const activateWorkspace = () => {}; const activateTerminal = () => {}; const activateChatPanelTab = p => { p.hidden = false; p._activated = (p._activated || 0) + 1; };
+    const chatPanelWebPages = t => t._panelPages || [t._panelPage].filter(Boolean);
     const chatPanelWebPage = (t, tabId) => { const pages = t._panelPage ? (t._panelPages || [t._panelPage]) : []; if (tabId) { const byId = pages.find(p => p._webTabId === tabId) || null; if (byId && byId.hidden) activateChatPanelTab(byId); return byId; } return pages.find(p => !p.hidden) || pages[0] || null; };
     const chatPanelWebUrl = t => t._panelPage ? 'https://example.com/shop' : null;
     const openChatBrowserPanel = (t, url) => { t._opened = url; t._panelPage = panelPage; return panelPage; };
@@ -353,13 +354,16 @@ app.whenReady().then(async () => {
     check(!fastOutside.acted && fastOutside.outOfViewport && /outside/.test(fastOutside.reason || ''), 'fast-path out-of-viewport not flagged: ' + JSON.stringify(fastOutside));
     const fastBatch = await act({steps:[{action:'click', target:{x:99999, y:10}}, {action:'click', target:{x:cvMid.x, y:cvMid.y}}]});
     check(fastBatch.ok === false && fastBatch.failedIndex === 0, 'fast batch did not abort on out-of-viewport step: ' + JSON.stringify(fastBatch));
-    // Ref targets from the earlier snapshot convert to points and coalesce into
-    // ONE fast-native batch IPC (stub records a single 'batch' op for 3 clicks).
+    // Refs aim at the element where it is now; only fast:true uses the points of the earlier snapshot, as
+    // ONE native batch IPC (stub records a single 'batch' op for 3 clicks).
     window.__fastOps.length = 0;
     const refBatch = await act({ steps: [
       { action:'click', target:{ref:goRef} }, { action:'click', target:{ref:goRef} }, { action:'click', target:{ref:goRef} },
     ] });
-    check(refBatch.ok && refBatch.results.every(r => r.hit?.tag === 'button'), 'Ref batch did not take the fast-native point path: ' + JSON.stringify(refBatch.results));
+    check(refBatch.ok && refBatch.results.every(r => r.hit?.tag === 'button'), 'Ref batch missed its button: ' + JSON.stringify(refBatch.results));
+    window.__fastOps.length = 0;
+    const fastRefs = await act({ fast: true, steps: [1, 2, 3].map(() => ({ action:'click', target:{ref:goRef} })) });
+    check(fastRefs.ok, 'fast ref batch failed: ' + JSON.stringify(fastRefs));
     check(window.__fastOps.filter(op => op === 'batch').length === 1 && window.__fastOps.length === 1, 'Ref batch was not one coalesced browserInput batch: ' + JSON.stringify(window.__fastOps));
     delete window.electronAPI;
     // inspect/dryRun resolve without dispatching: counter must not move.
