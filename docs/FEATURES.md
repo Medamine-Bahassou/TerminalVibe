@@ -53,7 +53,7 @@
 | Feature | Behavior | Key File(s) | Regression Test Idea |
 |---|---|---|---|
 | Terminal creation (lazy xterm) | `ensureTerminal` creates xterm + addons on first use, replays buffered PTY output; WebGL attached only while visible (Chromium ~16 context cap), parked on `visibilitychange` | `app.js:5525,4565` | Open >16 tabs quickly: newest not blank; background tab output buffered then flushed |
-| PTY spawn (Electron) | `terminal:create` → `pty.spawn(xterm-256color)`; cwd resolution: inherit-from-pane pid → requested (trim quotes, `~/` expand, must be dir else `$HOME`) → home; output coalesced (first chunk immediate, 5 ms/32 KB batches) with `pty-flow` ack accounting — every chunk must be acked or PTY stalls | `electron/main.js:1942-2038`; `electron/pty-flow.js` | Flood output (`yes`): no dropped bytes, ack totals match; bad cwd → home |
+| PTY spawn (Electron) | `terminal:create` → `pty.spawn(xterm-256color)`; cwd resolution: inherit-from-pane pid → requested (trim quotes, `~/` expand, must be dir else `$HOME`) → home; output coalesced (first chunk immediate, 5 ms/32 KB batches) with `pty-flow` ack accounting — every chunk must be acked or PTY stalls. While the renderer is behind, plain lines that later ones push out of the scrollback are dropped before they are sent. At launch the visible plain shells start before the page is built (`startShellsEarly`), held until the page claims them | `electron/main.js:1942-2038`; `electron/pty-flow.js` | Flood output (`yes`): final screen + scrollback identical to unskipped output, Ctrl+C immediate; bad cwd → home |
 | Browser-mode PTY | WebSocket `ws://127.0.0.1:7681`, binary frames `[36-byte termId][bytes]`, JSON control frames | `server.js`; `ARCHITECTURE.md:80-85` | `npm start` mode: create/write/resize/close parity with Electron |
 | POSIX shells | Parsed from `/etc/shells`, deduped by basename, non-interactive filtered (`nologin,false,git-shell,tmux,screen,rbash,systemd-home-fallback-shell`), must exist | `electron/shells.js:6,49-60` | Fake `/etc/shells` with dupes/non-interactive/missing → only valid interactive shells listed |
 | Windows shells | PowerShell 5.1, pwsh 7, cmd (`%ComSpec%`), Git Bash (3 candidate paths, first existing) — filtered by existence | `electron/shells.js:26-47` | Machine without pwsh/Git: entries absent, no broken menu items |
@@ -469,7 +469,7 @@ Walks the asar header; SHA-256 of every extracted file must equal its recorded i
 
 ### 4. Automated Tests & Benchmarks Inventory
 
-**99 `scripts/test-*.js|mjs` + 4 `scripts/bench-*.js` + 12 self-testing `electron/*.js`** (`if (require.main === module)`). Most renderer tests run the real `app.js` in isolated headless Chromium/Electron with temp homedirs — never the user's `~/.terminalvibe`. `npm test` = 20 script tests + 9 electron self-tests (§4.3); named subsets (`test:sessions|boot|browser|chat|files|servers|history|clipboard|rendering|zoom|images`) add more. Everything else is run manually by path.
+**100 `scripts/test-*.js|mjs` + 5 `scripts/bench-*.js` + 12 self-testing `electron/*.js`** (`if (require.main === module)`). Most renderer tests run the real `app.js` in isolated headless Chromium/Electron with temp homedirs — never the user's `~/.terminalvibe`. `npm test` = 20 script tests + 9 electron self-tests (§4.3); named subsets (`test:sessions|boot|browser|chat|files|servers|history|clipboard|rendering|zoom|images`) add more. Everything else is run manually by path.
 
 ### 4.1 Script tests by feature
 | Feature area | Tests |
@@ -484,13 +484,14 @@ Walks the asar header; SHA-256 of every extracted file must equal its recorded i
 | Agents/CLI/providers | `test-cli` (main.js grammar/YAML in a vm), `test-agent-control` (incl. spawns real `server.js`), `test-delegate-mcp`, `test-mcp-front` (Windows, needs `npm run build:win-helper`), `test-claude-voice` (fake Claude TUI), `test-opencode-models-cache`, `test-pulls-page` |
 | Infra/API | `test-servers`, `test-task-manager`, `test-finish-notify`, `test-secrets`, `test-skills`, `test-settings-sync`, `test-clipboard-history` |
 | Usage | `test-usage-meter`, `test-usage-display`, `test-usage-cache` |
-| UI/settings/privacy | `test-boot` (real Electron boot past splash, isolated config), `test-settings-dropdown`, `test-color-scheme`, `test-theme-import`, `test-tooltips`, `test-ui-animations`, `test-email-blur`, `test-work-usernames`, `test-private-copy`, `test-openui` (fence/action shape, no DOM) |
+| UI/settings/privacy | `test-boot` (real Electron boot past splash, isolated config), `test-early-shells`, `test-settings-dropdown`, `test-color-scheme`, `test-theme-import`, `test-tooltips`, `test-ui-animations`, `test-email-blur`, `test-work-usernames`, `test-private-copy`, `test-openui` (fence/action shape, no DOM) |
 | Mobile & packaging | `test-mobile-server` (token auth, ETag 304, JSON-only renderer calls incl. injection strings, image path guard, `/term/` `TV_OPTS` escaping, `newToken` rotation, `/openui/` allow-list), `test-package-integrity` (synthetic asar: valid accepted, corrupted rejected) |
 
 ### 4.2 Benchmarks (all manual, none in CI/`npm test`)
 | Bench | Measures |
 |---|---|
 | `bench-chat-switch.js` | Chat-tab switch latency in the real app; synthetic 400-msg transcripts (`TV_BENCH_MSGS`) or `TV_BENCH_REAL=1` copies `~/.terminalvibe` using the 2 heaviest real threads |
+| `bench-speed.js` | Speed of the real app, A/B against another checkout (`--base <dir> --runs N`): launch, output floods, typing echo, tabs, idle CPU, heavy chats. Off-screen KWin on the real GPU, throwaway HOME; `--my-shell` uses your own rc files. Run it alone |
 | `bench-app-ram.js` | App RAM by process type on the test-boot workload; `idle` mode = real app via dev server, ~15 s settle |
 | `bench-memory.js` | `threads` mode (main-process history caches, `--expose-gc`) / default renderer scrollback heap in headless Electron |
 | `bench-opts.js` | A/B micro-benchmarks for the low-perf pass: old vs new algorithm on identical inputs, median of trials (algorithmic work only, not FPS) |
