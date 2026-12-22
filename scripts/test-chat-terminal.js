@@ -192,6 +192,9 @@ function setup(segments, picks = { harness: 'claude', model: 'sonnet', effort: '
   assert.equal(sdk.tab._sdk.alive, false);
   assert.equal(sdk.state.starts.length, 1, 'the terminal view resumed the session in the CLI');
   // Chat-started Claude Code can read the threads folder (handoff.xml) without a permission prompt.
+  // Older Claude versions keep their own id; current and unlisted ones use the family alias.
+  const pickId = vm.runInContext('claudePickId', normal.context);
+  for (const [from, to] of [['claude-opus-4-8[1m]', 'claude-opus-4-8'], ['claude-haiku-4-5-20251001', 'claude-haiku-4-5'], ['claude-opus-5-6', 'opus'], ['sonnet', 'sonnet'], ['claude-opus-4-1', 'opus'], [undefined, undefined]]) assert.equal(pickId(from), to);
   const argv = vm.runInContext('CHAT_AGENTS', normal.context).claude.argv({ model: 'haiku', effort: 'low', access: 'default' }, 'sid', false, null, '/home/u/.terminalvibe/threads');
   assert.equal(argv[argv.indexOf('--add-dir') + 1], '/home/u/.terminalvibe/threads');
   // A permission prompt on the agent's screen becomes the chat's question card; a numbered list in a reply does not.

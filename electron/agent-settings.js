@@ -36,8 +36,6 @@ function tomlTop(text, key) {
     if (m) return m[1];
   }
 }
-// Claude model ids ("claude-opus-5-5") as the chat's family aliases.
-const claudeAlias = m => (m && String(m).match(/opus|sonnet|haiku|fable/i)?.[0].toLowerCase()) || m;
 const ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 function claudeSession(argv) {
   const id = flag(argv, ['--resume', '-r', '--session-id']);
@@ -53,7 +51,7 @@ function agentSettings(harness, argv = [], cwd = null, home = os.homedir(), env 
     const config = env.CLAUDE_CONFIG_DIR || path.join(home, '.claude');
     const files = [path.join(config, 'settings.json'), ...(cwd ? [path.join(cwd, '.claude', 'settings.json'), path.join(cwd, '.claude', 'settings.local.json')] : [])];
     const merged = Object.assign({}, ...files.map(readJson));
-    return { model: claudeAlias(flag(argv, ['--model']) || env.ANTHROPIC_MODEL || merged.model), effort: flag(argv, ['--effort']) || merged.effortLevel, ...claudeSession(argv) };
+    return { model: flag(argv, ['--model']) || env.ANTHROPIC_MODEL || merged.model, effort: flag(argv, ['--effort']) || merged.effortLevel, ...claudeSession(argv) };
   }
   if (harness === 'codex') {
     const toml = readText(path.join(env.CODEX_HOME || path.join(home, '.codex'), 'config.toml'));
@@ -82,7 +80,7 @@ if (require.main === module) {
   const env = {};
   const id = '01234567-1234-1234-1234-123456789abc', fresh = { sessionId: null, resumeLast: false };
   assert.deepEqual(agentSettings('claude', ['claude'], null, home, env), { model: 'opus', effort: 'medium', ...fresh });
-  assert.deepEqual(agentSettings('claude', ['claude', '--model=claude-sonnet-5', '--effort', 'high'], null, home, env), { model: 'sonnet', effort: 'high', ...fresh });
+  assert.deepEqual(agentSettings('claude', ['claude', '--model=claude-sonnet-5', '--effort', 'high'], null, home, env), { model: 'claude-sonnet-5', effort: 'high', ...fresh });
   assert.equal(agentSettings('claude', ['claude', '--resume', id], null, home, env).sessionId, id);
   assert.equal(agentSettings('claude', ['claude', '-c'], null, home, env).resumeLast, true);
   assert.deepEqual(agentSettings('codex', ['codex'], null, home, env), { model: 'gpt-5.6-luna', effort: 'high', ...fresh });

@@ -177,9 +177,18 @@ async function parseFile(file, parse, filter = null) {
   const all = grew ? (added.length ? hit.rows.concat(added) : hit.rows) : added;
   const rest = buf.subarray(cut);
   const tail = rest.length ? await parseRows(rest.toString(), filter) : [];
-  const result = parse(tail.length ? all.concat(tail) : all); // a last line without its newline still counts
+  // A resumable parser goes on from where the last read stopped, so a reply streaming into a long transcript costs
+  // its new rows only. One reader takes the state (a second one at the same time parses the whole list), and a
+  // half-written last line is never parsed into it.
+  let state = null, result;
+  if (parse.resumable && !tail.length) {
+    state = grew && hit.state || null;
+    if (state) hit.state = null;
+    const more = state ? added : all;
+    result = parse(more, state ||= claudeState());
+  } else result = parse(tail.length ? all.concat(tail) : all); // a last line without its newline still counts
   parsed.delete(file);
-  parsed.set(file, { size: st.size, mtimeMs: st.mtimeMs, ino: st.ino, parse, filter, rows: all, rest, result });
+  parsed.set(file, { size: st.size, mtimeMs: st.mtimeMs, ino: st.ino, parse, filter, rows: all, rest, result, state });
   let bytes = 0;
   for (const e of parsed.values()) bytes += e.size;
   for (const [k, e] of parsed) {
@@ -230,21 +239,28 @@ function taskNotification(text) {
     status: status === 'completed' ? 'completed' : status === 'failed' ? 'failed' : 'stopped' };
 }
 // side: a subagent's own transcript (subagents/agent-<id>.jsonl), whose rows are all sidechain rows.
-function parseClaude(list, side = false) {
-  const items = [], tools = new Map(), queued = [], ended = new Set();
+// st: where an earlier call on the same transcript stopped (parseFile); its items are the same objects, updated in place.
+const claudeState = () => ({ items: [], tools: new Map(), queued: [], ended: new Set() });
+// The agent of a subagent call Claude started itself. delegatedSubagents puts one (with a harness) on delegate_task
+// calls after parsing: rows read later must not treat those as Claude's own.
+const ownAgent = call => call?.agent && !call.agent.harness ? call.agent : null;
+const finishedByMeta = new WeakSet(); // agents claudeSubagents marked completed: the transcript's own status still wins
+function parseClaude(list, side = false, st = claudeState()) {
+  const { items, tools, queued, ended } = st;
   // A background task ended: the line where it happened (role "event", a turn of its own) and its call's status.
   const onNotification = (n, ts) => {
     if (!n || ended.has(n.taskId || n.toolUseId)) return; // Claude can log one twice (queued, then as a turn)
     ended.add(n.taskId || n.toolUseId);
     const call = n.toolUseId && tools.get(n.toolUseId);
     if (call?.bg) Object.assign(call.bg, { status: n.status, summary: n.summary, endedAt: ts });
-    if (call?.agent && call.agent.status === 'running') call.agent.status = n.status === 'stopped' ? 'stopped' : n.status;
+    const agent = ownAgent(call);
+    if (agent && (agent.status === 'running' || finishedByMeta.delete(agent))) agent.status = n.status === 'stopped' ? 'stopped' : n.status;
     if (!call && !n.summary) return; // a task this transcript says nothing else about: no line to show
     // Arriving between tool steps, it was queued while the agent worked: part of that turn, not a turn of its own.
     const prev = items[items.length - 1];
     const inTurn = !!prev && (prev.role === 'tool' || prev.role === 'thinking' || (prev.role === 'event' && prev.inTurn));
-    items.push({ role: 'event', ...(inTurn ? { inTurn } : {}), kind: call?.agent ? 'agent' : 'bg', status: n.status, text: n.summary || 'Background task ended',
-      title: call?.bg?.description || call?.agent?.description || '', command: call?.bg?.command || '', ts });
+    items.push({ role: 'event', ...(inTurn ? { inTurn } : {}), kind: agent ? 'agent' : 'bg', status: n.status, text: n.summary || 'Background task ended',
+      title: call?.bg?.description || agent?.description || '', command: call?.bg?.command || '', ts });
   };
   for (const row of list) {
     // A message sent while Claude was working (a steer) is recorded only as a queued_command attachment, never as
@@ -333,7 +349,8 @@ function parseClaude(list, side = false) {
           item.bg.taskId = row.toolUseResult?.backgroundTaskId || /with ID: ([\w-]+)/.exec(item.output)?.[1] || null;
           item.bg.file = /Output is being written to: (\S+\.output)\b/.exec(item.output)?.[1] || null;
         }
-        if (item.agent) {
+        if (ownAgent(item)) {
+          finishedByMeta.delete(item.agent);
           const r = row.toolUseResult && typeof row.toolUseResult === 'object' ? row.toolUseResult : {};
           // The report without Claude Code's own wrapper tags; a background agent's launch notice says it still runs.
           if (Array.isArray(r.content)) item.output = r.content.map(c => String(c?.text || '')).filter(t => t && !t.trimStart().startsWith('<')).join('\n').trim();
@@ -356,7 +373,8 @@ function parseClaude(list, side = false) {
       .filter(b => b?.type === 'image' && b.source?.type === 'base64' && IMG_EXT[b.source.media_type] && typeof b.source.data === 'string')
       .map(b => ({ mediaType: b.source.media_type, data: b.source.data })));
   }
-  return items;
+  // A new list each time: callers tell "changed" by its identity, and a later read keeps adding to st.items.
+  return Object.assign(items.slice(), items.session && { session: items.session }, items.last && { last: items.last });
 }
 
 function parseCodex(list) {
@@ -478,14 +496,16 @@ async function claudeSegment({ sessionId, cwd, since, exclude = [], subagent }, 
     await claudeSubagents(items, dir);
     return { sessionId, items };
   }
-  const items = await parseFile(file, parseClaude, isClaudeRow);
+  const items = await parseFile(file, parseMain, isClaudeRow);
   // Subagent rows and background-command tails touch disjoint items: read both at once.
   await Promise.all([claudeSubagents(items, dir), backgroundTails(items)]);
   const bgFiles = items.filter(x => x.bg?.status === 'running' && x.bg.file).map(x => fileStamp(x.bg.file));
   const src = { files: [...(await Promise.all([fileStamp(file), dirStamp(dir)])), ...(await Promise.all(bgFiles))] };
   return { sessionId, items, ...(items.last ? { ctx: claudeContext(items.last, items.session) } : {}), _src: src };
 }
-const parseSidechain = list => parseClaude(list, true);
+const parseSidechain = (list, st) => parseClaude(list, true, st);
+const parseMain = (list, st) => parseClaude(list, false, st);
+parseSidechain.resumable = parseMain.resumable = true;
 // A running background command's latest output (Claude Code writes it to <session>/tasks/<id>.output): the last
 // lines, re-read on each history read while it runs (the transcript itself doesn't change meanwhile).
 async function backgroundTails(items) {
@@ -551,7 +571,7 @@ async function claudeSubagents(items, dir) {
     const meta = metas.get(agent.toolUseId);
     if (!meta) return;
     agent.model ||= meta.model || null;
-    if (agent.status === 'running' && meta.finished) agent.status = 'completed';
+    if (agent.status === 'running' && meta.finished) { agent.status = 'completed'; finishedByMeta.add(agent); }
     // The row shows the latest step; the steps themselves open in the subagent's own thread.
     try {
       const all = await parseFile(meta.file, parseSidechain, isClaudeRow), x = all.length > 1 ? all.at(-1) : null; // [0] is the prompt
@@ -869,6 +889,7 @@ const DELEGATE_NAMES = { codex: 'Codex', claude: 'Claude Code', opencode: 'OpenC
 // A run still marked running whose process is gone (TerminalVibe or the agent was killed) was stopped.
 const alive = pid => { if (!Number.isInteger(pid) || pid <= 1) return false; try { process.kill(pid, 0); return true; } catch (err) { return err.code === 'EPERM'; } };
 const delegateHarness = h => { const k = String(h || '').trim().toLowerCase().replace(/[\s_]+/g, '-'); return { codex: 'codex', claude: 'claude', 'claude-code': 'claude', opencode: 'opencode', 'open-code': 'opencode' }[k] || null; };
+const rawOutputs = new WeakMap(); // call -> its output as recorded and as shown: items are read again, the session line only once
 async function delegatedSubagents(items, home) {
   // Some harnesses record the tool input as a JSON string (and may spell the harness "Codex"): normalize both
   // before filtering, or the row (and its model) is dropped entirely.
@@ -892,7 +913,8 @@ async function delegatedSubagents(items, home) {
   // A finished call names its session in its result: that run. A call still running: the earliest run started
   // after it that no other call has, in the order the calls were made.
   const claimed = new Set();
-  const sessionOf = x => typeof x.output === 'string' ? /^\[[^\]\n]+ session ([^\s\]·]+)[^\]\n]*\]\n/.exec(x.output)?.[1] || null : null;
+  const raw = x => { const r = rawOutputs.get(x); return r && r.shown === x.output ? r.raw : x.output; };
+  const sessionOf = x => typeof raw(x) === 'string' ? /^\[[^\]\n]+ session ([^\s\]·]+)[^\]\n]*\]\n/.exec(raw(x))?.[1] || null : null;
   const pick = new Map();
   for (const x of calls) {
     const sid = sessionOf(x), run = sid && runsOf.get(delegateKey(x.input.harness, x.input.prompt.trim())).find(r => !claimed.has(r) && r.sessionId === sid);
@@ -916,7 +938,8 @@ async function delegatedSubagents(items, home) {
   await Promise.all(calls.map(async (x, n) => {
     const { harness, prompt, description, model } = x.input;
     const run = pick.get(x) || null;
-    const sid = sessionOf(x);
+    const sid = sessionOf(x), rawOutput = raw(x);
+    if (x.output !== rawOutput) x.output = rawOutput;
     if (typeof x.output === 'string') x.output = x.output.replace(/^\[[^\]\n]+ session [^\]\n]+\]\n/, '').replace(/\n\[terminalvibe subagent [^\]\n]+\]\s*$/, ''); // the report, without its session line / run footer
     const runStatus = run?.status === 'running' && !alive(run.pid) ? 'stopped' : run?.status;
     // A background delegate_task call returned at once with a started-marker: while its run goes it has no
@@ -932,6 +955,7 @@ async function delegatedSubagents(items, home) {
       // outcome is still the output once the call itself has none.
       x.output = runStatus === 'completed' ? run.report || '' : `The subagent failed: ${run.error || 'failed'}`;
     }
+    rawOutputs.set(x, { raw: rawOutput, shown: x.output });
     // delegate_task reports a failed/stopped run as plain output text (some harnesses never flag the call error),
     // and a launch that failed before spawn leaves no run file at all: read the status out of the text.
     const failedText = /^The subagent failed:/.test(x.output || ''), stoppedText = /^The subagent failed: Stopped\b/.test(x.output || '');
@@ -1083,7 +1107,19 @@ const fileExists = p => fs.promises.access(p).then(() => true, () => false);
 
 // Refresh a thread's folder from the agents' transcripts and return its full history.
 // A session whose transcript is gone (deleted, cleaned up) keeps the copy saved earlier.
-async function syncThreadInner(meta = {}, home = os.homedir(), root = threadsRoot(home)) {
+// polled: the chat's 1s refresh. Its saved copy is written at most every SAVE_EVERY while a reply streams (it is a copy
+// of the transcripts, megabytes long); everything else (opening, handoff, fork, search) writes right away.
+const SAVE_EVERY = 10000;
+const lateSaves = new Map(); // dir -> { timer, save }
+function saveLater(dir, meta, home, root) {
+  const save = () => { const s = lateSaves.get(dir); if (s) clearTimeout(s.timer); lateSaves.delete(dir); return syncThread(meta, home, root).catch(() => {}); };
+  const old = lateSaves.get(dir);
+  if (old) { old.save = save; return; }
+  const entry = { save, timer: setTimeout(() => entry.save(), SAVE_EVERY) };
+  entry.timer.unref?.();
+  lateSaves.set(dir, entry);
+}
+async function syncThreadInner(meta = {}, home = os.homedir(), root = threadsRoot(home), polled = false) {
   const dir = threadDir(meta.id, root);
   const segs = (Array.isArray(meta.segments) ? meta.segments : []).slice(-20);
   const savedRec = await readSavedRecord(dir);
@@ -1161,6 +1197,7 @@ async function syncThreadInner(meta = {}, home = os.homedir(), root = threadsRoo
     return merged;
   }
   if (prior?.metadata !== metadata || !items.every((list, i) => list === prior.items[i] || (!list.length && !prior.items[i].length))) {
+    if (polled && prior && Date.now() - prior.at < SAVE_EVERY) { saveLater(dir, meta, home, root); return merged; }
     const cleanSegments = merged.map(({ unsupported, ...s }) => s);
     const hasSources = Object.keys(sources).length > 0;
     const history = JSON.stringify(hasSources ? { segments: cleanSegments, sources } : { segments: cleanSegments });
@@ -1197,7 +1234,7 @@ async function syncThreadInner(meta = {}, home = os.homedir(), root = threadsRoo
       } catch {}
     }
     if (written.size >= HISTORY_CACHE_LIMIT) written.delete(written.keys().next().value);
-    written.set(dir, { metadata, items, historyHash, threadExists: true });
+    written.set(dir, { metadata, items, historyHash, threadExists: true, at: Date.now() });
   }
   return merged;
 }
@@ -1205,8 +1242,8 @@ async function syncThreadInner(meta = {}, home = os.homedir(), root = threadsRoo
 // Serialize syncs and deletes per thread folder: a delete landing mid-sync used to either
 // resurrect the folder (sync rewrote it after the rm) or reject with ENOENT (rm between mkdir
 // and the writes). Queued, the delete runs only once the in-flight sync has finished writing.
-async function syncThread(meta = {}, home = os.homedir(), root = threadsRoot(home)) {
-  return enqueueThreadDir(threadDir(meta.id, root), () => syncThreadInner(meta, home, root));
+async function syncThread(meta = {}, home = os.homedir(), root = threadsRoot(home), polled = false) {
+  return enqueueThreadDir(threadDir(meta.id, root), () => syncThreadInner(meta, home, root, polled));
 }
 
 function latestItems(segments, budget) {
@@ -1252,10 +1289,31 @@ async function threadHistoryPreview(meta, home = os.homedir(), root = threadsRoo
 }
 
 const historyReads = new Map();
-async function threadHistoryWithRev(meta, home = os.homedir(), root = threadsRoot(home)) {
+// What an item looked like when it was last sent. Items are updated in place (a tool's output, a subagent's latest
+// step), so nested objects are kept as JSON; a diff (files) never changes once set.
+const itemSnap = it => {
+  const o = {};
+  for (const k in it) { const v = it[k]; o[k] = v && typeof v === 'object' && k !== 'files' ? JSON.stringify(v) : v; }
+  return o;
+};
+const sameSnap = (a, b) => {
+  const keys = Object.keys(b);
+  return keys.length === Object.keys(a).length && keys.every(k => k in a && (a[k] === b[k]
+    || (k === 'files' && JSON.stringify(a[k]) === JSON.stringify(b[k]))));
+};
+// For each item, the revision it last changed in: a reader that has revision R only needs the items changed since.
+function trackItems(prev, merged, rev) {
+  const shape = JSON.stringify(merged.map(s => [s.harness, s.since ?? null]));
+  const from = prev?.shape === shape ? prev : null;
+  return { shape, since: from ? from.since : rev, track: merged.map((s, i) => s.items.map((it, j) => {
+    const snap = itemSnap(it), old = from?.track[i][j];
+    return old && sameSnap(old.snap, snap) ? old : { snap, rev };
+  })) };
+}
+async function threadHistoryWithRev(meta, home = os.homedir(), root = threadsRoot(home), polled = false) {
   const key = JSON.stringify([root, home, meta]);
   if (historyReads.has(key)) return historyReads.get(key);
-  const result = syncThread(meta, home, root).then(merged => {
+  const result = syncThread(meta, home, root, polled).then(merged => {
     const dir = threadDir(meta.id, root);
     const prev = latestHistoryCache.get(dir);
     const items = merged.map(s => s.items);
@@ -1267,7 +1325,7 @@ async function threadHistoryWithRev(meta, home = os.homedir(), root = threadsRoo
     const segments = merged;
     const rev = ++historyRevSeq;
     if (latestHistoryCache.size >= HISTORY_CACHE_LIMIT) latestHistoryCache.delete(latestHistoryCache.keys().next().value);
-    latestHistoryCache.set(dir, { rev, metaKey: key, segMeta, items, segments });
+    latestHistoryCache.set(dir, { rev, metaKey: key, segMeta, items, segments, ...trackItems(prev, segments, rev) });
     return { rev, segments };
   }).finally(() => historyReads.delete(key));
   historyReads.set(key, result);
@@ -1276,10 +1334,16 @@ async function threadHistoryWithRev(meta, home = os.homedir(), root = threadsRoo
 async function threadHistory(meta, home = os.homedir(), root = threadsRoot(home)) {
   return (await threadHistoryWithRev(meta, home, root)).segments;
 }
-async function threadHistorySince(meta, rev, home = os.homedir(), root = threadsRoot(home)) {
-  const res = await threadHistoryWithRev(meta, home, root);
+// rev: the revision the caller has, or { rev, patch: true } when it kept that revision's segments. It then gets
+// patch: each segment without its items, plus how many it has now and the [index, item] pairs that changed.
+async function threadHistorySince(meta, have, home = os.homedir(), root = threadsRoot(home)) {
+  const rev = have && typeof have === 'object' ? have.rev : have;
+  const res = await threadHistoryWithRev(meta, home, root, !!rev);
   if (rev && res.rev === rev) return { unchanged: true, rev: res.rev };
-  return res;
+  const cur = have?.patch && latestHistoryCache.get(threadDir(meta.id, root));
+  if (!cur || cur.rev !== res.rev || !(rev >= cur.since)) return res;
+  return { rev: res.rev, patch: res.segments.map(({ items, ...s }, i) => ({ ...s, count: items.length,
+    changed: items.flatMap((it, j) => cur.track[i][j].rev > rev ? [[j, it]] : []) })) };
 }
 
 // Live state of one subagent call, used by that subagent's own thread view to show its working row. Reuses the
@@ -1362,6 +1426,7 @@ async function deleteThread(id, home = os.homedir(), root = threadsRoot(home)) {
   // Queued behind any in-flight sync of this folder (see syncThread): caches are cleared and the
   // folder removed only after that sync settled, so it cannot rewrite/re-cache a deleted thread.
   return enqueueThreadDir(dir, async () => {
+    clearTimeout(lateSaves.get(dir)?.timer); lateSaves.delete(dir); // or a late save would bring the folder back
     written.delete(dir);
     savedHistories.delete(dir);
     latestHistoryCache.delete(dir);
@@ -1414,6 +1479,7 @@ function scanThreadSegments(segments, needle) {
 async function searchThreads(query, threadIds = null, home = os.homedir(), root = threadsRoot(home)) {
   const needle = String(query || '').trim().toLowerCase();
   if (!needle) return [];
+  await Promise.all([...lateSaves.values()].map(s => s.save()));
   let ids = Array.isArray(threadIds) ? threadIds.filter(Boolean).map(String) : null;
   if (!ids) {
     try {

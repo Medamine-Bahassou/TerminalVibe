@@ -10726,6 +10726,7 @@
   // (a new session, or one from elsewhere) starts a new thread, the old one stays in the threads list.
   async function adoptThreadAgent(term, h, ws) {
     const r = await window.electronAPI?.agentSettings?.(term.id, h.id).catch(() => null) || {};
+    if (h.id === 'claude') r.model = claudePickId(r.model);
     if (_tabAgent.get(term.id) !== h.id || findTermById(term.id)?.term !== term) return; // that agent is gone
     term.chat ||= { createdAt: Date.now() };
     const segs = threadSegments(term), latest = segs.findLast(x => x.used) || segs.at(-1);
@@ -11239,7 +11240,9 @@
     syncWorking(entry);
   }
   // The "Thinking · 4s" row at the end of the chat (kept out of the history render so it can tick).
-  function syncWorking(ws, surface = thrPage) {
+  // rendering: called by renderThreadFlow, which restores the scroll position itself (measuring here too would lay the
+  // whole transcript out twice more on every streamed update).
+  function syncWorking(ws, surface = thrPage, rendering = false) {
     const flow = threadPart(surface, 'flow');
     const w = chatWorking(ws);
     // A finished turn may have opened or merged a PR: refetch now instead of waiting out the 2-minute cache.
@@ -11288,7 +11291,7 @@
     const changed = !el || el._html !== html || el.classList.contains('wait') !== !!w.wait || el.classList.contains('lock') !== !!w.lock;
     // An existing timer tick doesn't change the row's height. Reading scroll geometry
     // here would force a layout of the newly selected transcript.
-    const atBottom = (moved || changed) && flow.scrollHeight - flow.scrollTop - flow.clientHeight <= 1;
+    const atBottom = !rendering && (moved || changed) && flow.scrollHeight - flow.scrollTop - flow.clientHeight <= 1;
     if (!el) { el = document.createElement('div'); el.className = 'thr-working'; el.setAttribute('role', 'status'); }
     if (moved) parent.insertBefore(el, inside ? null : queue);
     if (changed) {
@@ -11908,8 +11911,7 @@
       // it resumes (and its model applies) instead of starting a new one with the user's last picks.
       segments: [{ harness, sessionId, ...(delegated ? {} : { subagent: call }), since: Number(since) || Date.now(), model: model || undefined, used: true }] });
     // newChatTab seeded the tab's opts with the last model picks; continuing must keep the delegate's model.
-    // Claude's picker holds family aliases, so a full claude-* id maps to its family.
-    const optModel = harness === 'claude' && model ? (['opus', 'sonnet', 'haiku', 'fable'].find(a => String(model).toLowerCase().includes(a)) || model) : model;
+    const optModel = harness === 'claude' ? claudePickId(model) : model;
     if (optModel) setChatOpts(tab, { harness, model: optModel });
     setChatTabLabel(tab);
     saveState();
@@ -12573,11 +12575,17 @@
   const effortLabel = e => EFFORT_NAMES[e] || (e ? String(e).replace(/[-_]+/g, ' ').replace(/\b\w/g, c => c.toUpperCase()) : e);
   const CHAT_AGENTS = {
     claude: {
-      // CLI aliases: each always means that family's latest model.
-      models: [{ id: 'opus', name: 'Claude Opus' }, { id: 'sonnet', name: 'Claude Sonnet' }, { id: 'haiku', name: 'Claude Haiku' }, { id: 'fable', name: 'Claude Fable' }]
+      // The models Claude Code 2.1.354 lists (its `initialize` reply). The first four are CLI aliases: each always
+      // means that family's latest model. Keep in step with CLAUDE_MODELS in electron/delegate-mcp.js.
+      // ponytail: static names, so they need an edit when an alias moves to a new version; read them from that reply if that gets old.
+      models: [...[{ id: 'opus', name: 'Claude Opus 5.6' }, { id: 'sonnet', name: 'Claude Sonnet 5.6' }, { id: 'haiku', name: 'Claude Haiku 5.5' }, { id: 'fable', name: 'Claude Fable 5.2' }]
         // Claude Code 2.1.330's own default for these aliases is medium (its model registry's default_effort; a server
         // setting or the user's effortLevel can override it): that row is marked Default and picking it passes no flag.
         .map(m => ({ ...m, efforts: ['low', 'medium', 'high', 'xhigh', 'max'], defaultEffort: 'medium' })),
+        // Older versions, by full id. Their default effort isn't reported, so they get a plain "Default" row (no flag).
+        ...[['opus-5-5', 'Opus 5.5'], ['opus-5', 'Opus 5'], ['opus-4-8', 'Opus 4.8'], ['opus-4-7', 'Opus 4.7'], ['opus-4-6', 'Opus 4.6', ['low', 'medium', 'high', 'max']],
+          ['sonnet-5-5', 'Sonnet 5.5'], ['sonnet-5', 'Sonnet 5'], ['haiku-4-5', 'Haiku 4.5', []], ['fable-5-1', 'Fable 5.1'], ['fable-5', 'Fable 5']]
+          .map(([id, name, efforts = ['low', 'medium', 'high', 'xhigh', 'max']]) => ({ id: `claude-${id}`, name: `Claude ${name}`, efforts: ['default', ...efforts], defaultEffort: 'default' }))],
       // --permission-mode values (Claude Code 2.1.325); "auto" lets a classifier approve safe actions.
       access: [['default', 'Ask first', 'ph-shield'], ['auto', 'Auto', 'ph-magic-wand'], ['acceptEdits', 'Accept edits', 'ph-pencil-simple'], ['plan', 'Plan only', 'ph-list-checks'], ['bypassPermissions', 'Full access', 'ph-shield-slash']],
       argv: (o, sid, resume, fork, threadsDir) => [...(o.model !== 'default' ? ['--model', o.model] : []), ...(o.effort !== 'default' ? ['--effort', o.effort] : []),
@@ -12626,6 +12634,11 @@
       access: [['build', 'Default', 'ph-shield'], ['plan', 'Plan only', 'ph-list-checks'], ['yolo', 'Full access', 'ph-shield-slash']],
       argv: (o, sid, resume) => ['--mode', o.access || 'yolo', ...(resume && sid ? ['--resume', sid] : [])],
     },
+  };
+  // A Claude model id as the picker's: a listed older version keeps its id (without date or [1m]), anything else is its family's alias.
+  const claudePickId = m => {
+    const id = String(m || '').toLowerCase().replace(/\[.*\]$/, '').replace(/-\d{8}$/, '');
+    return CHAT_AGENTS.claude.models.some(x => x.id === id) ? id : id.match(/opus|sonnet|haiku|fable/)?.[0] || m;
   };
   // Read from ZCode's config files (cheap); at most every 10s. null: nothing new was asked for.
   let zcodeModelsAt = 0;
@@ -12967,7 +12980,7 @@
     if (short && /^[A-Za-z0-9._ -]{2,24}:\s+/.test(s)) s = s.replace(/^[A-Za-z0-9._ -]{2,24}:\s+/, '');
     return s || raw;
   };
-  // Display names: "Opus" for the chip, "Claude Opus" in the list.
+  // Display names: "Opus 5.6" for the chip, "Claude Opus 5.6" in the list.
   const modelName = (o, short, ws) => {
     const m = chatModels(o.harness, ws).find(x => x.id === o.model);
     let raw = m && o.model !== 'default' ? m.name : o.harness === 'opencode' && o.model !== 'default' ? o.model : harnessOf(o.harness).name;
@@ -13386,6 +13399,7 @@
   const _chatStarting = new Map(); // chat tab id -> { text, wait } while its agent boots (shown in the working row)
   const _gitBranch = new Map(); // cwd -> branch | null
   const _gitBranchChecked = new Map(), _gitBranchPending = new Map();
+  let _branchRedraw = 0;
   const _chatBranchSwitches = new Set();
   const _chatPullRequests = new Map();
   function loadChatPullRequests(cwd) {
@@ -13412,7 +13426,8 @@
       if (!changed) return;
       // Threads follow the project's branch: a checkout (terminal, agent, merge) updates every thread in this folder.
       if (branch) for (const t of allChatTabs()) if (t.chat?.branch && t.chat.branch !== branch && chatCwd(t) === cwd) t.chat.branch = branch;
-      saveState(); syncThreadComposer(curChat()); renderThreadsSidebar();
+      // At launch every project folder answers on its own: redraw once for all of them, not once per folder.
+      _branchRedraw ||= setTimeout(() => { _branchRedraw = 0; saveState(); syncThreadComposer(curChat()); renderThreadsSidebar(); }, 100);
     }).catch(() => {}).finally(() => _gitBranchPending.delete(cwd));
     _gitBranchPending.set(cwd, request);
     return request;
@@ -20199,8 +20214,10 @@
     input.addEventListener('blur', () => finish(true));
     for (const ev of ['click', 'dblclick', 'mousedown']) input.addEventListener(ev, e => e.stopPropagation());
   }
+  // One formatter for all: toLocaleDateString builds a new one per call, seconds in total over hundreds of threads.
+  const agoDate = new Intl.DateTimeFormat([], { month: 'short', day: 'numeric' });
   const ago = t => { const m = (Date.now() - t) / 6e4;
-    return !t ? '' : m < 1 ? 'now' : m < 60 ? `${m | 0}m` : m < 1440 ? `${m / 60 | 0}h` : m < 10080 ? `${m / 1440 | 0}d` : new Date(t).toLocaleDateString([], { month: 'short', day: 'numeric' }); };
+    return !t ? '' : m < 1 ? 'now' : m < 60 ? `${m | 0}m` : m < 1440 ? `${m / 60 | 0}h` : m < 10080 ? `${m / 1440 | 0}d` : Number.isNaN(m) ? 'Invalid Date' : agoDate.format(t); };
   // A thread shows once it has messages (or one is on its way); before that only as a draft, if text is typed.
   function threadHasMessages(t) { return !!t.chat?.title || !!t.chat?.stopped?.length || !!t.chat?.queuedMessages?.length || threadSegments(t).some(s => s.used) || _pendingMsgs.has(t.id) || !!chatWorking(t); }
   function threadDraft(t) { return threadHasMessages(t) ? '' : (t.chat?.draft || '').trim(); }
@@ -22194,6 +22211,15 @@
       if (flow._historyLoad === load) delete flow._historyLoad;
     }
   }
+  const copyHistory = segments => segments.map(s => ({ ...s, items: s.items.map(m => ({ ...m })) }));
+  // A streaming reply sends only the items that changed (threadHistorySince in electron/threads.js).
+  function patchHistory(segments, patch) {
+    return patch.map(({ count, changed, ...s }, i) => {
+      const items = segments[i].items.slice(0, count);
+      for (const [j, item] of changed) items[j] = item;
+      return { ...s, items };
+    });
+  }
   let _bootChatPrefetch = null;
   let _historySinceUnsupported = false;
   function invokeThreadHistorySince(meta, rev = null) {
@@ -22420,8 +22446,12 @@
       const isWarmPoll = !!flow.dataset.seen && !pref && !!api.threadHistorySince && !_historySinceUnsupported
         && flow._historyRev && flow._historyRevTab === ws && flow._historyRevStore === storeId;
       if (isWarmPoll) {
-        const res = await invokeThreadHistorySince(meta, flow._historyRev).catch(() => null);
+        const base = flow._historyBase?.rev === flow._historyRev ? flow._historyBase : null;
+        const res = await invokeThreadHistorySince(meta, base ? { rev: base.rev, patch: true } : flow._historyRev).catch(() => null);
         if (!current()) return;
+        if (res?.patch) res.segments = patchHistory(base.segments, res.patch);
+        // Kept as received: rendering edits its segments (stopped prompts are spliced in), so it gets its own copy.
+        if (res?.segments) { flow._historyBase = { rev: res.rev, segments: res.segments }; res.segments = copyHistory(res.segments); }
         if (res?.unchanged) {
           const hasSig = surface === thrPage ? !!_flowSig : !!flow.dataset.signature;
           if (hasSig) {
@@ -23079,13 +23109,13 @@
     lockPassedOpenui(flow);
     refreshAgentProcCards();
     renderChatErrors(ws, flow);
-    syncWorking(ws, surface);
+    syncWorking(ws, surface, true);
     if (surface !== thrPage) disableSnapshotHistoryFocus(flow);
     if (surface === thrPage && thrFind.q) thrFindRun(true);
     if (listScroll.size) for (const el of flow.querySelectorAll('.thr-tool-list, .thr-turn-steps, .thr-turn-scroll')) {
       const k = listKey(el);
       const saved = k && listScroll.get(k);
-      if (saved != null) el.scrollTop = saved;
+      if (saved) el.scrollTop = saved; // 0 is where a rebuilt list starts; setting it would only force a layout
     }
     if (outputScroll.size) for (const el of newOutputs) {
       const saved = outputScroll.get(el.parentElement.dataset.key);

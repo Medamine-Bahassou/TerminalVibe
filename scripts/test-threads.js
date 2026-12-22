@@ -7,7 +7,7 @@ const path = require('path');
 
 delete process.env.CLAUDE_CONFIG_DIR;
 delete process.env.CODEX_HOME;
-const { saveThreadAttachment, syncThread, threadHistory, threadHistoryPreview, subagentStatus, writeHandoff, forkThread, deleteThread, parseCodex } = require('../electron/threads');
+const { saveThreadAttachment, syncThread, threadHistory, threadHistorySince, searchThreads, threadHistoryPreview, subagentStatus, writeHandoff, forkThread, deleteThread, parseCodex } = require('../electron/threads');
 
 const task = (type, timestamp) => ({ type: 'event_msg', timestamp, payload: { type } });
 assert.deepStrictEqual(parseCodex([task('task_started', '2026-01-01T10:00:00Z')]).turnState,
@@ -377,6 +377,42 @@ const meta = { id: 'thread-1', title: 'Fix the build', projectId: 'p1', cwd, cre
     assert.strictEqual((await read()).length, 150, 'a half-written line is not read yet');
     fs.appendFileSync(file, JSON.stringify(say(150)).slice(30) + '\n');
     assert.deepStrictEqual((await read()).slice(-2), ['prompt 149', 'prompt 150'], 'the rest of the line joins it');
+  }
+
+  // A streaming reply: a poll gets only the items that changed, and applying them gives what a fresh read gives.
+  {
+    const sid = 'stream-0000-0000', file = path.join(home, '.claude', 'projects', 'stream', sid + '.jsonl');
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const row = (type, content, x) => ({ type, sessionId: sid, timestamp: '2026-01-01T10:00:00Z', message: { role: type, content }, ...x });
+    const use = (id, name, input) => row('assistant', [{ type: 'tool_use', id, name, input }]);
+    const result = (id, text) => row('user', [{ type: 'tool_result', tool_use_id: id, content: text }]);
+    const steps = [
+      [row('user', 'hello'), use('t1', 'Bash', { command: 'ls' })],
+      [use('t2', 'mcp__terminalvibe__delegate_task', { harness: 'codex', prompt: 'look' })],
+      [result('t1', 'a.txt'), row('assistant', [{ type: 'text', text: 'one' }])], // an earlier item gets its output
+      [result('t2', '[Codex session ses-123 done]\nthe report')],
+      [row('assistant', [{ type: 'text', text: 'two' }])], // the delegate call is read again: its session must stay
+      [row('user', '[Request interrupted by user]')],
+    ];
+    const app = fs.readFileSync(path.join(__dirname, '..', 'app.js'), 'utf8'), at = app.indexOf('  function patchHistory(');
+    const patchHistory = eval('(' + app.slice(at, app.indexOf('\n  }\n', at) + 4) + ')');
+    const meta = id => ({ id, segments: [{ harness: 'claude', sessionId: sid, since: 0 }] }), plain = x => JSON.parse(JSON.stringify(x));
+    const saved = () => fs.readFileSync(path.join(home, '.terminalvibe', 'threads', 'stream', 'history.json'), 'utf8');
+    let base = null;
+    for (const [i, rows] of steps.entries()) {
+      fs.appendFileSync(file, jsonl(rows));
+      const [r, twin] = await Promise.all([ // two threads on one session read it at once: neither may add its rows twice
+        threadHistorySince(meta('stream'), base && { rev: base.rev, patch: true }, home), threadHistory(meta('stream-twin'), home)]);
+      assert.strictEqual(!!r.patch, i > 0, 'only the first read sends everything');
+      if (r.patch) assert(r.patch[0].changed.length <= rows.length, 'unchanged items are not sent again');
+      base = { rev: r.rev, segments: structuredClone(r.patch ? patchHistory(base.segments, r.patch) : r.segments) };
+      const copy = path.join(path.dirname(file), 'fresh-0000-000' + i + '.jsonl'); fs.copyFileSync(file, copy);
+      const [fresh] = await threadHistory({ id: 'fresh' + i, segments: [{ harness: 'claude', sessionId: path.basename(copy, '.jsonl'), since: 0 }] }, home);
+      assert.deepStrictEqual(plain(base.segments[0].items), plain(fresh.items), 'step ' + i + ' equals a fresh read');
+      assert.deepStrictEqual(plain(twin[0].items), plain(fresh.items), 'step ' + i + ' is right for a second reader');
+    }
+    assert(!saved().includes('"two"'), 'the saved copy is not rewritten on every update');
+    assert((await searchThreads('two', ['stream'], home)).length === 1 && saved().includes('"two"'), 'search sees the latest messages');
   }
 
   fs.rmSync(home, { recursive: true, force: true });

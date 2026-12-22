@@ -130,10 +130,12 @@ const clip = (s, n = 200) => (s = String(s ?? ''), s.length > n ? s.slice(0, n -
 // ── Model discovery ──
 // The calling agent cannot guess a harness's model ids, so delegate_task takes whatever list_models returns.
 // Codex: its own cache (the file behind main.js's chat:models). OpenCode: the `opencode models` CLI (one
-// provider/model per line), probed with a timeout. Claude Code: the CLI's family aliases (app.js's model
-// picker) — full claude-* ids are accepted as-is since there is no list to check them against.
-const CLAUDE_MODELS = [{ id: 'opus', name: 'Claude Opus' }, { id: 'sonnet', name: 'Claude Sonnet' },
-  { id: 'haiku', name: 'Claude Haiku' }, { id: 'fable', name: 'Claude Fable' }];
+// provider/model per line), probed with a timeout. Claude Code: the CLI's family aliases and older
+// versions (as in app.js's model picker) — other full claude-* ids are accepted as-is since there is no list to check them against.
+const CLAUDE_MODELS = [{ id: 'opus', name: 'Claude Opus 5.6' }, { id: 'sonnet', name: 'Claude Sonnet 5.6' },
+  { id: 'haiku', name: 'Claude Haiku 5.5' }, { id: 'fable', name: 'Claude Fable 5.2' },
+  ...['Opus 5.5', 'Opus 5', 'Opus 4.8', 'Opus 4.7', 'Opus 4.6', 'Sonnet 5.5', 'Sonnet 5', 'Haiku 4.5', 'Fable 5.1', 'Fable 5']
+    .map(n => ({ id: `claude-${n.toLowerCase().replace(/[ .]/g, '-')}`, name: `Claude ${n}` }))];
 const MODEL_TTL = 60000, OPENCODE_PROBE_MS = 8000;
 // key -> { at, value: Promise<...> }: coalesces concurrent probes and caches successes and failures alike.
 const modelCache = new Map();
@@ -187,7 +189,7 @@ function probeOpenCodeModels(launch, env, cwd) {
 // { env, launch, cwd, codexHome } for tests; delegate() uses the process defaults.
 async function listModels(harness, opts = {}) {
   const env = opts.env || childEnv(harness);
-  if (harness === 'claude') return { harness, models: CLAUDE_MODELS, source: 'Claude Code aliases (the latest model of each family)' };
+  if (harness === 'claude') return { harness, models: CLAUDE_MODELS, source: 'Claude Code (opus, sonnet, haiku and fable are aliases for the latest model of each family)' };
   if (harness === 'codex') {
     const home = opts.codexHome || env.CODEX_HOME;
     const r = await cached(`codex:${home || ''}`, () => codexModels({ ...env, CODEX_HOME: home }));
