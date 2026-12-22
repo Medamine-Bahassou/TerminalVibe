@@ -2545,6 +2545,11 @@ function blockedGuestKeyGuard(wc, event, input) {
   }
   return false;
 }
+// The app's cover takes the user's mouse before it gets to a locked page. A page in fullscreen is above the cover.
+function blockedGuestMouseGuard(wc, event) {
+  const mod = _browserInputMod;
+  if (mod?.isAgentBlocked?.(wc) && !mod.isSyntheticDispatch(wc) && !mod.isAgentInputRunning(wc)) event.preventDefault();
+}
 let _browserInputMod = null;
 const browserInputMod = () => _browserInputMod ??= require('./browser-input');
 function resolveAgentGuest(event, target) {
@@ -2705,7 +2710,7 @@ async function captureBrowserPageNow(event, target, opts = {}) {
   // Back/forward and fast navigations briefly race Viz surface swap (UnknownVizError /
   // unavailable display surface / empty frame); retry up to 3 times with 30ms backoff.
   // A wedged guest makes capturePage hang forever: bound the whole capture by a deadline.
-  const timeoutMs = Math.max(1000, Math.min(60000, Number.isFinite(Number(opts?.timeoutMs)) && opts.timeoutMs !== undefined ? Number(opts.timeoutMs) : 12000));
+  const timeoutMs = Math.max(1000, Math.min(60000, Number.isFinite(Number(opts?.timeoutMs)) && opts.timeoutMs !== undefined ? Number(opts.timeoutMs) : 5000));
   // Viewport/DPR probe fired NOW (guest-side, concurrent with capture+encode in
   // main) instead of as a sequential round-trip after the encode. The 600ms
   // race is applied at AWAIT time below (not from creation): capture retries
@@ -2714,29 +2719,23 @@ async function captureBrowserPageNow(event, target, opts = {}) {
   const vpPromise = typeof wc.executeJavaScript === 'function'
     ? wc.executeJavaScript('({ w: window.innerWidth, h: window.innerHeight, dpr: window.devicePixelRatio || 1 })').catch(() => null)
     : Promise.resolve(null);
-  let deadline = Date.now() + timeoutMs;
-  let timeoutRetried = false;
+  const deadline = Date.now() + timeoutMs;
   let img;
   for (let attempt = 0; ; attempt++) {
     const remain = deadline - Date.now();
     if (remain <= 0) throw new Error(`Screenshot timed out after ${timeoutMs}ms`);
     try {
-      img = await Promise.race([
-        captureRect ? wc.capturePage(captureRect) : wc.capturePage(),
-        new Promise((_, rej) => setTimeout(() => rej(new Error(`Screenshot timed out after ${timeoutMs}ms`)), remain)),
-      ]);
+      // A copy request can get stuck while the page isn't being painted. Asking again after a forced
+      // repaint usually answers at once, so ask anew every second and take whichever comes first.
+      img = await new Promise((resolve, reject) => {
+        const ask = () => { (captureRect ? wc.capturePage(captureRect) : wc.capturePage()).then(v => { stop(); resolve(v); }, err => { stop(); reject(err); }); };
+        const again = setInterval(() => { try { wc.invalidate?.(); ask(); } catch {} }, 1000);
+        const timer = setTimeout(() => { stop(); reject(new Error(`Screenshot timed out after ${timeoutMs}ms`)); }, remain);
+        const stop = () => { clearInterval(again); clearTimeout(timer); };
+        try { ask(); } catch (err) { stop(); reject(err); }
+      });
       if (!img.isEmpty() || attempt >= 3) break;
     } catch (err) {
-      // One timeout retry at half budget and reduced size: a transiently wedged
-      // surface often recovers; a truly wedged guest then fails degraded-fast
-      // instead of hanging the agent for the full budget twice over.
-      if (/Screenshot timed out/.test(err?.message || '') && !timeoutRetried) {
-        timeoutRetried = true;
-        maxWidth = Math.max(100, Math.floor(maxWidth / 2));
-        deadline = Date.now() + Math.floor(timeoutMs / 2);
-        await new Promise(r => setTimeout(r, Math.min(300, Math.max(0, deadline - Date.now()))));
-        continue;
-      }
       if (/Screenshot timed out/.test(err?.message || '')) throw err;
       if (attempt >= 3 || !/UnknownVizError|display surface not available/i.test(err?.message || '')) throw err;
     }
@@ -2757,7 +2756,7 @@ async function captureBrowserPageNow(event, target, opts = {}) {
   } catch { guestVp = null; }
   // A full-page shot comes out at one image pixel per CSS pixel, whatever the page zoom or display scale: agents
   // read a position off the picture and click it. (Very wide pages, and an explicit maxWidth, still scale down.)
-  if (!captureRect && opts?.maxWidth === undefined && !timeoutRetried && guestVp && guestVp.w >= 100) maxWidth = Math.min(1440, guestVp.w);
+  if (!captureRect && opts?.maxWidth === undefined && guestVp && guestVp.w >= 100) maxWidth = Math.min(1440, guestVp.w);
   if (orig.width > maxWidth || (guestVp && orig.width < maxWidth && maxWidth === guestVp.w && !captureRect && opts?.maxWidth === undefined)) img = img.resize({ width: maxWidth, quality: 'good' });
   let sz = img.getSize();
   let buf = format === 'png' ? img.toPNG() : img.toJPEG(quality);
@@ -3256,6 +3255,7 @@ app.whenReady().then(async () => {
         if (host && !host.isDestroyed()) host.send('browser:audible', wc.id, e.audible);
       });
       wc.on('zoom-changed', (_e, dir) => zoomBy(dir === 'in' ? 0.5 : -0.5));
+      wc.on('before-mouse-event', event => blockedGuestMouseGuard(wc, event));
       wc.on('before-input-event', (event, input) => {
         if (blockedGuestKeyGuard(wc, event, input)) return;
         if (_browserInputMod?.isAgentInputActive(wc)) return;

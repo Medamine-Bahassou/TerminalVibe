@@ -1183,7 +1183,8 @@ body.low-cpu :is(#close-confirm-overlay, #chat-schedule, #agent-updates, #prov-a
    while the user is looking elsewhere; the ring stays for the whole workflow. */
 .browser-agent-lock, .browser-agent-takeover { position:absolute; inset:0; z-index:7; pointer-events:none; animation:browser-agent-lock-in 140ms ease-out; }
 .browser-agent-lock { box-shadow:inset 0 0 0 1px color-mix(in srgb, var(--accent) 70%, transparent), inset 0 0 10px color-mix(in srgb, var(--accent) 45%, transparent), inset 0 0 28px color-mix(in srgb, var(--accent) 25%, transparent); }
-.browser-agent-lock.is-blocking { pointer-events:auto; cursor:default; } /* a press takes control */
+.browser-agent-lock.is-blocking { pointer-events:auto; cursor:not-allowed; }
+:is(.browser-toolbar, .cfp-web-bar) :is(button, input)[inert] { opacity:.45; } /* locked with the page, as .browser-btn:disabled */
 .browser-agent-lock[hidden], .browser-agent-takeover[hidden] { display:none; }
 @keyframes browser-agent-lock-in { from { opacity:0; } to { opacity:1; } }
 .browser-agent-bar { position:absolute; right:12px; bottom:12px; display:flex; align-items:center; gap:2px; padding:4px; pointer-events:none; cursor:default; background:var(--bg); border:1px solid color-mix(in srgb, var(--bg) 82%, var(--fg)); border-radius:16px !important; box-shadow:0 1px 2px #0006, 0 8px 24px #0005; opacity:0; visibility:hidden; transition:opacity 160ms ease-out, visibility 0s linear 160ms; }

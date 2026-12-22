@@ -86,7 +86,7 @@ async function mainHandlerTests() {
       ipcMain: { handle: (n, f) => { handlers[n] = f; } },
       mainWindow: { webContents: senderWc }, bviews,
       require: p => p.includes('browser-snapshot') ? snapshot : actMod,
-      setTimeout, clearTimeout, console,
+      setTimeout, clearTimeout, setInterval, clearInterval, console,
     });
     const ev = handlers['browser:evaluate'];
     assert.equal(typeof ev, 'function', 'browser:evaluate handler missing');
@@ -156,7 +156,7 @@ async function mainHandlerTests() {
     loadSlice('function resolveAgentGuest', "// A browser tab's DevTools render", {
       ipcMain: { handle: (n, f) => { handlers[n] = f; }, on: () => {} },
       mainWindow: { webContents: senderWc }, bviews, webContents: { fromId: () => null },
-      setTimeout, clearTimeout, console,
+      setTimeout, clearTimeout, setInterval, clearInterval, console,
     });
     const cap = handlers['browser:capture'];
     assert.equal(typeof cap, 'function', 'browser:capture handler missing');
@@ -204,11 +204,11 @@ async function mainHandlerTests() {
     await assert.rejects(() => cap({ sender: senderWc }, { viewId: 'v1' }, {}), /no painted frame/);
     mode = 'hang'; calls = 0;
     const t0 = Date.now();
-    await assert.rejects(() => cap({ sender: senderWc }, { viewId: 'v1' }, {}), /Screenshot timed out after 12000ms/);
+    await assert.rejects(() => cap({ sender: senderWc }, { viewId: 'v1' }, {}), /Screenshot timed out after 5000ms/);
     const elapsed = Date.now() - t0;
-    assert.ok(elapsed >= 11000 && elapsed < 20000, 'capture timeout elapsed ' + elapsed + 'ms');
-    assert.equal(calls, 2, 'hanging capture must retry exactly once (half budget) before failing');
-    console.log(' - main browser:capture: UnknownViz retry, empty-frame reject, 12s timeout ok');
+    assert.ok(elapsed >= 4500 && elapsed < 8000, 'capture timeout elapsed ' + elapsed + 'ms');
+    assert.ok(calls >= 4 && calls <= 6, 'a stuck capture must be asked again every second: ' + calls);
+    console.log(' - main browser:capture: UnknownViz retry, empty-frame reject, stuck capture asked again, 5s timeout ok');
   }
   // Native view busy-guest recreation: healthy reload reloads in place; wedged guest is
   // destroyed and recreated at the same URL/bounds/visibility (reload() alone never runs).
@@ -237,11 +237,12 @@ async function mainHandlerTests() {
     const bviews = new Map(), bviewOwner = new WeakMap(), bviewState = new Map();
     const added = [], removed = [];
     loadSlice('function createBrowserView', '// ── App lifecycle ──', {
+      require: () => ({ watchPage() {} }),
       ipcMain: { on: (n, f) => { handlers[n] = f; }, handle: (n, f) => { handlers[n] = f; } },
       WebContentsView: FakeView, bviews, bviewOwner, bviewState,
       mainWindow: { contentView: { addChildView: v => added.push(v), removeChildView: v => removed.push(v) }, webContents: { isDestroyed: () => false, send: () => {} } },
       shell: { openExternal: async () => {} },
-      setTimeout, clearTimeout, console,
+      setTimeout, clearTimeout, setInterval, clearInterval, console,
     });
     const on = handlers['browser:create'];
     assert.equal(typeof on, 'function', 'browser:create handler missing (slice)');

@@ -79,6 +79,8 @@ function isSyntheticDispatch(wc) {
 // renderer. While blocked, the user's physical keyboard must never reach the
 // guest and agent input must not keep the guest's OS focus (injected clicks grab
 // it, merging the user's typing into the page). See main.js before-input-event.
+// Input is being sent right now (isAgentInputActive also covers a moment after it).
+const isAgentInputRunning = wc => (guestStates.get(wc)?.activeCount || 0) > 0;
 function isAgentBlocked(wc) {
   const st = wc && guestStates.get(wc);
   return !!(st && st.agentBlocked);
@@ -221,6 +223,11 @@ function buildModifiers(st, extraMods, excludeButton) {
   return [...set];
 }
 
+// The page without query and hash: apps rewrite those while you draw or type, the layout stays.
+function pageOf(wc) {
+  try { return String(wc.getURL()).split(/[?#]/)[0]; } catch { return ''; }
+}
+
 function zoomOf(wc) {
   try {
     const z = typeof wc.getZoomFactor === 'function' ? wc.getZoomFactor() : 1;
@@ -248,10 +255,24 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 function foreignFrames(wc) {
   try { const main = wc.mainFrame; return main.framesInSubtree.filter(f => f.processId !== main.processId); } catch { return []; }
 }
-// The foreign frame that has the keyboard, if one does.
-function foreignFocus(wc) {
+// The foreign frame that has the page's focus, if one does. Asked of the page, frame by frame: Chromium's own
+// focusedFrame is empty while the user is anywhere else in the app, and text sent to the page then crashes it.
+async function foreignFocus(wc) {
   if (!foreignFrames(wc).length) return null;
-  try { const f = wc.focusedFrame; return f && f.processId !== wc.mainFrame.processId ? f : null; } catch { return null; }
+  let frame = wc.mainFrame;
+  try {
+    for (let depth = 0; depth < 6; depth++) {
+      let timer;
+      const index = await Promise.race([frame.executeJavaScript(`(() => {
+        let el = document.activeElement;
+        while (el && el.shadowRoot && el.shadowRoot.activeElement) el = el.shadowRoot.activeElement;
+        return el && el.tagName === 'IFRAME' ? Array.prototype.indexOf.call(window, el.contentWindow) : -1;
+      })()`), new Promise(resolve => { timer = setTimeout(resolve, 300, -1); })]).finally(() => clearTimeout(timer));
+      if (!frame.frames[index]) break;
+      frame = frame.frames[index];
+    }
+    return frame.processId !== wc.mainFrame.processId ? frame : null;
+  } catch { return null; }
 }
 // The topmost frame of the process a frame runs in: the one with a session.
 function processRoot(frame) {
@@ -328,7 +349,7 @@ async function routeOp(wc, st, op) {
   const kind = op.op;
   let route = null;
   if (['press', 'keyDown', 'keyUp', 'type', 'paste'].includes(kind)) {
-    const focus = foreignFocus(wc);
+    const focus = await foreignFocus(wc);
     if (focus) route = { frame: processRoot(focus), dx: 0, dy: 0 };
   } else if (['move', 'click', 'mouseDown', 'drag', 'wheel'].includes(kind)) {
     if (st.buttons.size) return; // a held button keeps its frame
@@ -380,7 +401,7 @@ async function insertText(wc, text) {
 async function inspectActiveField(wc, selectAll = false) {
   if (typeof wc.executeJavaScript !== 'function') return { password: false, selected: false };
   try {
-    return await (foreignFocus(wc) || wc).executeJavaScript(`(() => {
+    return await (await foreignFocus(wc) || wc).executeJavaScript(`(() => {
       let el = document.activeElement;
       while (el && el.shadowRoot && el.shadowRoot.activeElement) el = el.shadowRoot.activeElement;
       const password = !!(el && el.tagName === 'INPUT' && el.type === 'password');
@@ -396,7 +417,7 @@ async function inspectActiveField(wc, selectAll = false) {
 // event. wc.paste() would need the guest to hold the keyboard focus; without it, it pastes into whatever the user
 // has focused in TerminalVibe, and it goes through the user's clipboard.
 async function pasteText(wc, text) {
-  const handled = await (foreignFocus(wc) || wc).executeJavaScript(`(() => {
+  const handled = await (await foreignFocus(wc) || wc).executeJavaScript(`(() => {
     let el = document.activeElement;
     for (let next; (next = el?.shadowRoot?.activeElement || (el?.tagName === 'IFRAME' && el.contentDocument?.activeElement)); ) el = next;
     if (!el) return false;
@@ -997,10 +1018,16 @@ async function runBrowserInputNow(wc, op, onEvent) {
         throw new Error('batch ops must be an array of 1–250 operations');
       }
       const results = [];
+      const page0 = pageOf(wc), zoom0 = zoomOf(wc);
       for (let i = 0; i < ops.length; i++) {
         if (st.abortAt > runStartedAt) throw new Error(`[batch:${i}] Aborted (actAbort/stop requested)`);
         const sub = ops[i];
         if (!sub || sub.op === 'batch') throw new Error(`Invalid or nested op at batch[${i}]`);
+        // Its points were measured on the page the batch started on; a held button may still be let go.
+        if (i && /^(click|mouseDown|move|drag|wheel)$/.test(sub.op) && [sub.x, sub.fromX, sub.points].some(v => v !== undefined)) {
+          const changed = pageOf(wc) !== page0 ? 'URL' : zoomOf(wc) !== zoom0 ? 'zoom' : '';
+          if (changed) throw Object.assign(new Error(`[batch:${i}] Page ${changed} changed during the batch: read the page again before the next step`), { batchIndex: i });
+        }
         try {
           results.push(await execSingleOp(wc, st, sub, zoomOf(wc), onEvent));
         } catch (err) {
@@ -1026,4 +1053,4 @@ async function runBrowserInputNow(wc, op, onEvent) {
   }
 }
 
-module.exports = { unfreeze, runBrowserInput, sharesAppZoom, releaseAll, abortInput, holdPageFocus, holdFrames, abortedSince, isAgentInputActive, isSyntheticDispatch, isAgentBlocked, setAgentBlocked, parseKeySpec, resolveKey };
+module.exports = { unfreeze, runBrowserInput, sharesAppZoom, releaseAll, abortInput, holdPageFocus, holdFrames, abortedSince, isAgentInputActive, isAgentInputRunning, isSyntheticDispatch, isAgentBlocked, setAgentBlocked, parseKeySpec, resolveKey };

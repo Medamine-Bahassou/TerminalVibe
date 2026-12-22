@@ -1689,6 +1689,13 @@ const writeDelegateAccess = (file, harness, access) => {
   if (!file || access === undefined) return;
   try { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, delegateAccess(harness, access)); } catch {}
 };
+// The chat's model, for a browser worker (delegate_task browser:true) that should run on the same one.
+const writeDelegateModel = (file, harness, o) => {
+  if (!file || !o || (o.model === undefined && o.effort === undefined)) return;
+  const pick = v => typeof v === 'string' && v && v !== 'default' ? v : '';
+  const model = pick(o.model), effort = harness === 'opencode' && model ? pick(o.effort) : '';
+  try { fs.writeFileSync(file.replace(/\.access$/, '.model'), `${harness} ${model}${effort ? `#${effort}` : ''}`); } catch {}
+};
 function delegateMcp(opts, env, dataDir, platform = process.platform) {
   if (!opts.genericAcp && !['claude', 'codex', 'opencode', 'antigravity'].includes(opts.harness)) return { args: [], env: {} };
   const found = require('./providers').detect(['codex', 'claude', 'opencode'], env);
@@ -1697,6 +1704,7 @@ function delegateMcp(opts, env, dataDir, platform = process.platform) {
     .filter(([, l]) => l?.file && (platform !== 'win32' || !/\.(cmd|bat)$/i.test(l.file))));
   const accessFile = dataDir && opts.key ? path.join(dataDir, 'delegate', crypto.createHash('sha1').update(String(opts.key)).digest('hex').slice(0, 16) + '.access') : '';
   writeDelegateAccess(accessFile, opts.harness, opts.access ?? 'default');
+  writeDelegateModel(accessFile, opts.harness, opts);
   const serverEnv = {
     TERMINALVIBE_DELEGATE_LAUNCH: JSON.stringify(launch),
     TERMINALVIBE_DELEGATE_ACCESS: delegateAccess(opts.harness, opts.access),
@@ -1889,6 +1897,7 @@ function register(ipcMain, { send, env: makeEnv, args: launchArgs = () => [], ve
     const s = get(key);
     if (!s) return { ok: false, error: 'The agent is not running' };
     writeDelegateAccess(s.delegateAccessFile, s.harness, opts?.options?.access); // the turn's permission pick
+    writeDelegateModel(s.delegateAccessFile, s.harness, opts?.options);
     try { await s.send(String(text), opts || {}); return { ok: true }; } catch (err) { return { ok: false, error: err.message }; }
   });
   ipcMain.handle('chat-sdk:interrupt', (_e, key) => { get(key)?.interrupt(); return true; });

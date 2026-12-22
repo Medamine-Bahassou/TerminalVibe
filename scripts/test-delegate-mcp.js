@@ -4,7 +4,7 @@
 const assert = require('node:assert/strict');
 const { spawn } = require('child_process');
 const fs = require('fs'), os = require('os'), path = require('path');
-const { childArgs, normalizeModel, listModels, compactResult } = require('../electron/delegate-mcp');
+const { childArgs, browserChild, normalizeModel, listModels, compactResult } = require('../electron/delegate-mcp');
 
 // Browser results an agent reads: one line per link/control, repeats dropped, nothing lost that it acts on.
 {
@@ -21,8 +21,19 @@ const { childArgs, normalizeModel, listModels, compactResult } = require('../ele
   const out = compactResult('act', act);
   assert.deepEqual(out.results[1], { action: 'click', acted: true, hit: { tag: 'button', label: 'Go' } });
   assert.deepEqual(out.results[2], missed, 'a changed viewport and the failure details stay');
-  assert.equal(out.snapshot.links[0], read.links[0]);
+  assert(out.snapshot.onlyChanges && !out.snapshot.links && !out.snapshot.new.length, 'nothing changed since the read, so nothing is repeated');
   assert.equal(compactResult('act', act, true), act, 'verbose:true returns everything');
+  // After a step only the news comes back; refs that merely moved say so.
+  const row = (ref, y, label, extra) => ({ ref, tag: 'button', type: '', name: '', label, value: '', rect: [0, y, 90, 20], ...extra });
+  const pageOf = (controls, text, extra) => ({ paneId: 'p', tabId: 'wt1', url: 'https://a.test/x', title: 'T', readyState: 'complete', focused: null, text, offset: 0, truncated: false, links: [], controls, linksTruncated: false, controlsTruncated: false, ...extra });
+  const seen = (controls, text, opts, extra) => compactResult('act', { paneId: 'p', tabId: 'wt1', ok: true, results: [], snapshot: pageOf(controls, text, extra) }, false, opts).snapshot;
+  compactResult('read', pageOf([row('c0', 0, 'Save'), row('c1', 30, 'Old'), row('c2', 60, 'More')], 'Title\nOld row'));
+  const next = seen([row('c0', 0, 'Save'), row('c2', 90, 'More'), row('c3', 60, 'Link')], 'Title\nNew row');
+  assert.deepEqual([next.new, next.moved, next.gone, next.newText, next.goneText], [['c3 button [0,60,90,20] "Link"'], ['c2 [0,90,90,20]'], 'c1', 'New row', 'Old row']);
+  assert.equal(seen([row('c3', 60, 'Link')], 'x', { selector: '#a' }).controls.length, 1, 'a read of one part is not compared with the whole');
+  assert.equal(seen([row('c0', 0, 'Save'), row('c2', 90, 'More'), row('c3', 60, 'Link')], 'Title\nNew row').gone, undefined, 'and does not replace what was seen');
+  assert(!('gone' in seen([row('c0', 0, 'Save')], 'Title', undefined, { controlsTruncated: true })), 'a list cut at its limit proves nothing gone');
+  assert(seen([row('c0', 0, 'Save')], 'Title', undefined, { url: 'https://a.test/y' }).controls, 'another page comes in full');
 }
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tv-delegate-mcp-'));
@@ -43,6 +54,13 @@ const codexCtx = home => ({ codexHome: home, env: { ...process.env, CODEX_HOME: 
 
 (async () => {
   // childArgs: the model flag each harness expects, prompts kept off the flag parser.
+  // A browser worker has the browser tools and nothing else, whichever harness runs it.
+  const ocw = browserChild('opencode', { prompt: 'go', model: 'a/b#low' }), occ = JSON.parse(ocw.env.OPENCODE_CONFIG_CONTENT);
+  assert.deepEqual(occ.permission, { '*': 'ask', 'terminalvibe_*': 'allow' }); assert(ocw.args.includes('--standalone') && ocw.args.includes('a/b#low'));
+  assert.equal(occ.mcp.terminalvibe.environment.TERMINALVIBE_BROWSER_ONLY, '1');
+  const clw = browserChild('claude', { prompt: 'go' }).args;
+  assert.equal(clw[clw.indexOf('--tools') + 1], ''); assert(clw.includes('--strict-mcp-config') && !clw.includes('bypassPermissions'));
+  assert(browserChild('codex', { prompt: 'go' }).args.includes('read-only'));
   const cx = childArgs('codex', { prompt: null, model: 'gpt-x' }, 'edits');
   assert.deepEqual(cx.slice(-3), ['-m', 'gpt-x', '-'], 'codex reads the prompt from stdin');
   assert(childArgs('codex', { prompt: null }, 'full').includes('--dangerously-bypass-approvals-and-sandbox'));

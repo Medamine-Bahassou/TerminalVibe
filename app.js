@@ -8573,7 +8573,7 @@
             settleBrowserSurfaces();
           };
           entry._toggleDevTools = () => entry._devtools ? entry._closeDevTools() : entry._dockDevTools(browserDevToolsDock);
-          entry._toggleHistory = () => toggleBrowserHistoryDrawer(entry, contentWrap); // Ctrl+H
+          entry._toggleHistory = () => { if (!contentWrap.classList.contains('tv-agent-locked')) toggleBrowserHistoryDrawer(entry, contentWrap); }; // Ctrl+H
           toolbar.appendChild(btnMore);
         }
 
@@ -17065,16 +17065,27 @@
     let lockPushed = null; // last blocked value sent to main; null = never sent
     const pushAgentBlock = blocked => {
       if (!window.electronAPI?.browserAgentLock || lockPushed === blocked) return;
-      let target = host._agentCursorNativeTarget || null;
+      let target = null; // the page as it is now: a moved or recreated webview has another id than the last act's
       const surf = guestSurface();
-      if (!target && surf?.tagName?.toLowerCase() === 'webview') {
+      if (surf?.tagName?.toLowerCase() === 'webview') {
         try { const id = typeof surf.getWebContentsId === 'function' ? surf.getWebContentsId() : null; if (Number.isInteger(id)) target = { webContentsId: id }; } catch {}
       }
       if (!target && host._viewCreated && host.id) target = { viewId: host.id };
-      if (!target) return; // surface not attached yet; next refresh retries
+      target ||= host._agentCursorNativeTarget;
+      if (!target) return; // surface not attached yet; its dom-ready retries
       lockPushed = blocked;
       try { window.electronAPI.browserAgentLock(target, blocked); } catch {}
     };
+    // The controls that change the page belong to the lock: Back or an address typed now would pull the page
+    // from under the agent, and an element pick swallows its clicks.
+    const lockPageBar = blocked => {
+      const bar = host.browserContainer?.querySelector?.('.browser-toolbar') || container.parentElement?.querySelector?.(':scope > .cfp-web-bar');
+      for (const el of bar?.querySelectorAll('button, input') || []) el.inert = blocked;
+      const pick = blocked && bar?.querySelector('[aria-pressed="true"]');
+      if (pick) { try { guestSurface()?.executeJavaScript('window.__tvPickCancel?.()')?.catch(() => {}); } catch {} }
+    };
+    // A page that moved (float, dock) or was recreated comes back as a new guest, which main hasn't heard is locked.
+    container.addEventListener('dom-ready', () => { lockPushed = null; if (agentBusy || agentWorkflow) refreshAgentLock(); }, true);
     const refreshAgentLock = () => {
       // Locked for the whole workflow (first act step until finish:true / turn end),
       // not just while one act call executes: agentBusy drops between calls while the
@@ -17102,6 +17113,7 @@
         toggleBtn.setAttribute('aria-pressed', String(open));
       }
       container.classList.toggle('tv-agent-user', !!host._tvTakeover);
+      if (blocked !== lockBlocked) lockPageBar(blocked);
       if (blocked && !lockBlocked) { try { guestSurface()?.blur?.(); } catch {} }
       lockBlocked = blocked;
       pushAgentBlock(blocked);
@@ -17130,8 +17142,6 @@
       refreshAgentLock();
     };
     agentLockEl.querySelector('.tv-take-btn').addEventListener('click', takeControl);
-    // Pressing the locked page itself takes over too. The cover gets the press, never the guest.
-    agentLockEl.addEventListener('pointerdown', e => { if (e.target === agentLockEl) takeControl(e); });
     agentTakeoverEl.querySelector('.browser-agent-lock-btn').addEventListener('click', e => {
       e.stopPropagation();
       host._tvTakeover = false;
@@ -17537,7 +17547,21 @@
     // finishes (finish:true hides it); it never auto-hides between steps, however long
     // the agent pauses. Only the trail line (3s) goes and the card folds to its logo (5s)
     // after arriving (scheduleAgentFade below).
+    // An agent that crashed or never sends finish:true must not keep the page locked for good. The end of a
+    // turn unlocks it (hideAgentCursorsForPane); this covers callers whose turns the app can't see.
+    let agentIdleTimer = 0, agentIdleMs = 0;
+    const armAgentIdle = (ms = agentIdleMs) => {
+      agentIdleMs = ms;
+      clearTimeout(agentIdleTimer);
+      agentIdleTimer = setTimeout(() => {
+        if (!agentWorkflow) return;
+        const ws = host._agentCursorWsId && typeof findWs === 'function' && findWs(host._agentCursorWsId);
+        if (agentBusy || (ws && getWorkspaceTerminals(ws).some(t => t._sdk?.busy || t._agentWorking))) armAgentIdle();
+        else hideAgentCursorNow();
+      }, ms);
+    };
     const endAgentWorkflow = () => {
+      clearTimeout(agentIdleTimer);
       const wasBlocked = (!!agentBusy || agentWorkflow) && !host._tvTakeover && !host._tvUserUnlocked;
       agentWorkflow = false;
       host._tvLeft = false;
@@ -17602,6 +17626,11 @@
       agentLayer.classList.add('show');
       activeAgentCursorHosts.add(host);
       if (agentPos.x === null) placeAgentCursor(w / 2, h / 2, w, h);
+      // Locked from here on, not only from the first click: the agent is about to use this page.
+      const opened = !agentWorkflow;
+      agentWorkflow = true; lockPushed = null;
+      refreshAgentLock();
+      armAgentIdle(opened ? AGENT_OPENED_MS : agentIdleMs);
       setAgentCard(`Opening ${String(name).slice(0, 40)}`);
       const seq = agentShowSeq;
       const loaded = () => {
@@ -17612,6 +17641,7 @@
       surf.addEventListener('did-stop-loading', loaded);
       agentHideTimer = setTimeout(loaded, 15000); // a page that never stops loading
     };
+    const AGENT_OPENED_MS = 20000, AGENT_IDLE_MS = 180000; // unlock after this long without a word from the agent
     const scheduleAgentFade = () => {
       clearTimeout(agentLabelTimer); clearTimeout(agentTrailTimer);
       agentLabelTimer = setTimeout(() => { agentCard.classList.add('is-resting'); measureAgentCard(); }, 5000);
@@ -17923,6 +17953,7 @@
       const wasBusy = agentBusy;
       agentBusy = next;
       if (next) { agentWorkflow = true; activeAgentCursorHosts.add(host); lockPushed = null; clearTimeout(agentHideTimer); agentPendingHide = false; }
+      armAgentIdle(AGENT_IDLE_MS);
       refreshAgentLock();
       if (wasBusy && !next && !agentLayer.hidden && (agentFollowBatch || agentFollow || agentAnnotations.size)) {
         scheduleFollow(16, agentFollowSeq);
@@ -17961,7 +17992,7 @@
     if (tabId) {
       const byId = pages.find(p => agentWebTabId(p) === String(tabId));
       if (!byId) return null;
-      if (byId.hidden && !byId._tvLeft && typeof activateChatPanelTab === 'function' && (typeof panelHostSeen !== 'function' || panelHostSeen(owner))) activateChatPanelTab(byId);
+      if (byId.hidden && !byId._tvLeft && typeof activateChatPanelTab === 'function' && (typeof panelHostSeen !== 'function' || panelHostSeen(owner))) activateChatPanelTab(byId, true);
       return byId;
     }
     return pages.find(p => !p.hidden) || pages[0];
@@ -18447,10 +18478,11 @@
       addEventListener('pointermove', onMove); addEventListener('pointerup', onUp); addEventListener('pointercancel', onUp);
     });
   }
-  function activateChatPanelTab(page) {
+  function activateChatPanelTab(page, byAgent = false) {
     for (const p of page.parentElement.querySelectorAll(':scope > .cfp-page')) {
       // Left while the agent works in it: its next action must not pull the panel back (until the workflow ends).
-      p._tvLeft = p !== page && !!p._tvAgentWorkflow && (p._tvLeft || !p.hidden);
+      // Only the user leaves a page; the agent going from one of its tabs to another doesn't count.
+      p._tvLeft = p !== page && (byAgent ? !!p._tvLeft : !!p._tvAgentWorkflow && (p._tvLeft || !p.hidden));
       p.hidden = p !== page;
       p._tab.setAttribute('aria-selected', String(p === page));
       p._tab.tabIndex = p === page ? 0 : -1;
@@ -21550,13 +21582,11 @@
       if (c === '"' || c === "'" || c === '`') { quote = c; masked[i] = 1; }
     }
     const CALL = /tools\.terminalvibe(?:\.(browser_\w+)|\[\s*["'`](browser_\w+)["'`]\s*\])\s*(?:\?\.)?\s*\(/g;
-    let m = null, mm;
-    while ((mm = CALL.exec(src))) if (!masked[mm.index]) { m = mm; break; }
-    if (!m && src.includes('terminalvibe')) { // aliased receiver: const t = tools.terminalvibe; t.browser_act(…)
-      const BARE = /\b(browser_\w+)\s*(?:\?\.)?\s*\(/g;
-      while ((mm = BARE.exec(src))) if (!masked[mm.index]) { m = mm; break; }
-    }
-    if (!m) return null;
+    const collect = re => { const out = []; let hit; re.lastIndex = 0; while ((hit = re.exec(src))) if (!masked[hit.index]) out.push(hit); return out; };
+    let hits = collect(CALL);
+    if (!hits.length && src.includes('terminalvibe')) hits = collect(/\b(browser_\w+)\s*(?:\?\.)?\s*\(/g); // aliased receiver: const t = tools.terminalvibe; t.browser_act(…)
+    if (!hits.length) return null;
+    const m = hits[0];
     const name = m[1] || m[2];
     const open = src.indexOf('(', m.index);
     let depth = 0, q = null, e2 = false, end = -1;
@@ -21581,27 +21611,43 @@
       }
       return out;
     };
+    // String literals bound above the call, for bare-identifier arguments (expression: CNT, url: U).
+    const literals = {};
+    for (const lm of src.matchAll(/(?:const|let|var)\s+([\w$]+)\s*=\s*(["'`])((?:\\.|(?!\2)[\s\S])*?)\2/g)) if (!masked[lm.index]) literals[lm[1]] = lm[3];
+    const argOf = keys => {
+      for (const k of keys) {
+        const s = strArg(k);
+        if (s) return s;
+        const im = args.match(new RegExp('\\b' + k + '\\s*:\\s*([\\w$]+)'));
+        if (im && literals[im[1]] !== undefined) return literals[im[1]];
+      }
+      return '';
+    };
     let summary = '';
-    if (name === 'browser_navigate') summary = strArg('url') || args;
+    if (name === 'browser_navigate') summary = argOf(['url']) || args;
     else if (name === 'browser_act') {
       const act = (args.match(/action\s*:\s*["'](\w+)["']/) || [])[1] || '';
       const xy = args.match(/\bx\s*:\s*(\d+)\s*,\s*y\s*:\s*(\d+)/);
-      const txt = strArg('text');
-      summary = [act, xy ? `${xy[1]}, ${xy[2]}` : '', txt ? `"${txt}"` : ''].filter(Boolean).join(' ') || args;
+      const xy2 = args.match(/\bx2\s*:\s*(\d+)\s*,\s*y2\s*:\s*(\d+)/);
+      const coords = xy ? `${xy[1]}, ${xy[2]}${xy2 ? ` → ${xy2[1]}, ${xy2[2]}` : ''}` : '';
+      const txt = argOf(['text']);
+      summary = [act, coords, txt ? `"${txt}"` : ''].filter(Boolean).join(' ') || args;
     }
-    else if (name === 'browser_evaluate' || name === 'browser_run') summary = strArg('expression') || strArg('expr') || strArg('code') || strArg('script') || args;
+    else if (name === 'browser_evaluate' || name === 'browser_run') summary = argOf(['expression', 'expr', 'code', 'script']) || args;
     else summary = args;
     summary = summary.replace(/\s+/g, ' ').trim();
+    if (summary === '{}') summary = '';
     if (summary.length > 72) summary = summary.slice(0, 71) + '…';
-    let extra = 0;
-    CALL.lastIndex = 0;
-    while ((mm = CALL.exec(src))) if (!masked[mm.index] && mm.index !== m.index) extra++;
+    const extra = hits.length - 1;
     if (extra > 0) summary = (summary ? summary + ' · ' : '') + `+${extra} more`;
     return { name, summary };
   };
   // The row as shown: an execute/browser-X call read as its browser call; anything else unchanged.
   const toolDisplayOf = x => {
     if (!x || /^browser_/i.test(x.name || '')) return x;
+    // Only code-execution wrappers derive: a plain edit/bash row that merely mentions a
+    // browser call in its text must keep its own name (mega-test finding 1).
+    if (x.name && !/execute|^(code_exec|exec_code|run_code|code_mode)$/i.test(x.name)) return x;
     const bc = browserCallOf(x.detail) || browserCallOf(x.summary);
     return bc ? { ...x, name: bc.name, summary: bc.summary } : x;
   };
@@ -21618,6 +21664,7 @@
     return `<div class="thr-tool-image" data-path="${escHtml(m[1])}"><span class="thr-img-wrap thr-md-img thr-img-loading"><img class="thr-img" data-path="${escHtml(chatLinkPath(m[1]).path)}" alt="">`
       + '<span class="thr-img-actions"><button type="button" data-act="copy" title="Copy image" aria-label="Copy image"><i class="ph ph-copy" aria-hidden="true"></i></button></span></span></div>';
   };
+  const screenshotForUser = x => /\bshow\\?["']?\s*:\s*(true|!0)\b/.test(`${x.detail || ''}\n${x.output || ''}`);
   const threadClock = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' });
   const clockTime = ts => {
     if (!ts) return '';
@@ -22966,9 +23013,9 @@
         // Undo only on the latest finished turn: once another response starts, older turns lose it.
         const latest = !working && !pendingMessages(ws).length && i === segs.length - 1 && e === list.length;
         const changes = changesHtml(changedFiles, 'chg:' + i + ':' + prompt.j, latest ? git?.range : null);
-        // A standalone screenshot call (direct or execute-wrapped) is meant for the user: its picture shows in the
-        // reply, not only inside the folded steps. The latest one only, so verification loops don't flood it.
-        const shotTool = fin >= 0 && steps.map(x => x.m).reverse().find(m => m.role === 'tool' && /browser_screenshot$/i.test(toolDisplayOf(m).name || ''));
+        // A screenshot the agent took for the user (show:true) has its picture in the reply; the ones it took to
+        // check its own work stay inside the folded steps. The latest one only.
+        const shotTool = fin >= 0 && steps.map(x => x.m).reverse().find(m => m.role === 'tool' && /browser_screenshot$/i.test(toolDisplayOf(m).name || '') && screenshotForUser(m));
         const shot = shotTool ? toolImageHtml(shotTool) : '';
         html += fin >= 0 ? msgHtml(rest[fin].m, i + ':' + rest[fin].j, true, shot + changes) : changes;        // A turn the user stopped ends with a status line (Claude Code's "[Request interrupted by user]").
         const stopped = !live && (prompt.m.interrupted || rest.find(x => x.m.interrupted)?.m.interrupted);
@@ -30548,6 +30595,12 @@
     return url.href;
   }
 
+  // While the user has control, nothing else may change the page either (act and run say so themselves).
+  // Looking (read, screenshot) and opening another tab stay allowed.
+  function refuseWhileUserHasControl(t, p) {
+    const pages = t.type === 'browser' ? [t] : typeof chatPanelWebPages !== 'function' ? [] : p.all === true ? chatPanelWebPages(t) : [chatPanelWebPage(t, p.tabId)];
+    if (pages.some(pg => pg?._tvTakeover)) throw new Error('User has taken control of this browser. Nothing was done. Ask them to press "Hand back" in the browser area before retrying.');
+  }
   async function handleAgentRequest({ method, params: p = {} }) {
     if (_agentSettling.has(p?.paneId)) await _agentSettling.get(p.paneId);
     const describe = wsp => ({ id: wsp.id, name: wsp.label, layout: serializeLayout(wsp.layout),
@@ -30754,6 +30807,7 @@
         ...(target.webContentsId ? { webContentsId: target.webContentsId } : {}), targetId,
         url: url || (panelPage ? (typeof chatPanelWebUrl === 'function' ? chatPanelWebUrl(t) : '') || '' : t.url || ''), title };
     }
+    if (method === 'closeTab' || method === 'evaluate' || (method === 'navigate' && p.newTab !== true && (p.url !== undefined || p.action !== undefined))) refuseWhileUserHasControl(t, p);
     if (method === 'closeTab') {
       // Remove right-panel tab(s) at an agent's request ("remove all tabs in the right panel"):
       // works in the background — never switches the user's workspace, tab, or inner panel tab to do it.
@@ -30845,7 +30899,9 @@
         if (p.tabId !== undefined && (typeof p.tabId !== 'string' || !p.tabId.trim() || p.tabId.length > 64)) throw new Error('navigate tabId must be a tab id string from list/describe panelBrowser.tabs (e.g. "wt1")');
         if (p.newTab !== undefined && typeof p.newTab !== 'boolean') throw new Error('navigate newTab must be boolean (true opens a NEW right-panel browser tab)');
         const tabMetaOf = pg => pg && typeof agentWebTabId === 'function' ? { tabId: agentWebTabId(pg) } : (pg?._webTabId ? { tabId: pg._webTabId } : {});
+        const userLeft = p.newTab === true ? chatPanelWebPages(t).filter(pg => pg._tvLeft) : [];
         let page = p.newTab === true && !navAction ? openChatBrowserPanel(t, url) : chatPanelWebPage(t, p.tabId);
+        if (p.newTab === true) for (const pg of chatPanelWebPages(t)) pg._tvLeft = userLeft.includes(pg); // the agent opened it, the user left nothing
         if (p.tabId && !page && p.newTab !== true) throw new Error(`No right-panel browser tab "${p.tabId}" on this chat pane (see list panelBrowser.tabs)`);
         if (navAction) {
           if (!page) throw new Error('Chat pane has no open right-panel browser');
@@ -30893,7 +30949,7 @@
           _agentGuestReady.delete(wv);
           if (wantWait) waitPromise = waitWebviewNav(wv, p.wait, p.timeoutMs);
           try { if (page._webReady && wv.loadURL) wv.loadURL(url)?.catch(() => {}); else wv.src = url; } catch { try { wv.src = url; } catch {} }
-          if (page.hidden !== false && !page._tvLeft && typeof activateChatPanelTab === 'function' && (typeof panelHostSeen !== 'function' || panelHostSeen(t))) activateChatPanelTab(page);
+          if (page.hidden !== false && !page._tvLeft && typeof activateChatPanelTab === 'function' && (typeof panelHostSeen !== 'function' || panelHostSeen(t))) activateChatPanelTab(page, true);
         } else {
           page = openChatBrowserPanel(t, url) || chatPanelWebPage(t);
           if (wantWait && page) waitPromise = waitWebviewNav(page.querySelector('.cfp-webview'), p.wait, p.timeoutMs);
@@ -31139,7 +31195,7 @@
       if (typeof actOnBrowserPage !== 'function') return { paneId: t.id, ...(isBatch ? { ok: false, results: [] } : { action: steps[0].action, acted: false }), reason: 'The running page lacks browserAct support; refresh the page or restart Electron to load the update.' };
       // Background by default: agent browser work never switches the user's workspace or tab.
       // The live preview comes forward only when the user is already on the concerned chat.
-      if (panelPage && panelPage.hidden !== false && !panelPage._tvLeft && typeof activateChatPanelTab === 'function' && (typeof panelHostSeen !== 'function' || panelHostSeen(t))) activateChatPanelTab(panelPage);
+      if (panelPage && panelPage.hidden !== false && !panelPage._tvLeft && typeof activateChatPanelTab === 'function' && (typeof panelHostSeen !== 'function' || panelHostSeen(t))) activateChatPanelTab(panelPage, true);
       const cursorHost = panelPage || t;
       if (cursorHost) cursorHost._agentCursorWsId = wsp.id;
       if (cursorHost && typeof agentCardIcon === 'function') cursorHost._agentIconHtml = agentCardIcon(p.callerPaneId, t);
@@ -31215,6 +31271,8 @@
       // caught between looking and clicking stays put, and an interrupted one is never reported as done.
       const haltReason = err => cursorHost._tvTakeover ? 'User took control of the browser (lock released via "Take control"); the action was not completed'
         : actAborted() || /Aborted \(actAbort/.test(err?.message || '') ? 'Aborted (actAbort/stop requested); held inputs released' : '';
+      // Refused before anything was sent: a failed step, not one whose page went away under it.
+      const neverSent = err => /Refusing|takes no input|trailing|modifier|button|Unknown|Invalid|batch/i.test(err?.message || '');
       const sendNative = async (nt, op) => {
         if (haltReason()) throw new Error(haltReason());
         return window.electronAPI.browserInput(nt, op);
@@ -31227,13 +31285,13 @@
       // between them. Only needed where no guest call follows to carry `unsettled`:
       // before a screenshot, an evaluate, a navigation or the return.
       let lastZoom = t._tvVp?.zoom || 1, lastViewport = null, lastUrl = null, lastTitle = '';
-      const flushIfDirty = async () => {
+      const flushIfDirty = async (maxMs = 75) => {
         if (!unsettled) return;
         // The race only bounds a wedged or navigating guest: __tvSettle caps itself at 40ms.
         try {
           const ht = await Promise.race([
             runGuest({ phase: 'hitTest', points: [] }, false),
-            new Promise(resolve => setTimeout(() => resolve(null), 75)),
+            new Promise(resolve => setTimeout(() => resolve(null), maxMs)),
           ]);
           if (ht?.viewport?.w > 0 && ht?.viewport?.h > 0) lastViewport = { w: ht.viewport.w, h: ht.viewport.h };
           noteRevision(ht?.revision);
@@ -31253,7 +31311,9 @@
         const c = revHost._tvRefsCache;
         if (!c || Date.now() - c.at > 60000) return tgt;
         const hit = c.refs?.[tgt.ref];
-        if (!hit) return tgt;
+        // The element itself says where it is now; the point from the read may have moved since (a row was
+        // added, a menu slid in). Only a frame's controls, out of the page's reach, and fast steps use the point.
+        if (!hit || (!hit.frame && !fastGlobal)) return tgt;
         try {
           const surf = getSurface();
           if (surf?.tagName?.toLowerCase() === 'webview') {
@@ -31592,9 +31652,29 @@
         cursorHost._agentCursorPulse?.(pulseKind);
         return awaitAnim ? anim : null;
       };
+      // A target named by text, label, role or selector may only be on its way (the menu the step before
+      // opened): look again for a moment, so one batch can go through a whole menu or dialog.
+      const runGuestWhenThere = async (step, params, userGesture = false) => {
+        const at = steps.indexOf(step), named = !step.target?.ref && !step.s.optional;
+        const end = Date.now() + (named ? (at > 0 ? 3000 : 1000) : 0);
+        for (;;) {
+          const res = await runGuest(params, userGesture);
+          if (res?.found || Date.now() >= end || haltReason() || !/^(No visible (element|control)|Selector matched no)/.test(res?.reason || '')) return res;
+          await new Promise(resolve => setTimeout(resolve, 60));
+        }
+      };
+      // Typing on after Tab, Enter or an arrow left the field being typed in: a table cell that is selected
+      // but not open yet (Notion, spreadsheets) takes the keys, although nothing is focused.
+      const movedOnFromTyping = step => {
+        let i = steps.indexOf(step) - 1;
+        const moved = i >= 0 && steps[i].action === 'press';
+        while (i >= 0 && (steps[i].action === 'wait' || (steps[i].action === 'press' && /^(Tab|Shift\+Tab|Enter|Arrow(Up|Down|Left|Right))$/i.test(steps[i].s.key)))) i--;
+        return moved && i >= 0 && steps[i].action === 'type';
+      };
       const executeStep = async (step) => {
         convertStepRefs(step);
-        const { s, action, target, hasTarget, waitMs } = step;
+        let { s } = step;
+        const { action, target, hasTarget, waitMs } = step;
         if (actAborted()) {
           return { paneId: t.id, action, acted: false, ...(s.optional === true ? { skipped: true } : {}), reason: 'Aborted (actAbort/stop requested); held inputs released', ...via, url: aimUrl() };
         }
@@ -31764,7 +31844,7 @@
             return (await runFastNativeRun([step], nativeTarget))[0];
           } catch (error) {
             if (haltReason(error)) return { paneId: t.id, action, acted: false, reason: haltReason(error), ...via, url: aimUrl() };
-            if (!['click', 'dblclick', 'drag', 'press'].includes(action) || /trailing|modifier|button|Unknown|batch/i.test(error.message)) {
+            if (!['click', 'dblclick', 'drag', 'press'].includes(action) || neverSent(error)) {
               return { paneId: t.id, action, acted: false, reason: error.message, ...via, url: aimUrl() };
             }
             return { paneId: t.id, action, acted: true, dispatched: true, trusted: true, note: `Action dispatched; the page navigated during it (${error.message}).`, ...via, url: aimUrl() };
@@ -31772,13 +31852,25 @@
         }
         if (nativeTarget && !(action === 'drag' && s.html5 === true)) {
           const wantFocus = (action === 'type' || action === 'paste' || action === 'press' || action === 'keyDown') && isElementTarget;
-          const prep = await runGuest({
+          const prepParams = {
             ...guestParams, phase: 'prepare',
             focusEl: wantFocus,
             selectAllOnFocus: action === 'type' && clearFlag,
             appendCaret: action === 'type' && hasTarget && !clearFlag,
             trackSubmit: action === 'type' && s.submit === true,
-          }, false);
+          };
+          let prep = await runGuestWhenThere(step, prepParams);
+          // Mid-batch the target may still be sliding into place: aim once it holds still.
+          if (prep?.found && isElementTarget && !fastStep && ['click', 'dblclick', 'hover', 'drag'].includes(action) && steps.indexOf(step) > 0) {
+            for (let n = 0; n < 12; n++) {
+              await new Promise(resolve => setTimeout(resolve, 20));
+              const again = await runGuest(prepParams, false);
+              if (!again?.found) break;
+              const still = Math.abs(again.x - prep.x) < 1 && Math.abs(again.y - prep.y) < 1;
+              prep = again;
+              if (still) break;
+            }
+          }
           if (prep?.viewport) lastViewport = prep.viewport;
           if (prep?.url) lastUrl = prep.url;
           if (typeof prep?.title === 'string') lastTitle = prep.title;
@@ -31788,6 +31880,30 @@
           if (action === 'type' || action === 'paste') {
             if (prep.isPassword || (!hasTarget && prep.activeIsPassword)) {
               return { paneId: t.id, action, acted: false, reason: `Refusing to ${action} into a password field; the user enters credentials themselves`, ...via, url: prep.url || aimUrl() };
+            }
+            let opened = false;
+            // A click may bring the field into focus a moment later (a new row, a dialog): wait for it.
+            const before = steps[steps.indexOf(step) - 1];
+            if (action === 'type' && !hasTarget && !prep.editable && prep.tag !== 'iframe' && !fastStep && before && !['type', 'paste'].includes(before.action) && !movedOnFromTyping(step)) {
+              for (const end = Date.now() + 1500; Date.now() < end && !prep.editable && !haltReason();) {
+                await new Promise(resolve => setTimeout(resolve, 40));
+                const now = await runGuest(prepParams, false);
+                if (now?.found) prep = now;
+              }
+              if (prep.activeIsPassword) return { paneId: t.id, action, acted: false, reason: 'Refusing to type into a password field; the user enters credentials themselves', ...via, url: prep.url || aimUrl() };
+            }
+            if (action === 'type' && !hasTarget && !prep.editable && prep.tag !== 'iframe' && s.text && movedOnFromTyping(step)) {
+              // The first character, as a real key press, opens the cell; the rest waits for its editor, so none is lost.
+              const first = Array.from(s.text)[0];
+              noteInput(await runNative({ op: 'type', text: first, delayMs: 1, label: verb, silentCursor: true }));
+              for (const end = Date.now() + 800; Date.now() < end && !opened && !haltReason();) {
+                const now = await runGuest({ ...prepParams, selectAllOnFocus: false }, false);
+                opened = !!now?.editable && !now.activeIsPassword;
+                if (opened) prep = now; else await new Promise(resolve => setTimeout(resolve, 20));
+              }
+              if (!opened) return { paneId: t.id, action, acted: false, reason: `Typed only "${first}": no text field opened for it. Read the page, then click the field you want`, ...via, url: aimUrl() };
+              s = { ...s, text: s.text.slice(first.length) };
+              if (!s.text && s.submit !== true) return { paneId: t.id, action, acted: true, dispatched: true, trusted: true, valueLength: first.length, ...via, url: aimUrl() };
             }
             if (action === 'type' && !prep.editable && !(prep.tag === 'iframe' && (!hasTarget || step.refKind === 'frame'))) {
               return { paneId: t.id, action, acted: false, reason: hasTarget ? `Target <${prep.tag || 'element'}> is not a text field` : 'No focused text field; pass a target or click an input first', ...via, url: prep.url || aimUrl() };
@@ -31867,7 +31983,7 @@
             } catch (error) {
               if (action === 'drag' || action === 'mouseDown') cursorHost._setAgentCursorPressed?.(false);
               if (haltReason(error)) return { paneId: t.id, action, acted: false, reason: haltReason(error), ...via, url: aimUrl() };
-              if (!['click', 'dblclick', 'drag', 'press', 'type'].includes(action)) {
+              if (!['click', 'dblclick', 'drag', 'press', 'type'].includes(action) || neverSent(error)) {
                 return { paneId: t.id, action, acted: false, reason: error.message, ...via, url: aimUrl() };
               }
               extra.note = `Action dispatched; the page navigated during it (${error.message}).`;
@@ -31929,7 +32045,7 @@
             }
           }
           try {
-            performed = await runGuest({ ...guestParams, phase: 'run' }, useUserGesture);
+            performed = await runGuestWhenThere(step, { ...guestParams, phase: 'run' }, useUserGesture);
             aim = performed;
           } catch (error) {
             if (!['click', 'dblclick', 'drag'].includes(action)) return { paneId: t.id, action, acted: false, reason: error.message, ...via, url: aimUrl() };
@@ -31989,7 +32105,10 @@
       };
       const captureFeedback = async (feedbackReadOpts, feedbackShotOpts) => {
         const out = {};
-        if (feedbackShotOpts) await flushIfDirty();
+        if (unsettled && !fastGlobal && (feedbackReadOpts || feedbackShotOpts)) {
+          unsettled.quiet = true;
+          await flushIfDirty(2300);
+        } else if (feedbackShotOpts) await flushIfDirty();
         const [snapRes, shotRes] = await Promise.all([
           feedbackReadOpts ? readBrowserSurface(t, panelPage, feedbackReadOpts, takeUnsettled()).then(v => ({ v })).catch(e => ({ error: e.message })) : Promise.resolve(null),
           feedbackShotOpts ? captureBrowserSurface(t, panelPage, feedbackShotOpts).then(v => ({ v })).catch(e => ({ error: e.message })) : Promise.resolve(null),
@@ -33183,14 +33302,20 @@
     if (fsEl && fsEl.tagName === 'WEBVIEW') {
       _lastFullscreenWebview = fsEl;
       try { browserTabOfPage(fsEl.getWebContentsId())?._applyAutoZoom?.(window.innerWidth); } catch {}
-      requestAnimationFrame(() => { if (document.fullscreenElement === fsEl) { try { fsEl.focus({ preventScroll: true }); } catch {} } });
+      requestAnimationFrame(() => { if (document.fullscreenElement === fsEl && !agentLockedGuest(fsEl)) { try { fsEl.focus({ preventScroll: true }); } catch {} } });
     } else if (!fsEl && _lastFullscreenWebview?.isConnected) {
       const wv = _lastFullscreenWebview;
       _lastFullscreenWebview = null;
       try { browserTabOfPage(wv.getWebContentsId())?._applyAutoZoom?.(); } catch {}
-      requestAnimationFrame(() => { if (wv.isConnected) { try { wv.focus({ preventScroll: true }); } catch {} } });
+      requestAnimationFrame(() => { if (wv.isConnected && !agentLockedGuest(wv)) { try { wv.focus({ preventScroll: true }); } catch {} } });
     }
   });
+
+  // The agent put a page in fullscreen: it covers the whole app, "Take control" included, and takes no input
+  // from the user (main.js blockedGuestMouseGuard). Escape always gets out.
+  window.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && agentLockedGuest(document.fullscreenElement)) { e.preventDefault(); e.stopImmediatePropagation(); document.exitFullscreen().catch(() => {}); }
+  }, true);
 
   // Suppress ResizeObserver during window maximize/minimize animation
   let _winResizeTimer = null;

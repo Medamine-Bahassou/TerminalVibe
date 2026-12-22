@@ -109,6 +109,10 @@
     }
     const refs = new Map();
     const elToRef = new WeakMap();
+    // An element keeps its ref for as long as it lives, so refs from an earlier read stay right after the page
+    // changed, and only new elements get new ones.
+    const ids = win.__tvRefIds || (win.__tvRefIds = { of: new WeakMap(), l: 0, c: 0 });
+    const refOf = (el, kind) => { let ref = ids.of.get(el); if (ref?.[0] !== kind) ids.of.set(el, ref = kind + ids[kind]++); return ref; };
     const tagRef = (el, ref) => {
       refs.set(ref, el);
       elToRef.set(el, ref);
@@ -206,8 +210,8 @@
     const linkSet = { items: both.links, truncated: both.linksTruncated };
     const controlSet = { items: both.controls, truncated: both.controlsTruncated };
     const pendingTags = [];
-    const links = linkSet.items.map(([el, r], i) => {
-      const ref = `l${i}`;
+    const links = linkSet.items.map(([el, r]) => {
+      const ref = refOf(el, 'l');
       pendingTags.push([el, ref]);
       elToRef.set(el, ref);
       return {
@@ -216,8 +220,8 @@
       };
     });
     const isTruthyAttr = (el, name) => el.getAttribute(name) === 'true';
-    const controls = controlSet.items.map(([el, r], i) => {
-      const ref = `c${i}`;
+    const controls = controlSet.items.map(([el, r]) => {
+      const ref = refOf(el, 'c');
       pendingTags.push([el, ref]);
       elToRef.set(el, ref);
       const tag = el.tagName.toLowerCase();

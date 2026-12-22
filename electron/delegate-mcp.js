@@ -43,6 +43,45 @@ async function saveScreenshotImage(data, mimeType, paneId) {
   } catch { return null; }
 }
 
+// delegate_task browser:true: the subagent gets the browser tools and nothing else (no files, shell or web), an empty
+// folder instead of the project (so no project instructions either), and hardly any context: every call is fast.
+const browserServer = control => ({ command: process.execPath, args: [__filename], env: { ELECTRON_RUN_AS_NODE: '1', TERMINALVIBE_BROWSER_ONLY: '1',
+  ...(control ? { TERMINALVIBE_CONTROL_FILE: control } : {}),
+  ...Object.fromEntries(['TERMINALVIBE_PANE_ID', 'TERMINALVIBE_DATA_DIR'].filter(k => process.env[k]).map(k => [k, process.env[k]])) } });
+const BROWSER_BRIEF = `You work in a real browser page the user watches, with the browser_* tools only (files, shell and web are off). Finish the task below exactly and completely, fast.
+- Each call costs seconds, each step milliseconds. Look once (browser_read), then send the longest steps[] batch you can foresee, for all items at once, with read:true. No wait steps: named targets wait to appear and reads wait for the page to settle.
+- Aim with ref, text, label or role, not with coordinates guessed from a picture.
+- A list that loads more as you scroll: wheel with a row of that list as the target, several times in one batch, then read. Keep waitFor timeoutMs at 4000 or less unless something is known to be slow.
+- When the page takes pasted data (tables, lists, diagrams), one paste action beats many clicks.
+- Never type passwords or secrets, and buy, send or delete nothing the task does not ask for: stop and say what is needed.
+- Before you finish, check the result on the page against every point of the task. Then finish (finish:true on your last browser_act, or alone) and report in a few short lines what was done and anything that was not.
+
+Task:
+`;
+function browserChild(harness, { prompt, model, control }) {
+  const { command, args, env } = browserServer(control);
+  if (harness === 'codex') {
+    const toml = JSON.stringify, c = v => ['-c', `mcp_servers.terminalvibe.${v}`];
+    return { env: {}, args: ['exec', '--json', '--skip-git-repo-check', '-s', 'read-only', ...c(`command=${toml(command)}`), ...c(`args=${toml(args)}`),
+      ...c(`env={${Object.entries(env).map(([k, v]) => `${k}=${toml(v)}`).join(',')}}`), ...c('tool_timeout_sec=600'), ...c('default_tools_approval_mode="approve"'), ...(model ? ['-m', model] : []), '-'] };
+  }
+  if (harness === 'opencode') {
+    // --standalone: the shared background service would not see this config. An ordinary OpenCode session with its own
+    // tools left on 'ask' (nobody is there to say yes): its free models refuse sessions whose tools were taken out.
+    return { env: { OPENCODE_CONFIG_CONTENT: JSON.stringify({ mcp: { terminalvibe: { type: 'local', command: [command, ...args], environment: env, enabled: true, timeout: 600000, codemode: false } },
+      permission: { '*': 'ask', 'terminalvibe_*': 'allow' } }) }, args: ['run', '--standalone', '--format', 'json', ...(model ? ['-m', model] : []), prompt] };
+  }
+  return { env: { ENABLE_TOOL_SEARCH: 'false' }, args: ['-p', '--output-format', 'stream-json', '--verbose', '--strict-mcp-config', '--mcp-config', JSON.stringify({ mcpServers: { terminalvibe: { type: 'stdio', command, args, env } } }),
+    '--tools', '', '--allowedTools', 'mcp__terminalvibe', ...(model ? ['--model', model] : [])] };
+}
+// The model the chat runs on right now (chat-sdk.js writes it next to the access pick): "harness model".
+function chatModel(harness) {
+  try {
+    const [h, m] = fs.readFileSync(String(process.env.TERMINALVIBE_DELEGATE_ACCESS_FILE || '').replace(/\.access$/, '.model'), 'utf8').trim().split(' ');
+    return h === harness && m ? m : null;
+  } catch { return null; }
+}
+
 function childArgs(harness, { prompt, model }, access) {
   if (harness === 'codex') {
     // exec never asks: the parent's permissions pick the sandbox.
@@ -321,7 +360,10 @@ async function delegate(input, requestId, hooks = {}) {
   if (!prompt) return { error: 'prompt is required' };
   const launch = launchFor(harness);
   if (!launch?.file) return { error: `${HARNESSES[harness]} is not installed or is disabled in TerminalVibe (Settings > Providers)` };
-  const cwd = process.env.TERMINALVIBE_DELEGATE_CWD || process.cwd();
+  const browser = input.browser === true;
+  if (browser && !process.env.TERMINALVIBE_PANE_ID) return { error: 'browser:true needs a TerminalVibe chat' };
+  const cwd = browser ? path.join(dataDir(), 'scratch', 'browser-task') : process.env.TERMINALVIBE_DELEGATE_CWD || process.cwd();
+  if (browser) { fs.mkdirSync(cwd, { recursive: true }); model = model || chatModel(harness); }
   if (!fs.existsSync(cwd)) return { error: `The project folder no longer exists: ${cwd}` };
   // The harness's own settings from Settings > Providers (its env, config folder) over the parent agent's env,
   // read from the file here so no API key passes through another agent's env or command line.
@@ -342,7 +384,13 @@ async function delegate(input, requestId, hooks = {}) {
   const save = () => { try { fs.mkdirSync(dir, { recursive: true }); fs.writeFileSync(file, JSON.stringify(state)); } catch {} };
   // Codex and Claude Code read the prompt from stdin: no command-line length limit, no prompt taken for a flag.
   const viaStdin = harness !== 'opencode';
-  const args = childArgs(harness, { prompt: viaStdin ? null : prompt, model }, currentAccess());
+  let worker = null;
+  if (browser) {
+    try { worker = browserChild(harness, { prompt: BROWSER_BRIEF + prompt, model, control: resolveControl().file }); }
+    catch (err) { return { error: err.message }; }
+  }
+  const args = worker ? worker.args : childArgs(harness, { prompt: viaStdin ? null : prompt, model }, currentAccess());
+  if (worker) Object.assign(env, worker.env, { PWD: cwd });
   let record = null;
   const promise = new Promise(resolve => {
     let child;
@@ -355,7 +403,7 @@ async function delegate(input, requestId, hooks = {}) {
     while (liveRuns.size > 100) { const first = liveRuns.keys().next().value; if (liveRuns.get(first).state.status === 'running') break; liveRuns.delete(first); }
     state.pid = child.pid || null;
     save();
-    if (viaStdin) { child.stdin.on('error', () => {}); child.stdin.end(prompt); }
+    if (viaStdin) { child.stdin.on('error', () => {}); child.stdin.end(worker ? BROWSER_BRIEF + prompt : prompt); }
     const acp = path.join(dataDir(), 'acp');
     const run = {
       prompt, report: '', error: null, sessionId: null, startedAt,
@@ -408,6 +456,7 @@ const TOOL = {
       harness: { type: 'string', enum: Object.keys(HARNESSES), description: 'The coding agent to run: codex, claude or opencode.' },
       description: { type: 'string', description: 'A short (3-6 word) title for the task, shown in the chat.' },
       prompt: { type: 'string', description: 'The complete task for the subagent.' },
+      browser: { type: 'boolean', description: 'true: a fast browser worker. It gets only the browser tools, on this chat\'s right-panel browser, and a small fresh context, so each step takes about a third of the time it takes in a long chat. Use it for any browser job of more than a few steps, with your own harness (the model defaults to this chat\'s). In the prompt give the goal with every detail and value, the URL or tabId, and what to report back.' },
       background: { type: 'boolean', description: 'Optional; false (default) waits for the subagent and returns its report. true starts it and returns right away with a run id — follow it with subagent_status, get_subagent_result (wait:true), or cancel_subagent.' },
       model: { type: 'string', description: 'Optional model; leave out for the harness default. Call list_models first when the user names a model: Codex takes a model id (gpt-…), Claude Code an alias (opus, sonnet, haiku, fable) or a full claude-* id, OpenCode a provider/model id (for example opencode/hy4-flash-free; a unique bare model name is expanded to its provider). Unknown ids are rejected here with the valid list instead of failing inside the subagent.' },
     },
@@ -487,8 +536,8 @@ const CANCEL_SUBAGENT_TOOL = {
 const SKILL = 'terminalvibe-orchestration';
 const skillDir = () => [process.env.TERMINALVIBE_SKILL_DIR, path.join(__dirname, '..', 'skills', SKILL), path.join(__dirname, '..', '..', 'skills', SKILL)]
   .find(dir => dir && fs.existsSync(path.join(dir, 'SKILL.md')));
-const INSTRUCTIONS = 'Inside TerminalVibe: browser control: browser_navigate/read/act/run/screenshot/close_tab (batch steps[], read:true, finish:true). browser_screenshot saves (shown in chat). Canvas: screenshot, secure a blank area (new/clear/pan), never draw over content; done only when drawing.problems is empty. Games/anything moving: browser_run. '
-  + 'For panes/splits/tabs/secrets (never ask plaintext secrets), call orchestration_guide first. For subagents, use delegate_task (background:true; poll/fetch/cancel subagents).';
+const INSTRUCTIONS = 'Inside TerminalVibe: browser control: browser_navigate/read/act/run/screenshot/close_tab (whole flow in one steps[] batch, read:true; finish:true); long jobs: delegate_task browser:true. Screenshot for the user: show:true. Canvas: screenshot, secure a blank area (new/clear/pan), never draw over content; done only when drawing.problems is empty. Games/anything moving: browser_run. '
+  + 'For panes/splits/tabs/secrets (never ask plaintext secrets), call orchestration_guide first. Subagents: delegate_task (background:true).';
 
 // ── Persistent loopback RPC client for direct browser control (zero Node cold-start) ──
 const browserAgent = new http.Agent({ keepAlive: true, maxSockets: 16, maxFreeSockets: 4 });
@@ -519,6 +568,12 @@ function readControlFile(file) {
 function resolveControl(force = false) {
   if (!force && cachedControl && (!cachedControl.pid || pidAlive(cachedControl.pid))) return cachedControl;
   cachedControl = null;
+  // A browser worker acts on the app its chat runs in, and on no other.
+  if (BROWSER_ONLY) {
+    cachedControl = readControlFile(process.env.TERMINALVIBE_CONTROL_FILE || '');
+    if (!cachedControl) throw new Error('TerminalVibe is no longer reachable');
+    return cachedControl;
+  }
   const dir = path.join(os.homedir(), '.terminalvibe', 'control');
   const live = [];
   if (fs.existsSync(dir)) {
@@ -575,9 +630,11 @@ function compactSnapshot(snap) {
   const linkLine = l => `${l.ref}${at(l.rect)} ${line(l.text)} → ${href(l.url)}`;
   const controlLine = c => {
     const kind = c.tag === 'input' ? (c.type || 'text') : c.tag === 'button' || !c.type || c.tag === 'textarea' || c.tag === 'select' ? c.tag : `${c.tag}:${c.type}`;
-    const label = line(c.label);
+    // An editable area's label is often its whole content, which text already has.
+    const field = ['input', 'textarea', 'select'].includes(c.tag), cut = s => field || s.length <= 160 ? s : s.slice(0, 160) + '…';
+    const label = cut(line(c.label));
     // A button's value is empty, and a checkbox's "on" is the HTML default: noise.
-    const value = c.value && !(c.value === 'on' && (c.type === 'checkbox' || c.type === 'radio')) ? ` value=${JSON.stringify(c.value)}` : '';
+    const value = c.value && !(c.value === 'on' && (c.type === 'checkbox' || c.type === 'radio')) && (field || cut(line(c.value)) !== label) ? ` value=${JSON.stringify(cut(c.value))}` : '';
     const options = c.options ? ` options=${JSON.stringify(c.options.map(o => o.value === o.label ? o.value : `${o.value}: ${o.label}`))}` : '';
     return `${c.ref} ${kind}${at(c.rect)}${label ? ` ${JSON.stringify(label)}` : ''}${c.name ? ` name=${c.name}` : ''}${value}${options}${CONTROL_FLAGS.filter(f => c[f]).map(f => ` ${f}`).join('')}`;
   };
@@ -593,12 +650,42 @@ function compactSnapshot(snap) {
     ...(controlsTruncated ? { controlsTruncated } : {}),
   };
 }
-function compactResult(method, res, verbose) {
+// After an act or a navigate, only what changed on the page since the agent last saw it: a full read each time fills
+// the context, and every later model call gets slower with it. Refs are permanent, so the unchanged rest stays usable.
+const lastSeen = new Map(); // page key -> { page, lines: ref -> line, text: Set of lines }
+const RECT = / \[-?\d+,-?\d+,-?\d+,-?\d+\]/;
+function changesOnly(key, snap, diff) {
+  if (!snap || !Array.isArray(snap.links) || !Array.isArray(snap.controls) || snap.frames || snap.offset) { if (snap) lastSeen.delete(key); return snap; }
+  const all = [...snap.links, ...snap.controls], refOf = l => l.slice(0, l.indexOf(' '));
+  const now = { page: String(snap.url).split('#')[0], lines: new Map(all.map(l => [refOf(l), l])), text: new Set(String(snap.text || '').split('\n').map(t => t.trim()).filter(Boolean)) };
+  const was = lastSeen.get(key);
+  lastSeen.set(key, now);
+  if (!diff || !was || was.page !== now.page) return snap;
+  const fresh = [], moved = [];
+  for (const [ref, l] of now.lines) {
+    const old = was.lines.get(ref);
+    if (old === l) continue;
+    if (old && old.replace(RECT, '') === l.replace(RECT, '')) moved.push(`${ref}${(RECT.exec(l) || [''])[0]}`); else fresh.push(l);
+  }
+  if (fresh.length > all.length / 2 && all.length > 20) return snap; // another view: the whole list is the news
+  // A list cut at its limit says nothing about what is gone.
+  const gone = snap.linksTruncated || snap.controlsTruncated ? [] : [...was.lines.keys()].filter(ref => !now.lines.has(ref));
+  const newText = [...now.text].filter(t => !was.text.has(t)), goneText = snap.truncated ? [] : [...was.text].filter(t => !now.text.has(t));
+  const { links, controls, text, totalChars, ...rest } = snap;
+  return { ...rest, onlyChanges: 'since your last look; all other refs still work (browser_read lists everything)',
+    new: fresh, ...(newText.length ? { newText: newText.join('\n') } : {}), ...(gone.length ? { gone: gone.join(' ') } : {}),
+    ...(goneText.length ? { goneText: goneText.slice(0, 20).join('\n').slice(0, 800) } : {}), ...(moved.length ? { moved } : {}) };
+}
+// Reads of a part of the page can't be compared with the whole.
+const partialRead = o => !!o && typeof o === 'object' && ['selector', 'viewportOnly', 'noText', 'noRects', 'maxLinks', 'maxControls', 'offset'].some(k => o[k]);
+function compactResult(method, res, verbose, readOpts) {
   if (verbose === true || !res || typeof res !== 'object') return res;
-  if (method === 'read') return compactSnapshot(res);
+  const key = `${res.paneId || ''}|${res.tabId || ''}`;
+  if (method === 'read') return partialRead(readOpts) ? compactSnapshot(res) : changesOnly(key, compactSnapshot(res), false);
   if (method !== 'act' && method !== 'navigate') return res;
-  const out = { ...res };
-  if (out.snapshot) out.snapshot = compactSnapshot(out.snapshot);
+  // What the page looks like now goes first: agents that cut long results would lose it at the end.
+  const { snapshot, results, ...head } = res;
+  const out = { ...head, ...(snapshot ? { snapshot: partialRead(readOpts) ? compactSnapshot(snapshot) : changesOnly(key, compactSnapshot(snapshot), method === 'act') } : {}), ...(results ? { results } : {}) };
   let seen = {};
   const step = (item, inBatch) => {
     const st = { ...item };
@@ -852,7 +939,7 @@ const BROWSER_TOOLS = [
   },
   {
     name: 'browser_act',
-    description: 'Drive the embedded browser with real trusted Chromium mouse & keyboard input (isTrusted:true, CSS :hover, setPointerCapture, zoom-accurate, open shadow DOM) and a live Skydive cursor. Run one action or batch 1–100 via steps[]. Mouse: click (left/right/middle, clickCount 1–3, modifiers), dblclick, hover, move, mouseDown, mouseUp, drag (target→to or points[] polyline — for canvas drawing FIRST screenshot the target area and secure a blank working space before the first stroke: canvas apps often restore prior content, so if the page already has drawings/shapes and the task is a fresh creation (not annotate/edit), open a new document or clear it (its New/Clear, or select-all + Delete with a probe verifying the scene/element count reaches 0) or pan/zoom to a screenshot-proven empty region, then re-screenshot and recompute anchors; never paint over existing content to save space, and never clear when the task is to edit/add to existing work — then draw only in a verified-empty sub-area beside it. Keep the drawing clear of UI panels/toolbars occluding the canvas (dismiss the panel or shift the bounding box) and check each drag hit. Then use points[] with endpoints/corners only for straight edges, return to start to close shapes, omit segments/durationMs so strokes auto-compile, and screenshot-verify between strokes; HTML5 DnD auto on draggable), wheel (dx/dy/modifiers for canvas pan & Ctrl+wheel zoom), scroll, zoom (page zoom in/out/reset/percent). modifiers holds any keys around a mouse action (["Space"] + drag). Keyboard: type (target optional — types at caret when focused; delayMs for per-key), paste (paste event with the text; the user clipboard is never touched), press (keys, chords like Ctrl+Shift+z/Mod+a, keys together like w+d; repeat, holdMs), keyDown, keyUp, release. Forms & flow: select, check, back, forward, reload, wait, waitFor (target/gone/enabled/urlContains, or until:"<JS expression polled in the guest ~8ms until truthy; truthy value returns as result.value>"), comment. TURBO: pass fast:true (alias turbo:true) top-level (whole call) or per-step to skip the hit-test pre-flight round-trip, cursor animation, drag pacing/compilation, and hover/input dwells — trusted events still fire in order, just without human pacing; ideal for long deterministic native batches (form fills, board-game moves, repeated clicks) and for waitFor until polls. Pass finish:true on the final step to release held keys/buttons and hide the cursor. Per-step results report dispatched (events sent), hit {tag,label,rect} for point/drag steps, viewport/zoom, and outOfViewport; acted:false with a reason when a point hits nothing or falls outside the viewport. For canvas apps add "probe":"<JS expression>" to a step to verify it actually changed page state (unchanged probe ⇒ acted:false/noEffect and the batch aborts), and/or "checkpoint":{read|screenshot|probe} to capture feedback mid-batch instead of only at the end — never fire long unverified batches on canvas pages. DIAGRAMS: leave 40px+ between boxes (arrows need the room); put text in a box by dblclick on it; draw each arrow once, straight, from border to facing border through empty space, never through text or a box; send zoom/pan (Shift+1, wheel) in its own call, since it invalidates every coordinate you have. On Excalidraw each result has drawing:{problems, elements with their CURRENT [x,y,w,h]}: take coordinates from there, fix every problem, and never report success while problems is non-empty; bad arrows and coordinates used after a zoom are refused before anything is sent. Destructive presses (Delete/Backspace) REQUIRE a probe on the same step so the deletion is verified before/after.',
+    description: 'FEW, BIG CALLS: every call costs you seconds of thinking, the clicks cost milliseconds. Read once, then send the whole sequence you can foresee as steps[] in ONE call (open menu → click its item → fill → confirm → next row), with read:true at the end. A target given as {text}, {label}, {role} or {selector} waits up to 3s for itself to appear, so name the menu item or dialog button a former step will open; refs and coordinates are only good for what is on screen now. No wait steps and no separate read: read/screenshot already wait until the page has settled. Same thing for several rows or items = one call with all of them; in a table type, press Tab, type goes from cell to cell. If a step fails the batch stops there and says which: fix it and send the rest. Drive the embedded browser with real trusted Chromium mouse & keyboard input (isTrusted:true, CSS :hover, setPointerCapture, zoom-accurate, open shadow DOM) and a live Skydive cursor. Run one action or batch 1–100 via steps[]. Mouse: click (left/right/middle, clickCount 1–3, modifiers), dblclick, hover, move, mouseDown, mouseUp, drag (target→to or points[] polyline — for canvas drawing FIRST screenshot the target area and secure a blank working space before the first stroke: canvas apps often restore prior content, so if the page already has drawings/shapes and the task is a fresh creation (not annotate/edit), open a new document or clear it (its New/Clear, or select-all + Delete with a probe verifying the scene/element count reaches 0) or pan/zoom to a screenshot-proven empty region, then re-screenshot and recompute anchors; never paint over existing content to save space, and never clear when the task is to edit/add to existing work — then draw only in a verified-empty sub-area beside it. Keep the drawing clear of UI panels/toolbars occluding the canvas (dismiss the panel or shift the bounding box) and check each drag hit. Then use points[] with endpoints/corners only for straight edges, return to start to close shapes, omit segments/durationMs so strokes auto-compile, and screenshot-verify between strokes; HTML5 DnD auto on draggable), wheel (dx/dy/modifiers for canvas pan & Ctrl+wheel zoom), scroll, zoom (page zoom in/out/reset/percent). modifiers holds any keys around a mouse action (["Space"] + drag). Keyboard: type (target optional — types at caret when focused; delayMs for per-key), paste (paste event with the text; the user clipboard is never touched), press (keys, chords like Ctrl+Shift+z/Mod+a, keys together like w+d; repeat, holdMs), keyDown, keyUp, release. Forms & flow: select, check, back, forward, reload, wait, waitFor (target/gone/enabled/urlContains, or until:"<JS expression polled in the guest ~8ms until truthy; truthy value returns as result.value>"), comment. TURBO: pass fast:true (alias turbo:true) top-level (whole call) or per-step to skip the hit-test pre-flight round-trip, cursor animation, drag pacing/compilation, and hover/input dwells — trusted events still fire in order, just without human pacing; ideal for long deterministic native batches (form fills, board-game moves, repeated clicks) and for waitFor until polls. Pass finish:true on the final step to release held keys/buttons and hide the cursor. Per-step results report dispatched (events sent), hit {tag,label,rect} for point/drag steps, viewport/zoom, and outOfViewport; acted:false with a reason when a point hits nothing or falls outside the viewport. For canvas apps add "probe":"<JS expression>" to a step to verify it actually changed page state (unchanged probe ⇒ acted:false/noEffect and the batch aborts), and/or "checkpoint":{read|screenshot|probe} to capture feedback mid-batch instead of only at the end — never fire long unverified batches on canvas pages. DIAGRAMS: leave 40px+ between boxes (arrows need the room); put text in a box by dblclick on it; draw each arrow once, straight, from border to facing border through empty space, never through text or a box; send zoom/pan (Shift+1, wheel) in its own call, since it invalidates every coordinate you have. On Excalidraw each result has drawing:{problems, elements with their CURRENT [x,y,w,h]}: take coordinates from there, fix every problem, and never report success while problems is non-empty; bad arrows and coordinates used after a zoom are refused before anything is sent. Destructive presses (Delete/Backspace) REQUIRE a probe on the same step so the deletion is verified before/after.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -869,7 +956,7 @@ const BROWSER_TOOLS = [
         screenshot: SCREENSHOT_OPTS_SCHEMA,
         readOnError: { type: 'boolean' },
         verbose: { type: 'boolean', description: 'Batches omit repeated paneId/via/unchanged url/title per step by default; pass true to include them.' },
-        finish: { type: 'boolean', description: 'Pass true on the last call to release held inputs, clear comments, and fade the cursor.' },
+        finish: { type: 'boolean', description: 'Pass true on the last call (or alone, without steps) to release held inputs, clear comments, and fade the cursor.' },
         summary: { type: 'string', description: 'With finish:true: one short line on the outcome, shown to the user as the cursor leaves, e.g. "Found 4 trains."' },
       },
     },
@@ -917,7 +1004,7 @@ const BROWSER_TOOLS = [
   },
   {
     name: 'browser_screenshot',
-    description: 'Capture a screenshot image of the embedded browser page (great for inspecting canvases, diagrams, icons, and layouts). Also saves a copy to disk and returns its path as savedTo, which the chat shows under the call — so to show the user a screenshot ("take/show a screenshot"), just call this standalone. Returns an image block plus coords metadata {viewport (full CSS size), image {w,h}, scale (image px per CSS px: normally 1 for a full page; divide image pixels by it, and add rect.x/y when clipped, to get act coordinates), zoom, dpr?, rect? (CSS clip when clipped), savedTo?}.',
+    description: 'Capture a screenshot image of the embedded browser page (great for inspecting canvases, diagrams, icons, and layouts). Also saves a copy to disk and returns its path as savedTo. It stays inside the folded steps; pass show:true to put the picture in your reply, only when the user asked for a screenshot or the result is something to look at (a drawing, a design). Never for your own checks. Returns an image block plus coords metadata {viewport (full CSS size), image {w,h}, scale (image px per CSS px: normally 1 for a full page; divide image pixels by it, and add rect.x/y when clipped, to get act coordinates), zoom, dpr?, rect? (CSS clip when clipped), savedTo?}.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -931,7 +1018,8 @@ const BROWSER_TOOLS = [
           properties: { cols: { type: 'integer' }, rows: { type: 'integer' }, rect: RECT_SCHEMA, tolerance: { type: 'integer', description: 'Colours this close (0–255, default 28) share a character.' }, sample: { type: 'number', description: 'Share of each cell that is averaged, from its middle (0.05–1, default 0.5).' } }, required: ['cols', 'rows'] },
         sinceHash: { type: 'string', description: 'Hash from the previous screenshot of this page; when the new frame is byte-identical, returns {unchanged:true,hash} with no image payload instead of re-sending pixels.' },
         maxBytes: { type: 'integer', description: 'Optional JPEG byte budget (1024–10485760): when exceeded, re-encode at 3/4 size (max 3 rounds) until under budget. Coordinates/scale always describe the returned image.' },
-        save: { type: 'boolean', description: 'Save a copy to disk and return savedTo (default true; the chat shows the saved file).' },
+        show: { type: 'boolean', description: 'true: show this picture to the user in the reply (default false).' },
+        save: { type: 'boolean', description: 'Save a copy to disk and return savedTo (default true).' },
       },
     },
     annotations: { title: 'Screenshot browser page', readOnlyHint: true, destructiveHint: false, openWorldHint: true },
@@ -981,6 +1069,17 @@ function guideText() {
 }
 
 const send = msg => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...msg }) + '\n');
+// Said in the results too: a chat that has been going for long never re-reads the tool descriptions.
+const BROWSER_ONLY = process.env.TERMINALVIBE_BROWSER_ONLY === '1';
+let smallCalls = 0;
+function withTip(tool, args, res) {
+  if (!res || typeof res !== 'object' || !['read', 'act', 'navigate', 'run'].includes(tool)) return res;
+  smallCalls = tool === 'act' && (args.steps || args.actions || []).filter(s => s?.action !== 'wait').length > 5 ? 0 : smallCalls + 1;
+  if (args.finish || smallCalls % 6 !== (BROWSER_ONLY ? 4 : 1)) return res;
+  const batch = 'send everything left that you can foresee, for all rows and items, as ONE browser_act steps[] with read:true. Targets by text/label/role wait to appear, so menus and dialogs need no call of their own and no wait steps.';
+  return { tip: BROWSER_ONLY ? `Several small calls in a row, seconds each: ${batch}`
+    : `Each call here costs seconds, more the longer this chat is. Still more than about 5 calls to go? Hand the job over with delegate_task {harness: yours, browser: true, prompt: the goal, every value, the URL} (about 3x faster per step in a long chat). Else ${batch}`, ...res };
+}
 const inFlightBrowserActs = new Map(); // MCP request id -> paneId (for cancel -> actAbort)
 async function handle(msg) {
   const { id, method, params } = msg;
@@ -996,10 +1095,11 @@ async function handle(msg) {
   }
   if (id === undefined) return; // other notifications
   if (method === 'initialize') return send({ id, result: { protocolVersion: params?.protocolVersion || '2025-06-18', capabilities: { tools: {} },
-    serverInfo: { name: 'terminalvibe', version: '1.0.0' }, instructions: (skillDir() ? INSTRUCTIONS + '\n\n' : '') + OPENUI_BRIEF } });
+    serverInfo: { name: 'terminalvibe', version: '1.0.0' }, instructions: BROWSER_ONLY ? '' : (skillDir() ? INSTRUCTIONS + '\n\n' : '') + OPENUI_BRIEF } });
   if (method === 'ping') return send({ id, result: {} });
   // In a read-only chat the subagent is read only too: say so, so agents needn't ask before each call.
   if (method === 'tools/list') {
+    if (BROWSER_ONLY) return send({ id, result: { tools: BROWSER_TOOLS } });
     const readOnly = currentAccess() === 'read-only';
     return send({ id, result: { tools: [{ ...TOOL, annotations: { title: 'Run a subagent', readOnlyHint: readOnly, destructiveHint: !readOnly, openWorldHint: true } }, MODELS_TOOL,
       LIST_SUBAGENTS_TOOL, SUBAGENT_STATUS_TOOL, SUBAGENT_RESULT_TOOL, CANCEL_SUBAGENT_TOOL,
@@ -1015,11 +1115,16 @@ async function handle(msg) {
     try {
       const tool = BROWSER_TOOL_MAP[params.name];
       let args = params.arguments || {};
+      // finish:true on its own is a whole call.
+      if (tool === 'act' && args.finish === true && !args.action && !args.steps?.length && !args.actions?.length) args = { ...args, steps: undefined, actions: undefined, action: 'release' };
+      const show = tool === 'screenshot' && args.show === true;
+      if (tool === 'screenshot') { const { show: _, ...rest } = args; args = rest; }
       if (tool === 'evaluate') args = { ...args, expression: evalExpression(args.expression) };
       if (tool === 'run' && args.code !== undefined) args = { ...args, code: scriptBody(args.code, 'tv') };
       let res = tool === 'act' ? await refuseBadDrawing(args) : null;
       if (!res) {
-        res = compactResult(tool, await callBrowserTool(tool, args), args.verbose);
+        res = compactResult(tool, await callBrowserTool(tool, args), args.verbose, tool === 'read' ? args : args.read);
+        res = withTip(tool, args, res);
         if (['act', 'screenshot'].includes(tool)) res = await withDrawing(args, res);
       }
       if (actPaneId) inFlightBrowserActs.delete(id);
@@ -1028,8 +1133,8 @@ async function handle(msg) {
         // Not one image pixel per CSS pixel: spell out how to get from the picture to a click.
         const at = v => `${meta.scale === 1 ? v : `${v} / ${meta.scale}`}${meta.rect ? ` + ${meta.rect[v]}` : ''}`;
         if (meta.scale !== 1 || meta.rect) meta.clickAt = `x = ${at('x')}, y = ${at('y')} (x, y = position in this picture)`;
-        const savedTo = params.arguments?.save === false ? null : await saveScreenshotImage(data, mimeType, res.paneId || params.arguments?.paneId);
-        return send({ id, result: { content: [{ type: 'image', data, mimeType }, { type: 'text', text: JSON.stringify({ ...meta, ...(savedTo ? { savedTo } : {}) }) }], isError: false } });
+        const savedTo = params.arguments?.save === false && !show ? null : await saveScreenshotImage(data, mimeType, res.paneId || params.arguments?.paneId);
+        return send({ id, result: { content: [{ type: 'image', data, mimeType }, { type: 'text', text: JSON.stringify({ ...meta, ...(savedTo ? { savedTo, ...(show ? { show } : {}) } : {}) }) }], isError: false } });
       }
       if (['browser_act', 'browser_navigate', 'browser_run'].includes(params.name) && res?.screenshot && typeof res.screenshot.data === 'string' && typeof res.screenshot.mimeType === 'string') {
         const { data, mimeType, ...shotMeta } = res.screenshot;
@@ -1124,4 +1229,4 @@ if (require.main === module) {
   process.on('SIGINT', quit);
 }
 
-module.exports = { delegateKey, childArgs, listModels, normalizeModel, OPENUI_BRIEF, ORCHESTRATION_INSTRUCTIONS: INSTRUCTIONS, saveScreenshotImage, compactResult, scriptBody, evalExpression, prepareBrowserArgs, callBrowserTool };
+module.exports = { delegateKey, childArgs, browserChild, listModels, normalizeModel, OPENUI_BRIEF, ORCHESTRATION_INSTRUCTIONS: INSTRUCTIONS, saveScreenshotImage, compactResult, scriptBody, evalExpression, prepareBrowserArgs, callBrowserTool };
