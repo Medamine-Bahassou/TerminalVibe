@@ -10,7 +10,7 @@
     <a href="#getting-started">Getting started</a> ·
     <a href="https://github.com/Medamine-Bahassou/TerminalVibe/issues">Report a bug or request a feature</a>
   </p>
-  <img src="screenshots/new/Screenshot_20261126_220521.png" alt="TerminalVibe with a terminal, a Neovim pane, and the threads sidebar">
+  <img src="screenshots/workspace.png" alt="A workspace with an agent chat, a live preview of the app, the dev server terminal, and the threads sidebar">
 </div>
 
 ## Table of contents
@@ -31,7 +31,7 @@
 
 I wanted to keep an agent conversation, a shell, and the page I'm building in the same window. A project can have its own workspace with a chat, an editor in the terminal, a server log, and a preview. I can switch projects and come back to the layout I left.
 
-**No telemetry in the app.** TerminalVibe is a **local-first app with no cloud backend**. Workspaces, settings, and chat history are stored on your machine. Connected agent CLIs use their own accounts and model providers. Sites you open in browser tabs and GitHub actions use their respective services.
+**No telemetry in the app.** TerminalVibe is a **local-first app with no cloud backend**. Workspaces, settings, and chat history are stored on your machine. Connected agent CLIs use their own accounts and model providers. Sites you open in browser tabs and GitHub actions use their respective services. The app itself goes online for agent updates, model prices for the cost estimate, the ACP agent registry, and speech models you download.
 
 ### Why TerminalVibe
 
@@ -56,49 +56,69 @@ Electron and Chromium for the desktop window and browser tabs, node-pty for shel
 
 ### Chat with coding agents
 
-![Chat composer with an agent selected and recent threads in the sidebar](screenshots/new/Screenshot_20261126_220708.png)
+![A finished agent turn with its steps, the reply, and the files it changed](screenshots/chat.png)
 
-- **Choose the agent for each turn.** Use Claude Code, Codex, Antigravity CLI, or OpenCode with your existing CLI login. The composer lets you pick the model, reasoning effort, and available permission modes. Switch agents in the same thread and TerminalVibe passes along the conversation so far.
-- **Follow the work as it happens.** Tool calls and work details expand in place. Supported turns show changed files you can open as diffs. Answer permission requests and agent questions from the chat, stop a run, or queue a follow-up while it works.
-- **Pick up a conversation.** The threads sidebar shows active and settled work across projects. Search the current conversation with `Ctrl+F`, fork it from a reply, or use the Claude Code history drawer to find and resume an earlier session.
-- **Send project context.** Attach images and files to a prompt. Drag a Claude Code session into a chat to share its context, or drag a workspace into a Claude chat to attach a snapshot of its tabs.
+- **Choose the agent for each turn.** Use Claude Code, Codex, Antigravity CLI, or OpenCode with your existing CLI login, or add another agent from the ACP registry in **Settings → Providers**. The composer lets you pick the model, reasoning effort, and permission mode. Switch agents in the same thread and TerminalVibe passes along the conversation so far.
+- **Follow the work as it happens.** Tool calls and work details expand in place. Answer permission requests and agent questions from the chat, steer or stop a run, queue a follow-up with `Ctrl+Enter`, or schedule one with `Alt+Enter`.
+- **Pick up a conversation.** The threads sidebar shows active and settled work across projects. Search the current conversation with `Ctrl+F`, fork it from a reply, or ask something on the side without interrupting the main thread.
+- **Send project context.** Attach images and files, quote part of a reply, or drag in another thread. You can also dictate a prompt with an offline speech model.
 - **Delegate a subtask.** Supported chats can hand a task to Claude Code, Codex, or OpenCode. Open the subagent row to see its progress and continue the conversation in its own thread.
-- **Interact with replies.** Agents can send [OpenUI](https://github.com/thesysdev/openui) forms, pickers, buttons, images, tables and charts directly in chat. A form button can send your selections back to the agent as a follow-up.
+- **Interact with replies.** Agents can send [OpenUI](https://github.com/thesysdev/openui) forms, pickers, buttons, images, tables, and charts directly in chat, like the chart and release form in the first screenshot. A form button sends your selections back to the agent.
 
 See the [chat guide](docs/chat.md) for session handoff, forks, interactive replies, and storage.
 
 ### Review changes and manage projects
 
-![GitHub issues page with search and state filters](screenshots/new/Screenshot_20261126_220744.png)
+![An agent's edit to a component opened as a diff beside the conversation](screenshots/review.png)
 
-- **Review Git changes beside the conversation.** Thread details shows the project folder, branch, and diff against `origin/main`. Switch branches, commit, push, pull, or create a pull request from the panel.
+- **Review what each turn changed.** Open a turn's files as a diff beside the chat and comment on a line to send it back to the agent. In a Git project, you can undo the latest turn.
+- **Work with Git in the thread.** Thread details shows the project folder, branch, and diff against `origin/main`. Switch branches, commit, push, pull, or create a pull request from the panel.
 - **Open issues and pull requests.** Browse GitHub activity for repositories associated with your threads. Search by text or label, filter by state, and sort results.
 - **Run a project script.** Launch a command from `package.json` or `t3.json` in a workspace terminal. Open the project in VS Code or choose another installed editor from the same panel.
-- **Check agent limits.** The Usage page shows remaining quota and reset times where the agent exposes them. Thread details puts the relevant limits beside your current work.
 
-![Usage limits for Claude Code, Codex, and Antigravity CLI](screenshots/new/Screenshot_20261126_220754.png)
+![Open pull requests across two repositories with labels and review status](screenshots/pull-requests.png)
+
+### Track usage and cost
+
+- **Check agent limits.** See the remaining session and weekly quota, reset times, and whether you are ahead of an even pace.
+- **See what your tokens would cost.** The Cost and Tokens tabs read the agents' own transcripts on your machine and break them down by model or day. The cost is an estimate at API prices, not a bill.
+
+| Cost by agent and model | Plan limits |
+| --- | --- |
+| ![Estimated cost over 30 days with a daily chart and a breakdown by token type](screenshots/usage.png) | ![Session and weekly limits for Claude Code and Codex](screenshots/limits.png) |
 
 ### Arrange workspaces and terminals
 
-- **Give each project a layout.** Name, color, pin, and reorder workspaces. Split panes horizontally or vertically and mix terminals, browser tabs, and chats in the same layout. Drag a tab to another pane or workspace, maximize it when you need the screen, or lock it to prevent accidental input.
-- **See what's running.** The sidebar identifies processes in each workspace, including agents launched from a shell. Get a notification with an optional sound when a command or agent finishes in a tab you aren't viewing.
-- **Use your existing terminal tools.** Run shells and terminal editors with searchable scrollback, per-tab zoom, clickable links, Unicode, and inline SIXEL and iTerm2 images, including Yazi previews. Bash and Zsh integration tracks the working directory and prompt boundaries. On Windows, use the shell picker to open a WSL tab.
-- **Protect personal details on screen.** Settings can blur email addresses and usernames in displayed terminal output. Click a blurred value to reveal it.
-- **Jump to what you need.** Open the command palette to find actions, search tabs across workspaces, or open the snippet picker to reuse commands. The bundled [orchestration skill](docs/agent-orchestration.md) lets supported agents open and arrange workspace panes.
+![Neovim, a Git log, and a test run in split panes](screenshots/editor.png)
 
-| Email blur in a terminal session | Username blur in a shell path |
+- **Give each project a layout.** Name, color, pin, and reorder workspaces. Split panes horizontally or vertically and mix terminals, browser tabs, and chats in the same layout. Drag a tab to another pane or workspace, maximize it when you need the screen, or lock it to prevent accidental input.
+- **See what's running.** The sidebar identifies processes in each workspace, including agents launched from a shell. **Processes** lists their CPU, memory, and ports, opens a dev server in a browser tab, and can end a process. Get a notification with an optional sound when a command or agent finishes in a tab you aren't viewing.
+- **Use your existing terminal tools.** Run shells and terminal editors with searchable scrollback, per-tab zoom, clickable links, Unicode, and inline SIXEL and iTerm2 images, including Yazi previews. Bash and Zsh integration tracks the working directory and prompt boundaries. On Windows, use the shell picker to open a WSL tab.
+- **Jump to what you need.** Open the command palette to find actions, tabs, threads, snippets, and browser history. The bundled [orchestration skill](docs/agent-orchestration.md) lets supported agents open and arrange workspace panes.
+
+| Processes | Command palette |
 | --- | --- |
-| ![Antigravity CLI with a blurred email address](screenshots/new/Screenshot_20261126_220819.png) | ![Terminal output with the username blurred](screenshots/new/Screenshot_20261126_220903.png) |
+| ![Running processes grouped by workspace with CPU, memory, and ports](screenshots/task-manager.png) | ![Command palette listing actions with their shortcuts](screenshots/command-palette.png) |
 
 ### Preview and debug in the built-in browser
 
-- **Keep the preview near the code.** Open a browser tab in any split. Use the address bar to search or navigate, go back or forward, reload the page, or find a site in browser history. Open local PDFs and images in the built-in viewers.
-- **Find your dev server.** The running servers menu lists listening ports and their processes. Click a server to open it in a browser tab.
-- **Inspect the page.** Press `F12` to open a resizable DevTools drawer beneath the current browser tab. Inspect elements, read the console, and check network requests without leaving the workspace.
+- **Keep the preview near the code.** Open a browser tab in any split. Use the address bar to search or navigate, or find a site in browser history. Open local PDFs and images in the built-in viewers.
+- **Let an agent test the page.** Chat agents can open your app in a browser tab, click through a flow, read the page and its console errors, and take screenshots while you watch.
+- **Point at an element.** Pick an element on the page to copy it as a prompt for your agent.
+- **Inspect the page.** Press `F12` to dock DevTools below or beside the page, or open them in their own window.
 
 | Browser history | Docked DevTools |
 | --- | --- |
-| ![Browser tab with the searchable history panel open](screenshots/new/Screenshot_20261126_221013.png) | ![Website open above the docked Chromium DevTools drawer](screenshots/new/Screenshot_20261126_221159.png) |
+| ![Browser tab with the searchable history panel open](screenshots/history.png) | ![A page above the docked Chromium DevTools](screenshots/devtools.png) |
+
+### Keep secrets and personal details private
+
+- **Hand over a key without pasting it in chat.** When an agent needs a credential, you type it into a masked dialog. The agent gets only the variable name, and TerminalVibe replaces the value in the output of the commands that use it. Secrets stay in memory and are gone when you quit.
+- **Share your screen.** Streamer mode blurs email addresses and usernames in terminals and in the app. Click a blurred value to reveal it.
+
+| Secret request | Streamer mode |
+| --- | --- |
+| ![Dialog asking for a Stripe test key on behalf of an agent](screenshots/secrets.png) | ![Git log with the author's name and email blurred](screenshots/streamer-mode.png) |
 
 ### Customize the app and switch profiles
 
@@ -106,9 +126,9 @@ See the [chat guide](docs/chat.md) for session handoff, forks, interactive repli
 - **Set up your workflow.** Pick the default shell, search engine, link behavior, and notification sound. Rebind shortcuts in Settings and see when a key combination conflicts with another action.
 - **Keep separate profiles.** Each profile has its own workspaces, chats, and settings. Choose a profile on launch or set a default.
 
-| General settings | Profile picker |
+| Appearance settings | Profile picker |
 | --- | --- |
-| ![General settings for links, completion notifications, and search](screenshots/new/Screenshot_20261126_220722.png) | ![Profile picker with two profiles and a new profile option](screenshots/new/Screenshot_20261126_221222.png) |
+| ![Color schemes and built-in themes in Settings](screenshots/appearance.png) | ![Profile picker with a work and a personal profile](screenshots/profiles.png) |
 
 [Back to top](#top)
 
@@ -127,7 +147,7 @@ To use agent chat, install and sign in to the CLI you plan to use. TerminalVibe 
 
 1. Create a workspace for your project and choose its folder.
 2. Open a **Chat** tab, select an agent and model, and send a prompt. The threads sidebar lets you return to the conversation from another workspace.
-3. Split the workspace and run your dev server in a terminal. Open the detected port from **Servers** to put the preview beside your chat.
+3. Split the workspace and run your dev server in a terminal. Open the detected port from **Processes** to put the preview beside your chat.
 4. Open **Thread details** to inspect changes, run project scripts, or open the project in VS Code.
 
 ### Command line
@@ -159,6 +179,9 @@ Change these defaults in **Settings → Shortcuts**.
 | Jump to workspace 1 through 9 | `Alt+1` through `Alt+9` |
 | Maximize or restore tab | `Ctrl+Shift+M` |
 | Browser DevTools | `F12` |
+| Threads sidebar / Processes | `Ctrl+Shift+H` / `Ctrl+Shift+X` |
+| Pull requests / issues / usage | `Ctrl+Shift+G` / `Ctrl+Shift+L` / `Ctrl+Shift+U` |
+| Dictate a prompt | `Ctrl+Alt+M` |
 | Profiles / toggle sidebar | `Ctrl+Shift+P` / `Ctrl+Shift+S` |
 
 ## Development
@@ -178,6 +201,7 @@ npm run electron:dev
 | `npm test` | Run the core suite |
 | `npm run test:chat` | Run chat-specific checks |
 | `npm run test:browser` | Check browser pane resizing and snapshots |
+| `node scripts/screenshots.js` | Retake the screenshots in this README with demo data (Linux with KWin and ImageMagick) |
 | `npm run build:linux` | Package AppImage, Debian, and RPM builds in `release/` |
 | `npm run build:win` | Package the Windows installer and portable executable in `release/` |
 
