@@ -8055,7 +8055,12 @@
         if (t.threadHistory) syncChatTabAudio(t, tab);
         applyTabColor(tab, t.color);
 
-        tab.addEventListener('mousedown', e => { if (e.button === 1) { e.preventDefault(); e.stopPropagation(); removeTerminal(wsp.id, t.id); } });
+        tab.addEventListener('mousedown', e => {
+          if (e.button === 1) { e.preventDefault(); e.stopPropagation(); removeTerminal(wsp.id, t.id); }
+          // The tab shows on the press, as in a browser: waiting for the release adds the time the button is held (~80 ms).
+          // The click after it handles a double-click, the keyboard and the close button.
+          else if (e.button === 0 && !e.target.closest('.tg-tab-close, button') && node.activeTermId !== t.id) activateTerminal(wsp.id, t.id);
+        });
         tab.addEventListener('click', e => {
           if (e.target.classList.contains('tg-tab-close')) {
             removeTerminal(wsp.id, t.id);
@@ -13023,6 +13028,7 @@
     }
     else if (ev.type === 'ask-done') { if (s.ask?.id === ev.id) s.ask = null; }
     else if (ev.type === 'compacting') { s.compacting = !!ev.on; if (curChat() === t) syncWorking(t); }
+    else if (ev.type === 'hold') s.hold = true;
     else if (ev.type === 'tasks') { s.bgTasks = ev.tasks || []; } // composer sync is coalesced below
     else if (ev.type === 'mode') { if (t._chatCfg) t._chatCfg.access = ev.mode; setChatOpts(t, { access: ev.mode }); }
     else if (ev.type === 'models' && s.harness === 'antigravity') setAgyModels(ev.models);
@@ -22457,7 +22463,7 @@
   // Warm-up must also yield to typing/clicking, not just tab switches: a
   // slice resuming 2.5s after a switch still landed on top of the next
   // switch/keystrokes. Any key/pointer activity resets the quiet window.
-  for (const ev of ['keydown', 'pointerdown']) {
+  for (const ev of ['keydown', 'pointerdown', 'wheel']) {
     window.addEventListener(ev, () => { _lastSwitchAt = performance.now(); }, { capture: true, passive: true });
   }
   // Hidden-tab warm-up waits for the first interaction — except the boot
@@ -24612,6 +24618,22 @@
       }
       _bgProcsWorking = working;
     } finally { _bgProcsBusy = false; }
+  }
+  // Claude Code holds ~60 MB of its own for a chat nobody is writing in. After an hour its prompt cache has expired too, so
+  // ending the process then costs nothing: the next message resumes the session, as after a restart of the app.
+  // Never one with work going on, or with something --resume would not bring back (s.hold, chat-sdk.js hold()).
+  const AGENT_SLEEP_MS = 60 * 60 * 1000;
+  async function sleepIdleAgents() {
+    const idle = t => { const s = t._sdk; return s?.alive && s.harness === 'claude' && !s.busy && !s.ask && !s.hold && !s.bgTasks?.length
+      && !_chatStarting.has(t.id) && !_chatSending.has(t.id) && !t.chat?.queuedMessages?.length
+      && Date.now() - Math.max(s.idleAt || 0, t._agentSince || 0) >= AGENT_SLEEP_MS; };
+    for (const t of allChatTabs().filter(idle)) {
+      const api = window.electronAPI;
+      try { if ((await api.chatBgProcs(t.id, false))?.length || (await api.chatRuns(t.id))?.length) continue; } catch { continue; }
+      if (!idle(t)) continue; // a message went out meanwhile
+      dropChatAgent(t);
+      queueSdkSync(t);
+    }
   }
   // The history keeps an audit of the chat's servers: a "started" line when one appears, "stopped" when it goes.
   // Open ones are derived from the saved events, so a restart doesn't log them again.
@@ -33765,6 +33787,12 @@
     // workspaces). Hidden/blur saves below cover the gaps the longer
     // interval opens; explicit saves on edits are unchanged.
     setInterval(() => scheduleSaveState(), 5 * 60 * 1000);
+    // Not poll1s: a minimized window is the best time for these. main.js decides whether a collection is worth it.
+    if (!SETTINGS_ONLY && window.electronAPI?.trimMemory) setInterval(() => {
+      if (performance.now() - _lastSwitchAt < (document.hasFocus() ? 60000 : 8000) || document.querySelector('.thr-composer.recording')) return;
+      window.electronAPI.trimMemory();
+    }, 20000);
+    if (!SETTINGS_ONLY && window.electronAPI?.chatSdkStop) setInterval(sleepIdleAgents, 5 * 60 * 1000);
     document.addEventListener('visibilitychange', () => { if (document.hidden) flushSaveState(); });
     window.addEventListener('blur', flushSaveState);
 

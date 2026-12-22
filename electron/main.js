@@ -256,6 +256,30 @@ function saveBootBg(bg) {
   fs.promises.writeFile(CONFIG_BOOT_BG_FILE, bg, 'utf8').catch(() => {});
 }
 
+// Garbage collection while nobody is using the app (the page says when). V8 leaves dead page elements and layout data alone
+// until ~50 MB of them pile up, and the freed pages after that: 100 chat switches grew the page's V8 memory from 27 to 82 MB,
+// one full collection took it back to 29. It stalls the page ~100 ms, so never while it is in use, and only once it has
+// grown enough to be worth it. The devtools protocol, not --expose-gc: that would give every web page a gc().
+const TRIM_GROWTH_KB = 40 * 1024;
+let _trimmedAt = 0, _trimming = false, _mainGc = null; // the page's memory (KB) after the last one
+ipcMain.on('memory:trim', async e => {
+  const wc = e.sender;
+  if (_trimming || wc !== mainWindow?.webContents) return;
+  const used = () => app.getAppMetrics().find(m => m.pid === wc.getOSProcessId())?.memory.workingSetSize || 0;
+  if (used() < _trimmedAt + TRIM_GROWTH_KB) return;
+  _trimming = true;
+  const attached = wc.debugger.isAttached();
+  try {
+    if (!attached) wc.debugger.attach('1.3');
+    await wc.debugger.sendCommand('HeapProfiler.collectGarbage');
+    if (!_mainGc) { require('v8').setFlagsFromString('--expose-gc'); _mainGc = require('vm').runInNewContext('gc'); }
+    _mainGc();
+  } catch {} finally {
+    if (!attached) try { wc.debugger.detach(); } catch {}
+    setTimeout(() => { if (!wc.isDestroyed()) _trimmedAt = used(); _trimming = false; }, 3000).unref?.(); // the pages go back to the system a moment later
+  }
+});
+
 ipcMain.on('lowmem:set', (_e, on) => {
   try {
     const f = path.join(CONFIG_DIR, 'lowmem');

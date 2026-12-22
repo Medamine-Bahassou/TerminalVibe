@@ -4627,3 +4627,8 @@ body.low-cpu #sbr-thread .oui-item-thumb.loading::before { animation:none; }
 body .ctx-item.risk, body .ctx-item.risk i.ph,
 #stt-models .stt-model-row.risk > .stt-model-name,
 #stt-models .stt-model-row.risk > :is(button.stt-model-act, button.stt-model-act:enabled:hover) > i { color:var(--ui-error); }
+
+/* Hover lights up at once and only fades out: a fade-in trails a moving pointer and reads as lag. Rows and icon buttons
+   only: controls that animate on a click (switches, Send) are hovered while they do, and keep their transitions. */
+body :is(.tg-tab, .tg-btn, .titlebar-btn, .ctx-item, .custom-dropdown-option, .ws-btn, .ts-card, .ts-section-head, .ts-icon-btn,
+  .tv-pick-item, .mp-row, .pr-row, .bh-row, .browser-btn, .sa-btn, .sbr-btn):hover { transition-duration:0s !important; }

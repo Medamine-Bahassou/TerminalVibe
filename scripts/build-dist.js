@@ -60,6 +60,8 @@ if (!fs.existsSync(path.join(vendorDir, 'git-diff-view-core.min.js'))) {
 }
 // Always regenerated: OpenUI's runtime + our library (vendor/openui.min.js) and the agent prompt.
 require('./build-openui.js');
+// The native front of each agent's MCP server (skipped when up to date).
+require('./build-mcp-front.js');
 // Always regenerated: the icon alias map lives in scripts/build-icons.js.
 require('./build-icons.js');
 // Always regenerated: the class list changes with every frontend edit.

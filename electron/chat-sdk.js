@@ -254,6 +254,9 @@ class Session {
 
 class ClaudeSession extends Session {
   steers = new Set(); // uuids of messages sent mid-turn that Claude has not taken in yet
+  // Something lives only in this process (a schedule, another MCP server's state, a worktree it moved into, an "allow for
+  // this session"): --resume would not bring it back, so app.js never puts this chat's idle agent to sleep.
+  hold() { if (!this.held) { this.held = true; this.emit('hold'); } }
   start({ bin, cwd, env, argv, access, extraArgs = [] }) {
     // The chat's own flags (model, effort, session, settings) plus headless mode; permission prompts come back over
     // stdio. Full access can be switched on later in the session (a pick in the chat is the user's consent).
@@ -274,6 +277,7 @@ class ClaudeSession extends Session {
       if (b?.type !== 'tool_use' || !b.id) continue;
       (this.toolNames ||= new Map()).set(b.id, String(b.name || ''));
       if (this.toolNames.size > 512) this.toolNames.delete(this.toolNames.keys().next().value);
+      if (/^(Cron|ScheduleWakeup|Monitor|EnterWorktree|mcp__(?!terminalvibe__))/.test(b.name || '')) this.hold();
     }
     if (m.type === 'system' && m.subtype === 'init' && m.session_id && m.session_id !== this.sessionId) { this.sessionId = m.session_id; this.emit('session', { sessionId: m.session_id }); }
     if (m.type === 'system' && m.subtype === 'status' && m.status === 'requesting') this.setBusy(true);
@@ -358,7 +362,7 @@ class ClaudeSession extends Session {
         return;
       }
       if (label === 'Yes') reply({ behavior: 'allow', updatedInput: req.input });
-      else if (label === "Yes, and don't ask again") reply({ behavior: 'allow', updatedInput: req.input, updatedPermissions: req.permission_suggestions });
+      else if (label === "Yes, and don't ask again") { this.hold(); reply({ behavior: 'allow', updatedInput: req.input, updatedPermissions: req.permission_suggestions }); }
       else reply({ behavior: 'deny', message: a.text || 'The user denied this.' });
     });
     this.asks.get(id).cancel = stopped;
@@ -1716,12 +1720,13 @@ const writeDelegateModel = (file, harness, o) => {
   const model = pick(o.model), effort = harness === 'opencode' && model ? pick(o.effort) : '';
   try { fs.writeFileSync(file.replace(/\.access$/, '.model'), `${harness} ${model}${effort ? `#${effort}` : ''}`); } catch {}
 };
-// A small native program (mcp-front.rs, Windows) in front of the server: it starts it on the first tool call and lets it go
+// A small native program (mcp-front.rs) in front of the server: it starts it on the first tool call and lets it go
 // again after 3 idle minutes, so an agent that isn't using the tools costs ~1 MB. A build without it: the server alone.
-const MCP_FRONT = path.join(__dirname, 'mcp-front.exe').replace(/app\.asar([\\/])/, 'app.asar.unpacked$1');
+const MCP_FRONT = path.join(__dirname, process.platform === 'win32' ? 'mcp-front.exe' : 'mcp-front').replace(/app\.asar([\\/])/, 'app.asar.unpacked$1');
 function mcpFront(harness, dataDir, platform) {
-  if (platform !== 'win32' || process.platform !== 'win32' || !dataDir || !fs.existsSync(MCP_FRONT)) return [];
+  if (platform !== process.platform || !dataDir) return [];
   try {
+    fs.accessSync(MCP_FRONT, fs.constants.X_OK); // not built, or not executable: the server alone
     const text = require('./delegate-mcp').frontReplies(harness);
     const file = path.join(dataDir, 'delegate', `mcp-${crypto.createHash('sha1').update(text).digest('hex').slice(0, 16)}.txt`);
     if (!fs.existsSync(file)) { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, text); }
