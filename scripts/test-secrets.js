@@ -232,6 +232,42 @@ function runTv(args, env = {}) {
     const readRes = JSON.parse(await tv(['read', JSON.stringify({ paneId: 'pane-cli-1' })]));
     assert.equal(readRes.text, 'token is [REDACTED:GH_TOKEN] here');
 
+    // The same flow as MCP tools
+    const mcp = async (name, args, env = {}) => {
+      const child = cp.spawn(process.execPath, [path.join(__dirname, '..', 'electron', 'delegate-mcp.js')], {
+        env: { ...process.env, HOME: temp, USERPROFILE: temp, TERMINALVIBE_CONTROL_FILE: bridge.file, TERMINALVIBE_PANE_ID: 'pane-mcp',
+          TERMINALVIBE_DELEGATE_ACCESS_FILE: '', TERMINALVIBE_DELEGATE_ACCESS: 'full', TERMINALVIBE_DELEGATE_HARNESS: 'codex', TERMINALVIBE_DELEGATE_CWD: temp, TERMINALVIBE_BROWSER_ONLY: '', ...env },
+        stdio: ['pipe', 'pipe', 'inherit'],
+      });
+      try {
+        return await new Promise((resolve, reject) => {
+          let out = '';
+          child.on('error', reject);
+          child.on('exit', () => reject(new Error('MCP server exited without a reply')));
+          child.stdout.setEncoding('utf8').on('data', c => { out += c; if (out.includes('\n')) resolve(JSON.parse(out)); });
+          child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: name ? 'tools/call' : 'tools/list', params: name ? { name, arguments: args } : {} }) + '\n');
+        });
+      } finally { child.kill(); }
+    };
+    const toolNames = async env => (await mcp(null, null, env)).result.tools.map(t => t.name);
+    assert.deepEqual((await toolNames()).filter(n => /secret/.test(n)), ['request_secret', 'run_with_secret']);
+    assert(!(await toolNames({ TERMINALVIBE_BROWSER_ONLY: '1' })).some(n => /secret/.test(n)), 'browser workers get no secrets');
+    nextPromptBehavior = { approved: true, name: 'MCP_TOKEN', value: 'mcp_TestSecretValue98765' };
+    // A paneId in the arguments must not reach another pane's secrets.
+    const asked = await mcp('request_secret', { name: 'MCP_TOKEN', reason: 'Test', paneId: 'pane-cli-1' });
+    assert.deepEqual(JSON.parse(asked.result.content[0].text), { approved: true, name: 'MCP_TOKEN', envVar: 'MCP_TOKEN' });
+    assert.deepEqual(rpcStore.listNames('pane-mcp'), ['MCP_TOKEN']);
+    const useIt = { secrets: ['MCP_TOKEN'], argv: [process.execPath, '-e', 'console.log(process.env.MCP_TOKEN.length, process.env.MCP_TOKEN)'] };
+    const ran = await mcp('run_with_secret', useIt);
+    assert.equal(JSON.parse(ran.result.content[0].text).stdout.trim(), '24 [REDACTED:MCP_TOKEN]');
+    assert.match((await mcp('run_with_secret', { ...useIt, secrets: ['GH_TOKEN'], paneId: 'pane-cli-1' })).result.content[0].text, /not available/);
+    for (const [access, harness, allowed] of [['read-only', 'codex', false], ['edits', 'codex', false], ['read-only', 'claude', false], ['edits', 'claude', true]]) {
+      const r = await mcp('run_with_secret', useIt, { TERMINALVIBE_DELEGATE_ACCESS: access, TERMINALVIBE_DELEGATE_HARNESS: harness });
+      assert.equal(!r.result.isError, allowed, `${harness} ${access}`);
+    }
+    nextPromptBehavior = { approved: false };
+    assert.deepEqual(JSON.parse((await mcp('request_secret', { name: 'OTHER_KEY', reason: 'Test' })).result.content[0].text), { approved: false, denied: true });
+
     // Missing capability fails fast
     supportsSecrets = false;
     await assert.rejects(() => tv(['secret-list']), /secretRequest/);
@@ -251,10 +287,10 @@ function runTv(args, env = {}) {
     // 6. MCP instructions fit within Claude Code's 4096-char budget and mention secret requests
     const combined = `${ORCHESTRATION_INSTRUCTIONS}\n\n${OPENUI_BRIEF}`;
     assert(combined.length < 4096, `MCP instructions (${combined.length}) must stay under 4096 chars`);
-    assert(/secret/i.test(ORCHESTRATION_INSTRUCTIONS), 'MCP instructions must guide agents to use secret request flow');
+    assert(/request_secret/.test(ORCHESTRATION_INSTRUCTIONS), 'MCP instructions must guide agents to use secret request flow');
     assert(/orchestration_guide/.test(ORCHESTRATION_INSTRUCTIONS));
 
-    console.log('PASS: secret vault, isolation, redaction, exec, launch grants, tv.js CLI, skill sync, and MCP instructions');
+    console.log('PASS: secret vault, isolation, redaction, exec, launch grants, tv.js CLI, MCP tools, skill sync, and MCP instructions');
   } finally {
     if (bridge) bridge.close();
     fs.rmSync(temp, { recursive: true, force: true });

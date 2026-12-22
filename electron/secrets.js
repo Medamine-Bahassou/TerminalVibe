@@ -206,7 +206,7 @@ function createSecretStore() {
     const bag = scopes.get(scopeKey(paneId));
     const missing = validated.filter(n => !bag || !bag.has(n));
     if (missing.length) {
-      throw new Error(`Secret(s) not available for this pane: ${missing.join(', ')}. Request them first with secret-request.`);
+      throw new Error(`Secret(s) not available for this pane: ${missing.join(', ')}. Request them first with request_secret (or tv.js secret-request).`);
     }
     const out = Object.create(null);
     for (const n of validated) out[n] = bag.get(n).value;
