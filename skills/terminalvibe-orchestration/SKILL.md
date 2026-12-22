@@ -17,6 +17,16 @@ masked dialog, stores the value only in main-process memory for this session
 (scoped to your pane, never written to disk, and cleared when the pane or app
 closes), and returns **only the environment variable name** to you.
 
+**With the TerminalVibe MCP tools, use these two and skip the commands below:**
+
+- `request_secret {name, reason}` as soon as a task needs a credential you do not
+  have. It returns the variable name, at once if the secret is already set.
+- `run_with_secret {secrets, argv | command}` for each command that needs it.
+  Your normal shell tool does not have the variable.
+
+If `run_with_secret` says the chat's permission mode does not allow it, run
+`tv.js secret-exec` with your own shell tool. Without the MCP tools, use `tv.js`:
+
 1. Check which secret variable names are already available for this pane:
 
 ```sh

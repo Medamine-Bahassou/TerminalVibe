@@ -591,7 +591,7 @@ const SKILL = 'terminalvibe-orchestration';
 const skillDir = () => [process.env.TERMINALVIBE_SKILL_DIR, path.join(__dirname, '..', 'skills', SKILL), path.join(__dirname, '..', '..', 'skills', SKILL)]
   .find(dir => dir && fs.existsSync(path.join(dir, 'SKILL.md')));
 const INSTRUCTIONS = 'Inside TerminalVibe: browser control: browser_navigate/read/act/run/screenshot/close_tab (whole flow in one steps[] batch, read:true; finish:true); long jobs: delegate_task browser:true. Screenshot for the user: show:true. Canvas: screenshot, secure a blank area (new/clear/pan), never draw over content; done only when drawing.problems is empty. Games/anything moving: browser_run. '
-  + 'For panes/splits/tabs/secrets (never ask plaintext secrets), call orchestration_guide first. Any subagent: delegate_task, not a built-in tool.';
+  + 'Secrets: request_secret, never in chat. Panes/splits/tabs: orchestration_guide first. Any subagent: delegate_task, not a built-in tool.';
 
 // ── Persistent loopback RPC client for direct browser control (zero Node cold-start) ──
 const browserAgent = new http.Agent({ keepAlive: true, maxSockets: 16, maxFreeSockets: 4 });
@@ -1093,11 +1093,62 @@ const BROWSER_TOOLS = [
   },
 ];
 const BROWSER_TOOL_MAP = { browser_navigate: 'navigate', browser_read: 'read', browser_act: 'act', browser_evaluate: 'evaluate', browser_run: 'run', browser_screenshot: 'screenshot', browser_close_tab: 'closeTab' };
+const REQUEST_SECRET_TOOL = {
+  name: 'request_secret',
+  description: 'Ask the user for a secret (API key, token, password, connection string) without ever seeing it. Call this the moment a task needs a credential you do not have, instead of asking for it in chat or telling the user to edit a .env file. '
+    + 'TerminalVibe shows the user a masked dialog, keeps the value in memory for this chat only, and returns just the variable name: {approved:true, name}. The call waits for the user (up to 5 minutes). '
+    + 'Then use it with run_with_secret, under the returned name (the user may have renamed it). A secret that is already set returns at once with alreadySet:true, so call this too when unsure whether you have it. '
+    + 'approved:false means the user declined: do not ask again, say what you cannot do without it. One call per secret.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      name: { type: 'string', description: 'Environment variable name the code or CLI expects, e.g. STRIPE_API_KEY. Never the value.' },
+      reason: { type: 'string', description: 'Shown to the user: what it is for and which access it needs, e.g. "Run the Stripe webhook tests (test-mode key)". Max 500 characters.' },
+      replace: { type: 'boolean', description: 'Ask again although it is already set: only when the stored value was rejected (wrong or expired).' },
+    },
+    required: ['name', 'reason'],
+  },
+  annotations: { title: 'Ask the user for a secret', readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+};
+const RUN_WITH_SECRET_TOOL = {
+  name: 'run_with_secret',
+  description: 'Run one command with secrets from request_secret set as environment variables. Only this command gets them: your normal shell tool does not have them. Returns {exitCode, stdout, stderr, timedOut} with secret values replaced by [REDACTED:NAME]. '
+    + 'Refer to a secret by its variable name only. Never print, encode, save or commit its value, and never send it anywhere but the service it is for. Not for commands that need no secret.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      secrets: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 16, description: 'Variable names returned by request_secret; only the ones this command needs.' },
+      argv: { type: 'array', items: { type: 'string' }, description: 'Program and arguments, run without a shell (preferred): ["node","scripts/test-stripe.js"]. $VAR is not expanded here; the program reads its environment. Pass argv or command, not both.' },
+      command: { type: 'string', description: `Shell command, when the secret must appear in an argument. This app runs it with ${process.platform === 'win32' ? 'PowerShell: write $env:STRIPE_API_KEY' : '/bin/sh: write "$STRIPE_API_KEY"'}.` },
+      cwd: { type: 'string', description: 'Absolute directory. Default: the chat\'s project folder.' },
+      timeoutMs: { type: 'integer', description: '1000–300000 (default 60000).' },
+    },
+    required: ['secrets'],
+  },
+  annotations: { title: 'Run a command with a secret', readOnlyHint: false, destructiveHint: true, openWorldHint: true },
+};
+async function callSecretTool(name, args) {
+  // The pane is always this chat's own: secrets are scoped to it.
+  const paneId = process.env.TERMINALVIBE_PANE_ID;
+  if (!paneId) throw new Error(`${name} needs a TerminalVibe chat or terminal (TERMINALVIBE_PANE_ID is not set)`);
+  if (name === RUN_WITH_SECRET_TOOL.name) {
+    // The app runs the command, outside the agent's sandbox, and only Claude Code asks the user before an MCP call.
+    const access = currentAccess();
+    if (access !== 'full' && !(access === 'edits' && process.env.TERMINALVIBE_DELEGATE_HARNESS === 'claude')) {
+      const dir = skillDir();
+      throw new Error('This chat\'s permission mode does not let run_with_secret run commands. '
+        + (dir ? `Run it with your own shell tool instead, so the user can approve it: node ${JSON.stringify(path.join(dir, 'scripts', 'tv.js'))} secret-exec '{"secrets":["NAME"],"argv":["program","arg"]}'` : 'Ask the user to switch it to full access.'));
+    }
+    args = { ...args, cwd: args.cwd ?? (process.env.TERMINALVIBE_DELEGATE_CWD || process.cwd()) };
+  }
+  // No retry on a dropped connection, unlike the browser calls: the command may already have run.
+  return browserRpcOnce(resolveControl(true), name === REQUEST_SECRET_TOOL.name ? 'secret-request' : 'secret-exec', { ...args, paneId }, 310000);
+}
 const GUIDE = {
   name: 'orchestration_guide',
   description: 'How to control TerminalVibe: open agents, terminals or browser tabs in existing or new splits, navigate browser panes, '
-    + 'drive browser pages e2e (click/type/scroll with a live AI-cursor preview), arrange panes, read terminal output and browser content, send follow-up input, and securely request user secrets as environment '
-    + 'variable names without seeing plaintext values. Call this before doing any of that; it returns the full instructions and CLI path.',
+    + 'drive browser pages e2e (click/type/scroll with a live AI-cursor preview), arrange panes, read terminal output and browser content, send follow-up input, and start a terminal with a secret from '
+    + 'request_secret in its environment. Call this before doing any of that; it returns the full instructions and CLI path.',
   inputSchema: { type: 'object', properties: {} },
   annotations: { title: 'TerminalVibe orchestration guide', readOnlyHint: true, destructiveHint: false, openWorldHint: false },
 };
@@ -1157,7 +1208,7 @@ async function handle(msg) {
     const readOnly = currentAccess() === 'read-only';
     return send({ id, result: { tools: [{ ...TOOL, description: `${TOOL.description} ${selfNote(process.env.TERMINALVIBE_DELEGATE_HARNESS)}`, annotations: { title: 'Run a subagent', readOnlyHint: readOnly, destructiveHint: !readOnly, openWorldHint: true } }, MODELS_TOOL,
       LIST_SUBAGENTS_TOOL, SUBAGENT_STATUS_TOOL, SUBAGENT_RESULT_TOOL, CANCEL_SUBAGENT_TOOL,
-      ...BROWSER_TOOLS, ...(skillDir() ? [GUIDE] : []), OPENUI_TOOL] } });
+      REQUEST_SECRET_TOOL, RUN_WITH_SECRET_TOOL, ...BROWSER_TOOLS, ...(skillDir() ? [GUIDE] : []), OPENUI_TOOL] } });
   }
   if (method === 'tools/call' && BROWSER_TOOL_MAP[params?.name]) {
     // Instant stop wiring: a notifications/cancelled for this request id while
@@ -1200,6 +1251,14 @@ async function handle(msg) {
       return send({ id, result: { content: [{ type: 'text', text: JSON.stringify(res) }], isError: false } });
     } catch (err) {
       if (actPaneId) inFlightBrowserActs.delete(id);
+      return send({ id, result: { content: [{ type: 'text', text: err.message }], isError: true } });
+    }
+  }
+  if (method === 'tools/call' && !BROWSER_ONLY && [REQUEST_SECRET_TOOL.name, RUN_WITH_SECRET_TOOL.name].includes(params?.name)) {
+    try {
+      const res = await callSecretTool(params.name, params.arguments || {});
+      return send({ id, result: { content: [{ type: 'text', text: JSON.stringify(res) }], isError: false } });
+    } catch (err) {
       return send({ id, result: { content: [{ type: 'text', text: err.message }], isError: true } });
     }
   }
