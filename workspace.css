@@ -1253,5 +1253,18 @@ body.low-cpu .browser-agent-trail-glow { display:none; }
 body .browser-slot.agent-ghost, body .browser-slot.agent-ghost * { pointer-events:none !important; }
 body .browser-slot.agent-ghost { opacity:0 !important; }
 
-/* ── Speaker on a browser tab (or a chat panel's web page tab) whose page is making sound ── */
-.tg-tab > .tab-audio, .chat-file-panel .cfp-tab > .tab-audio { flex:none; font-size:14px; color:var(--accent); }
+/* ── Speaker button on a browser tab (or a chat panel's web page tab) whose page makes sound: mute / unmute ── */
+body .tab-audio { display:grid; place-items:center; flex:none; width:20px; height:20px; padding:0; background:transparent; border:0; border-radius:6px !important; color:var(--accent); cursor:pointer; transition:background-color 140ms, color 140ms; }
+/* It takes no room, so the tab never grows. A web page's: in place of its icon (--icon wide, --gap to the name).
+   A chat's: over the faded end of its name, since its agent logo carries the status badge. */
+.tg-tab { --icon:11px; --gap:8px; }
+.cfp-tab { --icon:14px; --gap:6px; }
+body :is(.tg-tab-icon, .cfp-tab > i, .cfp-tab-favicon):has(+ .tab-audio) { visibility:hidden; }
+body .tab-audio { margin:0 calc((var(--icon) - 20px) / 2) 0 calc((var(--icon) - 20px) / 2 - var(--icon) - var(--gap)); }
+body .tg-tab-name + .tab-audio { margin:0 0 0 calc(-20px - var(--gap)); }
+.tg-tab-name:has(+ .tab-audio) { mask-image:linear-gradient(to left, transparent 20px, #000 32px); }
+body .tab-audio > i { font-size:14px; }
+body .tab-audio.muted { color:var(--muted-text); }
+body .tab-audio:hover { background:color-mix(in srgb,var(--fg) 10%,transparent); }
+body .tab-audio.muted:hover { color:var(--fg); }
+@media (prefers-reduced-motion: reduce) { body .tab-audio { transition:none; } }

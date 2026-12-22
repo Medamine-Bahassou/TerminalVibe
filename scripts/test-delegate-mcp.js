@@ -107,7 +107,8 @@ const codexCtx = home => ({ codexHome: home, env: { ...process.env, CODEX_HOME: 
     const prompt = require('fs').readFileSync(0, 'utf8');
     if (prompt.includes('FAILQUIET')) process.exit(3);
     require('fs').writeSync(1, JSON.stringify({ type: 'system', subtype: 'init', session_id: 'sess-claude-1' }) + '\\n');
-    if (prompt.includes('SLOW')) setTimeout(() => require('fs').writeSync(1, JSON.stringify({ type: 'result', result: 'slow done' })), 2500);
+    if (prompt.includes('STEPS')) { require('fs').writeSync(1, JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Read', input: { file_path: 'app.js' } }] } }) + '\\n'); setInterval(() => {}, 1000); }
+    else if (prompt.includes('SLOW')) setTimeout(() => require('fs').writeSync(1, JSON.stringify({ type: 'result', result: 'slow done' })), 2500);
     else require('fs').writeSync(1, JSON.stringify({ type: 'result', result: 'claude done' }));`);
   const codexFake = fake('fake-codex.js', record('codex.argv') + `
     const prompt = require('fs').readFileSync(0, 'utf8');
@@ -123,7 +124,7 @@ const codexCtx = home => ({ codexHome: home, env: { ...process.env, CODEX_HOME: 
   const launch = { claude: viaNode(claudeFake), codex: viaNode(codexFake), opencode: viaNode(ocFake) };
   const server = spawn(process.execPath, [path.join(__dirname, '..', 'electron', 'delegate-mcp.js')], {
     env: { PATH: process.env.PATH, HOME: home, CODEX_HOME: codexHome, TERMINALVIBE_DATA_DIR: path.join(tmp, 'data'),
-      TERMINALVIBE_DELEGATE_LAUNCH: JSON.stringify(launch), TERMINALVIBE_DELEGATE_ACCESS: 'edits', TERMINALVIBE_DELEGATE_CWD: work },
+      TERMINALVIBE_DELEGATE_LAUNCH: JSON.stringify(launch), TERMINALVIBE_DELEGATE_ACCESS: 'edits', TERMINALVIBE_DELEGATE_CWD: work, TERMINALVIBE_PANE_ID: 'pane-1', TERMINALVIBE_DELEGATE_HARNESS: 'claude' },
     stdio: ['pipe', 'pipe', 'inherit'],
   });
   const pending = new Map();
@@ -150,6 +151,19 @@ const codexCtx = home => ({ codexHome: home, env: { ...process.env, CODEX_HOME: 
     const names = listed.result.tools.map(t => t.name);
     assert(names.includes('delegate_task') && names.includes('list_models') && names.includes('browser_act') && names.includes('browser_read') && names.includes('browser_navigate') && names.includes('browser_screenshot') && names.includes('browser_evaluate'), `tools: ${names}`);
     assert(names.includes('list_subagents') && names.includes('subagent_status') && names.includes('get_subagent_result') && names.includes('cancel_subagent'), `subagent tools: ${names}`);
+    const task = listed.result.tools.find(t => t.name === 'delegate_task').description;
+    assert.match(task, /instead of a built-in agent tool/); assert.match(task, /Your own harness is "claude"/, 'each agent is told which harness is itself');
+    // The chat's Background tray (main.js, another process): background runs of this chat, their live step, and Stop.
+    process.env.TERMINALVIBE_DATA_DIR = path.join(tmp, 'data');
+    const { chatRuns, stopRun } = require('../electron/delegate-mcp');
+    await call(900, 'tools/call', { name: 'delegate_task', arguments: { harness: 'claude', description: 'Read it', prompt: 'STEPS', background: true } });
+    let shown; for (let i = 0; i < 40 && !shown?.last; i++) { await new Promise(r => setTimeout(r, 100)); [shown] = await chatRuns('pane-1'); }
+    assert.deepEqual([shown.harness, shown.description, shown.last, shown.sessionId], ['claude', 'Read it', 'Read app.js', 'sess-claude-1']);
+    assert.deepEqual(await chatRuns('pane-2'), [], 'only in the chat that started it');
+    assert.equal(await stopRun('pane-2', shown.id), false); assert.equal(await stopRun('pane-1', shown.id), true);
+    const stopped = await call(901, 'tools/call', { name: 'get_subagent_result', arguments: { id: shown.id, wait: true } });
+    assert.match(stopped.result.content[0].text, /Stopped/, 'the agent learns it was stopped, not that it crashed');
+    assert.deepEqual(await chatRuns('pane-1'), []);
     const actTool = listed.result.tools.find(t => t.name === 'browser_act');
     assert.equal(actTool.inputSchema.properties.steps.maxItems, 100);
     assert.equal(actTool.inputSchema.properties.steps.items.properties.action.enum.length, 34);

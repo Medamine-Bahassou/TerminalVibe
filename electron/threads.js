@@ -1352,7 +1352,7 @@ async function subagentStatus(meta, call, home = os.homedir()) {
   if (!call || !meta) return null;
   try {
     const segments = await threadHistory(meta, home);
-    const a = segments.flatMap(s => s.items || []).find(x => x.role === 'tool' && x.agent?.toolUseId === call)?.agent;
+    const a = segments.flatMap(s => s.items || []).find(x => x.role === 'tool' && (x.agent?.toolUseId === call || (x.agent?.harness && x.agent.sessionId === call)))?.agent; // (a delegated run opened from the Background tray is known by its session)
     return a ? { status: a.status, since: a.since || null, last: a.last || null } : null;
   } catch { return null; }
 }

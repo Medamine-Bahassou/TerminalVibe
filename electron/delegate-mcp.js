@@ -99,11 +99,14 @@ function childArgs(harness, { prompt, model }, access) {
   return ['-p', '--output-format', 'stream-json', '--verbose', '--permission-mode', mode, ...(model ? ['--model', model] : []), ...(prompt == null ? [] : ['--', prompt])];
 }
 
+// What a running subagent is doing, in a few words: the chat's Background tray shows it.
+const stepOf = (name, i) => `${name || 'tool'} ${typeof i === 'string' ? i : i.command || i.file_path || i.filePath || i.path || i.pattern || i.url || i.query || i.description || ''}`;
 // One JSON event from the child: the session id as soon as it is known, then the reply and the outcome.
 function onChildEvent(harness, ev, run) {
   if (harness === 'codex') {
     if (ev.type === 'thread.started' && ev.thread_id) run.session(ev.thread_id);
-    else if (ev.type === 'item.completed' && ev.item?.type === 'agent_message' && ev.item.text) run.report = ev.item.text;
+    else if (ev.type === 'item.completed' && ev.item?.type === 'agent_message' && ev.item.text) { run.report = ev.item.text; run.step?.(ev.item.text); }
+    else if (ev.type === 'item.started' && ev.item) { const i = ev.item; run.step?.(i.command || i.query || i.tool || (i.changes?.[0]?.path && `Edit ${i.changes[0].path}`)); }
     else if (ev.type === 'turn.failed' || ev.type === 'error') run.error = ev.error?.message || ev.message || 'Codex failed';
   } else if (harness === 'opencode') {
     // OpenCode keeps no transcript TerminalVibe can read: record the run the way chat-sdk.js records an OpenCode
@@ -112,16 +115,18 @@ function onChildEvent(harness, ev, run) {
     // it): threads.js prepends OpenCode's own messages older than the first recorded line, so a late stamp doubled it.
     if (ev.sessionID && !run.sessionId) { run.session(ev.sessionID); run.record({ role: 'user', text: run.prompt, ts: new Date(run.startedAt).toISOString() }); }
     const part = ev.part || {};
-    if (ev.type === 'text' && part.text?.trim()) { run.report = part.text.trim(); run.record({ role: 'assistant', text: run.report }); }
+    if (ev.type === 'text' && part.text?.trim()) { run.report = part.text.trim(); run.record({ role: 'assistant', text: run.report }); run.step?.(run.report); }
     else if (ev.type === 'reasoning' && part.text?.trim()) run.record({ role: 'thinking', text: part.text.trim() });
     else if (ev.type === 'tool_use' && part.state) {
       const s = part.state, input = s.input || {};
+      run.step?.(stepOf(part.tool, input));
       run.record({ role: 'tool', name: String(part.tool || 'tool'), summary: clip(s.title || input.command || input.filePath || input.path || input.pattern || input.url || input.description || ''),
         detail: clip(typeof input === 'string' ? input : JSON.stringify(input, null, 2), 4000),
         ...(s.status === 'error' ? { error: true, output: String(s.error || '') } : { output: clip(String(s.output ?? (Array.isArray(s.content) ? s.content.map(c => c?.text || '').filter(Boolean).join('\n') : '')), 64000) }) });
     } else if (ev.type === 'error') run.error = ev.error?.data?.message || ev.error?.message || ev.error?.name || 'OpenCode failed';
   } else {
     if (ev.type === 'system' && ev.subtype === 'init' && ev.session_id) run.session(ev.session_id);
+    else if (ev.type === 'assistant' && !ev.parent_tool_use_id) for (const c of ev.message?.content || []) run.step?.(c.type === 'tool_use' ? stepOf(c.name, c.input || {}) : c.type === 'text' ? c.text : '');
     else if (ev.type === 'result') { run.report = String(ev.result || ''); if (ev.is_error) run.error = run.report || ev.subtype || 'Claude Code failed'; }
   }
 }
@@ -153,8 +158,15 @@ function providerFor(harness) {
 // The harness's own env (its provider settings over the parent agent's), as delegate() spawns it.
 function childEnv(harness, provider = providerFor(harness)) {
   const env = { ...process.env };
-  for (const k of ['ELECTRON_RUN_AS_NODE', 'TERMINALVIBE_DELEGATE_LAUNCH', 'TERMINALVIBE_DELEGATE_ACCESS', 'TERMINALVIBE_DELEGATE_ACCESS_FILE', 'TERMINALVIBE_DELEGATE_CWD']) delete env[k];
+  for (const k of ['ELECTRON_RUN_AS_NODE', 'TERMINALVIBE_DELEGATE_HARNESS', 'TERMINALVIBE_DELEGATE_LAUNCH', 'TERMINALVIBE_DELEGATE_ACCESS', 'TERMINALVIBE_DELEGATE_ACCESS_FILE', 'TERMINALVIBE_DELEGATE_CWD']) delete env[k];
   if (provider.env && typeof provider.env === 'object') for (const [k, v] of Object.entries(provider.env)) if (/^[A-Za-z_]\w{0,127}$/.test(k) && typeof v === 'string') env[k] = v;
+  // An OpenCode chat's config carries this server and its rules: a subagent has neither, on any harness.
+  if (harness === 'opencode' && env.OPENCODE_CONFIG_CONTENT) try {
+    const c = JSON.parse(env.OPENCODE_CONFIG_CONTENT);
+    delete c.mcp?.terminalvibe;
+    if (Array.isArray(c.instructions)) c.instructions = c.instructions.filter(f => path.basename(String(f)) !== 'opencode-rules.md');
+    env.OPENCODE_CONFIG_CONTENT = JSON.stringify(c);
+  } catch {}
   const configEnv = { claude: 'CLAUDE_CONFIG_DIR', codex: 'CODEX_HOME' }[harness];
   if (configEnv && typeof provider.configDir === 'string' && provider.configDir.trim()) env[configEnv] = provider.configDir.trim().replace(/^~(?=$|[\\/])/, require('os').homedir());
   return env;
@@ -276,6 +288,27 @@ function fmtDur(ms) {
   const s = Math.max(0, Math.round((Number(ms) || 0) / 1000));
   return s < 60 ? `${s}s` : s < 3600 ? `${Math.floor(s / 60)}m ${s % 60}s` : `${Math.floor(s / 3600)}h ${Math.floor(s / 60) % 60}m`;
 }
+// ── The chat's Background tray (main.js) ──
+const stopFile = id => path.join(runsDir(), `${id}.stop`);
+const settledRuns = new Set(); // files that can't change any more: not read again on each poll
+// The background runs a chat has going, oldest first.
+async function chatRuns(pane) {
+  let names = []; try { names = await fs.promises.readdir(runsDir()); } catch { return []; }
+  const runs = await Promise.all(names.filter(n => n.endsWith('.json') && !settledRuns.has(n)).map(async n => {
+    let s; try { s = JSON.parse(await fs.promises.readFile(path.join(runsDir(), n), 'utf8')); } catch { return null; } // being written: next poll
+    if (s?.status !== 'running' || !s.pid || !pidAlive(s.pid)) { if (s?.pid || s?.status !== 'running') settledRuns.add(n); return null; }
+    return s.background && s.pane === pane ? { id: s.id, harness: s.harness, sessionId: s.sessionId, model: s.model, description: s.description || s.promptHead || 'Subagent', last: s.last, startedAt: s.startedAt, pid: s.pid } : null;
+  }));
+  return runs.filter(Boolean).sort((a, b) => a.startedAt - b.startedAt);
+}
+// Stop from the chat. The run belongs to the agent's own MCP server: the note tells it this was the user, not a crash.
+async function stopRun(pane, id) {
+  const run = (await chatRuns(pane)).find(r => r.id === id);
+  if (!run) return false;
+  try { fs.writeFileSync(stopFile(id), ''); } catch {}
+  killTree({ pid: run.pid, exitCode: null, kill: () => process.kill(run.pid, 'SIGTERM') });
+  return true;
+}
 const runLabel = r => r.state.description || r.state.promptHead || 'subagent';
 // Find one run by full/short id, id prefix, or session id (or a unique session prefix of 4+ chars).
 function findRun(query) {
@@ -371,7 +404,9 @@ async function delegate(input, requestId, hooks = {}) {
   // read from the file here so no API key passes through another agent's env or command line.
   const env = childEnv(harness);
   // Reject/normalize the model up front (MCP probe, cached) instead of failing late inside the child.
-  const checked = await normalizeModel(harness, model, { env, launch, cwd });
+  let checked = await normalizeModel(harness, model, { env, launch, cwd });
+  // No model asked for, on the chat's own harness: the chat's model, as its built-in subagents would use.
+  if (!model && !checked.error) { const own = chatModel(harness); if (own) { const r = await normalizeModel(harness, own, { env, launch, cwd }); if (!r.error) checked = r; } }
   if (checked.error) return { error: checked.error };
   model = checked.model;
   const dir = path.join(dataDir(), 'subagents');
@@ -382,8 +417,10 @@ async function delegate(input, requestId, hooks = {}) {
   const file = path.join(dir, `${id}.json`);
   // description/promptHead/report/error ride along so list_subagents & co. can answer after this process is gone.
   const state = { id, harness, sessionId: null, status: 'running', model, pid: null, startedAt, endedAt: null,
+    pane: process.env.TERMINALVIBE_PANE_ID || null, background: input.background === true, last: null, // for the chat's Background tray (chatRuns)
     description: clip(String(input.description || '').trim(), 200) || null, promptHead: clip(prompt.replace(/\s+/g, ' '), 300), report: null, error: null };
-  const save = () => { try { fs.mkdirSync(dir, { recursive: true }); fs.writeFileSync(file, JSON.stringify(state)); } catch {} };
+  let stepTimer = null;
+  const save = () => { clearTimeout(stepTimer); stepTimer = null; try { fs.mkdirSync(dir, { recursive: true }); fs.writeFileSync(file, JSON.stringify(state)); } catch {} };
   // Codex and Claude Code read the prompt from stdin: no command-line length limit, no prompt taken for a flag.
   const viaStdin = harness !== 'opencode';
   let worker = null;
@@ -410,6 +447,7 @@ async function delegate(input, requestId, hooks = {}) {
     const run = {
       prompt, report: '', error: null, sessionId: null, startedAt,
       session: id => { run.sessionId = state.sessionId = id; save(); },
+      step: text => { const t = clip(String(text || '').replace(/\s+/g, ' ').trim(), 160); if (!t || t === state.last || state.status !== 'running') return; state.last = t; stepTimer ||= setTimeout(save, 1000); },
       record: item => { if (!/^[\w-]{8,64}$/.test(run.sessionId || '')) return; try { fs.mkdirSync(acp, { recursive: true }); fs.appendFileSync(path.join(acp, run.sessionId + '.jsonl'), JSON.stringify({ ts: new Date().toISOString(), ...item }) + '\n'); } catch {} },
     };
     let buf = '', stderr = '';
@@ -426,6 +464,8 @@ async function delegate(input, requestId, hooks = {}) {
     const finish = (error, status = error ? 'failed' : 'completed') => {
       if (done) return; done = true;
       if (requestId !== undefined) running.delete(requestId);
+      const stop = stopFile(id); // Stop pressed in the chat (stopRun)
+      if (fs.existsSync(stop)) { error = 'Stopped by the user'; status = 'stopped'; try { fs.unlinkSync(stop); } catch {} }
       Object.assign(state, { status, endedAt: Date.now(), error: error || null, report: error ? null : String(run.report || '(no reply)').slice(0, 64000) });
       save();
       resolve(error ? { error, sessionId: state.sessionId, status } : { report: run.report || '(no reply)', sessionId: state.sessionId, status });
@@ -445,13 +485,25 @@ async function delegate(input, requestId, hooks = {}) {
   return promise;
 }
 
+// ── How subagents are started, the same for every harness ──
+// Each harness has a subagent tool of its own and reads MCP instructions differently (or not at all), so each one used
+// to do it its own way. These rules reach the agent as system text where it takes any (chat-sdk.js delegateMcp: Claude
+// Code, Codex, OpenCode) and are summed up in delegate_task's description for the rest (ACP agents).
+// They don't fit in the MCP instructions: those are capped at 4096 characters and the OpenUI brief needs them.
+const selfNote = own => HARNESSES[own] ? `Your own harness is "${own}": use it unless the user names another.` : 'Pick the harness the user names, else any installed one.';
+const subagentRules = own => `# Subagents and background work in TerminalVibe
+- Start every subagent with the terminalvibe MCP server's delegate_task tool, not with a built-in one (Agent, Task, task, subagent, spawn_agent). The user then sees all of them in one place, live, and can open or stop each. ${selfNote(own)}
+- Use a built-in agent only when the user names one of your own agent types, or a skill you are running requires it.
+- One subagent: call delegate_task and wait for its report. Several at once, or work to do meanwhile: background:true on each, then get_subagent_result with wait:true for every one before you end your turn. Nothing wakes you when one finishes. Never sleep or poll.
+- Commands that keep running (dev servers, watchers, long builds): your shell tool's own background option when it has one, not nohup, setsid or a trailing &. The user sees and can stop those too.`;
+
 const TOOL = {
   name: 'delegate_task',
   description: 'Run a subagent on a coding agent harness (Codex, Claude Code or OpenCode) in the current project folder, '
     + 'wait for it, and get its final report back. The TerminalVibe chat shows it as a subagent the user can open and continue. '
-    + 'Use this whenever the user asks for a subagent, including one on a specific harness or model (for example "a codex subagent", '
+    + 'Use this for every subagent instead of a built-in agent tool (Agent, Task, task, subagent, spawn_agent), including one on a specific harness or model (for example "a codex subagent", '
     + '"an opencode hy4 subagent"); prefer it over opening terminal tabs or panes. When the user names a model, call list_models first and pass an id from its list. The subagent sees none of this conversation: put everything it needs in the prompt. '
-    + 'By default this call blocks until the subagent finishes. With background:true it returns immediately with a run id; then check progress with subagent_status/list_subagents, fetch the report with get_subagent_result (wait:true blocks until done), or stop it with cancel_subagent. Use background mode for several subagents at once or long tasks you want to keep working on in the meantime.',
+    + 'By default this call blocks until the subagent finishes. With background:true it returns immediately with a run id; then check progress with subagent_status/list_subagents, fetch the report with get_subagent_result (wait:true blocks until done), or stop it with cancel_subagent. Use background mode for several subagents at once or long tasks you want to keep working on in the meantime, and collect every report before you end your turn: nothing wakes you when one finishes.',
   inputSchema: {
     type: 'object',
     properties: {
@@ -539,7 +591,7 @@ const SKILL = 'terminalvibe-orchestration';
 const skillDir = () => [process.env.TERMINALVIBE_SKILL_DIR, path.join(__dirname, '..', 'skills', SKILL), path.join(__dirname, '..', '..', 'skills', SKILL)]
   .find(dir => dir && fs.existsSync(path.join(dir, 'SKILL.md')));
 const INSTRUCTIONS = 'Inside TerminalVibe: browser control: browser_navigate/read/act/run/screenshot/close_tab (whole flow in one steps[] batch, read:true; finish:true); long jobs: delegate_task browser:true. Screenshot for the user: show:true. Canvas: screenshot, secure a blank area (new/clear/pan), never draw over content; done only when drawing.problems is empty. Games/anything moving: browser_run. '
-  + 'For panes/splits/tabs/secrets (never ask plaintext secrets), call orchestration_guide first. Subagents: delegate_task (background:true).';
+  + 'For panes/splits/tabs/secrets (never ask plaintext secrets), call orchestration_guide first. Any subagent: delegate_task, not a built-in tool.';
 
 // ── Persistent loopback RPC client for direct browser control (zero Node cold-start) ──
 const browserAgent = new http.Agent({ keepAlive: true, maxSockets: 16, maxFreeSockets: 4 });
@@ -1103,7 +1155,7 @@ async function handle(msg) {
   if (method === 'tools/list') {
     if (BROWSER_ONLY) return send({ id, result: { tools: BROWSER_TOOLS } });
     const readOnly = currentAccess() === 'read-only';
-    return send({ id, result: { tools: [{ ...TOOL, annotations: { title: 'Run a subagent', readOnlyHint: readOnly, destructiveHint: !readOnly, openWorldHint: true } }, MODELS_TOOL,
+    return send({ id, result: { tools: [{ ...TOOL, description: `${TOOL.description} ${selfNote(process.env.TERMINALVIBE_DELEGATE_HARNESS)}`, annotations: { title: 'Run a subagent', readOnlyHint: readOnly, destructiveHint: !readOnly, openWorldHint: true } }, MODELS_TOOL,
       LIST_SUBAGENTS_TOOL, SUBAGENT_STATUS_TOOL, SUBAGENT_RESULT_TOOL, CANCEL_SUBAGENT_TOOL,
       ...BROWSER_TOOLS, ...(skillDir() ? [GUIDE] : []), OPENUI_TOOL] } });
   }
@@ -1231,4 +1283,4 @@ if (require.main === module) {
   process.on('SIGINT', quit);
 }
 
-module.exports = { delegateKey, childArgs, browserChild, listModels, normalizeModel, OPENUI_BRIEF, ORCHESTRATION_INSTRUCTIONS: INSTRUCTIONS, saveScreenshotImage, compactResult, scriptBody, evalExpression, prepareBrowserArgs, callBrowserTool };
+module.exports = { subagentRules, chatRuns, stopRun, delegateKey, childArgs, browserChild, listModels, normalizeModel, OPENUI_BRIEF, ORCHESTRATION_INSTRUCTIONS: INSTRUCTIONS, saveScreenshotImage, compactResult, scriptBody, evalExpression, prepareBrowserArgs, callBrowserTool };

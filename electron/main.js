@@ -880,6 +880,9 @@ ipcMain.handle('chat:bg-procs', async (_e, id, working) => {
   return require('./agent-procs').agentProcesses(id, chatRoots(id), listeners, true, !working).catch(() => []);
 });
 ipcMain.handle('chat:busy-elsewhere', (_e, id, sessionIds) => typeof id === 'string' && Array.isArray(sessionIds) ? require('./agent-procs').sessionElsewhere(id, sessionIds.filter(x => typeof x === 'string').slice(0, 20)).catch(() => []) : []);
+// The chat's background subagents (delegate-mcp.js): what each one is doing now, and Stop.
+ipcMain.handle('chat:runs', (_e, id) => typeof id === 'string' ? require('./delegate-mcp').chatRuns(id) : []);
+ipcMain.handle('chat:run-stop', (_e, id, run) => require('./delegate-mcp').stopRun(String(id), String(run)));
 ipcMain.handle('chat:bg-stop', (_e, id, pid) => require('./agent-procs').stopAgentProcess(String(id), pid, chatRoots(String(id))));
 
 let _skillManager = null;
@@ -2261,7 +2264,7 @@ function loadChatSdk() {
   if (!chatSdk) {
     chatSdk = require('./chat-sdk');
     chatSdk.register({ handle: (channel, fn) => chatHandlers.set(channel, fn) }, {
-      send: sendToRenderer, version: app.getVersion(), dataDir: CONFIG_DIR,
+      send: sendToRenderer, version: app.getVersion(), dataDir: CONFIG_DIR, openCodeIsV2,
       env: (key, harness) => { const env = providers.envFor(harness, terminalEnv()); return { ...env, ...paneEnv(key, env) }; },
       args: harness => providers.argsFor(harness),
     });

@@ -10,7 +10,7 @@ const { spawn } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { OPENUI_BRIEF, ORCHESTRATION_INSTRUCTIONS } = require('./delegate-mcp'); // Codex gets the orchestration + OpenUI briefs as developer instructions
+const { OPENUI_BRIEF, ORCHESTRATION_INSTRUCTIONS, subagentRules } = require('./delegate-mcp'); // Codex gets the orchestration + OpenUI briefs as developer instructions
 
 const ASK_INPUT = 'Type something';
 const skillReferences = text => text.matchAll(/(?:^|[\s([{])\$([\w:.-]+?)(?=$|[\s,!?;)\]}]|\.(?=$|\s))/g);
@@ -408,7 +408,7 @@ class CodexSession extends Session {
     this.options = options;
     const a = codexAccess(options.access);
     const params = { cwd, ...(options.model && options.model !== 'default' ? { model: options.model } : {}), ...(a.approvalPolicy ? { approvalPolicy: a.approvalPolicy, sandbox: a.sandbox } : {}),
-      ...(options.serviceTier ? { serviceTier: options.serviceTier } : {}), developerInstructions: `${ORCHESTRATION_INSTRUCTIONS}\n\n${OPENUI_BRIEF}` };
+      ...(options.serviceTier ? { serviceTier: options.serviceTier } : {}), developerInstructions: `${ORCHESTRATION_INSTRUCTIONS}\n\n${subagentRules('codex')}\n\n${OPENUI_BRIEF}` };
     await this.initialize({ bin, cwd, env, clientVersion, extraArgs });
     const r = resume ? await this.rpc('thread/resume', { ...params, threadId: resume, excludeTurns: true })
       : fork ? await this.rpc('thread/fork', { ...params, threadId: fork, excludeTurns: true })
@@ -1674,7 +1674,7 @@ const sessions = new Map();
 // ELECTRON_RUN_AS_NODE goes in the server's own config: in the agent's env it would turn any Electron app the agent
 // runs into Node.
 // ponytail: Antigravity (ACP mcpServers) isn't wired; the server keeps the access picked when the agent started.
-const DELEGATE_ENV = ['TERMINALVIBE_DELEGATE_LAUNCH', 'TERMINALVIBE_DELEGATE_ACCESS', 'TERMINALVIBE_DELEGATE_ACCESS_FILE', 'TERMINALVIBE_DELEGATE_CWD', 'TERMINALVIBE_DATA_DIR', 'TERMINALVIBE_CONTROL_FILE', 'TERMINALVIBE_PANE_ID'];
+const DELEGATE_ENV = ['TERMINALVIBE_DELEGATE_HARNESS', 'TERMINALVIBE_DELEGATE_LAUNCH', 'TERMINALVIBE_DELEGATE_ACCESS', 'TERMINALVIBE_DELEGATE_ACCESS_FILE', 'TERMINALVIBE_DELEGATE_CWD', 'TERMINALVIBE_DATA_DIR', 'TERMINALVIBE_CONTROL_FILE', 'TERMINALVIBE_PANE_ID'];
 // The chat's permission pick as the subagent's access. A headless subagent can't ask, so it never gets more than
 // the chat allows without asking: Ask first in Codex, OpenCode or Antigravity (which run the tool without a card)
 // is read only; Claude Code asks before the tool runs, so its Ask first may edit.
@@ -1706,6 +1706,7 @@ function delegateMcp(opts, env, dataDir, platform = process.platform) {
   writeDelegateAccess(accessFile, opts.harness, opts.access ?? 'default');
   writeDelegateModel(accessFile, opts.harness, opts);
   const serverEnv = {
+    TERMINALVIBE_DELEGATE_HARNESS: opts.harness,
     TERMINALVIBE_DELEGATE_LAUNCH: JSON.stringify(launch),
     TERMINALVIBE_DELEGATE_ACCESS: delegateAccess(opts.harness, opts.access),
     ...(accessFile ? { TERMINALVIBE_DELEGATE_ACCESS_FILE: accessFile } : {}),
@@ -1714,12 +1715,14 @@ function delegateMcp(opts, env, dataDir, platform = process.platform) {
     ...(env?.TERMINALVIBE_CONTROL_FILE ? { TERMINALVIBE_CONTROL_FILE: env.TERMINALVIBE_CONTROL_FILE } : {}),
     ...(env?.TERMINALVIBE_PANE_ID ? { TERMINALVIBE_PANE_ID: env.TERMINALVIBE_PANE_ID } : {}),
   };
+  // The same subagent rules for every harness; none when no harness can run one. (Codex: its developer instructions.)
+  const rules = Object.keys(launch).length ? subagentRules(opts.harness) : '';
   // Packaged: the script is unpacked from app.asar (asarUnpack) so the agent can run it.
   const script = path.join(__dirname, 'delegate-mcp.js').replace(/app\.asar([\\/])/, 'app.asar.unpacked$1');
   const command = process.execPath;
   if (opts.harness === 'claude') {
     return { accessFile, env: { ...serverEnv, MCP_TOOL_TIMEOUT: '3600000' },
-      args: ['--mcp-config', JSON.stringify({ mcpServers: { terminalvibe: { type: 'stdio', command, args: [script], env: { ELECTRON_RUN_AS_NODE: '1' } } } })] };
+      args: ['--mcp-config', JSON.stringify({ mcpServers: { terminalvibe: { type: 'stdio', command, args: [script], env: { ELECTRON_RUN_AS_NODE: '1' } } } }), ...(rules ? ['--append-system-prompt', rules] : [])] };
   }
   if (opts.harness === 'codex') {
     const toml = JSON.stringify; // a JSON string is a valid TOML basic string
@@ -1728,7 +1731,9 @@ function delegateMcp(opts, env, dataDir, platform = process.platform) {
     // than the chat's current pick (delegateAccess), which is how Codex itself treats Ask first.
     return { accessFile, env: serverEnv, args: ['-c', `mcp_servers.terminalvibe.command=${toml(command)}`, '-c', `mcp_servers.terminalvibe.args=[${toml(script)}]`,
       '-c', 'mcp_servers.terminalvibe.env={ELECTRON_RUN_AS_NODE="1"}', '-c', `mcp_servers.terminalvibe.env_vars=[${DELEGATE_ENV.map(toml).join(',')}]`,
-      '-c', 'mcp_servers.terminalvibe.tool_timeout_sec=3600', '-c', 'mcp_servers.terminalvibe.default_tools_approval_mode="approve"'] };
+      '-c', 'mcp_servers.terminalvibe.tool_timeout_sec=3600', '-c', 'mcp_servers.terminalvibe.default_tools_approval_mode="approve"',
+      // Codex's own agents never show in the chat and can't be stopped from it.
+      ...(rules ? ['-c', 'features.multi_agent=false'] : [])] };
   }
   if (opts.harness === 'antigravity' || opts.genericAcp) {
     // ACP takes MCP servers on session/new|load|resume, env as name/value pairs (over stdio, never a command line).
@@ -1737,11 +1742,29 @@ function delegateMcp(opts, env, dataDir, platform = process.platform) {
   }
   let config = {}; try { config = JSON.parse(env.OPENCODE_CONFIG_CONTENT || '{}') || {}; } catch {}
   if (!config || typeof config !== 'object' || Array.isArray(config)) config = {};
-  config.mcp = { ...config.mcp, terminalvibe: { type: 'local', command: [command, script], environment: { ELECTRON_RUN_AS_NODE: '1' }, enabled: true, timeout: 3600000 } };
+  config.mcp = { ...config.mcp, terminalvibe: { type: 'local', command: [command, script], environment: { ELECTRON_RUN_AS_NODE: '1' }, enabled: true, timeout: 3600000,
+    // 2.x hides MCP tools behind a script tool (`execute`): a subagent started from one had no row in the chat. Tools of their
+    // own, as Claude Code and Codex have them. 1.x has them already, and doesn't know the setting.
+    ...(opts.openCodeV2 ? { codemode: false } : {}) } };
+  if (rules && dataDir) {
+    const file = path.join(dataDir, 'delegate', 'opencode-rules.md');
+    try { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, rules); config.instructions = [...(Array.isArray(config.instructions) ? config.instructions : []), file]; } catch {}
+  }
   return { accessFile, env: { ...serverEnv, OPENCODE_CONFIG_CONTENT: JSON.stringify(config) }, args: [] };
 }
 
-function register(ipcMain, { send, env: makeEnv, args: launchArgs = () => [], version, dataDir }) {
+// Claude Code keeps only the last --append-system-prompt: the user's own (Settings > Providers) and ours become one.
+function joinSystemPrompt(args) {
+  const flag = '--append-system-prompt', texts = [], rest = [];
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === flag && i + 1 < args.length) texts.push(args[++i]);
+    else if (args[i].startsWith(flag + '=')) texts.push(args[i].slice(flag.length + 1));
+    else rest.push(args[i]);
+  }
+  return texts.length ? [...rest, flag, texts.join('\n\n')] : rest;
+}
+
+function register(ipcMain, { send, env: makeEnv, args: launchArgs = () => [], version, dataDir, openCodeIsV2 = async () => false }) {
   // Cache Antigravity's catalog and coalesce concurrent OpenCode probes for the same project.
   const modelCache = new Map();
   ipcMain.handle('chat-sdk:models', async (_e, harness, bin, cwd) => {
@@ -1879,14 +1902,14 @@ function register(ipcMain, { send, env: makeEnv, args: launchArgs = () => [], ve
     try {
       const env = makeEnv(key, opts.harness);
       let mcp = { args: [], env: {} };
-      try { mcp = delegateMcp({ ...opts, key, genericAcp }, env, dataDir); } catch (err) { console.error('[chat-sdk] subagent tool', err.message); } // the agent starts without it
+      try { mcp = delegateMcp({ ...opts, key, genericAcp, openCodeV2: opts.harness === 'opencode' && await openCodeIsV2(opts.bin) }, env, dataDir); } catch (err) { console.error('[chat-sdk] subagent tool', err.message); } // the agent starts without it
       s.delegateAccessFile = mcp.accessFile;
       if (genericAcp) {
         const launch = await require('./acp-registry').resolveLaunch({ ...acpCfg, agentId: acpCfg.agentId || opts.harness }, env);
         return await s.start({ ...opts, env: { ...env, ...mcp.env }, launch, fullAccessArgs: [], extraArgs: [],
           mcpServers: mcp.mcpServers || [], clientVersion: version, transcriptDir: dataDir && path.join(dataDir, 'acp') });
       }
-      return await s.start({ ...opts, env: { ...env, ...mcp.env }, extraArgs: [...launchArgs(opts.harness), ...mcp.args], mcpServers: mcp.mcpServers || [],
+      return await s.start({ ...opts, env: { ...env, ...mcp.env }, extraArgs: opts.harness === 'claude' ? joinSystemPrompt([...launchArgs(opts.harness), ...mcp.args]) : [...launchArgs(opts.harness), ...mcp.args], mcpServers: mcp.mcpServers || [],
         clientVersion: version, transcriptDir: dataDir && path.join(dataDir, 'acp') });
     } catch (err) {
       s.stop();
@@ -2515,6 +2538,16 @@ if (require.main === module) {
       assert.equal(agy.mcpServers[0].name, 'terminalvibe');
       assert(agy.mcpServers[0].env.some(e => e.name === 'ELECTRON_RUN_AS_NODE') && agy.mcpServers[0].env.some(e => e.name === 'TERMINALVIBE_DELEGATE_ACCESS' && e.value === 'edits'));
       assert.deepStrictEqual(delegateMcp({ harness: 'amp' }, {}, '/d'), { args: [], env: {} });
+      // Every harness gets the same subagent rules, each through what it reads.
+      assert(cl.args[cl.args.indexOf('--append-system-prompt') + 1].includes('delegate_task') && cl.args.join(' ').includes('harness is "claude"'));
+      assert(cx.args.includes('features.multi_agent=false'), "Codex's own agents would be invisible in the chat");
+      const ocDir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'tv-rules-'));
+      const ocRules = JSON.parse(delegateMcp({ harness: 'opencode' }, { OPENCODE_CONFIG_CONTENT: '{"instructions":["mine.md"]}' }, ocDir, 'linux').env.OPENCODE_CONFIG_CONTENT).instructions;
+      assert(ocRules[0] === 'mine.md' && fs.readFileSync(ocRules[1], 'utf8').includes('harness is "opencode"'));
+      fs.rmSync(ocDir, { recursive: true, force: true });
+      assert(!('codemode' in occ.mcp.terminalvibe), '1.x would refuse the unknown setting');
+      assert.equal(JSON.parse(delegateMcp({ harness: 'opencode', openCodeV2: true }, {}, '', 'linux').env.OPENCODE_CONFIG_CONTENT).mcp.terminalvibe.codemode, false);
+      assert.deepStrictEqual(joinSystemPrompt(['--x', '--append-system-prompt', 'mine', '--append-system-prompt', 'ours']), ['--x', '--append-system-prompt', 'mine\n\nours']);
       // Each harness's permission picks as the subagent's access.
       for (const [h, a, want] of [['claude', 'default', 'edits'], ['claude', 'plan', 'read-only'], ['claude', 'bypassPermissions', 'full'], ['codex', 'default', 'read-only'],
         ['codex', 'workspace-write', 'edits'], ['codex', 'full', 'full'], ['opencode', 'accept-edits', 'edits'], ['antigravity', 'default', 'read-only'], ['opencode', undefined, 'read-only']]) {

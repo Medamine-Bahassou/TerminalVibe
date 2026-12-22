@@ -41,6 +41,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   listRunningServers: () => ipcRenderer.invoke('servers:list'),
   chatBgProcs: (id, working) => ipcRenderer.invoke('chat:bg-procs', id, !!working),
   chatBusyElsewhere: (id, sessionIds) => ipcRenderer.invoke('chat:busy-elsewhere', id, sessionIds),
+  chatRuns: id => ipcRenderer.invoke('chat:runs', id),
+  chatRunStop: (id, run) => ipcRenderer.invoke('chat:run-stop', id, run),
   chatBgStop: (id, pid) => ipcRenderer.invoke('chat:bg-stop', id, pid),
   killRunningServer: (pid, port) => ipcRenderer.invoke('servers:kill', { pid, port }),
   listTasks: () => ipcRenderer.invoke('tasks:list'),

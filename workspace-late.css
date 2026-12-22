@@ -1834,36 +1834,21 @@ img.ws-proc-icon { object-fit:contain; }
 #sbr-thread .thr-bg-empty { font-size:12px; color:var(--dim-text); }
 @media (prefers-reduced-motion: reduce) { #sbr-thread .thr-bg-now > summary, #sbr-thread .thr-bg-caret { transition:none; } }
 
-/* ── Chat: processes the agent left running — a bubble beside the side-chats bubble; open, the same tray as the
-   side chats (thr-sides rows), one row per process: command, its URL, Stop where the side chat's delete sits. ── */
-/* Same box as the side-chats bubble, which gets its centering and icon size from .thr-sides-toggle (not used here:
-   the side-chats toggle handler reads the first .thr-sides-toggle in the row). */
-#sbr-thread .thr-sides .thr-procs-bubble.thr-sides-bubble { align-items:center; margin-right:4px; color:var(--muted-text); cursor:pointer; transition:background-color 140ms, color 140ms; }
-#sbr-thread .thr-sides .thr-procs-bubble.thr-sides-bubble:hover { color:var(--fg); }
-#sbr-thread .thr-procs-bubble > i { font-size:13px; line-height:1; }
-/* Running: a play glyph with the same shimmer sweep as "Thinking" (.thr-shimmer), not a spinner. */
-#sbr-thread .thr-procs-bubble > .thr-procs-play { font-weight:400; }
-/* The open tray's header ("▷ Still running") shimmers the same way. */
-#sbr-thread :is(.thr-procs-label, .thr-sides-label-icon) { gap:6px; }
+/* ── Chat: processes the agent left running (listed in the Background tray, .thr-bg-row). ── */
+#sbr-thread .thr-sides-label-icon { gap:6px; }
 #sbr-thread .thr-sides-label-icon > i { font-size:13px; }
-#sbr-thread .thr-procs-label > .thr-shimmer { font-weight:400; }
-#sbr-thread .thr-procs-label > i { font-size:13px; }
-#sbr-thread .thr-procs-bubble:focus-visible { outline:none; box-shadow:0 0 0 2px var(--bg), 0 0 0 4px color-mix(in srgb,var(--accent) 60%,transparent); }
-/* Room for Stop at the right (it sits on the row like .thr-side-del): the tray's `padding:0 8px` chip rule outranks the
-   side-row padding, so the URL ran under it. */
-#sbr-thread .thr-sides:not(.collapsed) .thr-proc-row .thr-proc-chip { cursor:default; padding-right:36px; }
-#sbr-thread .thr-proc-chip > span { font:400 12px var(--mono-font); }
 /* Their audit in the history: one status line per run of starts or stops, "Stopped  127.0.0.1:4096, python server.py  by user".
    The items share one ellipsis; full commands are in each item's tooltip. */
 #sbr-thread .thr-proc-line .thr-proc-items { display:block; flex:0 1 auto; min-width:0; max-width:60%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font:400 11.5px var(--mono-font); color:var(--muted-text); }
 #sbr-thread .thr-proc-items .thr-link { font:inherit; overflow-wrap:normal; }
 #sbr-thread .thr-proc-sep { margin-right:6px; color:var(--dim-text); }
 #sbr-thread .thr-proc-line.start > i { color:var(--ui-success); }
-#sbr-thread .thr-proc-chip > .thr-link { flex:none; margin-left:auto; max-width:45%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font:400 11.5px var(--mono-font); overflow-wrap:normal; }
 
 /* ── Side chat panel inside its thread's tab (like the Ctrl+J terminal, but on the right): the thread's slot and the
    side chat's slot share the pane, 60/40; the side chat's own tab is hidden (app.js syncChatPanels). ── */
 .term-slot.chat-panel-on { display:block !important; }
+/* Not inherited, so a drag restyles only the elements that use it (setChatPanelWidth lists them: add a new one there). */
+@property --chat-panel-width { syntax:'<percentage>'; inherits:false; initial-value:40%; }
 .term-slot.chat-panel-host { right:var(--chat-panel-width, 40%); }
 .term-slot.chat-panel-guest { left:calc(100% - var(--chat-panel-width, 40%)); border-left:1px solid var(--ui-line); }
 .tg-tab.tg-in-panel { display:none !important; }
@@ -1872,7 +1857,6 @@ img.ws-proc-icon { object-fit:contain; }
 .term-slot.chat-panel-guest > .chat-panel-sash { display:block; position:absolute; top:0; bottom:0; left:0; width:6px; z-index:20; cursor:col-resize; touch-action:none; outline:none; }
 .term-slot.chat-panel-guest > .chat-panel-sash::after { content:''; position:absolute; top:0; bottom:0; left:0; width:1px; background:transparent; transition:background-color 140ms; }
 .term-slot.chat-panel-guest > .chat-panel-sash:is(:hover, .dragging, :focus-visible)::after { background:var(--accent); }
-body.chat-panel-resizing { cursor:col-resize; user-select:none; }
 body.chat-panel-resizing webview, body.chat-panel-resizing iframe { pointer-events:none; }
 @media (prefers-reduced-motion: reduce) { .term-slot.chat-panel-guest > .chat-panel-sash::after { transition:none; } }
 
@@ -3607,6 +3591,16 @@ body .browser-error-page .browser-error-btn:focus-visible { outline:none; box-sh
 #sbr-thread .thr-sides:not(.collapsed) .thr-side-row.thr-bg-row { display:flex; align-items:center; gap:8px; min-height:32px; padding:0 4px 0 10px; }
 #sbr-thread .thr-bg-row .thr-bg-desc { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font:400 12.5px var(--ui-font); color:var(--fg); }
 #sbr-thread .thr-bg-row .thr-bg-time { font-family:var(--mono-font); }
+/* Who, what it is doing now, for how long. The name keeps its room; the live step (or a server's URL) gives way first. */
+#sbr-thread .thr-bg-row .thr-bg-desc { flex:0 1 auto; max-width:60%; }
+#sbr-thread .thr-bg-row .thr-bg-mono { font:400 12px var(--mono-font); }
+#sbr-thread .thr-bg-row .thr-bg-icon { display:grid; place-items:center; width:14px; height:14px; }
+#sbr-thread .thr-bg-now-text { flex:1 1 0; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font:400 12px var(--ui-font); color:var(--dim-text); }
+#sbr-thread .thr-bg-now-text > .thr-link { margin-right:8px; font:400 11.5px var(--mono-font); overflow-wrap:normal; }
+#sbr-thread .thr-bg-label > .thr-shimmer { flex:none; white-space:nowrap; }
+#sbr-thread .thr-bg-sum { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font:400 11.5px var(--ui-font); color:var(--dim-text); }
+#sbr-thread .thr-sides:not(.collapsed):has(> .thr-bg-label) { max-height:min(320px,45vh); } /* about 8 rows before it scrolls */
+#sbr-thread .thr-bg-bubble > .thr-sides-count + i:not(.ph-caret-up) { margin-left:4px; }
 #sbr-thread .thr-bg-row .thr-bg-act { flex:none; display:grid; place-items:center; width:28px; height:28px; padding:0; background:none; border:0; border-radius:10px !important; color:var(--muted-text); cursor:pointer; transition:background-color 140ms, color 140ms; }
 #sbr-thread .thr-bg-row .thr-bg-act > i { font-size:14px; line-height:1; }
 #sbr-thread .thr-bg-row .thr-bg-act:hover { background:var(--ui-hover); color:var(--fg); }

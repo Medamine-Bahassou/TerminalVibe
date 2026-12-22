@@ -1549,7 +1549,18 @@
     window.electronAPI.onBrowserAudible?.(setPageAudible);
     // A moved or recreated <webview> gets a new guest, whose old one never reported going silent.
     document.addEventListener('dom-ready', e => {
-      try { setPageAudible(e.target.getWebContentsId(), e.target.isCurrentlyAudible()); } catch {}
+      try {
+        const id = e.target.getWebContentsId();
+        if (audioOwnerOfPage(id)?._muted) e.target.setAudioMuted(true); // a new guest starts unmuted
+        setPageAudible(id, e.target.isCurrentlyAudible());
+      } catch {}
+    }, true);
+    // Capture: a press on the speaker mutes, it never switches, drags or maximizes the tab.
+    document.addEventListener('click', e => {
+      const btn = e.target.closest?.('.tab-audio');
+      if (!btn) return;
+      e.preventDefault(); e.stopPropagation();
+      toggleTabMute(btn.parentElement);
     }, true);
     window.electronAPI.onBrowserZoom?.(id => {
       const t = browserTabOfPage(id);
@@ -6280,7 +6291,7 @@
   }
 
   function syncBrowserTabIcon(entry, tab) {
-    syncTabAudioIcon(tab, entry._audible);
+    syncTabAudioIcon(tab, entry._audible, entry._muted);
     const icon = tab.querySelector('.tg-tab-icon');
     if (!icon) return;
     icon.innerHTML = '<svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><circle cx="8" cy="8" r="6.5"/><ellipse cx="8" cy="8" rx="3" ry="6.5"/><line x1="1.5" y1="8" x2="14.5" y2="8"/></svg>';
@@ -6294,36 +6305,68 @@
     icon.replaceChildren(img);
     img.src = src;
   }
-  // The speaker after a tab's name while its page makes sound.
-  function syncTabAudioIcon(tab, on) {
-    const old = tab.querySelector('.tab-audio');
-    if (!on) { old?.remove(); return; }
-    if (old) return;
-    tab.querySelector('.tg-tab-name, .cfp-tab-name')?.insertAdjacentHTML('afterend',
-      '<i class="ph ph-speaker-high tab-audio" role="img" aria-label="Playing audio" title="Playing audio"></i>');
+  // The speaker button on a tab, while its page makes sound or is muted: a click mutes or unmutes it.
+  function syncTabAudioIcon(tab, on, muted = false) {
+    let btn = tab.querySelector('.tab-audio');
+    if (!on && !muted) { btn?.remove(); return; }
+    if (!btn) {
+      btn = document.createElement('button');
+      btn.type = 'button'; btn.className = 'tab-audio'; btn.tabIndex = -1;
+      btn.innerHTML = '<i aria-hidden="true"></i>';
+      // Over the page's icon, or the end of a chat's name: it takes no room, so the tab keeps its width (workspace.css).
+      const at = tab.querySelector(':scope > .tg-tab-icon, :scope > i, :scope > .cfp-tab-favicon') || tab.querySelector('.tg-tab-name');
+      if (!at) return;
+      at.after(btn);
+    }
+    btn.classList.toggle('muted', !!muted);
+    btn.firstElementChild.className = `ph ph-speaker-${muted ? 'x' : 'high'}`;
+    btn.title = muted ? 'Unmute tab' : 'Mute tab';
+    btn.setAttribute('aria-label', btn.title);
   }
-  // `id`: the page's webContents id. It's a browser tab, or a web page in a chat's right panel.
+  // What keeps a page's sound state (_audible, _muted): its browser tab, or its .cfp-page in a chat's right panel.
+  // `id`: the page's webContents id.
+  function audioOwnerOfPage(id) {
+    return browserTabOfPage(id) || [...document.querySelectorAll('webview.cfp-webview')]
+      .find(wv => { try { return wv.getWebContentsId() === id; } catch { return false; } })?.closest('.cfp-page');
+  }
   function setPageAudible(id, on) {
-    const entry = browserTabOfPage(id);
-    if (entry) {
-      entry._audible = on;
+    const owner = audioOwnerOfPage(id);
+    if (!owner) return;
+    owner._audible = on;
+    syncPageAudio(owner);
+  }
+  function syncPageAudio(owner) {
+    if (owner.type === 'browser') {
       document.querySelectorAll('.tg-tab[data-termid]').forEach(tab => {
-        if (tab.dataset.termid === entry.id) syncTabAudioIcon(tab, on);
+        if (tab.dataset.termid === owner.id) syncTabAudioIcon(tab, owner._audible, owner._muted);
       });
       return;
     }
-    const page = [...document.querySelectorAll('webview.cfp-webview')]
-      .find(wv => { try { return wv.getWebContentsId() === id; } catch { return false; } })?.closest('.cfp-page');
-    if (!page?._tab) return;
-    syncTabAudioIcon(page._tab, on);
-    const owner = page.parentElement?._owner;
-    if (!owner) return;
-    refreshChatPanelStrips(owner); // the side chat's copy of the strip
-    syncChatTabAudio(owner);
+    if (!owner._tab) return;
+    syncTabAudioIcon(owner._tab, owner._audible, owner._muted);
+    const chat = owner.parentElement?._owner;
+    if (!chat) return;
+    refreshChatPanelStrips(chat); // the side chat's copy of the strip
+    syncChatTabAudio(chat);
   }
-  // A chat's own tab shows the speaker while any web page in its panel (or floating over it) makes sound.
+  // A chat's own tab shows the speaker for the web pages in its panel (or floating over it): muted once they all are.
   function syncChatTabAudio(chat, tab = document.querySelector(`.tg-tab[data-termid="${chat.id}"]`)) {
-    if (tab) syncTabAudioIcon(tab, chatPanelWebPages(chat).some(p => p._tab?.querySelector('.tab-audio')));
+    if (!tab) return;
+    const pages = chatPanelWebPages(chat).filter(p => p._audible || p._muted);
+    syncTabAudioIcon(tab, pages.length > 0, pages.length > 0 && pages.every(p => p._muted));
+  }
+  // The clicked speaker's tab: a browser tab, a web page's tab in a chat panel, or a chat's tab (all its pages).
+  function toggleTabMute(tab) {
+    const entry = !tab._page && findTermById(tab.dataset.termid)?.term;
+    const owners = tab._page ? [tab._page] : entry?.type === 'browser' ? [entry]
+      : entry ? chatPanelWebPages(entry).filter(p => p._audible || p._muted) : [];
+    const muted = owners.some(o => !o._muted);
+    for (const o of owners) {
+      o._muted = muted;
+      (o.type === 'browser' ? o.browserContainer : o)?.querySelectorAll('webview.browser-surface, webview.cfp-webview')
+        .forEach(wv => { try { wv.setAudioMuted(muted); } catch {} }); // not attached yet: dom-ready applies it
+      syncPageAudio(o);
+    }
   }
   function setBrowserTabFavicon(entry, favicons) {
     entry._favicon = (Array.isArray(favicons) ? favicons : []).find(url =>
@@ -11544,9 +11587,14 @@
   // both: the side chats' own tabs are hidden. Returns the chats shown that way (syncThreadPanel keeps them live).
   // Its width (% of the pane) is one remembered value for every panel, dragged on the sash at its left edge.
   const CHAT_PANEL_MIN = 20, CHAT_PANEL_MAX = 75;
+  // Set by a rule on just the elements that use it (workspace-late.css registers it as not inherited). On :root, every
+  // step of a drag restyled the whole document, hidden chats and terminals included: 300ms a frame.
+  const chatPanelWidthSheet = new CSSStyleSheet();
+  document.adoptedStyleSheets = [...document.adoptedStyleSheets, chatPanelWidthSheet];
+  chatPanelWidthSheet.insertRule('.term-slot, .term-slot > :is(#sbr-thread, .thr-snapshot, .chat-bottom-terminal), .chat-file-panel, .tg-float { --chat-panel-width:40%; }');
   const setChatPanelWidth = pct => {
     const w = Math.max(CHAT_PANEL_MIN, Math.min(CHAT_PANEL_MAX, Math.round(pct * 10) / 10));
-    document.documentElement.style.setProperty('--chat-panel-width', w + '%');
+    chatPanelWidthSheet.cssRules[0].style.setProperty('--chat-panel-width', w + '%');
     return w;
   };
   let _chatPanelWidth = 40;
@@ -11897,7 +11945,8 @@
   // delegated (delegate_task, another harness): that harness's own session, an ordinary one it can resume.
   function openSubagentThread(parent, { subCall: call, subHarness: harness = 'claude', subSession: sessionId, subTitle: title, subModel: model, subDelegated: delegated, subSince: since, subStatus: status }) {
     if (!call || !sessionId) return;
-    const open = allChatTabs().find(t => t.chat?.subagent?.call === call);
+    // (a delegated run is opened by its call from the history, by its session from the Background tray: one thread)
+    const open = allChatTabs().find(t => t.chat?.subagent && (t.chat.subagent.call === call || (delegated && t.chat.segments?.[0]?.sessionId === sessionId)));
     if (open) { openChatTab(open); return; }
     // The row's harness is an id (codex/claude/opencode); normalize spellings like "Claude Code" defensively.
     const hk = String(harness || '').trim().toLowerCase().replace(/[\s_-]+/g, ' ');
@@ -11923,6 +11972,10 @@
   // OpenCode's are their own session. Nothing to open for a background command — its output file is the view.
   function openBgTaskSubagent(parent, task) {
     const sdk = parent?._sdk || {}, harness = sdk.harness;
+    if (task?.delegated) {
+      if (task.sessionId) openSubagentThread(parent, { subCall: task.sessionId, subHarness: task.harness, subSession: task.sessionId, subTitle: task.description, subModel: task.model, subDelegated: '1', subSince: task.startedAt, subStatus: 'running' });
+      return;
+    }
     if (harness === 'claude') {
       if (!task?.toolUseId || !sdk.sessionId) return;
       openSubagentThread(parent, { subCall: task.toolUseId, subHarness: 'claude', subSession: sdk.sessionId, subTitle: task.description, subSince: task.startedAt, subStatus: 'running' });
@@ -13539,7 +13592,7 @@
       // A thread's side chats: a header (label + caret) over one row per chat; collapsed, the whole tray
       // goes and a bubble on the composer's edge brings it back (opening it is remembered). A side chat or
       // subagent has no tray here: the bar at the top names its thread, links to it and holds "Use as context".
-      if (sidesEl._owner !== ws) { if (sidesEl._owner) sidesEl._owner._procsOpen = false; sidesEl._owner = ws; }
+      if (sidesEl._owner !== ws) { sidesEl._owner = ws; }
       const store = 'tv-side-chats-expanded';
       let collapsed = true;
       try { collapsed = !localStorage.getItem(store); } catch {}
@@ -13550,17 +13603,16 @@
       const bubble = (icon, count) => `<button type="button" class="thr-sides-toggle thr-sides-bubble" data-store="${store}" aria-expanded="false" aria-label="Show ${what}" data-tip="Side chats">`
         + `<i class="ph ${icon}" aria-hidden="true"></i>${count ? `<span class="thr-sides-count">${count}</span>` : ''}<i class="ph ph-caret-up" aria-hidden="true"></i></button>`;
       const hide = `<button type="button" class="thr-sides-toggle" data-store="${store}" aria-expanded="true" aria-label="Hide ${what}"><i class="ph ph-caret-down" aria-hidden="true"></i></button>`;
-      // Processes the agent left running: a bubble beside the collapsed side-chats bubble (hidden while the tray is open).
-      const { bubble: procs, tray: procsTray } = procsHtml(ws);
-      const { bubble: bg, tray: bgTray } = bgTasksHtml(ws); // the agent's background tasks; it resumes when they end
-      if (procsTray || bgTray) collapsed = false;
-      const html = procsTray || bgTray || (parent || !sides.length ? procs + bg
-        : collapsed ? procs + bg + bubble('ph-chat-circle-dots', sides.length)
+      // What runs in the background: a bubble beside the collapsed side-chats bubble (hidden while the tray is open).
+      const { bubble: bg, tray: bgTray } = backgroundHtml(ws);
+      if (bgTray) collapsed = false;
+      const html = bgTray || (parent || !sides.length ? bg
+        : collapsed ? bg + bubble('ph-chat-circle-dots', sides.length)
         : `<span class="thr-sides-label thr-sides-label-icon"><i class="ph ph-chats-circle" aria-hidden="true"></i>Side chats</span>${sides.map((x, i) => `<div class="thr-side-row" style="--i:${i}">${chip(x, 'ph-chat-circle-dots', i)}`
           + `<button type="button" class="thr-side-del" data-del-side="${escHtml(x.id)}" aria-label="Delete side chat “${escHtml(x.chat?.title || x.label || 'Side chat')}”" data-tip="Delete side chat"><i class="ph ph-trash" aria-hidden="true"></i></button></div>`).join('')}`
           + hide);
       sidesEl.hidden = !html;
-      sidesEl.classList.toggle('collapsed', !procsTray && !bgTray && (collapsed || !sides.length));
+      sidesEl.classList.toggle('collapsed', !bgTray && (collapsed || !sides.length));
       sidesEl.classList.toggle('thr-sides-has-toggle', html.includes('thr-sides-toggle'));
       if (!sidesEl._hotBound) {
         sidesEl._hotBound = true;
@@ -13637,40 +13689,29 @@
   }
   thrChip('sides')?.addEventListener('click', e => {
     const chat = curChat();
-    // Running processes: the bubble, the tray's caret or its header toggles the tray (not remembered).
-    if (chat && (e.target.closest('.thr-procs-bubble') || (chat._procsOpen && e.target.closest('.thr-sides-label')))) {
-      const el = e.currentTarget;
-      chat._procsOpen = !chat._procsOpen;
-      el.classList.remove('anim');
-      syncThreadComposer(chat);
-      void el.offsetWidth; // restart the entry animation, as the side-chats tray does
-      el.classList.add('anim');
-      clearTimeout(el._animEnd); el._animEnd = setTimeout(() => el.classList.remove('anim'), 500);
-      return;
-    }
     // Background tasks: the bubble, the tray's caret or its header toggles the tray (not remembered).
     if (chat && (e.target.closest('.thr-bg-bubble') || (chat._bgOpen && e.target.closest('.thr-bg-label')))) {
       chat._bgOpen = !chat._bgOpen;
       syncThreadComposer(chat);
       return;
     }
-    const bgAct = e.target.closest('.thr-bg-act, .thr-bg-open');
+    const bgAct = e.target.closest('.thr-bg-act[data-task], .thr-bg-open');
     if (chat && bgAct) {
-      const task = (chat._sdk?.bgTasks || []).find(x => x.id === bgAct.dataset.task);
+      const task = chatTasks(chat).find(x => x.id === bgAct.dataset.task);
       if (!task) return;
       if (bgAct.dataset.act === 'open') { chat._bgOpen = false; openBgTaskSubagent(chat, task); return; }
-      if (bgAct.dataset.act === 'stop') { bgAct.disabled = true; window.electronAPI?.chatSdkStopTask?.(chat.id, task.id).catch(() => {}); }
+      if (bgAct.dataset.act === 'stop') { bgAct.disabled = true; stopChatTask(chat, task.id).catch(() => { bgAct.disabled = false; }); }
       else if (task.output) openChatFileLink(chat, task.output, 0, true);
       return;
     }
-    const stop = e.target.closest('.thr-procs-stop');
+    const stop = e.target.closest('.thr-bg-stop[data-pid]');
     if (chat && stop) {
       stop.disabled = true;
       _stoppedByYou.add(Number(stop.dataset.pid)); // the history's "stopped" line says "by you"
       window.electronAPI?.chatBgStop?.(chat.id, Number(stop.dataset.pid)).catch(() => {}).finally(() => refreshAgentProcCards());
       return;
     }
-    if (e.target.closest('.thr-proc-chip')) {
+    if (e.target.closest('.thr-bg-row')) {
       const href = e.target.closest('.thr-link[data-href]')?.dataset.href;
       if (href && /^https?:/i.test(href)) openChatWebLink(href, e.shiftKey);
       return;
@@ -22921,7 +22962,8 @@
           : '<div class="thr-qa-a none">Not answered</div>') + '</details>').join('');
       // A subagent (Claude's Agent tool): its status icon, task and one line of progress or report; opens to its
       // prompt and its own steps. A subagent still "running" in a finished turn was stopped with it.
-      const subState = (a, done) => a.status === 'running' ? (done ? 'stopped' : 'running') : a.status === 'completed' ? 'done' : a.status === 'stopped' ? 'stopped' : 'failed';
+      // (A delegated one's status comes from its own process, checked alive: in the background it outlives the turn.)
+      const subState = (a, done) => a.status === 'running' ? (done && !a.harness ? 'stopped' : 'running') : a.status === 'completed' ? 'done' : a.status === 'stopped' ? 'stopped' : 'failed';
       const SUB_ICON = { running: 'ph-circle-notch thr-sub-spin', done: 'ph-check-circle', failed: 'ph-warning-circle', stopped: 'ph-stop-circle' };
       const oneLine = s => String(s || '').replace(/[`*_#>]/g, '').replace(/\s+/g, ' ').trim();
       // The harness logo with the subagent's status icon at its bottom-right.
@@ -23770,7 +23812,7 @@
         bringBack: w.chat?.bringBack ? { title: w.chat.bringBack.title } : null,
         subagent: w.chat?.subagent ? { parentId: w.chat.subagent.parentId, parentTitle: findThreadByKey(w.chat.subagent.parentId)?.chat?.title || 'Main thread' } : null,
         // Background tasks (Claude's run_in_background) and processes still running from the chat (the composer's bubbles).
-        tasks: (w._sdk?.alive ? w._sdk.bgTasks || [] : []).map(x => ({ id: x.id, description: x.description, startedAt: x.startedAt, kind: x.kind || null, sessionId: x.sessionId || null, toolUseId: x.toolUseId || null })),
+        tasks: chatTasks(w).map(x => ({ id: x.id, description: x.description, ...(x.delegated ? { delegated: true, harness: x.harness, last: x.last } : {}), startedAt: x.startedAt, kind: x.kind || null, sessionId: x.sessionId || null, toolUseId: x.toolUseId || null })),
         procs: (_chatProcs.get(w.id)?.procs || []).map(p => ({ pid: p.pid, command: p.command, urls: p.urls || [] })),
         segments: hist.map(s => ({ harness: s.harness, sessionId: s.sessionId || '', trimmed: s.trimmed || 0, items: s.items.map(m => m.output?.length > 4000 ? { ...m, output: m.output.slice(0, 4000) + '…' } : m) })),
       };
@@ -24048,7 +24090,7 @@
     // Side chats: start one from this thread, or share one with its main thread (the desktop's "Use as context").
     async sideChat(id, question) { const tab = await openSideChat(mobileThread(id), String(question || '')); if (!tab) throw new Error('Could not start a side chat'); return threadKey(tab); },
     async bringBack(id) { const w = mobileThread(id); if (!w.chat?.side) throw new Error('Not a side chat'); await bringBackSideChat(w); return true; },
-    stopTask(id, taskId) { const w = mobileThread(id); return window.electronAPI.chatSdkStopTask(w.id, String(taskId)).then(() => true); },
+    stopTask(id, taskId) { const w = mobileThread(id); return stopChatTask(w, String(taskId)).then(() => true); },
     stopProc(id, pid) { const w = mobileThread(id); _stoppedByYou.add(Number(pid)); return window.electronAPI.chatBgStop(w.id, Number(pid)).then(() => { refreshAgentProcCards(); return true; }); },
     // A subagent's own thread (the desktop's subagent row): opens or reuses it; returns its key.
     openSubagent(id, sub) {
@@ -24413,7 +24455,7 @@
   // same surface, plus a Stop action per row. Runs in the renderer only (Electron); browser mode has no
   // electronAPI.chatBgProcs so it's a no-op there.
   // Shown as a bubble on the composer's edge (next to the side-chats bubble) that opens a dropdown; see
-  // procsHtml in syncThreadComposer. Only the open chat is polled.
+  // backgroundHtml in syncThreadComposer. Only the open chat is polled.
   let _bgProcsBusy = false;
   let _bgProcsLastAt = 0, _bgProcsWorking = true; // a turn in any polled chat re-checks every 2s, idle every 5s
   const _chatProcs = new Map(); // chat id → { sig, procs }
@@ -24428,9 +24470,20 @@
     chat._elsewhere = next;
     if (curChat() === chat) syncThreadComposer(chat);
   }
+  // The chat's delegate_task subagents running in the background, whichever harness each one runs on.
+  const _chatRuns = new Map(); // chat id → [{ id, harness, sessionId, description, last, startedAt }]
+  async function refreshChatRuns(chat) {
+    if (!window.electronAPI?.chatRuns) return;
+    let runs; try { runs = await window.electronAPI.chatRuns(chat.id) || []; } catch { return; }
+    const old = _chatRuns.get(chat.id) || [], sig = list => JSON.stringify(list.map(x => [x.id, x.sessionId]));
+    if (runs.length) _chatRuns.set(chat.id, runs); else _chatRuns.delete(chat.id);
+    if (curChat() !== chat || sig(old) === sig(runs)) return;
+    syncThreadComposer(chat);
+    if (old.some(x => !runs.some(r => r.id === x.id))) refreshThreadFlow(chat); // one ended: its row shows the report
+  }
   async function refreshAgentProcCards() {
     if (!window.electronAPI?.chatBgProcs || _bgProcsBusy) return;
-    const chats = new Set([curChat(), ...[..._chatProcs.keys()].map(findChatThread)].filter(t => t?.chat));
+    const chats = new Set([curChat(), ...[..._chatProcs.keys(), ..._chatRuns.keys()].map(findChatThread)].filter(t => t?.chat));
     if (!chats.size) return;
     const now = Date.now();
     if (now - _bgProcsLastAt < (_bgProcsWorking ? 2000 : 5000)) return; // a /proc scan each: every 2s in a turn, 5s idle
@@ -24445,6 +24498,7 @@
         try { procs = await window.electronAPI.chatBgProcs(chat.id, chatIsWorking) || []; } catch { continue; }
         if (chat === curChat() && window.electronAPI.chatBusyElsewhere) await refreshChatElsewhere(chat);
         logProcEvents(chat, procs);
+        await refreshChatRuns(chat);
         const sig = JSON.stringify(procs.map(p => [p.pid, p.command, p.urls]));
         if (_chatProcs.get(chat.id)?.sig === sig) continue;
         if (procs.length) _chatProcs.set(chat.id, { sig, procs }); else _chatProcs.delete(chat.id);
@@ -24479,57 +24533,57 @@
     saveState();
     if (curChat() === chat) refreshThreadFlow(chat);
   }
-  // Collapsed: a bubble. Open: the same tray as the side chats (header + one row per process), which replaces them.
-  function procsHtml(ws) {
-    const procs = _chatProcs.get(ws.id)?.procs || [];
-    if (!procs.length) { ws._procsOpen = false; return { bubble: '', tray: '' }; }
-    const label = `${procs.length} running process${procs.length === 1 ? '' : 'es'}`;
-    const bubble = `<button type="button" class="thr-sides-bubble thr-procs-bubble" aria-expanded="false" aria-label="Show ${label}" data-tip="Running processes">`
-      + `<i class="ph ph-play thr-shimmer thr-procs-play" aria-hidden="true"></i><span class="thr-sides-count">${procs.length}</span><i class="ph ph-caret-up" aria-hidden="true"></i></button>`;
-    if (!ws._procsOpen) return { bubble, tray: '' };
-    const rows = procs.map((p, i) => {
+  // Everything a chat has running in the background, whichever agent started it: subagents (the agent's own and
+  // delegate_task's), commands (Claude's run_in_background, OpenCode's background jobs) and servers left running.
+  function chatTasks(ws) {
+    const sdk = ws?._sdk || {}, own = sdk.alive ? sdk.bgTasks || [] : [];
+    return [...(_chatRuns.get(ws?.id) || []).map(x => ({ ...x, kind: 'subagent', delegated: true })), ...own.filter(x => x.kind === 'subagent'), ...own.filter(x => x.kind !== 'subagent')];
+  }
+  function stopChatTask(ws, id) {
+    const run = (_chatRuns.get(ws.id) || []).some(x => x.id === id);
+    return run ? window.electronAPI.chatRunStop(ws.id, id).then(() => { _bgProcsLastAt = 0; return refreshAgentProcCards(); }) : window.electronAPI.chatSdkStopTask(ws.id, id);
+  }
+  function bgElapsed(since) { const s = Math.max(0, Math.floor((Date.now() - since) / 1000)); return s < 60 ? `${s}s` : s < 3600 ? `${Math.floor(s / 60)}m ${s % 60}s` : `${Math.floor(s / 3600)}h ${Math.floor(s / 60) % 60}m`; }
+  // Collapsed: one bubble with a count per kind and the oldest one's time. Open: the side-chats tray, one row each:
+  // who or what, its latest step or URL, its time, its output and Stop. A subagent row opens its own thread.
+  function backgroundHtml(ws) {
+    const tasks = chatTasks(ws), procs = _chatProcs.get(ws?.id)?.procs || [], sdk = ws?._sdk || {};
+    if (!tasks.length && !procs.length) { if (ws) ws._bgOpen = false; return { bubble: '', tray: '' }; }
+    const agents = tasks.filter(x => x.kind === 'subagent'), kinds = [['ph-robot', agents.length, 'subagent'], ['ph-terminal', tasks.length - agents.length, 'command'], ['ph-hard-drives', procs.length, 'server']].filter(x => x[1]);
+    const label = kinds.map(([, n, what]) => `${n} ${what}${n === 1 ? '' : 's'}`).join(', ');
+    const starts = [...tasks, ...procs].map(x => x.startedAt).filter(Boolean), time = t => t ? `<span class="thr-bg-time" data-since="${t}"></span>` : '';
+    const bubble = `<button type="button" class="thr-sides-toggle thr-sides-bubble thr-bg-bubble" aria-expanded="false" aria-label="Show background: ${label}" data-tip="Running in the background">`
+      + kinds.map(([icon, n]) => `<i class="ph ${icon} thr-shimmer" aria-hidden="true"></i><span class="thr-sides-count">${n}</span>`).join('')
+      + `${starts.length ? time(Math.min(...starts)) : ''}<i class="ph ph-caret-up" aria-hidden="true"></i></button>`;
+    if (!ws._bgOpen) return { bubble, tray: '' };
+    const stop = (attr, what) => `<button type="button" class="thr-bg-act thr-bg-stop" ${attr} aria-label="Stop ${what}" data-tip="Stop"><i class="ph ph-stop-circle" aria-hidden="true"></i></button>`;
+    let i = 0;
+    const row = html => `<div class="thr-side-row thr-bg-row" style="--i:${i++}">${html}</div>`;
+    const rows = tasks.map(x => {
+      const sub = x.kind === 'subagent', name = escHtml(x.description), harness = x.harness || sdk.harness;
+      const openable = sub && (x.delegated ? x.sessionId : sdk.harness === 'claude' ? x.toolUseId && sdk.sessionId : x.sessionId || x.id);
+      return row(`<span class="thr-bg-icon">${sub ? procIconHtml(harnessOf(harness)?.bin || '', 'ph-robot') : '<i class="ph ph-terminal" aria-hidden="true"></i>'}</span>`
+        + (openable ? `<button type="button" class="thr-bg-desc thr-bg-open" data-act="open" data-task="${escHtml(x.id)}" title="Open subagent" aria-label="Open subagent ${name}">${name}</button>` : `<span class="thr-bg-desc" title="${name}">${name}</span>`)
+        + `<span class="thr-bg-now-text"${x.delegated ? ` data-run="${escHtml(x.id)}"` : ''}></span>` + time(x.startedAt)
+        + (x.output ? `<button type="button" class="thr-bg-act" data-act="details" data-task="${escHtml(x.id)}" aria-label="Show output" data-tip="Show output"><i class="ph ph-file-text" aria-hidden="true"></i></button>` : '')
+        + stop(`data-act="stop" data-task="${escHtml(x.id)}"`, sub ? 'subagent' : 'command'));
+    }).join('') + procs.map(p => {
       const cmd = escHtml(p.command || 'Process');
       const urls = (p.urls || []).map(u => `<button type="button" class="thr-link${NON_LOCAL_IP_RE.test(u) ? ' streamer-secret' : ''}" draggable="true" data-href="${escHtml(u)}" title="${escHtml(u)}">${escHtml(u)}</button>`).join('');
-      return `<div class="thr-side-row thr-proc-row" style="--i:${i}"><div class="thr-side-chip thr-proc-chip" style="--i:${i}"><i class="ph ph-terminal" aria-hidden="true"></i><span title="${cmd}">${cmd}</span>${urls}</div>`
-        + `<button type="button" class="thr-side-del thr-procs-stop" data-pid="${p.pid}" aria-label="Stop process" data-tip="Stop"><i class="ph ph-stop-circle" aria-hidden="true"></i></button></div>`;
+      return row(`<span class="thr-bg-icon"><i class="ph ph-hard-drives" aria-hidden="true"></i></span><span class="thr-bg-desc thr-bg-mono" title="${cmd}">${cmd}</span><span class="thr-bg-now-text">${urls}</span>${time(p.startedAt)}`
+        + stop(`data-pid="${p.pid}"`, 'server'));
     }).join('');
-    const tray = `<span class="thr-sides-label thr-procs-label"><i class="ph ph-play thr-shimmer" aria-hidden="true"></i><span class="thr-shimmer">Still running</span></span>${rows}`
-      + `<button type="button" class="thr-sides-toggle thr-procs-bubble" aria-expanded="true" aria-label="Hide ${label}"><i class="ph ph-caret-down" aria-hidden="true"></i></button>`;
+    const tray = `<span class="thr-sides-label thr-bg-label"><span class="thr-shimmer">Running in the background</span><span class="thr-bg-sum">${label}</span></span>${rows}`
+      + `<button type="button" class="thr-sides-toggle thr-bg-bubble" aria-expanded="true" aria-label="Hide background: ${label}"><i class="ph ph-caret-down" aria-hidden="true"></i></button>`;
     return { bubble, tray };
   }
-
-  // Background tasks the chat's agent started (Claude's run_in_background, OpenCode's background jobs): one row
-  // each on the composer's edge with its elapsed time, the output and Stop. A subagent row opens its own thread
-  // (what it is working on, live), like its history row does. The agent picks up by itself when one ends.
-  function bgElapsed(since) { const s = Math.max(0, Math.floor((Date.now() - since) / 1000)); return s < 60 ? `${s}s` : s < 3600 ? `${Math.floor(s / 60)}m ${s % 60}s` : `${Math.floor(s / 3600)}h ${Math.floor(s / 60) % 60}m`; }
-  // Collapsed: a bubble (spinner, count, the oldest one's time) beside the processes bubble. Open: the side-chats tray.
-  function bgTasksHtml(ws) {
-    const sdk = ws?._sdk || {}, tasks = sdk.alive ? sdk.bgTasks || [] : [];
-    if (!tasks.length) { if (ws) ws._bgOpen = false; return { bubble: '', tray: '' }; }
-    const label = `${tasks.length} background task${tasks.length === 1 ? '' : 's'}`, since = Math.min(...tasks.map(x => x.startedAt));
-    const bubble = `<button type="button" class="thr-sides-toggle thr-sides-bubble thr-bg-bubble" aria-expanded="false" aria-label="Show ${label}" data-tip="Background tasks">`
-      + `<i class="ph ph-terminal thr-shimmer" aria-hidden="true"></i><span class="thr-sides-count">${tasks.length}</span><span class="thr-bg-time" data-since="${since}"></span>`
-      + `<i class="ph ph-caret-up" aria-hidden="true"></i></button>`;
-    if (!ws._bgOpen) return { bubble, tray: '' };
-    const rows = tasks.map((x, i) => {
-      const sub = x.kind === 'subagent';
-      const openable = sub && (sdk.harness === 'claude' ? x.toolUseId && sdk.sessionId : x.sessionId || x.id);
-      const desc = openable
-        ? `<button type="button" class="thr-bg-desc thr-bg-open" data-act="open" data-task="${escHtml(x.id)}" title="Open subagent" aria-label="Open subagent ${escHtml(x.description)}">${escHtml(x.description)}</button>`
-        : `<span class="thr-bg-desc" title="${escHtml(x.description)}">${escHtml(x.description)}</span>`;
-      return `<div class="thr-side-row thr-bg-row" style="--i:${i}"><i class="ph ${sub ? 'ph-robot' : 'ph-terminal'} thr-bg-icon" aria-hidden="true"></i>`
-        + desc
-        + `<span class="thr-bg-time" data-since="${x.startedAt}"></span>`
-        + (x.output ? `<button type="button" class="thr-bg-act" data-act="details" data-task="${escHtml(x.id)}" aria-label="Show output" data-tip="Show output"><i class="ph ph-file-text" aria-hidden="true"></i></button>` : '')
-        + `<button type="button" class="thr-bg-act thr-bg-stop" data-act="stop" data-task="${escHtml(x.id)}" aria-label="Stop task" data-tip="Stop task"><i class="ph ph-stop-circle" aria-hidden="true"></i></button></div>`;
-    }).join('');
-    const tray = `<span class="thr-sides-label thr-bg-label"><i class="ph ph-terminal thr-shimmer" aria-hidden="true"></i><span class="thr-shimmer">Background tasks</span></span>${rows}`
-      + `<button type="button" class="thr-sides-toggle thr-bg-bubble" aria-expanded="true" aria-label="Hide ${label}"><i class="ph ph-caret-down" aria-hidden="true"></i></button>`;
-    return { bubble, tray };
-  }
-  // Times are filled in place, never part of the markup: a changing string would rebuild the tray on every composer
+  // Times and a subagent's latest step are filled in place, never part of the markup: a changing string would rebuild the tray on every composer
   // sync, recreating its buttons (hover and tooltips blink).
-  function tickBgTimes(root = document) { for (const el of root.querySelectorAll('.thr-bg-time[data-since]')) { const txt = bgElapsed(Number(el.dataset.since)); if (el.textContent !== txt) el.textContent = txt; } }
+  function tickBgTimes(root = document) { for (const el of root.querySelectorAll('.thr-bg-time[data-since]')) { const txt = bgElapsed(Number(el.dataset.since)); if (el.textContent !== txt) el.textContent = txt; }
+    for (const el of root.querySelectorAll('.thr-bg-now-text[data-run]')) {
+      const run = (_chatRuns.get(curChat()?.id) || []).find(x => x.id === el.dataset.run), txt = run && (run.last || 'Starting');
+      if (txt && el.textContent !== txt) el.textContent = el.title = txt;
+    } }
   // Skipped entirely while no background-task clock is on screen (the common case).
   poll1s(() => tickBgTimes(), { when: () => document.querySelector('.thr-bg-time[data-since]') !== null });
 
@@ -33618,7 +33672,7 @@
     scheduleIdleWarmup(); // after first interaction: hidden xterms / pre-render chats during idle, MRU workspace only
     // Agent proc cards: only when a chat is open or known procs are still
     // running; the poll's own per-chat signature + idle throttle still apply.
-    poll1s(() => refreshAgentProcCards(), { when: () => !!window.electronAPI?.chatBgProcs && (!!_chatProcs.size || !!curChat()?.chat) });
+    poll1s(() => refreshAgentProcCards(), { when: () => !!window.electronAPI?.chatBgProcs && (!!_chatProcs.size || !!_chatRuns.size || !!curChat()?.chat) });
 
     // Save on close (browser): flushed synchronously here so a pending
     // coalesced save is never lost on quit.
