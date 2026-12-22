@@ -37,7 +37,7 @@ ensureVendorFile('split.min.js', path.join('node_modules', 'split.js', 'dist', '
 ensureVendorFile('coloris.min.js', path.join('node_modules', '@melloware', 'coloris', 'dist', 'umd', 'coloris.min.js'));
 ensureVendorFile('coloris.min.css', path.join('node_modules', '@melloware', 'coloris', 'dist', 'coloris.min.css'));
 // Mermaid diagrams in chat replies; loaded on demand by app.js (renderMermaidBlocks), not from index.html.
-ensureVendorFile('mermaid.min.js', path.join('node_modules', 'mermaid', 'dist', 'mermaid.min.js'));
+require('./build-mermaid.js');
 // KaTeX for $…$ / $$…$$ math in chat replies; loaded on demand by app.js (renderMathBlocks). Only woff2 fonts are shipped.
 ensureVendorFile(path.join('katex', 'katex.min.js'), path.join('node_modules', 'katex', 'dist', 'katex.min.js'));
 ensureVendorFile(path.join('katex', 'katex.min.css'), path.join('node_modules', 'katex', 'dist', 'katex.min.css'));

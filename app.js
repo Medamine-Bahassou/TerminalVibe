@@ -21144,33 +21144,55 @@
   // SVG's scripts or loads its external resources, so the markup is safe to show.
   // Mermaid is ~3.5MB: loaded the first time a reply has a diagram. Drawn SVGs are cached by source, since the flow re-renders often.
   // Shown as an <img> (scripts and links in the SVG never run); htmlLabels off so labels are plain SVG text an <img> can draw.
-  const _mermaidSvg = new Map();
+  // It runs in an empty hidden frame: it measures every label, and in the app's page each measure lays out the whole chat again.
+  const _mermaidSvg = new Map(); // source -> { svg } once drawn, { failed } if invalid, { drawing } until then
   let _mermaidLib = null;
   function loadMermaid() {
     return _mermaidLib ||= new Promise((resolve, reject) => {
-      const s = Object.assign(document.createElement('script'), { src: 'vendor/mermaid.min.js' });
-      s.onload = () => {
-        window.mermaid.initialize({ startOnLoad: false, securityLevel: 'strict', theme: 'dark', htmlLabels: false, flowchart: { htmlLabels: false },
-          fontFamily: getComputedStyle(document.body).getPropertyValue('--ui-font') || 'sans-serif' });
-        resolve(window.mermaid);
+      const frame = document.createElement('iframe');
+      frame.tabIndex = -1;
+      frame.setAttribute('aria-hidden', 'true');
+      // As wide as the window: some diagrams (gantt) size themselves to the page.
+      frame.style.cssText = 'position:fixed; left:-200vw; top:0; width:100vw; height:100vh; border:0; visibility:hidden; pointer-events:none;';
+      frame.srcdoc = '<!doctype html><body style="margin:0">';
+      frame.onload = () => {
+        const win = frame.contentWindow, fontFamily = getComputedStyle(document.body).getPropertyValue('--ui-font') || 'sans-serif';
+        const fonts = [...document.fonts].filter(f => fontFamily.includes(f.family.replace(/["']/g, '')));
+        for (const f of fonts) win.document.fonts.add(f); // labels are measured in the app's font
+        const s = Object.assign(win.document.createElement('script'), { src: new URL('vendor/mermaid.min.js', document.baseURI).href });
+        s.onload = () => {
+          win.mermaid.initialize({ startOnLoad: false, securityLevel: 'strict', theme: 'dark', htmlLabels: false, flowchart: { htmlLabels: false }, fontFamily });
+          Promise.allSettled(fonts.map(f => f.load())).then(() => resolve(win.mermaid));
+        };
+        s.onerror = () => { _mermaidLib = null; frame.remove(); reject(new Error('mermaid failed to load')); };
+        win.document.head.appendChild(s);
       };
-      s.onerror = () => { _mermaidLib = null; reject(new Error('mermaid failed to load')); };
-      document.head.appendChild(s);
+      document.body.appendChild(frame);
     });
   }
-  let _mermaidSeq = 0;
+  let _mermaidSeq = 0, _mermaidQueue = Promise.resolve();
+  // One drawing per source, however often the flow re-renders meanwhile. A pause before each lets clicks and paints through.
+  function drawMermaid(src) {
+    const entry = { drawing: _mermaidQueue = _mermaidQueue.then(() => new Promise(r => setTimeout(r))).then(loadMermaid).then(m =>
+      m.render(`thr-mermaid-${++_mermaidSeq}`, src).then(({ svg }) => { entry.svg = svg; }, () => { entry.failed = true; }),
+    () => { entry.failed = true; _mermaidSvg.delete(src); }) }; // the library didn't load: try again next time
+    _mermaidSvg.set(src, entry);
+    if (_mermaidSvg.size > 50) _mermaidSvg.delete(_mermaidSvg.keys().next().value);
+    return entry;
+  }
   function renderMermaidBlocks(root) {
-    for (const el of root.querySelectorAll('.thr-mermaid[data-src]:not([data-drawn])')) {
+    // Last first: a chat opens at its end.
+    for (const el of [...root.querySelectorAll('.thr-mermaid[data-src]:not([data-drawn])')].reverse()) {
       el.setAttribute('data-drawn', '');
-      const src = el.dataset.src;
-      const show = svg => { el.innerHTML = `<img class="thr-rimg" src="data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}" alt="Mermaid diagram">`; };
-      if (_mermaidSvg.has(src)) { show(_mermaidSvg.get(src)); continue; }
-      loadMermaid().then(m => m.render(`thr-mermaid-${++_mermaidSeq}`, src)).then(({ svg }) => { _mermaidSvg.set(src, svg); if (_mermaidSvg.size > 50) _mermaidSvg.delete(_mermaidSvg.keys().next().value); show(svg); })
-        .catch(() => { // invalid diagram: fall back to the code, with no toggle to a broken picture
-          const wrap = el.closest('.thr-svg-wrap');
-          if (wrap) { wrap.dataset.view = 'code'; wrap.querySelector('.thr-svg-toggle')?.remove(); }
-          el.remove();
-        });
+      const entry = _mermaidSvg.get(el.dataset.src) || drawMermaid(el.dataset.src);
+      const show = () => {
+        if (entry.svg) { el.innerHTML = `<img class="thr-rimg" src="data:image/svg+xml;charset=utf-8,${encodeURIComponent(entry.svg)}" alt="Mermaid diagram">`; return; }
+        // invalid diagram: fall back to the code, with no toggle to a broken picture
+        const wrap = el.closest('.thr-svg-wrap');
+        if (wrap) { wrap.dataset.view = 'code'; wrap.querySelector('.thr-svg-toggle')?.remove(); }
+        el.remove();
+      };
+      if (entry.svg || entry.failed) show(); else entry.drawing.then(show);
     }
   }
   // KaTeX (~270KB + fonts): loaded the first time a reply has math. mdLite leaves .thr-math[data-tex] holding the raw TeX,
@@ -21520,6 +21542,8 @@
         last = end;
         continue;
       }
+      // Still being written: load the library meanwhile, so the diagram shows as soon as the block closes.
+      if (/^mermaid$/i.test(m[1].trim()) && !closed && typeof loadMermaid === 'function') loadMermaid().catch(() => {});
       // A complete ```mermaid block shows its diagram first (renderMermaidBlocks draws it after render), like an SVG block.
       const svg = /^mermaid$/i.test(m[1].trim()) && closed && m[2].trim() ? `<div class="thr-svg-preview thr-mermaid" data-src="${escHtml(m[2])}"></div>` : svgPreviewHtml(m[1].trim(), m[2]);
       out += inline(text.slice(last, m.index)) + codeBlockHtml(m[2], m[1].trim(), svg);
