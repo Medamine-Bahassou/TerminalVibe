@@ -4524,9 +4524,10 @@ body.low-cpu :is(#close-confirm-overlay, #chat-schedule, #agent-updates, #prov-a
   backdrop-filter:none !important; -webkit-backdrop-filter:none !important;
 }
 
-/* Weak machines: the shimmer sweeps repaint their text every frame while an agent works — show the resting state. */
-body.low-cpu #sbr-thread .thr-shimmer { animation:none; color:var(--muted-text); background:none; }
-body.low-cpu #threads-sidebar .ts-title.titling { animation:none; color:var(--dim-text); }
+/* Weak machines: a sweep repaints its text on every step, so it moves at 15 fps (36 steps over 2.4s) instead of 60: about a
+   third of the CPU, and "Thinking" / "Working" still shimmer. Reduced motion still stops it (rules above). */
+body.low-cpu #sbr-thread .thr-shimmer,
+body.low-cpu #threads-sidebar .ts-title.titling { animation-timing-function:steps(36); }
 body.low-cpu #sbr-thread .oui-item-thumb.loading::before { animation:none; }
 
 /* Turn steps ("Worked for …" / "Working"): the scrollbar shows only while scrolling (.scrolling, set for 2s

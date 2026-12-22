@@ -14,7 +14,7 @@ const {
 } = require('../electron/secrets');
 const { startAgentControl, validateLaunch, dispatchWithCapabilities } = require('../electron/agent-control');
 const { createSkillManager } = require('../electron/skill-manager');
-const { OPENUI_BRIEF, ORCHESTRATION_INSTRUCTIONS } = require('../electron/delegate-mcp');
+const { OPENUI_BRIEF, ORCHESTRATION_INSTRUCTIONS, subagentRules } = require('../electron/delegate-mcp');
 
 const tvScript = path.join(__dirname, '..', 'skills', 'terminalvibe-orchestration', 'scripts', 'tv.js');
 
@@ -311,6 +311,12 @@ function runTv(args, env = {}) {
     assert(combined.length < 4096, `MCP instructions (${combined.length}) must stay under 4096 chars`);
     assert(/request_secret/.test(ORCHESTRATION_INSTRUCTIONS), 'MCP instructions must guide agents to use secret request flow');
     assert(/orchestration_guide/.test(ORCHESTRATION_INSTRUCTIONS));
+    // When to use the browser and secret tools: said to every harness, and in the skill.
+    assert(/e2e/.test(ORCHESTRATION_INSTRUCTIONS));
+    const skill = fs.readFileSync(path.join(__dirname, '..', 'skills', 'terminalvibe-orchestration', 'SKILL.md'), 'utf8');
+    for (const text of [subagentRules('claude'), subagentRules('codex'), subagentRules('opencode'), skill]) {
+      assert.match(text, /e2e/); assert.match(text, /all before you start/); assert.match(text, /refuse password\s+fields/);
+    }
 
     console.log('PASS: secret vault, isolation, redaction, exec, launch grants, tv.js CLI, MCP tools, skill sync, and MCP instructions');
   } finally {
