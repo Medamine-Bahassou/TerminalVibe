@@ -14,6 +14,12 @@ function parseSs(output) {
   });
 }
 
+// The Windows helper's "address|port|pid|name" lines.
+const parsePorts = output => output.split('\n').filter(Boolean).map(line => {
+  const [address, port, pid, ...name] = line.split('|');
+  return { address, port: Number(port), pid: Number(pid) || null, process: name.join('|') || null };
+});
+
 function parseLsof(output) {
   let pid = null, name = null;
   const listeners = [];
@@ -47,6 +53,8 @@ async function allServers() {
   pending = (async () => {
     const options = { timeout: TIMEOUT, maxBuffer: 2 * 1024 * 1024, windowsHide: true };
     if (process.platform === 'win32') {
+      const list = await require('./windows-process-snapshot').helperList('ports').catch(() => null);
+      if (list != null) return normalize(parsePorts(list));
       const command = "$ErrorActionPreference='Stop'; $names=@{}; Get-Process | ForEach-Object { $names[[int]$_.Id]=$_.ProcessName }; @(Get-NetTCPConnection -State Listen -ErrorAction Stop | ForEach-Object { @{address=$_.LocalAddress;port=[int]$_.LocalPort;pid=[int]$_.OwningProcess;process=$names[[int]$_.OwningProcess]} }) | ConvertTo-Json -Compress";
       const { stdout } = await execute('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command], options);
       const result = stdout.trim() ? JSON.parse(stdout.replace(/^\uFEFF/, '')) : [];

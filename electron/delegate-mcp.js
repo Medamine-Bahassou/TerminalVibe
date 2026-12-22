@@ -1185,6 +1185,16 @@ function withTip(tool, args, res) {
   return { tip: BROWSER_ONLY ? `Several small calls in a row, seconds each: ${batch}`
     : `Each call here costs seconds, more the longer this chat is. Still more than about 5 calls to go? Hand the job over with delegate_task {harness: yours, browser: true, prompt: the goal, every value, the URL} (about 3x faster per step in a long chat). Else ${batch}`, ...res };
 }
+const initializeResult = protocolVersion => ({ protocolVersion: protocolVersion || '2025-06-18', capabilities: { tools: {} },
+  serverInfo: { name: 'terminalvibe', version: '1.0.0' }, instructions: BROWSER_ONLY ? '' : (skillDir() ? INSTRUCTIONS + '\n\n' : '') + OPENUI_BRIEF });
+// In a read-only chat the subagent is read only too: say so, so agents needn't ask before each call.
+const toolList = (harness, readOnly) => [
+  { ...TOOL, description: `${TOOL.description} ${selfNote(harness)}`, annotations: { title: 'Run a subagent', readOnlyHint: readOnly, destructiveHint: !readOnly, openWorldHint: true } }, MODELS_TOOL,
+  LIST_SUBAGENTS_TOOL, SUBAGENT_STATUS_TOOL, SUBAGENT_RESULT_TOOL, CANCEL_SUBAGENT_TOOL,
+  REQUEST_SECRET_TOOL, RUN_WITH_SECRET_TOOL, ...BROWSER_TOOLS, ...(skillDir() ? [GUIDE] : []), OPENUI_TOOL];
+// What mcp-front.rs answers without this server, one JSON per line: initialize (protocolVersion first), tools/list, and
+// tools/list in a read-only chat.
+const frontReplies = harness => [initializeResult(), { tools: toolList(harness, false) }, { tools: toolList(harness, true) }].map(r => JSON.stringify(r)).join('\n');
 const inFlightBrowserActs = new Map(); // MCP request id -> paneId (for cancel -> actAbort)
 async function handle(msg) {
   const { id, method, params } = msg;
@@ -1199,17 +1209,9 @@ async function handle(msg) {
     return;
   }
   if (id === undefined) return; // other notifications
-  if (method === 'initialize') return send({ id, result: { protocolVersion: params?.protocolVersion || '2025-06-18', capabilities: { tools: {} },
-    serverInfo: { name: 'terminalvibe', version: '1.0.0' }, instructions: BROWSER_ONLY ? '' : (skillDir() ? INSTRUCTIONS + '\n\n' : '') + OPENUI_BRIEF } });
+  if (method === 'initialize') return send({ id, result: initializeResult(params?.protocolVersion) });
   if (method === 'ping') return send({ id, result: {} });
-  // In a read-only chat the subagent is read only too: say so, so agents needn't ask before each call.
-  if (method === 'tools/list') {
-    if (BROWSER_ONLY) return send({ id, result: { tools: BROWSER_TOOLS } });
-    const readOnly = currentAccess() === 'read-only';
-    return send({ id, result: { tools: [{ ...TOOL, description: `${TOOL.description} ${selfNote(process.env.TERMINALVIBE_DELEGATE_HARNESS)}`, annotations: { title: 'Run a subagent', readOnlyHint: readOnly, destructiveHint: !readOnly, openWorldHint: true } }, MODELS_TOOL,
-      LIST_SUBAGENTS_TOOL, SUBAGENT_STATUS_TOOL, SUBAGENT_RESULT_TOOL, CANCEL_SUBAGENT_TOOL,
-      REQUEST_SECRET_TOOL, RUN_WITH_SECRET_TOOL, ...BROWSER_TOOLS, ...(skillDir() ? [GUIDE] : []), OPENUI_TOOL] } });
-  }
+  if (method === 'tools/list') return send({ id, result: { tools: BROWSER_ONLY ? BROWSER_TOOLS : toolList(process.env.TERMINALVIBE_DELEGATE_HARNESS, currentAccess() === 'read-only') } });
   if (method === 'tools/call' && BROWSER_TOOL_MAP[params?.name]) {
     // Instant stop wiring: a notifications/cancelled for this request id while
     // a browser_act is in flight forwards actAbort to the pane (DeskDive-style:
@@ -1323,6 +1325,18 @@ if (require.main === module) {
     const f = path.join(runs, n);
     fs.promises.stat(f).then(s => { if (s.isFile() && Date.now() - s.mtimeMs > 30 * 86400000) return fs.promises.unlink(f); }).catch(() => {});
   })).catch(() => {});
+  // Behind mcp-front.rs (--idle=<ms>): after that long with nothing going on, offer to quit. It closes stdin if it agrees,
+  // and starts a new server on the next call. Never while a subagent runs: it would be stopped with this process.
+  const idleMs = Number(/^--idle=(\d+)$/.exec(process.argv[2])?.[1]) || 0;
+  let received = 0, busy = 0, idleTimer = null;
+  function armIdle() {
+    if (!idleMs) return;
+    clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => {
+      if (busy || running.size || harnessBridge || [...liveRuns.values()].some(r => r.state.status === 'running')) return armIdle();
+      process.stdout.write(`\0idle ${received}\n`);
+    }, idleMs);
+  }
   let buf = '';
   process.stdout.on('error', () => {}); // parent gone mid-send (racing quit()): EPIPE must not kill this process
   process.stdin.setEncoding('utf8').on('data', chunk => {
@@ -1330,9 +1344,10 @@ if (require.main === module) {
     let nl;
     while ((nl = buf.indexOf('\n')) >= 0) {
       const line = buf.slice(0, nl).trim(); buf = buf.slice(nl + 1);
-      if (line) { let msg; try { msg = JSON.parse(line); } catch { continue; } // a bare `null` line: handle() would throw destructuring it and the catch would throw again on msg.id
+      if (line) { received++; armIdle(); let msg; try { msg = JSON.parse(line); } catch { continue; } // a bare `null` line: handle() would throw destructuring it and the catch would throw again on msg.id
         if (!msg || typeof msg !== 'object') continue;
-        handle(msg).catch(err => msg.id !== undefined && send({ id: msg.id, error: { code: -32603, message: err.message } })); }
+        busy++;
+        handle(msg).catch(err => msg.id !== undefined && send({ id: msg.id, error: { code: -32603, message: err.message } })).finally(() => { busy--; armIdle(); }); }
     }
   });
   // The agent went away: its subagents go too.
@@ -1342,4 +1357,4 @@ if (require.main === module) {
   process.on('SIGINT', quit);
 }
 
-module.exports = { subagentRules, chatRuns, stopRun, delegateKey, childArgs, browserChild, listModels, normalizeModel, OPENUI_BRIEF, ORCHESTRATION_INSTRUCTIONS: INSTRUCTIONS, saveScreenshotImage, compactResult, scriptBody, evalExpression, prepareBrowserArgs, callBrowserTool };
+module.exports = { frontReplies, subagentRules, chatRuns, stopRun, delegateKey, childArgs, browserChild, listModels, normalizeModel, OPENUI_BRIEF, ORCHESTRATION_INSTRUCTIONS: INSTRUCTIONS, saveScreenshotImage, compactResult, scriptBody, evalExpression, prepareBrowserArgs, callBrowserTool };

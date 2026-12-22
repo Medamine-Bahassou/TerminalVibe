@@ -32,6 +32,7 @@
     "build:deb": "node scripts/build-vendor.js && node scripts/build-dist.js && electron-builder --linux deb --publish never",
     "build:rpm": "node scripts/build-vendor.js && node scripts/build-dist.js && electron-builder --linux rpm --publish never",
     "build:linux": "node scripts/build-vendor.js && node scripts/build-dist.js && electron-builder --linux AppImage deb rpm --publish never",
+    "build:win-helper": "rustc --edition 2021 -C opt-level=s -C panic=abort -C strip=symbols -C target-feature=+crt-static -o electron/windows-process-worker.exe electron/windows-process-worker.rs && rustc --edition 2021 -C opt-level=s -C panic=abort -C strip=symbols -C target-feature=+crt-static -o electron/mcp-front.exe electron/mcp-front.rs",
     "build:win": "node scripts/build-vendor.js && node scripts/build-dist.js && electron-builder --win --publish never -c.npmRebuild=false",
     "build:win:dir": "node scripts/build-dist.js && electron-builder --win --dir --publish never -c.npmRebuild=false",
     "build:win:fast": "node scripts/build-dist.js && electron-builder --win portable --publish never -c.npmRebuild=false -c.compression=store",
@@ -83,6 +84,8 @@
       "electron/browser-harness.js",
       "electron/openui-prompt.js",
       "electron/scene-check.js",
+      "electron/windows-process-worker.exe",
+      "electron/mcp-front.exe",
       "node_modules/node-pty/**"
     ],
     "files": [

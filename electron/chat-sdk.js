@@ -1716,6 +1716,18 @@ const writeDelegateModel = (file, harness, o) => {
   const model = pick(o.model), effort = harness === 'opencode' && model ? pick(o.effort) : '';
   try { fs.writeFileSync(file.replace(/\.access$/, '.model'), `${harness} ${model}${effort ? `#${effort}` : ''}`); } catch {}
 };
+// A small native program (mcp-front.rs, Windows) in front of the server: it starts it on the first tool call and lets it go
+// again after 3 idle minutes, so an agent that isn't using the tools costs ~1 MB. A build without it: the server alone.
+const MCP_FRONT = path.join(__dirname, 'mcp-front.exe').replace(/app\.asar([\\/])/, 'app.asar.unpacked$1');
+function mcpFront(harness, dataDir, platform) {
+  if (platform !== 'win32' || process.platform !== 'win32' || !dataDir || !fs.existsSync(MCP_FRONT)) return [];
+  try {
+    const text = require('./delegate-mcp').frontReplies(harness);
+    const file = path.join(dataDir, 'delegate', `mcp-${crypto.createHash('sha1').update(text).digest('hex').slice(0, 16)}.txt`);
+    if (!fs.existsSync(file)) { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, text); }
+    return [MCP_FRONT, file];
+  } catch { return []; }
+}
 function delegateMcp(opts, env, dataDir, platform = process.platform) {
   if (!opts.genericAcp && !['claude', 'codex', 'opencode', 'antigravity'].includes(opts.harness)) return { args: [], env: {} };
   const found = require('./providers').detect(['codex', 'claude', 'opencode'], env);
@@ -1739,17 +1751,18 @@ function delegateMcp(opts, env, dataDir, platform = process.platform) {
   const rules = Object.keys(launch).length ? subagentRules(opts.harness) : '';
   // Packaged: the script is unpacked from app.asar (asarUnpack) so the agent can run it.
   const script = path.join(__dirname, 'delegate-mcp.js').replace(/app\.asar([\\/])/, 'app.asar.unpacked$1');
-  const command = process.execPath;
+  const front = mcpFront(opts.harness, dataDir, platform);
+  const [command, ...args] = [...front, process.execPath, script, ...(front.length ? ['--idle=180000'] : [])];
   if (opts.harness === 'claude') {
     return { accessFile, env: { ...serverEnv, MCP_TOOL_TIMEOUT: '3600000' },
-      args: ['--mcp-config', JSON.stringify({ mcpServers: { terminalvibe: { type: 'stdio', command, args: [script], env: { ELECTRON_RUN_AS_NODE: '1' } } } }), ...(rules ? ['--append-system-prompt', rules] : [])] };
+      args: ['--mcp-config', JSON.stringify({ mcpServers: { terminalvibe: { type: 'stdio', command, args, env: { ELECTRON_RUN_AS_NODE: '1' } } } }), ...(rules ? ['--append-system-prompt', rules] : [])] };
   }
   if (opts.harness === 'codex') {
     const toml = JSON.stringify; // a JSON string is a valid TOML basic string
     // Codex passes only a few env vars to MCP servers: env_vars forwards these by name (values never in the args).
     // approve: Codex would refuse the call under Full access (no approvals) otherwise; the subagent never gets more
     // than the chat's current pick (delegateAccess), which is how Codex itself treats Ask first.
-    return { accessFile, env: serverEnv, args: ['-c', `mcp_servers.terminalvibe.command=${toml(command)}`, '-c', `mcp_servers.terminalvibe.args=[${toml(script)}]`,
+    return { accessFile, env: serverEnv, args: ['-c', `mcp_servers.terminalvibe.command=${toml(command)}`, '-c', `mcp_servers.terminalvibe.args=${toml(args)}`,
       '-c', 'mcp_servers.terminalvibe.env={ELECTRON_RUN_AS_NODE="1"}', '-c', `mcp_servers.terminalvibe.env_vars=[${DELEGATE_ENV.map(toml).join(',')}]`,
       '-c', 'mcp_servers.terminalvibe.tool_timeout_sec=3600', '-c', 'mcp_servers.terminalvibe.default_tools_approval_mode="approve"',
       // Codex's own agents never show in the chat and can't be stopped from it.
@@ -1757,12 +1770,12 @@ function delegateMcp(opts, env, dataDir, platform = process.platform) {
   }
   if (opts.harness === 'antigravity' || opts.genericAcp) {
     // ACP takes MCP servers on session/new|load|resume, env as name/value pairs (over stdio, never a command line).
-    return { accessFile, env: {}, args: [], mcpServers: [{ name: 'terminalvibe', command, args: [script],
+    return { accessFile, env: {}, args: [], mcpServers: [{ name: 'terminalvibe', command, args,
       env: Object.entries({ ELECTRON_RUN_AS_NODE: '1', ...serverEnv }).map(([name, value]) => ({ name, value })) }] };
   }
   let config = {}; try { config = JSON.parse(env.OPENCODE_CONFIG_CONTENT || '{}') || {}; } catch {}
   if (!config || typeof config !== 'object' || Array.isArray(config)) config = {};
-  config.mcp = { ...config.mcp, terminalvibe: { type: 'local', command: [command, script], environment: { ELECTRON_RUN_AS_NODE: '1' }, enabled: true, timeout: 3600000,
+  config.mcp = { ...config.mcp, terminalvibe: { type: 'local', command: [command, ...args], environment: { ELECTRON_RUN_AS_NODE: '1' }, enabled: true, timeout: 3600000,
     // 2.x hides MCP tools behind a script tool (`execute`): a subagent started from one had no row in the chat. Tools of their
     // own, as Claude Code and Codex have them. 1.x has them already, and doesn't know the setting.
     ...(opts.openCodeV2 ? { codemode: false } : {}) } };
