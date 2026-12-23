@@ -35,6 +35,39 @@ addEventListener('keydown',e=>{if(e.key==='ArrowRight')s.keys++});
 on('cv','pointermove',e=>{if(e.buttons)s.moves++});on('cv','pointerup',()=>s.ups++);
 document.getElementById('list').innerHTML=Array.from({length:600},(_,i)=>'<div class="row"><span>Row '+i+' lorem ipsum dolor</span> <a href="#r'+i+'">link '+i+'</a> <button>act '+i+'</button></div>').join('');</script>`;
 
+// "Is the first read after a click right?" Each button answers in its own way with DONE-<n>, n new for every trial.
+// want: what the read must show. Pages that never go quiet are in too: they must not make the read slow or wrong.
+const ANSWERS = [
+  ['at once', 'done()'], ['timer 250 ms', 'setTimeout(done,250)'], ['timer 900 ms', 'setTimeout(done,900)'],
+  ['server 200 ms', 'api(200).then(done)'], ['server 800 ms', 'api(800).then(done)'], ['server 1500 ms', 'api(1500).then(done)'], ['server 3000 ms', 'api(3000).then(done)'],
+  ['spinner, server 500 ms', 'spin();api(500).then(done)'], ['spinner, server 1200 ms', 'spin();api(1200).then(done)'],
+  ['XHR 700 ms', 'const x=new XMLHttpRequest();x.open("GET","/api?ms=700");x.onload=done;x.send()'],
+  ['two requests in a row', 'spin();api(350).then(()=>api(350)).then(done)'], ['debounce 300 + server 400 ms', 'setTimeout(()=>api(400).then(done),300)'],
+  ['only text changes, server 800 ms', 'api(800).then(()=>{out.firstChild.data="DONE-"+n})'],
+  ['link, server 1200 ms', 'location.href="/done?ms=1200&n="+n'], ['link to a page that loads its data, 500 ms', 'location.href="/data?ms=500&n="+n'], ['form post + redirect 900 ms', 'const f=document.createElement("form");f.method="post";f.action="/post?ms=900&n="+n;document.body.append(f);f.submit()'],
+  ['IndexedDB', 'const o=indexedDB.open("d"+n,1);o.onupgradeneeded=()=>o.result.createObjectStore("s");o.onsuccess=()=>{const t=o.result.transaction("s","readwrite").objectStore("s");t.put(1,1);t.get(1).onsuccess=done}'],
+  ['animation 400 ms, then text', 'out.animate([{opacity:0},{opacity:1}],400).onfinish=done'],
+  ['saved setTimeout, 400 ms', 'savedTimer.call(window,done,400)'],
+  ['at once + ticking clock', 'done()', 'setInterval(()=>clock.textContent=Date.now(),100);setInterval(()=>api(20),300)'],
+  ['at once + setTimeout clock', 'done()', 'const tick=()=>{clock.textContent=Date.now();setTimeout(tick,500)};tick()'],
+  ['at once + long poll', 'done()', 'api(20000)'], ['at once + long poll loop', 'done()', 'const poll=()=>api(700).then(poll);poll()'],
+  ['at once + slow analytics 6 s', 'done();api(6000)'],
+  ['search box: debounce 200 + server 200', '', 'q.oninput=()=>{clearTimeout(q.t);q.t=setTimeout(()=>api(200).then(done),200)}', { action: 'type', target: { selector: '#q' }, text: 'lamp' }],
+  ['search box: server 700 ms', '', 'q.oninput=()=>api(700).then(done)', { action: 'type', target: { selector: '#q' }, text: 'lamp' }],
+  ['dropdown loads the next one, 400 ms', '', 'sel.onchange=()=>api(400).then(done)', { action: 'select', target: { selector: '#sel' }, value: 'b' }],
+  ['custom dropdown: click, type, Enter', '', 'let typed="";cb.onkeydown=e=>{if(e.key==="Enter"&&typed==="port")done();else typed+=e.key}', { steps: [{ action: 'click', target: { selector: '#cb' } }, { action: 'type', text: 'port' }, { action: 'press', key: 'Enter' }] }],
+  ['step 2 fails: page shown all the same', 'done()', '', { steps: [{ action: 'click', target: { selector: '#b' } }, { action: 'waitFor', target: { text: 'Nope' }, timeoutMs: 300 }] }],
+  ['search, then a waitFor that is already true', '', 'q.oninput=()=>setTimeout(()=>api(400).then(done),250)', { steps: [{ action: 'type', target: { selector: '#q' }, text: 'lamp' }, { action: 'waitFor', until: 'document.body.innerText.length>0' }] }],
+  ['select an option that is still loading', '', 'sel.onchange=()=>done();b.onclick=()=>api(500).then(()=>sel.add(new Option("Rabat","r")))', { steps: [{ action: 'click', target: { selector: '#b' } }, { action: 'select', target: { selector: '#sel' }, label: 'Rabat' }] }],
+  ['icon button asked for by its label as text', '', 'b.textContent="+";b.setAttribute("aria-label","Add lamp");b.onclick=done', { action: 'click', target: { text: 'Add lamp' } }],
+  ['a comment without a place in the batch', 'done()', '', { steps: [{ action: 'comment', text: 'now' }, { action: 'click', target: { selector: '#b' } }] }],
+  ['list loads more on scroll, 500 ms', '', 'document.body.style.height="3000px";let once=0;addEventListener("scroll",()=>{once++||api(500).then(done)})', { action: 'wheel', target: { selector: '#out' }, dy: 600 }],
+];
+const ANSWER_PAGE = i => `<!doctype html><title>Answers</title><button id="b">Go</button><p id="out">waiting</p><p id="clock">0</p><div id="cb" role="combobox" tabindex="0">Choose</div><input id="q"><select id="sel"><option value="a">A<option value="b">B</select><script>
+const savedTimer=setTimeout,out=document.getElementById('out'),clock=document.getElementById('clock'),n=new URLSearchParams(location.search).get('n'),q=document.getElementById('q'),sel=document.getElementById('sel');
+const api=ms=>fetch('/api?ms='+ms).then(r=>r.text()),spin=()=>{out.innerHTML='<i>Loading</i>'},done=()=>{out.innerHTML='<b>DONE-'+n+'</b>'};
+document.getElementById('b').onclick=()=>{${ANSWERS[i][1]}};${ANSWERS[i][2] || ''}</script>`;
+
 const freePort = () => new Promise((res, rej) => { const s = net.createServer().once('error', rej).listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => res(port)); }); });
 async function until(fn, ms, what) {
   const end = Date.now() + ms;
@@ -70,7 +103,14 @@ function mcpClient(env) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'tv-browser-bench-'));
   const devPort = await freePort();
   const kids = [];
-  const site = http.createServer((req, res) => { res.setHeader('Content-Type', 'text/html'); res.end(PAGE(req.url.startsWith('/page2') ? 2 : 1)); });
+  const site = http.createServer((req, res) => {
+    const q = new URL(req.url, 'http://x').searchParams, late = fn => setTimeout(fn, Number(q.get('ms')) || 0);
+    if (req.url.startsWith('/api')) return late(() => res.end('ok'));
+    if (req.url.startsWith('/post')) return late(() => res.writeHead(303, { Location: '/done?n=' + q.get('n') }).end());
+    if (req.url.startsWith('/done')) return late(() => { res.setHeader('Content-Type', 'text/html'); res.end(`<!doctype html><title>Done</title><p>DONE-${q.get('n')}</p>`); });
+    if (req.url.startsWith('/data')) { res.setHeader('Content-Type', 'text/html'); return res.end(`<!doctype html><title>Data</title><p id="o">Loading</p><script>fetch('/api?ms=${q.get('ms')}').then(()=>{o.innerHTML='<b>DONE-${q.get('n')}</b>'})</script>`); }
+    if (req.url.startsWith('/answers')) { res.setHeader('Content-Type', 'text/html'); return res.end(ANSWER_PAGE(Number(q.get('i')))); }
+    res.setHeader('Content-Type', 'text/html'); res.end(PAGE(req.url.startsWith('/page2') ? 2 : 1)); });
   await new Promise(r => site.listen(0, '127.0.0.1', r));
   const base = `http://127.0.0.1:${site.address().port}`;
   const stop = () => {
@@ -152,7 +192,7 @@ function mcpClient(env) {
     await bench('click + read', async i => {
       const r = await act({ action: 'click', target: { selector: i % 2 ? '#go' : '#b2' }, read: true });
       // The page writes its counters on click: a read that ran ahead of the click shows the old ones.
-      const text = r.snapshot.newText ?? r.snapshot.text ?? '';
+      const text = String(r.snapshot.changes ?? r.snapshot.page ?? r.snapshot.newText ?? r.snapshot.text ?? '').replaceAll("'", '"');
       assert.ok(text.includes(`"go":${(i + 1) >> 1},"b2":${(i + 2) >> 1},`), `stale read after click ${i + 1}: ${text.slice(0, 160)}`);
       return r;
     }, same('s.go+s.b2', n => n), { before: reset });
@@ -160,6 +200,32 @@ function mcpClient(env) {
     await bench('click + screenshot', i => act({ action: 'click', target: { selector: i % 2 ? '#go' : '#b2' }, screenshot: true }), same('s.go+s.b2', n => n), { before: reset });
     await bench('navigate + read', async i => { const r = await t('browser_navigate', { url: `${base}/page${i % 2 ? 1 : 2}`, read: true }); assert.equal(r.snapshot.title, `Bench ${i % 2 ? 1 : 2}`); return r; });
     await bench('click link + waitFor + read', async i => { const r = await act({ steps: [{ action: 'click', target: { selector: '#next' } }, { action: 'waitFor', urlContains: (N + i) % 2 ? '/page1' : '/page2' }], read: true }); return r; }, null, { before: () => t('browser_navigate', { url: `${base}/page${N % 2 ? 2 : 1}`, wait: 'load' }) });
+    // Four panes in a grid share the work: nearly all of it is waiting for the pages' own delays.
+    if (only.split(',').some(o => 'first read'.includes(o)) && !argv.includes('--no-first')) {
+      const FN = Number(opt('--first-n', 3)), cases = ANSWERS.map((c, k) => ({ c, k })).filter(({ c }) => new RegExp(opt('--case', '')).test(c[0]));
+      const page = i => ({ name: 'a' + i, type: 'browser', url: base + '/page1' }), two = i => ({ split: 'column', children: [page(i), page(i + 1)] });
+      const panes = (await rpc('launch', { name: 'answers', layout: { split: 'row', children: [two(0), two(2)] } })).launches.map(l => l.id);
+      let next = 0, trial = 0;
+      await Promise.all(panes.map(async paneId => {
+        await until(async () => (await t('browser_read', { paneId })).title === 'Bench 1', 20000, 'an answers pane');
+        for (let job; (job = cases[next++]);) {
+          const ms = []; let right = 0;
+          for (let i = 0; i < FN; i++) {
+            const n = ++trial;
+            await t('browser_navigate', { paneId, url: `${base}/answers?i=${job.k}&n=${n}`, wait: 'load' });
+            const t0 = Date.now(), r = await act({ ...(job.c[3] || { action: 'click', target: { selector: '#b' } }), paneId, read: true }).catch(err => ({ failed: err.message }));
+            ms.push(Date.now() - t0);
+            if (JSON.stringify(r.snapshot || '').includes('DONE-' + n)) right++; else if (argv.includes('--why')) console.log(job.c[0], JSON.stringify(r).slice(0, 700));
+          }
+          ms.sort((a, b) => a - b);
+          rows.push({ name: 'first read: ' + job.c[0], k: job.k, right, of: FN, median: ms[FN >> 1] });
+        }
+      }));
+      rows.sort((a, b) => (a.k ?? -1) - (b.k ?? -1));
+      for (const r of rows) if (r.of) console.log(`${r.name.padEnd(50)} right ${r.right}/${r.of}   median ${String(r.median).padStart(5)} ms`);
+    }
+    const first = rows.filter(r => r.of);
+    if (first.length) console.log(`first read right: ${first.reduce((a, r) => a + r.right, 0)}/${first.reduce((a, r) => a + r.of, 0)}`);
     // The user looks at another workspace while the agent works: input and pixels still have to arrive.
     await rpc('launch', { name: 'elsewhere', layout: { name: 'other', type: 'browser', url: base + '/page2' } });
     await t('browser_navigate', { url: base + '/page1', wait: 'load' });

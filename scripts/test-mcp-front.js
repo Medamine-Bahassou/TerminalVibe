@@ -2,8 +2,9 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
 const { spawn, execFileSync } = require('node:child_process');
-const front = path.join(__dirname, '..', 'electron', 'mcp-front.exe'), script = path.join(__dirname, '..', 'electron', 'delegate-mcp.js');
-if (process.platform !== 'win32' || !fs.existsSync(front)) { console.log('SKIP: mcp-front is not built (npm run build:win-helper)'); process.exit(0); }
+const win = process.platform === 'win32';
+const front = path.join(__dirname, '..', 'electron', win ? 'mcp-front.exe' : 'mcp-front'), script = path.join(__dirname, '..', 'electron', 'delegate-mcp.js');
+if (!fs.existsSync(front)) { console.log(`SKIP: mcp-front is not built (${win ? 'npm run build:win-helper' : 'node scripts/build-mcp-front.js'})`); process.exit(0); }
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tv-mcp-front-'));
 const accessFile = path.join(tmp, 'access'), replies = path.join(tmp, 'replies.txt');
@@ -31,7 +32,8 @@ function open(file, args) {
       waiting.set(id, resolve); child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
     }) };
 }
-const servers = pid => execFileSync('powershell.exe', ['-NoProfile', '-Command', `@(Get-CimInstance Win32_Process -Filter 'ParentProcessId=${pid}').ProcessId`]).toString().trim().split(/\s+/).filter(Boolean);
+const servers = pid => !win ? execFileSync('ps', ['-eo', 'pid=,ppid=,stat=']).toString().trim().split('\n').map(l => l.trim().split(/\s+/)).filter(p => p[1] === String(pid) && p[2][0] !== 'Z').map(p => p[0])
+  : execFileSync('powershell.exe', ['-NoProfile', '-Command', `@(Get-CimInstance Win32_Process -Filter 'ParentProcessId=${pid}').ProcessId`]).toString().trim().split(/\s+/).filter(Boolean);
 const tool = (name, args = {}) => ['tools/call', { name, arguments: args }];
 
 (async () => {

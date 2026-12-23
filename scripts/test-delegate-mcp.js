@@ -4,7 +4,7 @@
 const assert = require('node:assert/strict');
 const { spawn } = require('child_process');
 const fs = require('fs'), os = require('os'), path = require('path');
-const { childArgs, browserChild, normalizeModel, listModels, compactResult } = require('../electron/delegate-mcp');
+const { childArgs, browserChild, normalizeModel, listModels, compactResult, lean } = require('../electron/delegate-mcp');
 
 // Browser results an agent reads: one line per link/control, repeats dropped, nothing lost that it acts on.
 {
@@ -34,6 +34,24 @@ const { childArgs, browserChild, normalizeModel, listModels, compactResult } = r
   assert.equal(seen([row('c0', 0, 'Save'), row('c2', 90, 'More'), row('c3', 60, 'Link')], 'Title\nNew row').gone, undefined, 'and does not replace what was seen');
   assert(!('gone' in seen([row('c0', 0, 'Save')], 'Title', undefined, { controlsTruncated: true })), 'a list cut at its limit proves nothing gone');
   assert(seen([row('c0', 0, 'Save')], 'Title', undefined, { url: 'https://a.test/y' }).controls, 'another page comes in full');
+  // lean: a step that worked is one line, trouble keeps its details, positions only where they are needed.
+  const page = { paneId: 'p', type: 'browser', accessible: true, url: 'u', title: 'T', revision: 4, viewport: { w: 800, h: 600, dpr: 1 }, scroll: { x: 0, y: 0, w: 800, h: 600 }, text: 'Hi', totalChars: 2, links: [], focused: { tag: 'input', ref: 'c0' },
+    controls: ['c0 text [1,2,3,4] "Name" value="O\'Hara"', 'c1 canvas [0,9,300,200]'] };
+  // The page as one text: whole the first time, then only what changed; a look in the middle of a batch does not move the mark.
+  const look = (outline, extra) => ({ paneId: 'q', url: 'https://a.test/x', title: 'T', readyState: 'complete', links: [], controls: [], text: '', outline, ...extra });
+  assert.equal(compactResult('read', look('# Lamps\nOslo [c1 Add]\nBergen [c2 "Add"]\nTurku [c3 Add]\nCart: 0')).page, "# Lamps\nOslo [c1 Add]\nBergen [c2 'Add']\nTurku [c3 Add]\nCart: 0");
+  const acted = compactResult('act', { paneId: 'q', ok: true, results: [{ ...step, checkpoint: { snapshot: look('# Lamps\nOslo [c1 Add]\nBergen [c2 "Add"]\nTurku [c3 Add]\nCart: 1') } }], snapshot: look('# Lamps\nOslo [c1 Add]\nBergen [c2 "Add"]\nTurku [c3 Add]\nCart: 2') });
+  assert.match(acted.results[0].checkpoint.snapshot.changes, /\+ Cart: 1\n?/); assert.match(acted.snapshot.changes, /\+ Cart: 2/); assert.match(acted.snapshot.changes, /- Cart: 0/);
+  assert(acted.snapshot.page === undefined && !('links' in acted.snapshot));
+  assert.equal(compactResult('read', look('Bergen [c2 Add]', { found: 1 }), false, { find: 'bergen' }).page, 'Bergen [c2 Add]');
+  assert.equal(compactResult('act', { paneId: 'q', ok: true, results: [], snapshot: look('# Lamps\nOslo [c1 Add]\nBergen [c2 "Add"]\nTurku [c3 Add]\nCart: 2') }).snapshot.changes, 'none');
+  const ok = lean('act', {}, { paneId: 'p', ok: true, count: 3, total: 3, revision: 3, url: 'u', title: '', timings: {}, results: [step, { action: 'select', acted: true, selected: [{ label: 'Rabat' }] }, { action: 'drag', acted: true, stroke: { count: 9 } }], snapshot: page });
+  assert.deepEqual(ok, { ok: true, done: "click button 'Go'; select → Rabat; drag", snapshot: { url: 'u', title: 'T', revision: 4, text: 'Hi', viewport: '800x600', focused: 'c0', controls: ["c0 text 'Name' value=\"O'Hara\"", 'c1 canvas [0,9,300,200]'] } });
+  const bad = lean('act', {}, { ok: false, count: 2, total: 5, failedIndex: 1, reason: 'r', results: [step, { ...missed, coveredBy: { tag: 'div' } }] });
+  assert.equal(bad.stopped, 'after 2 of 5'); assert.equal(bad.done[0], "click button 'Go'"); assert.deepEqual([bad.done[1].reason, bad.done[1].coveredBy], [missed.reason, { tag: 'div' }]);
+  assert.equal(lean('act', {}, { results: [{ action: 'waitFor', acted: true, value: 7 }] }).done[0].value, 7, 'a value the agent asked for');
+  assert(lean('read', {}, page).controls[0].includes('[1,2,3,4]'), 'a read has the positions');
+  assert.equal(lean('act', { verbose: true }, page), page);
 }
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tv-delegate-mcp-'));
@@ -185,10 +203,11 @@ const codexCtx = home => ({ codexHome: home, env: { ...process.env, CODEX_HOME: 
       assert.equal(props.fast?.type, 'boolean', `${scope} fast prop missing`);
       assert.equal(props.turbo?.type, 'boolean', `${scope} turbo prop missing`);
       assert.equal(props.until?.type, 'string', `${scope} until prop missing`);
-      assert.match(props.until.description, /~8ms/, `${scope} until must document in-guest ~8ms polling`);
-      assert.match(props.until.description, /result\.value/, `${scope} until must document result.value`);
-      assert.match(props.fast.description, /hit-test/, `${scope} fast must document skipped hit-test`);
     }
+    const stepProps = actTool.inputSchema.properties.steps.items.properties; // documented once, under steps[]
+    assert.match(stepProps.until.description, /~8ms.*result\.value/); assert.match(stepProps.fast.description, /hit-test/);
+    // The tool list is in every model call: about 4,500 tokens for the browser tools, was 7,800.
+    assert(JSON.stringify(listed.result.tools.filter(t => /^browser_/.test(t.name))).length < 19000, 'the browser tool descriptions have grown');
     assert.match(actTool.description, /TURBO/, 'browser_act description must carry the turbo recipe');
     assert.match(actTool.description, /until:/, 'browser_act description must document waitFor until');
     const navTool2 = listed.result.tools.find(t => t.name === 'browser_navigate');

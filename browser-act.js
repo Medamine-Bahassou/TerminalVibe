@@ -26,25 +26,66 @@
       let seen = 0, synced = 0, wake = null;
       const onUp = e => { if (e.isTrusted) { seen++; wake?.(); } };
       for (const type of ['pointerup', 'keyup']) win.addEventListener(type, onUp, { capture: true, passive: true });
-      // quiet: also wait until the page stops adding and removing elements (a menu opening, a list
-      // coming in), so the read after a step shows its result and nobody has to guess a pause.
-      const quietDown = () => new Promise(resolve => {
-        const start = Date.now();
+      // quiet: also wait until the page is done with what the input set off, so the read after a step shows its
+      // result and nobody has to guess a pause. The page's own timers are counted from just before the input
+      // (watch) until it is quiet; its requests are the host's to see (browser-logs.js netIdle).
+      let watching = null; // { id, timers: Map, rev, stop }
+      const watch = id => {
+        if (watching?.id === id) return;
+        watching?.stop();
+        const set = win.setTimeout, clear = win.clearTimeout, timers = new Map();
+        const w = watching = { id, timers, rev: win.__tvRev, set, onTimer: null, stop() {
+          if (win.setTimeout === mySet) win.setTimeout = set;
+          if (win.clearTimeout === myClear) win.clearTimeout = clear;
+          timers.clear(); clear.call(win, w.end);
+          if (watching === w) watching = null;
+        } };
+        let running = null;
+        const gone = t => { if (timers.delete(t)) w.onTimer?.(); };
+        // A timer that sets itself again (a clock, a poll) never ends: only its first round counts.
+        const mySet = function setTimeout(fn, ms, ...args) {
+          if (typeof fn !== 'function' || !(Number(ms || 0) <= 1000) || running === fn) return set.call(win, fn, ms, ...args);
+          const t = set.call(win, function (...a) { const was = running; running = fn; try { return fn.apply(this, a); } finally { running = was; gone(t); } }, ms, ...args);
+          timers.set(t, Date.now() + Number(ms || 0));
+          return t;
+        };
+        const myClear = function clearTimeout(t) { clear.call(win, t); gone(t); };
+        win.setTimeout = mySet; win.clearTimeout = myClear;
+        w.end = set.call(win, w.stop, 8000); // no read came
+      };
+      // Ends once nothing has happened for a moment. Seen nothing at all, a click may still be answered in a way that
+      // can't be seen here (a worker, a timer function saved before): that keeps the long wait.
+      const quietDown = tail => new Promise(resolve => {
+        const w = watching, start = Date.now(), later = w?.set || win.setTimeout;
+        const last = tail || (w ? 80 : 300);
         let timer = 0;
-        const done = () => { clearTimeout(timer); obs.disconnect(); resolve(); };
-        const arm = ms => { clearTimeout(timer); timer = setTimeout(done, Math.min(ms, Math.max(0, start + 2000 - Date.now()))); };
+        const done = () => { win.clearTimeout(timer); obs.disconnect(); if (w) w.onTimer = null; resolve(); };
+        const arm = ms => { win.clearTimeout(timer); timer = later.call(win, check, Math.min(ms, Math.max(0, start + 5000 - Date.now()))); };
+        const check = () => {
+          if (Date.now() - start >= 5000) return done();
+          if (w?.timers.size) return arm(Math.max(10, Math.min(...w.timers.values()) - Date.now() + 5));
+          let left = 0; // a menu sliding in, a panel fading: over in a moment, unlike a spinner
+          try { for (const a of doc.getAnimations()) if (a.playState === 'running') { const ms = a.effect.getComputedTiming().endTime - a.currentTime; if (ms > 0 && ms <= 800) left = Math.max(left, ms); } } catch {}
+          if (left) return arm(left + 20);
+          done();
+        };
         // Text-only changes don't count: a clock or a counter never stops.
         const obs = new win.MutationObserver(list => {
-          if (list.some(m => m.type === 'attributes' || [...m.addedNodes, ...m.removedNodes].some(n => n.nodeType === 1))) arm(300);
+          if (list.some(m => m.type === 'attributes' || [...m.addedNodes, ...m.removedNodes].some(n => n.nodeType === 1))) arm(last);
         });
         obs.observe(doc, { childList: true, subtree: true, attributes: true, attributeFilter: ['hidden', 'aria-expanded', 'aria-hidden', 'aria-busy', 'open'] });
-        arm(600); // a server answer takes a moment; missing it costs the agent a whole extra call
+        if (w) w.onTimer = () => arm(last);
+        arm(tail || (w && (w.timers.size || win.__tvRev !== w.rev)) ? last : 600); // else a server answer takes a moment
       });
-      win.__tvSettle = ({ quiet = false, ...input } = {}) => quiet ? handledInput(input).then(quietDown) : handledInput(input);
-      const handledInput = ({ ups = 0, frame = false } = {}) => new Promise(resolve => {
+      win.__tvSettle = ({ quiet = false, tail = 0, ...input } = {}) => quiet ? handledInput({ ...input, sure: true }).then(() => quietDown(tail)) : handledInput(input);
+      win.__tvSettle.watch = watch;
+      win.__tvSettle.unwatch = () => watching?.stop();
+      const handledInput = ({ ups = 0, frame = false, sure = false } = {}) => new Promise(resolve => {
         const target = synced + ups;
         let done = false;
-        const timer = setTimeout(() => finish(), ups ? 40 : 25);
+        // Before a read, input the page hasn't had yet is waited for longer (a busy machine): anything else that moves
+        // on the page would pass for the answer to it.
+        let timer = setTimeout(() => { if (sure && seen < target) timer = setTimeout(finish, 560); else finish(); }, ups ? 40 : 25);
         function finish() {
           if (done) return;
           done = true; wake = null; clearTimeout(timer); synced = seen;
@@ -58,6 +99,7 @@
       win.__tvSettle.sync = () => { synced = seen; };
     }
     if (act.phase !== 'follow') win?.__tvSettle?.sync();
+    if (act.watch) win?.__tvSettle?.watch(act.watch); else if (act.watch === 0) win?.__tvSettle?.unwatch();
     const action = act.action;
     const target = act.target || {};
     const nowMs = () => (win.performance ? win.performance.now() : Date.now());
@@ -198,6 +240,7 @@
       return el.type === 'password' || el.type === 'file' ? '' : clean(el.value || '');
     };
     const INTERACTIVE = 'a[href],button,input,textarea,select,[role="button"],[role="link"],[role="tab"],[role="menuitem"],[role="option"],[role="checkbox"],[role="radio"],[role="switch"],[role="combobox"],[role="listbox"],[role="slider"],[role="textbox"],summary,[contenteditable="true"],[tabindex]:not([tabindex="-1"])';
+    const LEAF = 'a[href],button,input,textarea,select,summary,[role="button"],[role="link"],[role="tab"],[role="menuitem"],[role="option"],[role="checkbox"],[role="radio"],[role="switch"]'; // one thing, clicked as a whole
     const SKIP_TAGS = { SCRIPT: 1, STYLE: 1, NOSCRIPT: 1, SVG: 1, PATH: 1, TEMPLATE: 1, META: 1, LINK: 1, HEAD: 1 };
     const NON_TEXT_INPUTS = { password: 1, file: 1, checkbox: 1, radio: 1, hidden: 1, submit: 1, button: 1, reset: 1, image: 1 };
     const SPECIAL_VALUE_INPUTS = { range: 1, color: 1, date: 1, time: 1, 'datetime-local': 1, month: 1, week: 1 };
@@ -770,7 +813,7 @@
             if (allHits.length > nth) return allHits[nth];
           } else {
             if (isExact) return el;
-            if (!loose) loose = el;
+            if (!loose || loose.contains(el)) loose = el; // the option, not the list box around it
           }
         }
       }
@@ -898,6 +941,12 @@
         if (!el) {
           for (const sr of getShadowRoots()) { el = sr.querySelector(`[data-tv-ref="${t.ref}"]`); if (el) break; }
         }
+        // Redrawn since the read: the one element that looks the same, when it was the only one of its kind (browser-snapshot.js).
+        const was = !el && win.__tvSigs?.get(t.ref);
+        if (was?.only) {
+          const same = [doc, ...getShadowRoots()].flatMap(r => [...r.querySelectorAll(was.sig.slice(0, was.sig.indexOf('|')))]).filter(e => win.__tvSigOf(e) === was.sig && visible(e));
+          if (same.length === 1) el = same[0];
+        }
         return el && visible(el) ? { el, offset } : { error: `No visible element with ref ${t.ref}; read the pane again for fresh refs` };
       }
       if (t.selector) {
@@ -916,7 +965,12 @@
         const textOf = el => clean(el.textContent || el.value || el.getAttribute?.('aria-label') || el.alt || '');
         const light = pickInteractive(textOf, needle, fastText, nth, exact, [doc]) || findByTextFallback(needle, nth, exact, [doc]);
         const el = light || (getShadowRoots().length ? (pickInteractive(textOf, needle, fastText, nth, exact, [doc, ...getShadowRoots()]) || findByTextFallback(needle, nth, exact, [doc, ...getShadowRoots()])) : null);
-        return el ? { el, offset } : { error: `No visible element containing text "${needle.slice(0, 80)}"` };
+        // A list box or a focusable region holds the text somewhere: its middle would be another option.
+        if (el) return { el: el.matches(INTERACTIVE) && !el.matches(LEAF) && findByTextFallback(needle, null, exact, [el]) || el, offset };
+        // A read shows an icon button by its label, so agents ask for that as text. Only the whole label counts: a part
+        // of one would win over the menu item that is about to appear.
+        const named = act.gone ? {} : resolveTarget({ label: needle, exact: true, nth: t.nth, offset: t.offset });
+        return named.el ? named : { error: `No visible element containing text "${needle.slice(0, 80)}"` };
       }
       if (t.label) {
         const needle = String(t.label);
@@ -1083,6 +1137,8 @@
       } else if (act.appendCaret && aimEl && aimEl === active && !isPassword && isEditable(aimEl)) {
         placeCaretAtEnd(aimEl);
       }
+      // A custom dropdown is no text field, but jumps to the entry you type: it takes the text as key presses.
+      const takesKeys = typing && !editable && !isPassword && !!aimEl?.closest?.('[role="combobox"],[role="listbox"],[role="menu"],[role="tree"],[role="grid"]');
       if (act.trackSubmit && aimEl?.form) {
         win.__tvSubOff?.();
         win.__tvSubFired = false;
@@ -1116,7 +1172,7 @@
         label: at?.label || '',
         hasElement: !!el,
         ...(coveredBy ? { coveredBy } : {}),
-        isPassword, activeIsPassword, editable, specialValue, draggable, preSelected,
+        isPassword, activeIsPassword, editable, ...(takesKeys ? { takesKeys } : {}), specialValue, draggable, preSelected,
         ...(action === 'type' && aimEl && !isPassword ? {
           prevValueLength: aimEl.isContentEditable ? String(aimEl.textContent || '').length : String(aimEl.value || '').length,
           hasMaxLength: typeof aimEl.maxLength === 'number' && aimEl.maxLength >= 0,

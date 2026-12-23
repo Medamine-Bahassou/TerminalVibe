@@ -7,13 +7,14 @@ if (!process.versions.electron) {
 }
 const http = require('http');
 const { app, BrowserWindow, session, webContents } = require('electron');
-const { watchPage, watchRequests, readLogs } = require('../electron/browser-logs');
+const { watchPage, watchRequests, readLogs, netIdle } = require('../electron/browser-logs');
 const timer = setTimeout(() => { console.error('Browser logs test timed out'); app.exit(1); }, 30000);
 
 app.whenReady().then(async () => {
   const server = http.createServer((q, r) => {
     r.setHeader('content-type', 'text/html');
     r.statusCode = q.url.startsWith('/missing') ? 404 : 200;
+    if (q.url.startsWith('/slow')) return setTimeout(() => r.end('ok'), 400);
     r.end('<!doctype html><title>t</title>');
   });
   await new Promise(r => server.listen(0, '127.0.0.1', r));
@@ -26,6 +27,24 @@ app.whenReady().then(async () => {
   const wc = await guest;
   const settle = () => new Promise(r => setTimeout(r, 300));
   const run = async code => { await wc.executeJavaScript(`(async () => { ${code} })().then(() => 0)`); await settle(); return readLogs(wc); };
+
+  // netIdle: waits for what the page asked for since a moment, and says what it gave up on.
+  await wc.executeJavaScript(`fetch('/slow?old'); 0`); await new Promise(r => setTimeout(r, 60));
+  const since = Date.now();
+  assert.deepEqual((await netIdle(wc, { since })).pending, [], 'a request from before counts');
+  await wc.executeJavaScript(`fetch('/slow-new?token=1'); 0`); await new Promise(r => setTimeout(r, 60));
+  assert.deepEqual((await netIdle(wc, { since })).pending, [`GET ${base}/slow-new`], 'the open request, without its query');
+  assert.deepEqual(await netIdle(wc, { since, maxMs: 3000 }), { waited: true, pending: [] });
+  assert(Date.now() - since >= 350, 'it did not wait for the answer');
+
+  // A click that reaches the page late (a busy machine), with a clock ticking: the read still comes after it.
+  await wc.executeJavaScript(`window.clicks = 0; document.body.innerHTML = '<button style="position:fixed;inset:0" onclick="clicks++">Go</button><p id="clock"></p>'; window.tick = setInterval(() => { clock.textContent = Date.now(); }, 20);
+    (${require('../browser-act').toString()})(document, { phase: 'hitTest', points: [], watch: 1 }).then(() => 0)`);
+  const settled = wc.executeJavaScript('__tvSettle({ quiet: true, ups: 1 }).then(() => clicks)');
+  await new Promise(r => setTimeout(r, 150));
+  for (const type of ['mouseMove', 'mouseDown', 'mouseUp']) wc.sendInputEvent({ type, x: 20, y: 20, button: 'left', clickCount: 1 });
+  assert.equal(await settled, 1, 'the page was read before it had the click');
+  await wc.executeJavaScript('clearInterval(tick); __tvSettle.unwatch(); document.body.innerHTML = ""; 0');
 
   await win.webContents.executeJavaScript(`fetch('/missing-host').then(() => 0)`);
   assert.deepEqual(await run(''), { logs: [] }, 'a clean page has no logs, and the app\'s own requests stay out');

@@ -104,6 +104,7 @@ venv/
 *.o
 *.obj
 *.exe
+/electron/mcp-front
 *.dll
 *.so
 *.dylib

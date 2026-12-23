@@ -4627,3 +4627,35 @@ body.low-cpu #sbr-thread .oui-item-thumb.loading::before { animation:none; }
 body .ctx-item.risk, body .ctx-item.risk i.ph,
 #stt-models .stt-model-row.risk > .stt-model-name,
 #stt-models .stt-model-row.risk > :is(button.stt-model-act, button.stt-model-act:enabled:hover) > i { color:var(--ui-error); }
+
+/* Hover lights up at once and only fades out: a fade-in trails a moving pointer and reads as lag. Rows and icon buttons
+   only: controls that animate on a click (switches, Send) are hovered while they do, and keep their transitions. */
+body :is(.tg-tab, .tg-btn, .titlebar-btn, .ctx-item, .custom-dropdown-option, .ws-btn, .ts-card, .ts-section-head, .ts-icon-btn,
+  .tv-pick-item, .mp-row, .pr-row, .bh-row, .browser-btn, .sa-btn, .sbr-btn):hover { transition-duration:0s !important; }
+
+/* ── Ask the browser: the page's command bar (app.js attachPilotBar). One floating surface at the page's bottom: what was
+   asked and what is happening above, the input below. Same surface and shadow as the find bar. ── */
+.pilot-bar { position:absolute; left:50%; bottom:16px; z-index:9; width:min(560px, calc(100% - 24px)); transform:translateX(-50%); box-sizing:border-box; background:var(--bg); border:1px solid color-mix(in srgb,var(--bg) 86%,var(--fg)); border-radius:16px !important; box-shadow:0 1px 2px #0006, 0 8px 24px #0006; color:var(--fg); font:400 13px/19px var(--ui-font); transition:border-color 140ms; }
+.pilot-bar[hidden], .pilot-talk[hidden], .pilot-bar button[hidden] { display:none; }
+.pilot-bar:focus-within { border-color:var(--accent); }
+.pilot-talk { max-height:min(180px, 40vh); overflow:hidden auto; padding:12px 14px 10px; border-bottom:1px solid var(--ui-line); user-select:text; }
+.pilot-talk p { margin:0; overflow-wrap:anywhere; }
+.pilot-asked { color:var(--dim-text); font-size:12px; line-height:17px; }
+.pilot-says { margin-top:2px !important; white-space:pre-wrap; }
+.pilot-says[data-kind="live"] { color:var(--muted-text); }
+.pilot-says[data-kind="bad"] { color:var(--ui-error); }
+.pilot-form { display:flex; align-items:center; gap:4px; height:44px; margin:0; padding:0 8px 0 14px; }
+.pilot-mark { flex-shrink:0; width:16px; height:16px; display:grid; place-items:center; position:relative; font-size:15px; line-height:1; color:var(--muted-text); }
+.pilot-bar.working .pilot-mark::before { content:''; position:absolute; inset:1px; border:1.5px solid var(--border); border-top-color:var(--accent); border-radius:50% !important; corner-shape:round; animation:pilot-spin 800ms linear infinite; }
+@keyframes pilot-spin { to { transform:rotate(360deg); } }
+html body .pilot-form input { flex:1; min-width:0; height:100%; padding:0 8px; background:transparent; border:0; outline:none; box-shadow:none; color:var(--fg); font:400 13px var(--ui-font); }
+.pilot-form input { text-overflow:ellipsis; }
+.pilot-form input::placeholder { color:var(--dim-text); }
+.pilot-form button { flex-shrink:0; display:grid; place-items:center; width:28px; height:28px; padding:0; border:0; border-radius:10px !important; font-size:14px; line-height:1; cursor:pointer; transition:background-color 140ms, color 140ms, box-shadow 140ms; }
+.pilot-send { background:var(--accent); color:#0d1017; }
+.pilot-send:hover:enabled { background:color-mix(in srgb,var(--accent) 85%,#fff); }
+.pilot-send:disabled { background:var(--ui-hover); color:var(--dim-text); cursor:default; }
+.pilot-form button:focus-visible { outline:none; box-shadow:0 0 0 2px var(--bg), 0 0 0 4px color-mix(in srgb,var(--accent) 60%,transparent); }
+.browser-ask i { font-size:14px; line-height:1; }
+.tv-agent-host:has(> .pilot-bar:not([hidden])) .browser-agent-bar { bottom:auto; top:12px; } /* Take control moves out of its way */
+@media (prefers-reduced-motion: reduce) { .pilot-bar, .pilot-form button { transition:none; } .pilot-bar.working .pilot-mark::before { animation-duration:2400ms !important; } }

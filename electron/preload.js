@@ -101,6 +101,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   testSshHost: (name) => ipcRenderer.invoke('ssh:test-host', name),
   setDefaultShell: (id) => ipcRenderer.send('shell:set-default', id),
   setLowMem: (on) => ipcRenderer.send('lowmem:set', !!on),
+  trimMemory: () => ipcRenderer.send('memory:trim'),
 
   // Native PTY (node-pty runs in the main process)
   terminalCreate: (o) => ipcRenderer.invoke('terminal:create', o),
@@ -248,6 +249,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
   browserRun: (target, req) => ipcRenderer.invoke('browser:run', target, req),
   browserFrames: (target, opts) => ipcRenderer.invoke('browser:frames', target, opts),
   browserLogs: (target) => ipcRenderer.invoke('browser:logs', target),
+  browserNetIdle: (target, opts) => ipcRenderer.invoke('browser:net-idle', target, opts),
+  // The browser's command bar (browser-pilot.js): op 'say' | 'warm' | 'stop' | 'close', target {paneId, tabId}.
+  browserPilot: (op, target, text) => ipcRenderer.invoke('browser:pilot', op, target, text),
+  onBrowserPilot: (cb) => { const l = (_e, target, ev) => cb(target, ev); ipcRenderer.on('browser:pilot-event', l); return () => ipcRenderer.removeListener('browser:pilot-event', l); },
   browserTargetId: (target) => ipcRenderer.invoke('browser:targetId', target),
   browserInputAbort: (target) => ipcRenderer.invoke('browser:input-abort', target),
   browserAgentLock: (target, blocked) => ipcRenderer.send('browser:agent-lock', target, blocked),
