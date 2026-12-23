@@ -2699,6 +2699,7 @@ ipcMain.handle('browser:frames', async (event, target) => {
   return out;
 });
 ipcMain.handle('browser:logs', (event, target) => require('./browser-logs').readLogs(resolveAgentGuest(event, target)));
+ipcMain.handle('browser:net-idle', (event, target, opts) => require('./browser-logs').netIdle(resolveAgentGuest(event, target), opts));
 // CDP targetId of an embedded page, for browser-harness: Electron exposes no direct
 // webContents->targetId mapping, but attaching our debugger to the guest marks exactly
 // its target attached:true in Target.getTargets (verified). Cached per guest lifetime.

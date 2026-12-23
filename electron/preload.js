@@ -249,6 +249,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   browserRun: (target, req) => ipcRenderer.invoke('browser:run', target, req),
   browserFrames: (target, opts) => ipcRenderer.invoke('browser:frames', target, opts),
   browserLogs: (target) => ipcRenderer.invoke('browser:logs', target),
+  browserNetIdle: (target, opts) => ipcRenderer.invoke('browser:net-idle', target, opts),
   browserTargetId: (target) => ipcRenderer.invoke('browser:targetId', target),
   browserInputAbort: (target) => ipcRenderer.invoke('browser:input-abort', target),
   browserAgentLock: (target, blocked) => ipcRenderer.send('browser:agent-lock', target, blocked),

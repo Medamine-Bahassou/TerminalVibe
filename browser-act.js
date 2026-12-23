@@ -26,21 +26,60 @@
       let seen = 0, synced = 0, wake = null;
       const onUp = e => { if (e.isTrusted) { seen++; wake?.(); } };
       for (const type of ['pointerup', 'keyup']) win.addEventListener(type, onUp, { capture: true, passive: true });
-      // quiet: also wait until the page stops adding and removing elements (a menu opening, a list
-      // coming in), so the read after a step shows its result and nobody has to guess a pause.
-      const quietDown = () => new Promise(resolve => {
-        const start = Date.now();
+      // quiet: also wait until the page is done with what the input set off, so the read after a step shows its
+      // result and nobody has to guess a pause. The page's own timers are counted from just before the input
+      // (watch) until it is quiet; its requests are the host's to see (browser-logs.js netIdle).
+      let watching = null; // { id, timers: Map, rev, stop }
+      const watch = id => {
+        if (watching?.id === id) return;
+        watching?.stop();
+        const set = win.setTimeout, clear = win.clearTimeout, timers = new Map();
+        const w = watching = { id, timers, rev: win.__tvRev, set, onTimer: null, stop() {
+          if (win.setTimeout === mySet) win.setTimeout = set;
+          if (win.clearTimeout === myClear) win.clearTimeout = clear;
+          timers.clear(); clear.call(win, w.end);
+          if (watching === w) watching = null;
+        } };
+        let running = null;
+        const gone = t => { if (timers.delete(t)) w.onTimer?.(); };
+        // A timer that sets itself again (a clock, a poll) never ends: only its first round counts.
+        const mySet = function setTimeout(fn, ms, ...args) {
+          if (typeof fn !== 'function' || !(Number(ms || 0) <= 1000) || running === fn) return set.call(win, fn, ms, ...args);
+          const t = set.call(win, function (...a) { const was = running; running = fn; try { return fn.apply(this, a); } finally { running = was; gone(t); } }, ms, ...args);
+          timers.set(t, Date.now() + Number(ms || 0));
+          return t;
+        };
+        const myClear = function clearTimeout(t) { clear.call(win, t); gone(t); };
+        win.setTimeout = mySet; win.clearTimeout = myClear;
+        w.end = set.call(win, w.stop, 8000); // no read came
+      };
+      // Ends once nothing has happened for a moment. Seen nothing at all, a click may still be answered in a way that
+      // can't be seen here (a worker, a timer function saved before): that keeps the long wait.
+      const quietDown = tail => new Promise(resolve => {
+        const w = watching, start = Date.now(), later = w?.set || win.setTimeout;
+        const last = tail || (w ? 80 : 300);
         let timer = 0;
-        const done = () => { clearTimeout(timer); obs.disconnect(); resolve(); };
-        const arm = ms => { clearTimeout(timer); timer = setTimeout(done, Math.min(ms, Math.max(0, start + 2000 - Date.now()))); };
+        const done = () => { win.clearTimeout(timer); obs.disconnect(); if (w) w.onTimer = null; resolve(); };
+        const arm = ms => { win.clearTimeout(timer); timer = later.call(win, check, Math.min(ms, Math.max(0, start + 5000 - Date.now()))); };
+        const check = () => {
+          if (Date.now() - start >= 5000) return done();
+          if (w?.timers.size) return arm(Math.max(10, Math.min(...w.timers.values()) - Date.now() + 5));
+          let left = 0; // a menu sliding in, a panel fading: over in a moment, unlike a spinner
+          try { for (const a of doc.getAnimations()) if (a.playState === 'running') { const ms = a.effect.getComputedTiming().endTime - a.currentTime; if (ms > 0 && ms <= 800) left = Math.max(left, ms); } } catch {}
+          if (left) return arm(left + 20);
+          done();
+        };
         // Text-only changes don't count: a clock or a counter never stops.
         const obs = new win.MutationObserver(list => {
-          if (list.some(m => m.type === 'attributes' || [...m.addedNodes, ...m.removedNodes].some(n => n.nodeType === 1))) arm(300);
+          if (list.some(m => m.type === 'attributes' || [...m.addedNodes, ...m.removedNodes].some(n => n.nodeType === 1))) arm(last);
         });
         obs.observe(doc, { childList: true, subtree: true, attributes: true, attributeFilter: ['hidden', 'aria-expanded', 'aria-hidden', 'aria-busy', 'open'] });
-        arm(600); // a server answer takes a moment; missing it costs the agent a whole extra call
+        if (w) w.onTimer = () => arm(last);
+        arm(tail || (w && (w.timers.size || win.__tvRev !== w.rev)) ? last : 600); // else a server answer takes a moment
       });
-      win.__tvSettle = ({ quiet = false, ...input } = {}) => quiet ? handledInput(input).then(quietDown) : handledInput(input);
+      win.__tvSettle = ({ quiet = false, tail = 0, ...input } = {}) => quiet ? handledInput(input).then(() => quietDown(tail)) : handledInput(input);
+      win.__tvSettle.watch = watch;
+      win.__tvSettle.unwatch = () => watching?.stop();
       const handledInput = ({ ups = 0, frame = false } = {}) => new Promise(resolve => {
         const target = synced + ups;
         let done = false;
@@ -58,6 +97,7 @@
       win.__tvSettle.sync = () => { synced = seen; };
     }
     if (act.phase !== 'follow') win?.__tvSettle?.sync();
+    if (act.watch) win?.__tvSettle?.watch(act.watch); else if (act.watch === 0) win?.__tvSettle?.unwatch();
     const action = act.action;
     const target = act.target || {};
     const nowMs = () => (win.performance ? win.performance.now() : Date.now());
@@ -1083,6 +1123,8 @@
       } else if (act.appendCaret && aimEl && aimEl === active && !isPassword && isEditable(aimEl)) {
         placeCaretAtEnd(aimEl);
       }
+      // A custom dropdown is no text field, but jumps to the entry you type: it takes the text as key presses.
+      const takesKeys = typing && !editable && !isPassword && !!aimEl?.closest?.('[role="combobox"],[role="listbox"],[role="menu"],[role="tree"],[role="grid"]');
       if (act.trackSubmit && aimEl?.form) {
         win.__tvSubOff?.();
         win.__tvSubFired = false;
@@ -1116,7 +1158,7 @@
         label: at?.label || '',
         hasElement: !!el,
         ...(coveredBy ? { coveredBy } : {}),
-        isPassword, activeIsPassword, editable, specialValue, draggable, preSelected,
+        isPassword, activeIsPassword, editable, ...(takesKeys ? { takesKeys } : {}), specialValue, draggable, preSelected,
         ...(action === 'type' && aimEl && !isPassword ? {
           prevValueLength: aimEl.isContentEditable ? String(aimEl.textContent || '').length : String(aimEl.value || '').length,
           hasMaxLength: typeof aimEl.maxLength === 'number' && aimEl.maxLength >= 0,

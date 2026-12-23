@@ -31463,11 +31463,14 @@
       // carries it and waits inside the guest for those events (__tvSettle), so a
       // DOM read never runs ahead of the click before it and costs no extra round trip.
       let unsettled = null;
+      // The page's timers are followed only when a read or a picture will ask what came of the input.
+      let watchId = 0, touched = false;
       const noteInput = res => { unsettled = { ups: (unsettled?.ups || 0) + (res?.ups || 0), frame: res?.frame !== false }; };
       const takeUnsettled = () => { const s = unsettled; unsettled = null; return s; };
       // passive: cursor/note tracking that runs beside the steps; it must not use up the settle.
       const runGuest = async (params, userGesture = false, passive = false) => {
         if (unsettled && !passive && params.phase !== 'follow' && params.phase !== 'releaseAll') params = { ...params, settle: takeUnsettled() };
+        if (watchId && !passive && params.watch === undefined && !['follow', 'releaseAll'].includes(params.phase)) params = { ...params, watch: watchId };
         const surface = getSurface();
         if (surface?.tagName?.toLowerCase() === 'webview') {
           return execGuestCached(surface, '__tvAct2', actOnBrowserPage, params, userGesture);
@@ -31779,7 +31782,7 @@
         };
         const runPoints = runSteps.map(stepPoint);
         let runHits = null;
-        if (runPoints.some(Boolean) && !allFast) {
+        if ((runPoints.some(Boolean) || watchId) && !allFast) {
           try {
             // Deadline the probe at 75ms: it is advisory (hit echo), the action
             // is not. On a busy guest (game loop, heavy page) the eval can queue
@@ -32122,15 +32125,15 @@
             let opened = false;
             // A click may bring the field into focus a moment later (a new row, a dialog): wait for it.
             const before = steps[steps.indexOf(step) - 1];
-            if (action === 'type' && !hasTarget && !prep.editable && prep.tag !== 'iframe' && !fastStep && before && !['type', 'paste'].includes(before.action) && !movedOnFromTyping(step)) {
-              for (const end = Date.now() + 1500; Date.now() < end && !prep.editable && !haltReason();) {
+            if (action === 'type' && !hasTarget && !prep.editable && !prep.takesKeys && prep.tag !== 'iframe' && !fastStep && before && !['type', 'paste'].includes(before.action) && !movedOnFromTyping(step)) {
+              for (const end = Date.now() + 1500; Date.now() < end && !prep.editable && !prep.takesKeys && !haltReason();) {
                 await new Promise(resolve => setTimeout(resolve, 40));
                 const now = await runGuest(prepParams, false);
                 if (now?.found) prep = now;
               }
               if (prep.activeIsPassword) return { paneId: t.id, action, acted: false, reason: 'Refusing to type into a password field; the user enters credentials themselves', ...via, url: prep.url || aimUrl() };
             }
-            if (action === 'type' && !hasTarget && !prep.editable && prep.tag !== 'iframe' && s.text && movedOnFromTyping(step)) {
+            if (action === 'type' && !hasTarget && !prep.editable && !prep.takesKeys && prep.tag !== 'iframe' && s.text && movedOnFromTyping(step)) {
               // The first character, as a real key press, opens the cell; the rest waits for its editor, so none is lost.
               const first = Array.from(s.text)[0];
               noteInput(await runNative({ op: 'type', text: first, delayMs: 1, label: verb, silentCursor: true }));
@@ -32143,7 +32146,8 @@
               s = { ...s, text: s.text.slice(first.length) };
               if (!s.text && s.submit !== true) return { paneId: t.id, action, acted: true, dispatched: true, trusted: true, valueLength: first.length, ...via, url: aimUrl() };
             }
-            if (action === 'type' && !prep.editable && !(prep.tag === 'iframe' && (!hasTarget || step.refKind === 'frame'))) {
+            if (action === 'type' && prep.takesKeys) s = { ...s, delayMs: s.delayMs || 1 };
+            else if (action === 'type' && !prep.editable && !(prep.tag === 'iframe' && (!hasTarget || step.refKind === 'frame'))) {
               return { paneId: t.id, action, acted: false, reason: hasTarget ? `Target <${prep.tag || 'element'}> is not a text field` : 'No focused text field; pass a target or click an input first', ...via, url: prep.url || aimUrl() };
             }
           }
@@ -32180,7 +32184,7 @@
             } else if (action === 'keyDown' || action === 'keyUp') {
               nativeOp = { op: action, key: s.key, modifiers: s.modifiers, x: hasTarget ? prep.x : undefined, y: hasTarget ? prep.y : undefined, label: verb, silentCursor };
             } else if (action === 'type') {
-              nativeOp = { op: 'type', text: s.text, clear: clearFlag, preChecked: true, preSelected: !!prep.preSelected, delayMs: s.delayMs, submit: s.submit === true, x: hasTarget ? prep.x : undefined, y: hasTarget ? prep.y : undefined, label: verb, silentCursor };
+              nativeOp = { op: 'type', text: s.text, clear: clearFlag && !prep.takesKeys, preChecked: true, preSelected: !!prep.preSelected, delayMs: s.delayMs, submit: s.submit === true, x: hasTarget ? prep.x : undefined, y: hasTarget ? prep.y : undefined, label: verb, silentCursor };
             } else if (action === 'paste') {
               nativeOp = { op: 'paste', text: s.text, preChecked: true, x: hasTarget ? prep.x : undefined, y: hasTarget ? prep.y : undefined, label: verb, silentCursor };
             }
@@ -32341,9 +32345,43 @@
         try { const s = JSON.stringify(v); if (s !== undefined && s.length > 2000) return s.slice(0, 2000) + '…[truncated]'; } catch {}
         return v;
       };
+      // Waits until the page is done with the last input: its own work (browser-act.js quietDown) and the requests it
+      // started, in turns, since an answer often starts the next round. Returns the requests it gave up on.
+      const settlePage = async () => {
+        const nt = getNativeTarget(), start = Date.now(), input = takeUnsettled(), since = actAcquiredAt;
+        const net = maxMs => nt ? window.electronAPI.browserNetIdle(nt, { since, maxMs }).catch(() => ({ pending: [] })) : { pending: [] };
+        const { socket } = await net(0), rev = getRev();
+        // Typing and choosing a value change nothing by themselves: only a page that reacts is waited for.
+        let settle = { ...(input || {}), quiet: true, tail: socket ? 300 : input ? 0 : 80 }, changed = false, pending = [];
+        while (Date.now() - start < 6000 && !haltReason()) {
+          let timer;
+          const res = await Promise.race([
+            runGuest({ phase: 'hitTest', points: [], settle }, false).catch(() => null), // null: another page is coming
+            new Promise(resolve => { timer = setTimeout(resolve, 5500, null); }),
+          ]).finally(() => clearTimeout(timer));
+          if (Number.isInteger(res?.revision)) { changed ||= res.revision !== rev; noteRevision(res.revision); }
+          if (res?.viewport?.w > 0 && res.viewport.h > 0) lastViewport = { w: res.viewport.w, h: res.viewport.h };
+          // Something has shown up: what is still open may be a slow beacon. Nothing has: it is the answer.
+          const until = Date.now() + (changed ? 3000 : 5000);
+          let waited = false;
+          for (;;) {
+            const r = await net(250);
+            pending = r.pending; waited ||= !!r.waited;
+            if (!pending.length || Date.now() >= until || haltReason()) break;
+          }
+          if (pending.length || (!waited && res)) break;
+          settle = { quiet: true, tail: socket ? 300 : 80 };
+        }
+        runGuest({ phase: 'hitTest', points: [], watch: 0 }, false).catch(() => {}); // give the page its own timers back
+        return pending;
+      };
       const captureFeedback = async (feedbackReadOpts, feedbackShotOpts) => {
         const out = {};
-        if (unsettled && !fastGlobal && (feedbackReadOpts || feedbackShotOpts)) {
+        if (watchId && (unsettled || touched) && (feedbackReadOpts || feedbackShotOpts)) {
+          const pending = await settlePage();
+          touched = false;
+          if (pending.length) out.stillLoading = [...new Set(pending)].slice(0, 5); // the page may show more later
+        } else if (unsettled && !fastGlobal && (feedbackReadOpts || feedbackShotOpts)) {
           unsettled.quiet = true;
           await flushIfDirty(2300);
         } else if (feedbackShotOpts) await flushIfDirty();
@@ -32362,6 +32400,9 @@
         }
         const revBefore = getRev();
         const res = await executeStepWithFeedbackInner(step);
+        // Seen what it waited for, or brought its own wait: nothing left to settle.
+        if (['waitFor', 'back', 'forward', 'reload'].includes(step.action)) touched = false;
+        else if (res?.acted && !['wait', 'inspect', 'comment', 'release', 'zoom'].includes(step.action)) touched = true;
         if (Number.isInteger(res?.revision)) {
           res.sceneChanged = Number.isInteger(revBefore) ? res.revision !== revBefore : undefined;
           noteRevision(res.revision);
@@ -32444,6 +32485,7 @@
       await prevTail;
       const lockWaitMs = Date.now() - actT0;
       const actAcquiredAt = Date.now();
+      if (!fastGlobal && typeof window !== 'undefined' && window.electronAPI?.browserNetIdle && (readOpts || shotOpts || steps.some(st => st.s?.checkpoint))) watchId = actAcquiredAt;
       t._tvActAbort = false;
       cursorHost._tvActAbort = false;
       let stepFailed = false;
@@ -32521,7 +32563,7 @@
         if (!isBatch) {
           const res = await executeStepWithFeedback(steps[0]);
           showFailure(steps[0], res);
-          const wantFeedback = res.acted || res.skipped || p.readOnError;
+          const wantFeedback = res.acted || res.skipped || p.readOnError !== false;
           if (wantFeedback && (readOpts || shotOpts)) Object.assign(res, await captureFeedback(readOpts, shotOpts));
           else if (unsettled) {
             const settling = flushIfDirty().finally(() => { if (_agentSettling.get(t.id) === settling) _agentSettling.delete(t.id); });
@@ -32608,7 +32650,7 @@
         }
         const ok = failedIndex === -1;
         if (!ok) showFailure(steps[failedIndex], lastRaw);
-        const wantFeedback = (ok || p.readOnError) && (readOpts || shotOpts);
+        const wantFeedback = (ok || p.readOnError !== false) && (readOpts || shotOpts); // after a failure most agents look anyway: spare them the call
         const feedback = wantFeedback ? await captureFeedback(readOpts, shotOpts) : {};
         if (!wantFeedback) await flushIfDirty();
         return { paneId: t.id, ok, count: results.length, total: steps.length, ...(ok ? {} : { failedIndex, reason: lastRaw?.reason || 'Step failed' }),
