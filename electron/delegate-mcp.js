@@ -645,7 +645,7 @@ const CANCEL_SUBAGENT_TOOL = {
 const SKILL = 'terminalvibe-orchestration';
 const skillDir = () => [process.env.TERMINALVIBE_SKILL_DIR, path.join(__dirname, '..', 'skills', SKILL), path.join(__dirname, '..', '..', 'skills', SKILL)]
   .find(dir => dir && fs.existsSync(path.join(dir, 'SKILL.md')));
-const INSTRUCTIONS = 'Inside TerminalVibe: e2e/UI tests, web pages: browser_navigate/read/act/run/screenshot/close_tab (flow in one steps[] batch, read:true; finish:true); long jobs: delegate_task browser:true. Screenshot for the user: show:true. Canvas: screenshot, secure a blank area (new/clear/pan), never draw over content; done when drawing.problems is empty. Games/motion: browser_run. '
+const INSTRUCTIONS = 'Inside TerminalVibe: e2e/UI tests, web pages: browser_navigate/read/act/run/screenshot/close_tab (flow in one steps[] batch, read:true; finish:true); long jobs: delegate_task browser:true. show:true only for a requested screenshot. Canvas: screenshot, secure a blank area (new/clear/pan), never draw over content; done when drawing.problems is empty. Games/motion: browser_run. '
   + 'Secrets: request_secret first, never in chat; page logins: the user. Panes/tabs: orchestration_guide first. Subagents: delegate_task, not built-in.';
 
 // ── Persistent loopback RPC client for direct browser control (zero Node cold-start) ──
@@ -1183,7 +1183,7 @@ Games: (1) screenshot, dismiss dialogs; (2) findGrid and log frame.text until it
   },
   {
     name: 'browser_screenshot',
-    description: `A picture of the page, for canvases, drawings and layout; for text and controls browser_read is far cheaper. show:true puts it in your reply: only when the user asked for a screenshot or the result is something to look at, never for your own checks. clickAt says how to turn a position in the picture into x,y (missing: they are the same).`,
+    description: `A picture of the page, for canvases, drawings and layout; for text and controls browser_read is far cheaper. show:true puts it in your reply: only when the user asked for a screenshot, never for your own checks or to show a finished result. clickAt says how to turn a position in the picture into x,y (missing: they are the same).`,
     inputSchema: {
       type: 'object',
       properties: {
@@ -1197,7 +1197,7 @@ Games: (1) screenshot, dismiss dialogs; (2) findGrid and log frame.text until it
           properties: { cols: { type: 'integer' }, rows: { type: 'integer' }, rect: RECT_SCHEMA, tolerance: { type: 'integer', description: 'How close colours may be to share a character (default 28).' }, sample: { type: 'number' } }, required: ['cols', 'rows'] },
         sinceHash: { type: 'string', description: 'hash of your last screenshot: no picture if nothing changed.' },
         maxBytes: { type: 'integer', description: 'Shrink the JPEG to fit.' },
-        show: { type: 'boolean', description: 'Show it to the user in the reply.' },
+        show: { type: 'boolean', description: 'Show it in the reply; only if the user asked for a screenshot.' },
         save: { type: 'boolean', description: 'Save a copy, path in savedTo (default true).' },
       },
     },
