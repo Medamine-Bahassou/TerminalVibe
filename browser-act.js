@@ -77,13 +77,15 @@
         if (w) w.onTimer = () => arm(last);
         arm(tail || (w && (w.timers.size || win.__tvRev !== w.rev)) ? last : 600); // else a server answer takes a moment
       });
-      win.__tvSettle = ({ quiet = false, tail = 0, ...input } = {}) => quiet ? handledInput(input).then(() => quietDown(tail)) : handledInput(input);
+      win.__tvSettle = ({ quiet = false, tail = 0, ...input } = {}) => quiet ? handledInput({ ...input, sure: true }).then(() => quietDown(tail)) : handledInput(input);
       win.__tvSettle.watch = watch;
       win.__tvSettle.unwatch = () => watching?.stop();
-      const handledInput = ({ ups = 0, frame = false } = {}) => new Promise(resolve => {
+      const handledInput = ({ ups = 0, frame = false, sure = false } = {}) => new Promise(resolve => {
         const target = synced + ups;
         let done = false;
-        const timer = setTimeout(() => finish(), ups ? 40 : 25);
+        // Before a read, input the page hasn't had yet is waited for longer (a busy machine): anything else that moves
+        // on the page would pass for the answer to it.
+        let timer = setTimeout(() => { if (sure && seen < target) timer = setTimeout(finish, 560); else finish(); }, ups ? 40 : 25);
         function finish() {
           if (done) return;
           done = true; wake = null; clearTimeout(timer); synced = seen;
@@ -956,7 +958,11 @@
         const textOf = el => clean(el.textContent || el.value || el.getAttribute?.('aria-label') || el.alt || '');
         const light = pickInteractive(textOf, needle, fastText, nth, exact, [doc]) || findByTextFallback(needle, nth, exact, [doc]);
         const el = light || (getShadowRoots().length ? (pickInteractive(textOf, needle, fastText, nth, exact, [doc, ...getShadowRoots()]) || findByTextFallback(needle, nth, exact, [doc, ...getShadowRoots()])) : null);
-        return el ? { el, offset } : { error: `No visible element containing text "${needle.slice(0, 80)}"` };
+        if (el) return { el, offset };
+        // A read shows an icon button by its label, so agents ask for that as text. Only the whole label counts: a part
+        // of one would win over the menu item that is about to appear.
+        const named = act.gone ? {} : resolveTarget({ label: needle, exact: true, nth: t.nth, offset: t.offset });
+        return named.el ? named : { error: `No visible element containing text "${needle.slice(0, 80)}"` };
       }
       if (t.label) {
         const needle = String(t.label);

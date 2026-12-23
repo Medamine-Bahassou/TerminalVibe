@@ -31896,11 +31896,13 @@
       // A target named by text, label, role or selector may only be on its way (the menu the step before
       // opened): look again for a moment, so one batch can go through a whole menu or dialog.
       const runGuestWhenThere = async (step, params, userGesture = false) => {
-        const at = steps.indexOf(step), named = !step.target?.ref && !step.s.optional;
+        // A dropdown's options may still be loading, too (a city list after the country).
+        const at = steps.indexOf(step), options = step.action === 'select', named = (options || !step.target?.ref) && !step.s.optional;
         const end = Date.now() + (named ? (at > 0 ? 3000 : 1000) : 0);
         for (;;) {
           const res = await runGuest(params, userGesture);
-          if (res?.found || Date.now() >= end || haltReason() || !/^(No visible (element|control)|Selector matched no)/.test(res?.reason || '')) return res;
+          const missing = options && /^(No option|Option index|Target <select> is disabled)/.test(res?.reason || '');
+          if ((res?.found && !missing) || Date.now() >= end || haltReason() || (!missing && !/^(No visible (element|control)|Selector matched no)/.test(res?.reason || ''))) return res;
           await new Promise(resolve => setTimeout(resolve, 60));
         }
       };
@@ -32400,9 +32402,9 @@
         }
         const revBefore = getRev();
         const res = await executeStepWithFeedbackInner(step);
-        // Seen what it waited for, or brought its own wait: nothing left to settle.
-        if (['waitFor', 'back', 'forward', 'reload'].includes(step.action)) touched = false;
-        else if (res?.acted && !['wait', 'inspect', 'comment', 'release', 'zoom'].includes(step.action)) touched = true;
+        // These bring their own wait. A waitFor doesn't count: what it waited for may have been there all along.
+        if (['back', 'forward', 'reload'].includes(step.action)) touched = false;
+        else if (res?.acted && !['wait', 'waitFor', 'inspect', 'comment', 'release', 'zoom'].includes(step.action)) touched = true;
         if (Number.isInteger(res?.revision)) {
           res.sceneChanged = Number.isInteger(revBefore) ? res.revision !== revBefore : undefined;
           noteRevision(res.revision);

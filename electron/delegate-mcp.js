@@ -769,6 +769,49 @@ function compactResult(method, res, verbose, readOpts) {
   else if (method === 'act') return step(out, false);
   return out;
 }
+// Last thing before an answer goes out: what the agent knows already or can't use stays behind, since every later
+// model call pays for it again. A step that simply worked is one line; anything out of the ordinary keeps its details.
+const PLAIN_STEP = new Set(['action', 'acted', 'trusted', 'dispatched', 'hit', 'target', 'viewport', 'viewportChanged', 'zoom', 'revision', 'sceneChanged', 'url', 'title', 'valueLength', 'waitedMs',
+  'selected', 'checked', 'changed', 'scrollX', 'scrollY', 'prevented', 'x', 'y', 'rect', 'dragFrom', 'dragTo', 'stroke', 'mode', 'found']);
+const leanLine = l => l.replace(/"([^"\\']*)"/g, "'$1'"); // in JSON every " costs a \ as well
+function leanStep(r, seen) {
+  if (r.acted === true && Object.keys(r).every(k => PLAIN_STEP.has(k) || (k === 'gone' && r.gone === true))) {
+    const on = r.hit ? `${r.hit.tag && r.hit.tag !== r.action ? ' ' + r.hit.tag : ''}${r.hit.label ? ` '${String(r.hit.label).replace(/\s+/g, ' ').slice(0, 40)}'` : ''}` : '';
+    const picked = Array.isArray(r.selected) ? ` → ${r.selected.map(o => o.label).join(', ')}` : r.checked !== undefined ? ` → ${r.checked ? 'on' : 'off'}` : '';
+    return r.action + on + picked + (!seen && r.sceneChanged === false && /click/.test(r.action) ? ' (page unchanged so far)' : '');
+  }
+  const { trusted, dispatched, target, viewport, zoom, revision, title, ...rest } = r;
+  return { ...rest, ...(r.outOfViewport ? { viewport } : {}), ...(r.checkpoint?.snapshot ? { checkpoint: { ...r.checkpoint, snapshot: leanSnapshot(r.checkpoint.snapshot, false) } } : {}) };
+}
+function leanSnapshot(snap, rects) {
+  const { paneId, type, via, tabId, accessible, storedUrl, totalChars, viewport: v, scroll, focused, links, controls, onlyChanges, moved, goneText, ...rest } = snap;
+  if (accessible === false) return { accessible, ...rest };
+  // A canvas is drawn on by position; everything else is reached by its ref.
+  const line = l => leanLine(rects || / canvas \[/.test(l) ? l : l.replace(RECT, ''));
+  const out = { ...rest, ...(rest.truncated ? { totalChars } : {}), ...(v ? { viewport: `${v.w}x${v.h}` } : {}),
+    ...(scroll && (scroll.x || scroll.y || scroll.h > v?.h || scroll.w > v?.w) ? { scroll: `${scroll.x},${scroll.y} of ${scroll.w}x${scroll.h}` } : {}),
+    ...(focused ? { focused: focused.ref || focused } : {}), ...(onlyChanges ? { onlyChanges: true } : {}) };
+  if (rest.new) out.new = rest.new.map(line);
+  if (links?.length) out.links = links.map(line);
+  if (controls?.length) out.controls = controls.map(line);
+  if (moved) out.moved = moved.length;
+  if (goneText) out.goneText = goneText.slice(0, 300);
+  return out;
+}
+function lean(tool, args, res) {
+  if (args.verbose === true || !res || typeof res !== 'object' || !['read', 'act', 'navigate'].includes(tool)) return res;
+  if (tool === 'read') return leanSnapshot(res, true);
+  const { paneId, type, via, timings, loaded, count, total, snapshot, results, tabId, ...rest } = res, out = { ...(tool === 'navigate' && args.newTab ? { tabId } : {}), ...rest };
+  if (loaded === false) out.loaded = false;
+  if (results) {
+    if (count !== total) out.stopped = `after ${count} of ${total}`;
+    const steps = results.map(r => leanStep(r, !!snapshot));
+    out.done = steps.every(x => typeof x === 'string') ? steps.join('; ') : steps;
+  } else if (tool === 'act' && out.action) for (const k of ['trusted', 'dispatched', 'target', 'viewport', ...(out.zoom === 1 ? ['zoom'] : [])]) if (!(k === 'viewport' && out.outOfViewport)) delete out[k];
+  if (snapshot && snapshot.accessible !== false) for (const k of ['url', 'title', 'revision']) if (snapshot[k] !== undefined) delete out[k]; // the newer ones are in there
+  if (snapshot) out.snapshot = leanSnapshot(snapshot, false);
+  return out;
+}
 // Agents write statements (const…, loops, a last line with the value) where the page takes one expression. Like a
 // console: the value of the last expression is the result, unless the code returns one itself.
 const parses = src => { try { new (require('vm').Script)(src); return true; } catch { return false; } };
@@ -880,7 +923,7 @@ async function withDrawing(args, res) {
 
 const TARGET_SCHEMA = {
   type: 'object',
-  description: 'Element target (pierces open shadow DOM): ref ("c0"/"l2" from browser_read), CSS selector, ARIA role (+ optional name/text/label), visible text, label, or {x,y} in CSS pixels relative to the guest viewport (never screenshot-image pixels — use the screenshot coords.scale to convert). Optional nth (0-based match), exact (boolean), and offset ({x,y} px from center).',
+  description: '{ref} from a read ("c0", "l2", "f0c1"), {text}, {label}, {role,name}, {selector}, or {x,y} in CSS px of the page (screenshot px ÷ its scale). nth: 0-based match. offset: px from the centre.',
   properties: {
     ref: { type: 'string' }, selector: { type: 'string' }, role: { type: 'string' }, name: { type: 'string' },
     text: { type: 'string' }, label: { type: 'string' },
@@ -893,90 +936,91 @@ const TARGET_SCHEMA = {
 const SHORT_TARGET = { type: 'object' };
 const READ_OPTS_SCHEMA = {
   type: ['boolean', 'object'],
-  description: 'Pass true (maxChars 4000) or {selector,maxChars,offset,full,noText,noRects,shadow,viewportOnly,maxLinks,maxControls,logs} to include a page snapshot in the same call (use selector to scope to a subtree for maximum speed).',
+  description: 'true, or browser_read options: the page snapshot comes with the answer.',
 };
+const PANE_ID = { type: 'string', description: 'Default: this chat.' };
+const TAB_ID = { type: 'string', description: 'Right-panel browser tab ("wt1"); default: the visible one.' };
 const RECT_SCHEMA = {
   type: 'object',
-  description: 'Optional CSS pixel clip region {x, y, width, height} to capture only part of the page.',
+  description: 'Only this part of the page, in CSS px.',
   properties: { x: { type: 'number' }, y: { type: 'number' }, width: { type: 'number' }, height: { type: 'number' } },
   required: ['x', 'y', 'width', 'height'],
 };
 const SCREENSHOT_OPTS_SCHEMA = {
   type: ['boolean', 'object'],
-  description: 'Pass true or {format:"jpeg"|"png",quality:10-100,maxWidth:100-2560,maxBytes:<jpeg byte budget>,rect:{x,y,width,height},save:true,sinceHash:"<hash from previous screenshot>"} to capture a screenshot inline (runs in parallel with read when both are passed). Inline screenshots are model feedback only; save:true also writes a copy to disk and returns screenshot.savedTo, which the chat shows. Every screenshot returns a content hash; passing it back as sinceHash returns {unchanged:true,hash} with no image when the frame is byte-identical (polling loops).',
+  description: 'true, or browser_screenshot options: a picture comes with the answer, for you only. A read is far cheaper: take one only when looks matter.',
 };
 const MODIFIERS_SCHEMA = {
   type: 'array', items: { type: 'string' }, maxItems: 8,
-  description: 'Keys held during the action: ctrl, shift, alt, meta, mod (cmd on macOS, ctrl elsewhere), and ordinary keys too, e.g. ["Space"] + drag pans a canvas, ["ctrl"] + wheel zooms a canvas app, ["shift"] + wheel goes sideways.',
+  description: 'Keys held meanwhile: ctrl, shift, alt, meta, mod (cmd or ctrl), or any key: ["Space"] + drag pans a canvas, ["ctrl"] + wheel zooms it.',
 };
 const STEP_SCHEMA = {
   type: 'object',
   properties: {
-    action: { type: 'string', enum: ['click', 'dblclick', 'type', 'paste', 'select', 'check', 'scroll', 'wheel', 'hover', 'move', 'mouseDown', 'mouseUp', 'press', 'keyDown', 'keyUp', 'back', 'forward', 'reload', 'wait', 'waitFor', 'comment', 'drag', 'release', 'upload', 'inspect', 'zoom', 'left_click', 'right_click', 'middle_click', 'double_click', 'mouse_move', 'key', 'hotkey', 'done'], description: 'Canonical actions, plus Skydive-style HID aliases: left_click/right_click/middle_click (click with that button), double_click, mouse_move (move), key/hotkey (press; use keys[]), done (release). inspect resolves a target (element or {x,y} point) and reports what is there WITHOUT dispatching input. Top-level {x,y} on a step is accepted as its target.' },
-    files: { type: 'array', items: { type: 'object', properties: { name: { type: 'string' }, type: { type: 'string' }, text: { type: 'string' }, dataBase64: { type: 'string' } }, required: ['name'] }, description: 'upload: files to set on a file input or drop on a dropzone ({name, text} or {name, dataBase64} for binary).' },
+    action: { type: 'string', enum: ['click', 'dblclick', 'type', 'paste', 'select', 'check', 'scroll', 'wheel', 'hover', 'move', 'mouseDown', 'mouseUp', 'press', 'keyDown', 'keyUp', 'back', 'forward', 'reload', 'wait', 'waitFor', 'comment', 'drag', 'release', 'upload', 'inspect', 'zoom', 'left_click', 'right_click', 'middle_click', 'double_click', 'mouse_move', 'key', 'hotkey', 'done'], description: 'inspect tells what is at a target without touching it. Aliases: left_click… = click, mouse_move = move, key/hotkey = press, done = release.' },
+    files: { type: 'array', items: { type: 'object' }, description: 'upload: [{name, text}] or [{name, dataBase64}], to a file input or drop zone.' },
     target: TARGET_SCHEMA,
-    button: { type: 'string', enum: ['left', 'right', 'middle'], description: 'Mouse button for click/dblclick/mouseDown/mouseUp/drag (default left).' },
-    clickCount: { type: 'integer', description: 'Click count 1–3 (e.g. 2=double-click, 3=triple-click).' },
+    button: { type: 'string', enum: ['left', 'right', 'middle'] },
+    clickCount: { type: 'integer', description: '1–3' },
     modifiers: MODIFIERS_SCHEMA,
-    to: { ...SHORT_TARGET, description: 'Drag end target, same shape as target (when not using points[]).' },
-    points: { type: 'array', items: SHORT_TARGET, minItems: 2, maxItems: 200, description: 'Drag polyline/freehand path (2–200 targets or {x,y} points). Drawing: straight edges = endpoints only (never invent intermediates), closed shapes = one stroke returning to the exact start point, curves = sparse smooth points; omit segments/durationMs so the stroke auto-compiles (closure snap is size-scaled so tiny open strokes are never folded shut). Drag results echo stroke:{count,spacing,simplified,snappedClosed,durationMs} (emittedPoints only with verbose:true). Before drawing, verify the target area is blank (screenshot/probe) — on a fresh-draw task clear/new/pan to empty space rather than painting over existing content; see browser_act.' },
-    segments: { type: 'integer', description: 'drag/move/hover: intermediate steps (1–200). Omit for drawing — drag then auto-compiles the stroke instead.' },
-    durationMs: { type: 'number', description: 'drag/move/hover: total duration in ms (0–5000). Omit for drawing: drag auto-compiles (simplify + even resample + ~8ms/move pacing, capped 4500ms) so canvas pens receive every move.' },
-    html5: { type: 'boolean', description: 'drag: force or disable HTML5 drag-and-drop DataTransfer events (auto-enabled on [draggable="true"]).' },
-    text: { type: 'string' }, clear: { type: 'boolean' }, submit: { type: 'boolean' },
-    delayMs: { type: 'number', description: 'type: per-character keystroke delay in ms (0–200, default 0 = instant insertText).' },
-    value: { description: 'select: option value string (or array for multi-select).' },
-    label: { description: 'select: option label string (or array for multi-select).' },
-    index: { description: 'select: 0-based option index integer (or array for multi-select).' },
-    checked: { type: 'boolean', description: 'check: desired state (default true).' },
-    key: { type: 'string', description: 'press/keyDown/keyUp: key or chord (e.g. "Enter", "a", " ", "Space", "Ctrl+Shift+z", "Mod+a", "Ctrl++", "ArrowLeft", "F2"), or keys held together ("w+d", "Space+ArrowRight"; add holdMs for how long).' },
-    keys: { type: 'array', items: { type: 'string' }, maxItems: 8, description: 'press/key/hotkey: key-name array joined with + (e.g. ["Return"] or ["Control","Shift","z"] or ["w","d"]); all held together.' },
-    repeat: { type: 'integer', description: 'press: repeat count 1–50.' },
-    holdMs: { type: 'number', description: 'press: hold duration before release (0–5000ms). click/dblclick: long-press dwell between pointerdown and pointerup per count (0–5000ms).' },
+    to: { ...SHORT_TARGET, description: 'drag: end target.' },
+    points: { type: 'array', items: SHORT_TARGET, minItems: 2, maxItems: 200, description: 'drag: a path of {x,y} points or targets. Straight edges: endpoints only. Closed shapes: one stroke back to the exact start. Curves: few points. First verify the target area is blank.' },
+    segments: { type: 'integer', description: 'drag/move: intermediate steps. Leave out for drawing.' },
+    durationMs: { type: 'number', description: 'drag/move: 0–5000. Leave out for drawing.' },
+    html5: { type: 'boolean', description: 'drag: force or forbid HTML5 drag and drop (default: by itself).' },
+    text: { type: 'string' }, clear: { type: 'boolean', description: 'type: replace what is there (default with a target).' }, submit: { type: 'boolean', description: 'type: press Enter after.' },
+    delayMs: { type: 'number', description: 'type: ms per key (default 0, all at once).' },
+    value: { description: 'select: option value, or a list.' },
+    label: { description: 'select: option label, or a list.' },
+    index: { description: 'select: option index, or a list.' },
+    checked: { type: 'boolean', description: 'check: default true.' },
+    key: { type: 'string', description: 'press/keyDown/keyUp: "Enter", "a", "Ctrl+Shift+z", "Mod+a", "ArrowLeft", or keys together: "w+d".' },
+    keys: { type: 'array', items: { type: 'string' }, maxItems: 8, description: 'Same as key, as a list.' },
+    repeat: { type: 'integer', description: 'press: 1–50.' },
+    holdMs: { type: 'number', description: 'press/click: hold this long.' },
     dy: { type: 'number' }, dx: { type: 'number' }, smooth: { type: 'boolean' },
-    ticks: { type: 'integer', description: 'wheel: number of wheel ticks (1–40, default 1; use ticks on single-step wheel to avoid colliding with batch steps[]).' },
-    steps: { type: 'integer', description: 'wheel (inside steps[] batch): alias for ticks (1–40, default 1).' },
-    zoom: { type: ['string', 'number'], description: 'zoom: "in", "out", "reset", or a page zoom percentage 25–500 (e.g. 150 to read small text, 50 to see more). Coordinates change with it: read again before using x/y. Reset it when done.' },
-    ms: { type: 'integer' }, gone: { type: 'boolean' }, enabled: { type: 'boolean' },
-    urlContains: { type: 'string', description: 'waitFor: substring that document.location.href must contain.' },
-    until: { type: 'string', description: 'waitFor: JS expression polled INSIDE the guest (~8ms, one injected CSP-safe program — no host round-trips, no page eval) until truthy or timeoutMs (0–15000, default 5000). The truthy value returns as result.value (serialized, truncated at 2000 chars). Expression may be a value, a function, or a promise (a never-settling promise still ends at the deadline). Cannot combine with target/urlContains/gone/enabled. Use for page state no selector expresses, e.g. until:"window.__ready && document.querySelectorAll(\'[data-ready]\').length".' },
-    fast: { type: 'boolean', description: 'Turbo mode for this step (or top-level for the whole call): skip the hit-test pre-flight guest round-trip, cursor animation/follow, drag stroke compilation+pacing, hover/move interpolation (single discrete event), click/wheel/press inter-event dwells, and type per-character delayMs. Trusted native events are still dispatched in order — only the human-looking pacing is dropped (same-tick wheel ticks may coalesce into one DOM event; total delta is preserved). Step-level fast/turbo inherits from top-level fast/turbo; for canvas drawing prefer the compiled path (fast drags emit only your polyline vertices).' },
-    turbo: { type: 'boolean', description: 'Alias for fast (turbo mode).' },
-    timeoutMs: { type: 'number' },
-    wait: { type: ['boolean', 'string'], description: 'back/forward/reload: wait for load (default true).' },
-    optional: { type: 'boolean', description: 'If true, skip without aborting when the target is not found.' },
+    ticks: { type: 'integer', description: 'wheel: 1–40.' },
+    steps: { type: 'integer' },
+    zoom: { type: ['string', 'number'], description: 'zoom: "in", "out", "reset" or a page zoom of 25–500 (%). Coordinates change with it. Reset it when done.' },
+    ms: { type: 'integer' }, gone: { type: 'boolean', description: 'waitFor: until it is gone.' }, enabled: { type: 'boolean' },
+    urlContains: { type: 'string', description: 'waitFor' },
+    until: { type: 'string', description: 'waitFor: JS expression polled in the page (~8ms) until truthy; comes back as result.value. Not with a target.' },
+    fast: { type: 'boolean', description: 'Skip the hit-test, cursor animation and pacing.' },
+    turbo: { type: 'boolean' },
+    timeoutMs: { type: 'number', description: 'waitFor: default 5000, max 15000.' },
+    wait: { type: ['boolean', 'string'] },
+    optional: { type: 'boolean', description: 'Not found: skip it and go on.' },
     shape: { type: 'string', enum: ['box', 'circle', 'none'] }, id: { type: 'string' }, ttl: { type: 'number' },
     awaitAnimation: { type: 'boolean' },
-    why: { type: 'string', description: 'Short reason for this step (max 120 chars), shown to the user beside the live cursor, e.g. "Setting where the trip starts." Plain words, no secrets. Give one on steps whose purpose is not obvious.' },
-    probe: { type: 'string', description: 'JS expression evaluated in the page before and after this step. Result includes probe:{before,after,changed}; unchanged means the step had no effect (acted:false, noEffect:true, batch aborts unless optional:true). Use for canvas scenes: e.g. probe element counts/selection via the page\'s own state.' },
-    checkpoint: { type: ['boolean', 'object'], description: 'Capture feedback immediately after this step, inside the batch (true = read with maxChars 4000). Object form: {read?, screenshot?, probe?} with the same shapes as the top-level read/screenshot options. Failures degrade to checkpoint.readError/screenshotError instead of failing the batch.', },
+    why: { type: 'string', description: 'A few plain words for the user beside the cursor, on steps whose purpose is not obvious. No secrets.' },
+    probe: { type: 'string', description: 'JS expression compared before and after the step: unchanged = no effect, and the batch stops.' },
+    checkpoint: { type: ['boolean', 'object'], description: 'true or {read, screenshot, probe}: look right after this step.' },
   },
   required: ['action'],
 };
 // One top-level action takes the same fields as a step: types only here, documented once under steps[].
 const TOP_STEP_PROPS = Object.fromEntries(Object.entries(STEP_SCHEMA.properties).map(([k, v]) => [k, v.type ? { type: v.type } : {}]));
 Object.assign(TOP_STEP_PROPS, {
-  action: { type: 'string', description: 'Run a single action without steps[]: any steps[] action, with that step\'s fields beside it.' },
+  action: { type: 'string', description: 'One action without steps[], its fields (as in steps[]) beside it.' },
   files: { type: 'array', items: { type: 'object' } },
   points: { type: 'array', items: SHORT_TARGET },
   modifiers: { type: 'array', items: { type: 'string' } },
   keys: { type: 'array', items: { type: 'string' } },
-  until: { type: 'string', description: 'waitFor: JS expression polled in the page (~8ms) until truthy; returned as result.value.' },
-  fast: { type: 'boolean', description: 'Turbo for the whole call: skips the hit-test round-trip, cursor animation and human pacing.' },
+  fast: { type: 'boolean', description: 'For the whole call.' },
 });
 const BROWSER_TOOLS = [
   {
     name: 'browser_navigate',
-    description: 'Start here to e2e test, check or try out a web app, or for anything on a web page. Open or navigate the embedded browser (in a chat pane, opens/uses the merged right-panel browser; tabId targets one of its browser tabs — it comes forward only if the user is already on that chat — and newTab:true opens a NEW right-panel tab (in the background unless the user is on that chat), returning its tabId), or trigger back/forward/reload/stop. Pass wait:true to wait for dom-ready (or "load") and read:true to get the page snapshot in one call.',
+    description: 'Start here to e2e test, check or try out a web app, or for anything on a web page. Opens a URL in the browser panel beside the chat, or goes back/forward/reload/stop. Pass read:true to get the page in the same call.',
     inputSchema: {
       type: 'object',
       properties: {
-        paneId: { type: 'string', description: 'Optional; defaults to the current chat pane.' },
-        tabId: { type: 'string', description: 'Chat pane only: right-panel browser tab id ("wt1"…) from list panelBrowser.tabs. Comes forward only if the user is on that chat. Omit for the visible tab.' },
-        newTab: { type: 'boolean', description: 'Chat pane only: open a NEW right-panel browser tab (and navigate it). The result includes its tabId.' },
-        url: { type: 'string', description: 'Absolute http(s) URL (required unless action is set).' },
-        action: { type: 'string', enum: ['back', 'forward', 'reload', 'stop'], description: 'History/reload navigation instead of a new URL.' },
-        wait: { type: ['boolean', 'string'], description: 'true/"dom" waits for dom-ready; "load" waits for did-finish-load.' },
+        paneId: PANE_ID,
+        tabId: TAB_ID,
+        newTab: { type: 'boolean', description: 'Open it in a new tab; its tabId comes back.' },
+        url: { type: 'string', description: 'http(s) URL.' },
+        action: { type: 'string', enum: ['back', 'forward', 'reload', 'stop'], description: 'Only without a url.' },
+        wait: { type: ['boolean', 'string'], description: 'true: until the DOM is ready; "load": until everything is loaded.' },
         timeoutMs: { type: 'number' },
         read: READ_OPTS_SCHEMA,
         screenshot: SCREENSHOT_OPTS_SCHEMA,
@@ -986,57 +1030,60 @@ const BROWSER_TOOLS = [
   },
   {
     name: 'browser_read',
-    description: 'Read a compact live snapshot (viewport {w,h,dpr} in CSS px, scroll, focused element, text (default maxChars 4000 — pass maxChars/offset/full for more), links, controls & canvases with refs, [x,y,w,h] rects in CSS px, states, and <select> options; pierces open shadow DOM). Frames from other sites (consent banners, card forms, embedded logins) are listed under frames[], their controls with refs like f0c1 that click/type accept. links/controls come one per line: `ref [x,y,w,h] text → url` and `ref type [x,y,w,h] "label" name= value= flags`, with same-origin urls relative; act on them with target:{ref}. Pass noText:true, noRects:true, or viewportOnly:true for minimal payloads.',
+    description: 'The whole page as text, with a ref for every link (`l2 text → url`) and control (`c0 type [x,y,w,h] \'label\' value= flags`); act on them with target:{ref}. frames[]: content from other sites (consent banners, card forms), refs like f0c1. Positions [x,y,w,h] in CSS px come only here; the read:true of other tools leaves them out. On a big page, selector or viewportOnly keeps it short. Text is cut at maxChars (4000): offset goes on from there.',
     inputSchema: {
       type: 'object',
       properties: {
-        paneId: { type: 'string', description: 'Optional; defaults to the current chat pane.' },
-        tabId: { type: 'string', description: 'Chat pane only: right-panel browser tab id from list panelBrowser.tabs (comes forward only if the user is on that chat). Omit for the visible tab.' },
-        selector: { type: 'string', description: 'Optional CSS selector to scope the snapshot to a single subtree (much faster on large pages).' },
+        paneId: PANE_ID,
+        tabId: TAB_ID,
+        selector: { type: 'string', description: 'Only this part of the page.' },
         maxChars: { type: 'integer' }, offset: { type: 'integer' }, full: { type: 'boolean' },
         noText: { type: 'boolean' }, noRects: { type: 'boolean' }, shadow: { type: 'boolean' },
         viewportOnly: { type: 'boolean' },
         maxLinks: { type: 'integer' }, maxControls: { type: 'integer' },
-        logs: { type: 'boolean', description: 'Also return logs[]: console output, uncaught errors and failed requests (HTTP 400+ or network error) since the page loaded. Use it when debugging a page.' },
+        logs: { type: 'boolean', description: 'Also logs[]: console output, errors and failed requests since the page loaded, for debugging.' },
       },
     },
     annotations: { title: 'Read browser page', readOnlyHint: true, destructiveHint: false, openWorldHint: true },
   },
   {
     name: 'browser_act',
-    description: 'FEW, BIG CALLS: every call costs you seconds of thinking, the clicks cost milliseconds. Read once, then send the whole sequence you can foresee as steps[] in ONE call (open menu → click its item → fill → confirm → next row), with read:true at the end. A target given as {text}, {label}, {role} or {selector} waits up to 3s for itself to appear, so name the menu item or dialog button a former step will open; refs and coordinates are only good for what is on screen now. No wait steps and no separate read: read/screenshot already wait until the page has settled. Same thing for several rows or items = one call with all of them; in a table type, press Tab, type goes from cell to cell. If a step fails the batch stops there, says which and still shows the page: fix it and send the rest. stillLoading in a result lists requests that had not finished: read again before you conclude something is missing. Drive the embedded browser with real trusted Chromium mouse & keyboard input (isTrusted:true, CSS :hover, setPointerCapture, zoom-accurate, open shadow DOM) and a live Skydive cursor. Run one action or batch 1–100 via steps[]. Mouse: click (left/right/middle, clickCount 1–3, modifiers), dblclick, hover, move, mouseDown, mouseUp, drag (target→to or points[] polyline — for canvas drawing FIRST screenshot the target area and secure a blank working space before the first stroke: canvas apps often restore prior content, so if the page already has drawings/shapes and the task is a fresh creation (not annotate/edit), open a new document or clear it (its New/Clear, or select-all + Delete with a probe verifying the scene/element count reaches 0) or pan/zoom to a screenshot-proven empty region, then re-screenshot and recompute anchors; never paint over existing content to save space, and never clear when the task is to edit/add to existing work — then draw only in a verified-empty sub-area beside it. Keep the drawing clear of UI panels/toolbars occluding the canvas (dismiss the panel or shift the bounding box) and check each drag hit. Then use points[] with endpoints/corners only for straight edges, return to start to close shapes, omit segments/durationMs so strokes auto-compile, and screenshot-verify between strokes; HTML5 DnD auto on draggable), wheel (dx/dy/modifiers for canvas pan & Ctrl+wheel zoom), scroll, zoom (page zoom in/out/reset/percent). modifiers holds any keys around a mouse action (["Space"] + drag). Keyboard: type (target optional — types at caret when focused; delayMs for per-key), paste (paste event with the text; the user clipboard is never touched), press (keys, chords like Ctrl+Shift+z/Mod+a, keys together like w+d; repeat, holdMs), keyDown, keyUp, release. Forms & flow: select, check, back, forward, reload, wait, waitFor (target/gone/enabled/urlContains, or until:"<JS expression polled in the guest ~8ms until truthy; truthy value returns as result.value>"), comment. TURBO: pass fast:true (alias turbo:true) top-level (whole call) or per-step to skip the hit-test pre-flight round-trip, cursor animation, drag pacing/compilation, and hover/input dwells — trusted events still fire in order, just without human pacing; ideal for long deterministic native batches (form fills, board-game moves, repeated clicks) and for waitFor until polls. Pass finish:true on the final step to release held keys/buttons and hide the cursor. Per-step results report dispatched (events sent), hit {tag,label,rect} for point/drag steps, viewport/zoom, and outOfViewport; acted:false with a reason when a point hits nothing or falls outside the viewport. For canvas apps add "probe":"<JS expression>" to a step to verify it actually changed page state (unchanged probe ⇒ acted:false/noEffect and the batch aborts), and/or "checkpoint":{read|screenshot|probe} to capture feedback mid-batch instead of only at the end — never fire long unverified batches on canvas pages. DIAGRAMS: leave 40px+ between boxes (arrows need the room); put text in a box by dblclick on it; draw each arrow once, straight, from border to facing border through empty space, never through text or a box; send zoom/pan (Shift+1, wheel) in its own call, since it invalidates every coordinate you have. On Excalidraw each result has drawing:{problems, elements with their CURRENT [x,y,w,h]}: take coordinates from there, fix every problem, and never report success while problems is non-empty; bad arrows and coordinates used after a zoom are refused before anything is sent. Destructive presses (Delete/Backspace) REQUIRE a probe on the same step so the deletion is verified before/after.',
+    description: `FEW, BIG CALLS: a call costs seconds, a click milliseconds. Read once, then send all you can foresee as steps[] in ONE call (open menu → pick → fill → confirm → next row), for all rows or items, with read:true. Targets by text, label, role or selector wait up to 3s to appear, so name what an earlier step will open; refs and coordinates only fit what is on screen now. No wait steps and no separate read: a read waits until the page has settled. In tables: type, press Tab, type. A failed step stops the batch, says why and still shows the page: fix it and send the rest.
+Answers: done lists the steps; snapshot.onlyChanges = only what is new since your last look, all other refs still work; moved = that many controls changed place; stillLoading = requests not finished: read again before you call something missing.
+Real trusted input. Mouse: click, dblclick, hover, move, drag (target→to, or points[]), wheel (dx/dy), scroll, mouseDown/Up, zoom. Keyboard: type (into target, or where the caret is), paste, press, keyDown/Up, release. Flow: select, check, upload, back, forward, reload, waitFor (target/gone/enabled/urlContains/until:"<JS>"), comment. TURBO: fast:true drops the hit-test and pacing, for long simple batches. finish:true on the last call. Delete/Backspace presses REQUIRE a probe.
+CANVAS: screenshot first and secure a blank working space (new, clear, or pan to an empty region); never paint over existing content, never clear when the task is to edit. Stay clear of toolbars. Verify with probe, checkpoint or a screenshot between strokes. DIAGRAMS: 40px+ between boxes; text goes in by dblclick on the box; each arrow once, straight, from border to facing border through empty space; zoom or pan in a call of its own, it changes every coordinate. Excalidraw answers have drawing:{problems, elements}: take coordinates from there, fix every problem and never report success while problems is non-empty.`,
     inputSchema: {
       type: 'object',
       properties: {
-        paneId: { type: 'string', description: 'Optional; defaults to the current chat pane.' },
-        allowOverlap: { type: 'boolean', description: 'Excalidraw only: turn off the drawing guard. Use only when the user asked for strokes over existing content (annotating, crossing out).' },
+        paneId: PANE_ID,
+        allowOverlap: { type: 'boolean', description: 'Excalidraw: allow strokes over existing content; only when the user asked for that.' },
         ...TOP_STEP_PROPS,
-        steps: { type: 'array', items: STEP_SCHEMA, maxItems: 100, description: 'Batch 1–100 sequential actions in one fast RPC.' },
-        actions: { type: 'array', items: { type: 'object' }, maxItems: 100, description: 'Alias for steps[]: a compact Skydive-style primitive stream, e.g. [{action:"mouse_move",x:842,y:195},{action:"left_click",x:842,y:195},{action:"type",text:"quarterly_report.pdf"},{action:"key",keys:["Return"]},{action:"done"}]. Translated to canonical actions internally; contiguous primitive steps coalesce into one main-process IPC batch.' },
-        tabId: { type: 'string', description: 'Chat pane only: right-panel browser tab id from list panelBrowser.tabs (comes forward only if the user is on that chat). Omit for the visible tab. Results echo tabId.' },
-        paceMs: { type: 'number', description: 'Optional delay (0–2000ms) between batched steps.' },
-        dryRun: { type: 'boolean', description: 'Plan only, dispatch nothing: resolves every step target (position/hit/found) and returns {dryRun:true, ok, plan:[...]}. No cursor animation, no focus theft (measure-only resolves).' },
-        baseRevision: { type: 'integer', description: 'Scene revision from the last browser_read/act result. When provided and the page scene has since changed (revision mismatch), the call refuses with {staleScene:true, revision} instead of acting on stale coordinates — re-observe and retry.' },
+        steps: { type: 'array', items: STEP_SCHEMA, maxItems: 100, description: 'Up to 100 actions, in order.' },
+        actions: { type: 'array', items: { type: 'object' }, maxItems: 100, description: 'Alias for steps[], also takes computer-use style items: {action:"left_click",x,y}.' },
+        tabId: TAB_ID,
+        paceMs: { type: 'number', description: 'Pause between steps.' },
+        dryRun: { type: 'boolean', description: 'Find every target, send nothing.' },
+        baseRevision: { type: 'integer', description: 'revision of your last look: refused if the page has changed since.' },
         read: READ_OPTS_SCHEMA,
         screenshot: SCREENSHOT_OPTS_SCHEMA,
-        readOnError: { type: 'boolean', description: 'A failed step still returns the read/screenshot you asked for; false leaves it out.' },
-        verbose: { type: 'boolean', description: 'Batches omit repeated paneId/via/unchanged url/title per step by default; pass true to include them.' },
-        finish: { type: 'boolean', description: 'Pass true on the last call (or alone, without steps) to release held inputs, clear comments, and fade the cursor.' },
-        summary: { type: 'string', description: 'With finish:true: one short line on the outcome, shown to the user as the cursor leaves, e.g. "Found 4 trains."' },
+        readOnError: { type: 'boolean', description: 'false: no read/screenshot after a failed step.' },
+        verbose: { type: 'boolean', description: 'Every detail of every step (long).' },
+        finish: { type: 'boolean', description: 'Last call: let go of everything and hide the cursor. Works alone.' },
+        summary: { type: 'string', description: 'With finish: the outcome in one short line for the user.' },
       },
     },
     annotations: { title: 'Control browser page', readOnlyHint: false, destructiveHint: false, openWorldHint: true },
   },
   {
     name: 'browser_evaluate',
-    description: 'Evaluate JavaScript in the embedded browser page and return its serialized value (an expression, or statements: the last expression or a return is the value; await works). Circular/deep values capped, bigint/non-finite as strings, Dates tagged. Guest throws surface with their stack; a busy page times out via timeoutMs. It can\'t see pixels of a WebGL canvas and its events are untrusted: for canvas content use browser_screenshot (grid), and for anything that has to look and react repeatedly use browser_run.',
+    description: `Run JavaScript in the page and get its value (an expression, or statements ending in one; await works). It sees no WebGL pixels and its events are untrusted: use browser_screenshot (grid) for canvas content, browser_run to look and react repeatedly.`,
     inputSchema: {
       type: 'object',
       properties: {
-        paneId: { type: 'string', description: 'Optional; defaults to the current chat pane.' },
-        tabId: { type: 'string', description: 'Chat pane only: right-panel browser tab id from list panelBrowser.tabs (comes forward only if the user is on that chat).' },
-        expression: { type: 'string', description: 'JavaScript to evaluate.' },
-        timeoutMs: { type: 'number', description: 'Timeout in ms (default 15000).' },
+        paneId: PANE_ID,
+        tabId: TAB_ID,
+        expression: { type: 'string', description: 'JavaScript.' },
+        timeoutMs: { type: 'number', description: 'Default 15000.' },
       },
       required: ['expression'],
     },
@@ -1044,60 +1091,59 @@ const BROWSER_TOOLS = [
   },
   {
     name: 'browser_run',
-    description: 'Run a script INSIDE the page that can see painted pixels and send trusted keyboard/mouse input, in a loop of milliseconds instead of one tool call per move. Use it for anything that moves by itself or needs many quick reactions: games, WebGL/canvas apps, timing puzzles, live dashboards. code is the body of an async function with `tv` (page globals and DOM are available too):\n'
-      + '- await tv.frame({rect:{x,y,width,height},cols,rows}) reads the screen (any canvas, WebGL included) as a grid of colours: f.at(c,r)→[r,g,b], f.hex(c,r), f.max(c,r) brightness, f.sat(c,r) colourfulness, f.map((rgb,c,r)=>…)→rows, f.text = one string per row with one character per colour. rect is CSS px or a DOM element; without cols/rows you get one cell per pixel.\n'
-      + '- await tv.findGrid({cols,rows}) finds a board of square cells on the screen → {x,y,width,height,cell} (or null), ready for tv.frame({rect,cols,rows}). Never measure a board by hand. Boards can shift or shake: find it again when a read looks wrong.\n'
-      + '- await tv.press("ArrowLeft") or a list tv.press(["ArrowUp","ArrowLeft","Space"],{gapMs,holdMs,repeat}); tv.down(key)/tv.up(key) to hold; tv.type(text)\n'
-      + '- await tv.click(x,y,{button,count,holdMs}) (or a DOM element), tv.move, tv.drag([{x,y},…]), tv.mouseDown/mouseUp, tv.wheel(x,y,dx,dy)\n'
-      + '- await tv.sleep(ms), await tv.until(()=>cond,{timeoutMs}), tv.log(…); return a value to finish.\n'
-      + 'Input resolves once the page has handled it, and the next tv.frame shows its effect. The call answers when the script ends or after waitMs, whichever is first; a longer script keeps playing and you follow it with {runId}. New logs come with every answer.\n'
-      + 'How to win a game: (1) browser_screenshot to see it, dismiss any dialog; (2) rect = await tv.findGrid({cols,rows}) and log tv.frame({rect,cols,rows}).text until it matches the picture; (3) a short run that reads, makes one move, reads again and logs both, to prove reading and keys; (4) a full run: each turn read the board fresh, search all placements/moves in code with a real evaluation, act, then check the result. Treat a frame that no longer looks like the board as paused/over: stop and return instead of playing blind. Solve by algorithm, never by guessing move by move.',
+    description: `Run a script INSIDE the page that sees painted pixels and sends trusted input, in milliseconds per move instead of a tool call. For games, WebGL/canvas apps, timing, live dashboards. code is an async function body with tv (and the page's globals):
+- await tv.frame({rect,cols,rows}): the screen as a grid of colours: f.at(c,r)→[r,g,b], f.hex, f.max (brightness), f.sat, f.map((rgb,c,r)=>…), f.text (a character per colour). rect: CSS px or an element.
+- await tv.findGrid({cols,rows}): finds a board of square cells → rect for tv.frame, or null. Never measure a board by hand; find it again when a read looks wrong.
+- await tv.press("ArrowLeft" or a list, {gapMs,holdMs,repeat}), tv.down/up(key), tv.type(text), tv.click(x,y or element,{button,count,holdMs}), tv.move, tv.drag([{x,y},…]), tv.mouseDown/mouseUp, tv.wheel(x,y,dx,dy)
+- await tv.sleep(ms), tv.until(()=>cond,{timeoutMs}), tv.log(…); return a value to finish.
+Input resolves once the page has handled it. A script longer than waitMs keeps playing: follow it with {runId}.
+Games: (1) screenshot, dismiss dialogs; (2) findGrid and log frame.text until it matches the picture; (3) a short run that makes one move and logs before and after; (4) the full run: read the board fresh each turn, search the moves in code, act, check. A frame that no longer looks like the board means paused or over: stop and return.`,
     inputSchema: {
       type: 'object',
       properties: {
-        paneId: { type: 'string', description: 'Optional; defaults to the current chat pane.' },
-        tabId: { type: 'string', description: 'Chat pane only: right-panel browser tab id from list panelBrowser.tabs.' },
-        code: { type: 'string', description: 'Body of an async function that gets `tv`. Starts a run; one at a time per page.' },
-        maxMs: { type: 'integer', description: 'Stop the script after this long (100–600000, default 60000).' },
-        waitMs: { type: 'integer', description: 'Answer after at most this long even if it is still running (0–80000, default 25000).' },
-        runId: { type: 'string', description: 'A run still going: wait for it and get its new logs, instead of starting one.' },
+        paneId: PANE_ID,
+        tabId: TAB_ID,
+        code: { type: 'string', description: 'Body of an async function that gets tv. One run at a time per page.' },
+        maxMs: { type: 'integer', description: 'Stop it after this long (default 60000, max 600000).' },
+        waitMs: { type: 'integer', description: 'Answer after this long even if it still runs (default 25000, max 80000).' },
+        runId: { type: 'string', description: 'Follow this run instead of starting one.' },
         stop: { type: 'boolean', description: 'With runId: end it.' },
-        screenshot: { ...SCREENSHOT_OPTS_SCHEMA, description: 'true or browser_screenshot options: attach a screenshot taken when the call answers.' },
+        screenshot: { ...SCREENSHOT_OPTS_SCHEMA, description: 'true or browser_screenshot options: a picture when the call answers.' },
       },
     },
     annotations: { title: 'Run a script on the page', readOnlyHint: false, destructiveHint: false, openWorldHint: true },
   },
   {
     name: 'browser_screenshot',
-    description: 'Capture a screenshot image of the embedded browser page (great for inspecting canvases, diagrams, icons, and layouts). Also saves a copy to disk and returns its path as savedTo. It stays inside the folded steps; pass show:true to put the picture in your reply, only when the user asked for a screenshot or the result is something to look at (a drawing, a design). Never for your own checks. Returns an image block plus coords metadata {viewport (full CSS size), image {w,h}, scale (image px per CSS px: normally 1 for a full page; divide image pixels by it, and add rect.x/y when clipped, to get act coordinates), zoom, dpr?, rect? (CSS clip when clipped), savedTo?}.',
+    description: `A picture of the page, for canvases, drawings and layout; for text and controls browser_read is far cheaper. show:true puts it in your reply: only when the user asked for a screenshot or the result is something to look at, never for your own checks. clickAt says how to turn a position in the picture into x,y (missing: they are the same).`,
     inputSchema: {
       type: 'object',
       properties: {
-        paneId: { type: 'string', description: 'Optional; defaults to the current chat pane.' },
-        tabId: { type: 'string', description: 'Chat pane only: right-panel browser tab id from list panelBrowser.tabs (comes forward only if the user is on that chat).' },
-        format: { type: 'string', enum: ['jpeg', 'png'], description: 'Image format (default jpeg).' },
-        quality: { type: 'integer', description: 'JPEG quality 10–100 (default 65).' },
-        maxWidth: { type: 'integer', description: 'Max image width in px 100–2560. Default: one image pixel per CSS pixel (up to 1440 wide), so a position in the picture is the position to click.' },
+        paneId: PANE_ID,
+        tabId: TAB_ID,
+        format: { type: 'string', enum: ['jpeg', 'png'], description: 'Default jpeg.' },
+        quality: { type: 'integer', description: '10–100, default 65.' },
+        maxWidth: { type: 'integer', description: '100–2560; default up to 1440. Smaller costs fewer tokens.' },
         rect: RECT_SCHEMA,
-        grid: { type: 'object', description: 'Read the page (or rect) as cols×rows cells and return text instead of an image: grid.rows has one character per cell ("." = most common colour) and grid.palette the colour of each character. Exact where a picture is guesswork: game boards, pixel art, heatmaps.',
-          properties: { cols: { type: 'integer' }, rows: { type: 'integer' }, rect: RECT_SCHEMA, tolerance: { type: 'integer', description: 'Colours this close (0–255, default 28) share a character.' }, sample: { type: 'number', description: 'Share of each cell that is averaged, from its middle (0.05–1, default 0.5).' } }, required: ['cols', 'rows'] },
-        sinceHash: { type: 'string', description: 'Hash from the previous screenshot of this page; when the new frame is byte-identical, returns {unchanged:true,hash} with no image payload instead of re-sending pixels.' },
-        maxBytes: { type: 'integer', description: 'Optional JPEG byte budget (1024–10485760): when exceeded, re-encode at 3/4 size (max 3 rounds) until under budget. Coordinates/scale always describe the returned image.' },
-        show: { type: 'boolean', description: 'true: show this picture to the user in the reply (default false).' },
-        save: { type: 'boolean', description: 'Save a copy to disk and return savedTo (default true).' },
+        grid: { type: 'object', description: 'Text instead of a picture: cols×rows cells, one character per colour (grid.palette). Exact, for boards, pixel art, heatmaps.',
+          properties: { cols: { type: 'integer' }, rows: { type: 'integer' }, rect: RECT_SCHEMA, tolerance: { type: 'integer', description: 'How close colours may be to share a character (default 28).' }, sample: { type: 'number' } }, required: ['cols', 'rows'] },
+        sinceHash: { type: 'string', description: 'hash of your last screenshot: no picture if nothing changed.' },
+        maxBytes: { type: 'integer', description: 'Shrink the JPEG to fit.' },
+        show: { type: 'boolean', description: 'Show it to the user in the reply.' },
+        save: { type: 'boolean', description: 'Save a copy, path in savedTo (default true).' },
       },
     },
     annotations: { title: 'Screenshot browser page', readOnlyHint: true, destructiveHint: false, openWorldHint: true },
   },
   {
     name: 'browser_close_tab',
-    description: 'Remove tab(s) from a chat pane\'s right panel (the tab strip beside the conversation): one browser tab by tabId (from list panelBrowser.tabs), the visible browser tab when tabId is omitted, or every tab in the right panel with all:true (browser, file and diff tabs, plus side-chat tabs leave the strip; the side chats themselves stay in the tray). Works in the background — it never switches the user\'s workspace or tab. Returns the closed tab ids and the tabs that remain.',
+    description: `Close a tab of the chat's right panel: tabId, or the visible browser tab, or all:true for every tab there. Returns the tabs that remain.`,
     inputSchema: {
       type: 'object',
       properties: {
-        paneId: { type: 'string', description: 'Optional; defaults to the current chat pane.' },
-        tabId: { type: 'string', description: 'Chat pane only: right-panel tab id from list panelBrowser.tabs ("wt1"…), or a side-chat tab id in the strip. Omit to close the visible browser tab.' },
-        all: { type: 'boolean', description: 'Remove every tab in the right panel (browser, file, diff and side-chat strip tabs).' },
+        paneId: PANE_ID,
+        tabId: TAB_ID,
+        all: { type: 'boolean', description: 'Every tab in the right panel.' },
       },
     },
     annotations: { title: 'Close right-panel tab', readOnlyHint: false, destructiveHint: true, openWorldHint: true },
@@ -1192,9 +1238,9 @@ function withTip(tool, args, res) {
   if (!res || typeof res !== 'object' || !['read', 'act', 'navigate', 'run'].includes(tool)) return res;
   smallCalls = tool === 'act' && (args.steps || args.actions || []).filter(s => s?.action !== 'wait').length > 5 ? 0 : smallCalls + 1;
   if (args.finish || smallCalls % 6 !== (BROWSER_ONLY ? 4 : 1)) return res;
-  const batch = 'send everything left that you can foresee, for all rows and items, as ONE browser_act steps[] with read:true. Targets by text/label/role wait to appear, so menus and dialogs need no call of their own and no wait steps.';
-  return { tip: BROWSER_ONLY ? `Several small calls in a row, seconds each: ${batch}`
-    : `Each call here costs seconds, more the longer this chat is. Still more than about 5 calls to go? Hand the job over with delegate_task {harness: yours, browser: true, prompt: the goal, every value, the URL} (about 3x faster per step in a long chat). Else ${batch}`, ...res };
+  const batch = 'send all that is left as ONE browser_act steps[] with read:true; targets by text/label/role wait to appear.';
+  return { tip: BROWSER_ONLY ? `Many small calls: ${batch}`
+    : `More than about 5 calls to go? delegate_task {harness: yours, browser: true, prompt: the goal, every value, the URL} is about 3x faster and keeps this chat small. Else ${batch}`, ...res };
 }
 const initializeResult = protocolVersion => ({ protocolVersion: protocolVersion || '2025-06-18', capabilities: { tools: {} },
   serverInfo: { name: 'terminalvibe', version: '1.0.0' }, instructions: BROWSER_ONLY ? '' : (skillDir() ? INSTRUCTIONS + '\n\n' : '') + OPENUI_BRIEF });
@@ -1233,6 +1279,13 @@ async function handle(msg) {
     try {
       const tool = BROWSER_TOOL_MAP[params.name];
       let args = params.arguments || {};
+      // A URL says where to go; an action filled in beside it would win and go somewhere else.
+      if (tool === 'navigate' && args.url && args.action) args = { ...args, action: undefined };
+      // A comment without a place is only a remark: not worth failing the whole call.
+      if (tool === 'act') for (const k of ['steps', 'actions']) if (Array.isArray(args[k])) {
+        const kept = args[k].filter(s => s?.action !== 'comment' || (s.target && Object.keys(s.target).length) || Number.isFinite(s.x));
+        if (kept.length || args.finish) args = { ...args, [k]: kept };
+      }
       // finish:true on its own is a whole call.
       if (tool === 'act' && args.finish === true && !args.action && !args.steps?.length && !args.actions?.length) args = { ...args, steps: undefined, actions: undefined, action: 'release' };
       const show = tool === 'screenshot' && args.show === true;
@@ -1242,12 +1295,12 @@ async function handle(msg) {
       let res = tool === 'act' ? await refuseBadDrawing(args) : null;
       if (!res) {
         res = compactResult(tool, await callBrowserTool(tool, args), args.verbose, tool === 'read' ? args : args.read);
-        res = withTip(tool, args, res);
         if (['act', 'screenshot'].includes(tool)) res = await withDrawing(args, res);
+        res = withTip(tool, args, lean(tool, args, res));
       }
       if (actPaneId) inFlightBrowserActs.delete(id);
       if (params.name === 'browser_screenshot' && res && typeof res.data === 'string' && typeof res.mimeType === 'string') {
-        const { data, mimeType, ...meta } = res;
+        const { data, mimeType, paneId, type, via, ...meta } = res;
         // Not one image pixel per CSS pixel: spell out how to get from the picture to a click.
         const at = v => `${meta.scale === 1 ? v : `${v} / ${meta.scale}`}${meta.rect ? ` + ${meta.rect[v]}` : ''}`;
         if (meta.scale !== 1 || meta.rect) meta.clickAt = `x = ${at('x')}, y = ${at('y')} (x, y = position in this picture)`;
@@ -1258,7 +1311,7 @@ async function handle(msg) {
         const { data, mimeType, ...shotMeta } = res.screenshot;
         const shotOpts = params.arguments?.screenshot;
         const savedTo = shotOpts && typeof shotOpts === 'object' && shotOpts.save === true
-          ? await saveScreenshotImage(data, mimeType, res.paneId || params.arguments?.paneId) : null;
+          ? await saveScreenshotImage(data, mimeType, params.arguments?.paneId || process.env.TERMINALVIBE_PANE_ID) : null;
         return send({ id, result: { content: [{ type: 'image', data, mimeType }, { type: 'text', text: JSON.stringify({ ...res, screenshot: { ...shotMeta, ...(savedTo ? { savedTo } : {}) } }) }], isError: false } });
       }
       return send({ id, result: { content: [{ type: 'text', text: JSON.stringify(res) }], isError: false } });
@@ -1368,4 +1421,4 @@ if (require.main === module) {
   process.on('SIGINT', quit);
 }
 
-module.exports = { frontReplies, subagentRules, chatRuns, stopRun, delegateKey, childArgs, browserChild, listModels, normalizeModel, OPENUI_BRIEF, ORCHESTRATION_INSTRUCTIONS: INSTRUCTIONS, saveScreenshotImage, compactResult, scriptBody, evalExpression, prepareBrowserArgs, callBrowserTool };
+module.exports = { frontReplies, subagentRules, chatRuns, stopRun, delegateKey, childArgs, browserChild, listModels, normalizeModel, lean, OPENUI_BRIEF, ORCHESTRATION_INSTRUCTIONS: INSTRUCTIONS, saveScreenshotImage, compactResult, scriptBody, evalExpression, prepareBrowserArgs, callBrowserTool };

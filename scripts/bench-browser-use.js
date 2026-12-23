@@ -57,6 +57,10 @@ const ANSWERS = [
   ['dropdown loads the next one, 400 ms', '', 'sel.onchange=()=>api(400).then(done)', { action: 'select', target: { selector: '#sel' }, value: 'b' }],
   ['custom dropdown: click, type, Enter', '', 'let typed="";cb.onkeydown=e=>{if(e.key==="Enter"&&typed==="port")done();else typed+=e.key}', { steps: [{ action: 'click', target: { selector: '#cb' } }, { action: 'type', text: 'port' }, { action: 'press', key: 'Enter' }] }],
   ['step 2 fails: page shown all the same', 'done()', '', { steps: [{ action: 'click', target: { selector: '#b' } }, { action: 'waitFor', target: { text: 'Nope' }, timeoutMs: 300 }] }],
+  ['search, then a waitFor that is already true', '', 'q.oninput=()=>setTimeout(()=>api(400).then(done),250)', { steps: [{ action: 'type', target: { selector: '#q' }, text: 'lamp' }, { action: 'waitFor', until: 'document.body.innerText.length>0' }] }],
+  ['select an option that is still loading', '', 'sel.onchange=()=>done();b.onclick=()=>api(500).then(()=>sel.add(new Option("Rabat","r")))', { steps: [{ action: 'click', target: { selector: '#b' } }, { action: 'select', target: { selector: '#sel' }, label: 'Rabat' }] }],
+  ['icon button asked for by its label as text', '', 'b.textContent="+";b.setAttribute("aria-label","Add lamp");b.onclick=done', { action: 'click', target: { text: 'Add lamp' } }],
+  ['a comment without a place in the batch', 'done()', '', { steps: [{ action: 'comment', text: 'now' }, { action: 'click', target: { selector: '#b' } }] }],
   ['list loads more on scroll, 500 ms', '', 'document.body.style.height="3000px";let once=0;addEventListener("scroll",()=>{once++||api(500).then(done)})', { action: 'wheel', target: { selector: '#out' }, dy: 600 }],
 ];
 const ANSWER_PAGE = i => `<!doctype html><title>Answers</title><button id="b">Go</button><p id="out">waiting</p><p id="clock">0</p><div id="cb" role="combobox" tabindex="0">Choose</div><input id="q"><select id="sel"><option value="a">A<option value="b">B</select><script>
@@ -198,7 +202,7 @@ function mcpClient(env) {
     await bench('click link + waitFor + read', async i => { const r = await act({ steps: [{ action: 'click', target: { selector: '#next' } }, { action: 'waitFor', urlContains: (N + i) % 2 ? '/page1' : '/page2' }], read: true }); return r; }, null, { before: () => t('browser_navigate', { url: `${base}/page${N % 2 ? 2 : 1}`, wait: 'load' }) });
     // Four panes in a grid share the work: nearly all of it is waiting for the pages' own delays.
     if (only.split(',').some(o => 'first read'.includes(o)) && !argv.includes('--no-first')) {
-      const FN = Number(opt('--first-n', 3)), cases = ANSWERS.map((c, k) => ({ c, k })).filter(({ c }) => c[0].includes(opt('--case', '')));
+      const FN = Number(opt('--first-n', 3)), cases = ANSWERS.map((c, k) => ({ c, k })).filter(({ c }) => new RegExp(opt('--case', '')).test(c[0]));
       const page = i => ({ name: 'a' + i, type: 'browser', url: base + '/page1' }), two = i => ({ split: 'column', children: [page(i), page(i + 1)] });
       const panes = (await rpc('launch', { name: 'answers', layout: { split: 'row', children: [two(0), two(2)] } })).launches.map(l => l.id);
       let next = 0, trial = 0;
@@ -209,9 +213,9 @@ function mcpClient(env) {
           for (let i = 0; i < FN; i++) {
             const n = ++trial;
             await t('browser_navigate', { paneId, url: `${base}/answers?i=${job.k}&n=${n}`, wait: 'load' });
-            const t0 = Date.now(), r = await act({ ...(job.c[3] || { action: 'click', target: { selector: '#b' } }), paneId, read: true });
+            const t0 = Date.now(), r = await act({ ...(job.c[3] || { action: 'click', target: { selector: '#b' } }), paneId, read: true }).catch(err => ({ failed: err.message }));
             ms.push(Date.now() - t0);
-            if (JSON.stringify(r.snapshot || '').includes('DONE-' + n)) right++;
+            if (JSON.stringify(r.snapshot || '').includes('DONE-' + n)) right++; else if (argv.includes('--why')) console.log(job.c[0], JSON.stringify(r).slice(0, 700));
           }
           ms.sort((a, b) => a - b);
           rows.push({ name: 'first read: ' + job.c[0], k: job.k, right, of: FN, median: ms[FN >> 1] });

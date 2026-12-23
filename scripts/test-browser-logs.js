@@ -37,6 +37,15 @@ app.whenReady().then(async () => {
   assert.deepEqual(await netIdle(wc, { since, maxMs: 3000 }), { waited: true, pending: [] });
   assert(Date.now() - since >= 350, 'it did not wait for the answer');
 
+  // A click that reaches the page late (a busy machine), with a clock ticking: the read still comes after it.
+  await wc.executeJavaScript(`window.clicks = 0; document.body.innerHTML = '<button style="position:fixed;inset:0" onclick="clicks++">Go</button><p id="clock"></p>'; window.tick = setInterval(() => { clock.textContent = Date.now(); }, 20);
+    (${require('../browser-act').toString()})(document, { phase: 'hitTest', points: [], watch: 1 }).then(() => 0)`);
+  const settled = wc.executeJavaScript('__tvSettle({ quiet: true, ups: 1 }).then(() => clicks)');
+  await new Promise(r => setTimeout(r, 150));
+  for (const type of ['mouseMove', 'mouseDown', 'mouseUp']) wc.sendInputEvent({ type, x: 20, y: 20, button: 'left', clickCount: 1 });
+  assert.equal(await settled, 1, 'the page was read before it had the click');
+  await wc.executeJavaScript('clearInterval(tick); __tvSettle.unwatch(); document.body.innerHTML = ""; 0');
+
   await win.webContents.executeJavaScript(`fetch('/missing-host').then(() => 0)`);
   assert.deepEqual(await run(''), { logs: [] }, 'a clean page has no logs, and the app\'s own requests stay out');
 
