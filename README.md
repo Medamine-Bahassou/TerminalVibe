@@ -103,6 +103,7 @@ See the [chat guide](docs/chat.md) for session handoff, forks, interactive repli
 ### Preview and debug in the built-in browser
 
 - **Keep the preview near the code.** Open a browser tab in any split. Use the address bar to search or navigate, or find a site in browser history. Open local PDFs and images in the built-in viewers.
+- **Ask the browser.** Press `Ctrl+Space` on a page, or the spark button beside the address, and type what you want: "add the cheapest lamp to my cart", "which story here has the most comments?". It starts within a second or two, shows each step, and you can steer it or stop it with `Esc` at any time. Needs Claude Code.
 - **Let an agent test the page.** Chat agents can open your app in a browser tab, click through a flow, read the page and its console errors, and take screenshots while you watch.
 - **Point at an element.** Pick an element on the page to copy it as a prompt for your agent.
 - **Inspect the page.** Press `F12` to dock DevTools below or beside the page, or open them in their own window.

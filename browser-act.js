@@ -240,6 +240,7 @@
       return el.type === 'password' || el.type === 'file' ? '' : clean(el.value || '');
     };
     const INTERACTIVE = 'a[href],button,input,textarea,select,[role="button"],[role="link"],[role="tab"],[role="menuitem"],[role="option"],[role="checkbox"],[role="radio"],[role="switch"],[role="combobox"],[role="listbox"],[role="slider"],[role="textbox"],summary,[contenteditable="true"],[tabindex]:not([tabindex="-1"])';
+    const LEAF = 'a[href],button,input,textarea,select,summary,[role="button"],[role="link"],[role="tab"],[role="menuitem"],[role="option"],[role="checkbox"],[role="radio"],[role="switch"]'; // one thing, clicked as a whole
     const SKIP_TAGS = { SCRIPT: 1, STYLE: 1, NOSCRIPT: 1, SVG: 1, PATH: 1, TEMPLATE: 1, META: 1, LINK: 1, HEAD: 1 };
     const NON_TEXT_INPUTS = { password: 1, file: 1, checkbox: 1, radio: 1, hidden: 1, submit: 1, button: 1, reset: 1, image: 1 };
     const SPECIAL_VALUE_INPUTS = { range: 1, color: 1, date: 1, time: 1, 'datetime-local': 1, month: 1, week: 1 };
@@ -812,7 +813,7 @@
             if (allHits.length > nth) return allHits[nth];
           } else {
             if (isExact) return el;
-            if (!loose) loose = el;
+            if (!loose || loose.contains(el)) loose = el; // the option, not the list box around it
           }
         }
       }
@@ -940,6 +941,12 @@
         if (!el) {
           for (const sr of getShadowRoots()) { el = sr.querySelector(`[data-tv-ref="${t.ref}"]`); if (el) break; }
         }
+        // Redrawn since the read: the one element that looks the same, when it was the only one of its kind (browser-snapshot.js).
+        const was = !el && win.__tvSigs?.get(t.ref);
+        if (was?.only) {
+          const same = [doc, ...getShadowRoots()].flatMap(r => [...r.querySelectorAll(was.sig.slice(0, was.sig.indexOf('|')))]).filter(e => win.__tvSigOf(e) === was.sig && visible(e));
+          if (same.length === 1) el = same[0];
+        }
         return el && visible(el) ? { el, offset } : { error: `No visible element with ref ${t.ref}; read the pane again for fresh refs` };
       }
       if (t.selector) {
@@ -958,7 +965,8 @@
         const textOf = el => clean(el.textContent || el.value || el.getAttribute?.('aria-label') || el.alt || '');
         const light = pickInteractive(textOf, needle, fastText, nth, exact, [doc]) || findByTextFallback(needle, nth, exact, [doc]);
         const el = light || (getShadowRoots().length ? (pickInteractive(textOf, needle, fastText, nth, exact, [doc, ...getShadowRoots()]) || findByTextFallback(needle, nth, exact, [doc, ...getShadowRoots()])) : null);
-        if (el) return { el, offset };
+        // A list box or a focusable region holds the text somewhere: its middle would be another option.
+        if (el) return { el: el.matches(INTERACTIVE) && !el.matches(LEAF) && findByTextFallback(needle, null, exact, [el]) || el, offset };
         // A read shows an icon button by its label, so agents ask for that as text. Only the whole label counts: a part
         // of one would win over the menu item that is about to appear.
         const named = act.gone ? {} : resolveTarget({ label: needle, exact: true, nth: t.nth, offset: t.offset });

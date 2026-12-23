@@ -37,6 +37,14 @@ const { childArgs, browserChild, normalizeModel, listModels, compactResult, lean
   // lean: a step that worked is one line, trouble keeps its details, positions only where they are needed.
   const page = { paneId: 'p', type: 'browser', accessible: true, url: 'u', title: 'T', revision: 4, viewport: { w: 800, h: 600, dpr: 1 }, scroll: { x: 0, y: 0, w: 800, h: 600 }, text: 'Hi', totalChars: 2, links: [], focused: { tag: 'input', ref: 'c0' },
     controls: ['c0 text [1,2,3,4] "Name" value="O\'Hara"', 'c1 canvas [0,9,300,200]'] };
+  // The page as one text: whole the first time, then only what changed; a look in the middle of a batch does not move the mark.
+  const look = (outline, extra) => ({ paneId: 'q', url: 'https://a.test/x', title: 'T', readyState: 'complete', links: [], controls: [], text: '', outline, ...extra });
+  assert.equal(compactResult('read', look('# Lamps\nOslo [c1 Add]\nBergen [c2 "Add"]\nTurku [c3 Add]\nCart: 0')).page, "# Lamps\nOslo [c1 Add]\nBergen [c2 'Add']\nTurku [c3 Add]\nCart: 0");
+  const acted = compactResult('act', { paneId: 'q', ok: true, results: [{ ...step, checkpoint: { snapshot: look('# Lamps\nOslo [c1 Add]\nBergen [c2 "Add"]\nTurku [c3 Add]\nCart: 1') } }], snapshot: look('# Lamps\nOslo [c1 Add]\nBergen [c2 "Add"]\nTurku [c3 Add]\nCart: 2') });
+  assert.match(acted.results[0].checkpoint.snapshot.changes, /\+ Cart: 1\n?/); assert.match(acted.snapshot.changes, /\+ Cart: 2/); assert.match(acted.snapshot.changes, /- Cart: 0/);
+  assert(acted.snapshot.page === undefined && !('links' in acted.snapshot));
+  assert.equal(compactResult('read', look('Bergen [c2 Add]', { found: 1 }), false, { find: 'bergen' }).page, 'Bergen [c2 Add]');
+  assert.equal(compactResult('act', { paneId: 'q', ok: true, results: [], snapshot: look('# Lamps\nOslo [c1 Add]\nBergen [c2 "Add"]\nTurku [c3 Add]\nCart: 2') }).snapshot.changes, 'none');
   const ok = lean('act', {}, { paneId: 'p', ok: true, count: 3, total: 3, revision: 3, url: 'u', title: '', timings: {}, results: [step, { action: 'select', acted: true, selected: [{ label: 'Rabat' }] }, { action: 'drag', acted: true, stroke: { count: 9 } }], snapshot: page });
   assert.deepEqual(ok, { ok: true, done: "click button 'Go'; select → Rabat; drag", snapshot: { url: 'u', title: 'T', revision: 4, text: 'Hi', viewport: '800x600', focused: 'c0', controls: ["c0 text 'Name' value=\"O'Hara\"", 'c1 canvas [0,9,300,200]'] } });
   const bad = lean('act', {}, { ok: false, count: 2, total: 5, failedIndex: 1, reason: 'r', results: [step, { ...missed, coveredBy: { tag: 'div' } }] });

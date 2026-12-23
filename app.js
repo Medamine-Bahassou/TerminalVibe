@@ -448,6 +448,7 @@
     usageLimits: { ctrl: true, shift: true, key: 'U', label: 'Ctrl+Shift+U' },
     streamerMode: { ctrl: false, shift: false, alt: false, meta: false, key: '', label: '' },
     dictation: { ctrl: true, alt: true, key: 'M', label: 'Ctrl+Alt+M' },
+    askBrowser: { ctrl: true, key: 'Space', label: 'Ctrl+Space' },
   };
   // Shortcut → the button it clicks (also drives the tooltips).
   const BUTTON_SHORTCUTS = { taskManager: 'btn-servers', threads: 'btn-threads', pullRequests: 'ts-pulls', issues: 'ts-issues', usageLimits: 'ts-usage' };
@@ -465,6 +466,7 @@
     taskManager: 'Task manager', threads: 'Threads sidebar', pullRequests: 'Pull requests', issues: 'Issues', usageLimits: 'Usage limits',
     streamerMode: 'Toggle streamer mode',
     dictation: 'Toggle dictation (mic)',
+    askBrowser: 'Ask the browser (in a browser tab)',
   };
 
   // Alt+N → jump to the workspace at sidebar position N (top-to-bottom order,
@@ -8534,7 +8536,16 @@
         toolbar.appendChild(btnFwd);
         toolbar.appendChild(btnReload);
         toolbar.appendChild(urlInput);
+        const btnAsk = document.createElement('button');
+        btnAsk.type = 'button';
+        btnAsk.className = 'browser-btn browser-ask';
+        btnAsk.dataset.tip = `Ask the browser${customShortcuts.askBrowser?.key ? ` (${formatKeyCombo(customShortcuts.askBrowser)})` : ''}`;
+        btnAsk.setAttribute('aria-label', 'Ask the browser');
+        btnAsk.innerHTML = '<i class="ph ph-sparkle" aria-hidden="true"></i>';
+        btnAsk.addEventListener('click', () => entry._askPilot?.());
+
         toolbar.appendChild(btnZoom);
+        toolbar.appendChild(btnAsk);
         toolbar.appendChild(btnOpenExt);
         // DevTools are desktop only: browser mode's iframe has none,
         // so there History stays a plain button instead of the ⋮ menu.
@@ -8661,6 +8672,7 @@
         entry.browserContainer = bc;
         entry._pageView = pageView;
         attachAgentCursor(contentWrap, entry);
+        btnAsk.hidden = !attachPilotBar(contentWrap, entry, () => ({ paneId: entry.id }));
         // Desktop only: browser mode's iframe has no zoom level, so the indicator stays hidden there.
         // Keep remote web pages at >= 1040px CSS viewport width when the pane is narrower (split/floating/sidebar)
         // so desktop sites (e.g. Kick.com's 1024px breakpoint) keep keyboard shortcuts enabled and avoid
@@ -17054,10 +17066,88 @@
   // above the surface so the user watches the AI glide to its target with a tapered comet trail,
   // a card saying what it does and why, and pinned annotations (nothing drawn on the target).
   // The logo of the agent driving a page: the calling pane's, else that of the pane the page belongs to.
-  function agentCardIcon(callerId, owner) {
+  function agentCardIcon(callerId, owner, as) {
     const t = (callerId && findTermById(callerId)?.term) || owner;
-    const h = harnessOf(t?._sdk?.harness || t?._chatCfg?.harness || _tabAgent.get(t?.id));
+    const h = harnessOf(as || t?._sdk?.harness || t?._chatCfg?.harness || _tabAgent.get(t?.id));
     return h ? procIconHtml(h.bin || h.id, 'ph-robot') : '';
+  }
+  // ── Ask the browser (Ctrl+Space, or the spark beside the address) ──
+  // Type what you want; the pilot (electron/browser-pilot.js) does it on this page. The bar stays usable while it
+  // works: Enter then steers it at once, Escape stops it. target(): { paneId, tabId } of the page.
+  const pilotBars = new Set();
+  const pilotKey = t => `${t.paneId}/${t.tabId || ''}`;
+  function attachPilotBar(container, host, target) {
+    let bar = null, input, talk, asked, says, sendBtn, busy = false, open = 0;
+    const can = typeof window.electronAPI?.browserPilot === 'function';
+    const pilot = (op, text) => window.electronAPI.browserPilot(op, target(), text);
+    const plain = s => String(s || '').replace(/\*\*|`/g, '').trim();
+    const say = (text, kind = '') => { says.textContent = plain(text); says.dataset.kind = kind; talk.hidden = false; };
+    const sync = () => {
+      bar.classList.toggle('working', busy);
+      const stop = busy && !input.value.trim(), tip = stop ? 'Stop (Esc)' : busy ? 'Steer (Enter)' : 'Send (Enter)';
+      sendBtn.innerHTML = `<i class="ph ${stop ? 'ph-stop-circle' : 'ph-arrow-up'}" aria-hidden="true"></i>`;
+      sendBtn.dataset.tip = tip; sendBtn.setAttribute('aria-label', tip.replace(/ \(.*/, ''));
+      sendBtn.disabled = !busy && !input.value.trim();
+    };
+    const run = async text => {
+      text = text.trim();
+      if (!text) return;
+      input.value = '';
+      host._handBack?.(); // asking it to act is handing the page back
+      asked.textContent = text;
+      say(busy ? 'Changing course' : 'Looking at the page', 'live');
+      busy = true; open++; sync();
+      const r = await pilot('say', text).catch(err => ({ ok: false, report: err.message }));
+      busy = --open > 0; sync();
+      if (busy || r.steered) return; // steered: the call that is already running brings the answer
+      say(r.stopped ? 'Stopped' : r.takeover ? 'You have control. Ask again when I should go on.' : r.report || 'Done', r.ok ? 'ok' : r.stopped || r.takeover ? '' : 'bad');
+    };
+    const PLACEHOLDER = 'Ask the browser';
+    const close = () => {
+      bar.hidden = true;
+      try { container.querySelector('webview')?.focus(); } catch {} // focus() throws on an unattached guest
+    };
+    const build = () => {
+      bar = document.createElement('div');
+      bar.className = 'pilot-bar'; bar.setAttribute('role', 'group'); bar.setAttribute('aria-label', 'Ask the browser');
+      bar.innerHTML = '<div class="pilot-talk" hidden><p class="pilot-asked"></p><p class="pilot-says" aria-live="polite"></p></div>'
+        + `<form class="pilot-form"><i class="ph ph-sparkle pilot-mark" aria-hidden="true"></i><input type="text" aria-label="${PLACEHOLDER}" placeholder="${PLACEHOLDER}" spellcheck="false" autocomplete="off">`
+        + '<button type="submit" class="pilot-send"></button></form>';
+      container.append(bar);
+      input = bar.querySelector('input'); talk = bar.querySelector('.pilot-talk'); asked = bar.querySelector('.pilot-asked'); says = bar.querySelector('.pilot-says');
+      sendBtn = bar.querySelector('.pilot-send');
+      input.addEventListener('input', sync);
+      bar.querySelector('form').addEventListener('submit', e => { e.preventDefault(); if (input.value.trim()) void run(input.value); else if (busy) void pilot('stop'); });
+      bar.addEventListener('keydown', e => {
+        if (e.key !== 'Escape') return;
+        e.preventDefault(); e.stopPropagation();
+        if (busy) void pilot('stop'); else close();
+      });
+      bar.event = ev => { if (busy && ev.text) say(ev.text, 'live'); };
+      sync();
+    };
+    host._askPilot = () => {
+      if (!can) return false;
+      if (!bar) build();
+      if (!bar.hidden && bar.contains(document.activeElement) && !busy) { close(); return true; }
+      bar.hidden = false;
+      input.focus({ preventScroll: true }); input.select();
+      void pilot('warm').then(r => { if (r?.ok === false) say(r.report, 'bad'); }); // up and running before you have finished typing
+      return true;
+    };
+    const entry = { key: () => pilotKey(target()), event: ev => bar?.event(ev), alive: () => container.isConnected };
+    pilotBars.add(entry);
+    return can;
+  }
+  window.electronAPI?.onBrowserPilot?.((target, ev) => {
+    for (const b of pilotBars) if (b.key() === pilotKey(target)) b.event(ev); else if (!b.alive()) pilotBars.delete(b);
+  });
+  // The page in front of the user: a browser tab, or the page beside a chat.
+  function askBrowserHere() {
+    const t = activeTerminal();
+    if (t?.type === 'browser') return !!t._askPilot?.();
+    const page = t?.threadHistory && typeof chatPanelWebPage === 'function' ? chatPanelWebPage(t) : null;
+    return !!page && !page.hidden && !!page._askPilot?.();
   }
   function attachAgentCursor(container, host) {
     const gradId = `tv-trail-g-${++agentCursorLayerSeq}`;
@@ -17218,9 +17308,9 @@
     agentLockEl.querySelector('.tv-take-btn').addEventListener('click', takeControl);
     agentTakeoverEl.querySelector('.browser-agent-lock-btn').addEventListener('click', e => {
       e.stopPropagation();
-      host._tvTakeover = false;
-      refreshAgentLock();
+      host._handBack();
     });
+    host._handBack = () => { host._tvTakeover = false; refreshAgentLock(); };
     const agentTrailSvg = agentLayer.querySelector('.browser-agent-trail');
     const agentTrailGrad = agentLayer.querySelector(`#${gradId}`);
     const agentTrailPrev = agentLayer.querySelector('.browser-agent-trail-prev');
@@ -18096,7 +18186,7 @@
     const page = openChatPanel(owner, { key: 'web:' + Date.now(), title: url ? host(url) : 'New page', icon: 'ph-globe',
       html: `<div class="cfp-head cfp-web-bar">${btn('back', 'ph-caret-left', 'Back')}${btn('forward', 'ph-caret-right', 'Forward')}${btn('reload', 'ph-arrow-clockwise', 'Reload')}`
         + `<input class="cfp-web-url" type="text" spellcheck="false" autocomplete="off" aria-label="Address">`
-        + `${btn('pick', 'ph-square-dashed-mouse-pointer', 'Pick an element')}${btn('float', 'ph-picture-in-picture', 'Float')}${btn('tab', 'ph-arrow-square-out', 'Open as tab')}${btn('more', 'ph-dots-three-vertical', 'More')}</div>`
+        + `${btn('ask', 'ph-sparkle', 'Ask the browser')}${btn('pick', 'ph-square-dashed-mouse-pointer', 'Pick an element')}${btn('float', 'ph-picture-in-picture', 'Float')}${btn('tab', 'ph-arrow-square-out', 'Open as tab')}${btn('more', 'ph-dots-three-vertical', 'More')}</div>`
         + '<div class="cfp-body cfp-web-body"></div>' });
     if (!page) return;
     page.classList.add('cfp-web');
@@ -18109,6 +18199,7 @@
     wv.src = url || 'about:blank'; input.value = url;
     page.querySelector('.cfp-web-body').append(wv);
     attachAgentCursor(page.querySelector('.cfp-web-body'), page); // agent e2e acts here too, cursor and all
+    page.querySelector('[data-web="ask"]').hidden = !attachPilotBar(page.querySelector('.cfp-web-body'), page, () => ({ paneId: (page.parentElement?._owner || owner).id, tabId: agentWebTabId(page) }));
     // Its shadow iframe must stretch on both axes, or the guest stays 150px tall (as the browser tab's pinIframe).
     const pin = () => { const f = wv.shadowRoot?.querySelector('iframe'); if (f) f.style.cssText = 'display:block;flex:1 1 auto;width:100%;height:100%;min-width:0;min-height:0;border:0'; return !!f; };
     if (!pin()) { const mo = new MutationObserver(() => { if (pin()) mo.disconnect(); }); mo.observe(wv, { childList: true, subtree: true }); }
@@ -18192,7 +18283,8 @@
           ctxEl._owner = b;
         }
       } catch {} // the webview API throws before its page is attached
-      if (act === 'float') floatChatBrowser(page);
+      if (act === 'ask') page._askPilot?.();
+      else if (act === 'float') floatChatBrowser(page);
       else if (act === 'tab') detachChatPanelPageToTab(owner, page);
     });
     // A wedged guest (spinning main thread) never runs reload(): swap in a fresh guest at the
@@ -29716,6 +29808,7 @@
     if (matchShortcut(e, 'tabSearch')) { e.preventDefault(); e.stopPropagation(); openTabSearch(); return; }
     if (matchShortcut(e, 'commandPalette')) { e.preventDefault(); e.stopPropagation(); openPalette('cmds'); return; }
     if (matchShortcut(e, 'snippets')) { e.preventDefault(); e.stopPropagation(); openPalette('snips'); return; }
+    if (matchShortcut(e, 'askBrowser') && askBrowserHere()) { e.preventDefault(); e.stopPropagation(); return; }
     if (matchShortcut(e, 'browserTab')) {
       e.preventDefault();
       const wsp = activeWs();
@@ -30692,6 +30785,7 @@
       ...(o.noRects === true ? { noRects: true } : {}),
       ...(o.shadow === false ? { shadow: false } : {}),
       ...(o.viewportOnly === true ? { viewportOnly: true } : {}),
+      ...(o.outline === true ? { outline: true, ...(o.whole === true ? { whole: true } : {}), ...(typeof o.find === 'string' && o.find.trim() ? { find: o.find.slice(0, 200) } : {}) } : {}),
       ...(typeof o.selector === 'string' && o.selector.trim() ? { selector: o.selector.trim() } : {}),
       ...(o.maxLinks !== undefined ? { maxLinks: o.maxLinks } : {}),
       ...(o.maxControls !== undefined ? { maxControls: o.maxControls } : {}),
@@ -30734,7 +30828,8 @@
     delete snapshot.iframes;
     try {
       const target = surface?.tagName?.toLowerCase() === 'webview' ? { webContentsId: surface.getWebContentsId() } : t._viewCreated ? { viewId: t.id } : null;
-      const frames = target && await window.electronAPI?.browserFrames?.(target);
+      const frames = target && await window.electronAPI?.browserFrames?.(target, snapshot.outline !== undefined);
+      for (const [i, f] of (snapshot.outline !== undefined && frames || []).entries()) if (f.outline) snapshot.outline += `\n== frame f${i}: ${f.url.slice(0, 80)} ==\n${f.outline.replace(/\[([lc]\d)/g, `[f${i}$1`)}`;
       if (frames?.length) snapshot.frames = frames.map((f, i) => ({ ...f, ...Object.fromEntries(['controls', 'links'].map(k => [k, f[k].map(c => ({ ...c, ref: `f${i}${c.ref}` }))])) }));
     } catch {}
   }
@@ -31109,7 +31204,7 @@
       const shotOpts = parseScreenshotOptions(p.screenshot);
       const showOpening = host => {
         if (typeof host?._agentOpening !== 'function') return;
-        host._agentIconHtml = agentCardIcon(p.callerPaneId, t);
+        host._agentIconHtml = agentCardIcon(p.callerPaneId, t, p.as);
         host._agentOpening(url);
       };
       // Agent navigation never moves the user: no workspace/terminal activation here. Its page
@@ -31436,7 +31531,7 @@
       if (panelPage && panelPage.hidden !== false && !panelPage._tvLeft && typeof activateChatPanelTab === 'function' && (typeof panelHostSeen !== 'function' || panelHostSeen(t))) activateChatPanelTab(panelPage, true);
       const cursorHost = panelPage || t;
       if (cursorHost) cursorHost._agentCursorWsId = wsp.id;
-      if (cursorHost && typeof agentCardIcon === 'function') cursorHost._agentIconHtml = agentCardIcon(p.callerPaneId, t);
+      if (cursorHost && typeof agentCardIcon === 'function') cursorHost._agentIconHtml = agentCardIcon(p.callerPaneId, t, p.as);
       const hasLiveCursor = () => typeof window !== 'undefined' && typeof window.electronAPI?.onBrowserCursorEvent === 'function' && typeof cursorHost._liveAgentCursor === 'function';
       const via = panelPage ? { via: 'chat-panel', ...(typeof agentWebTabId === 'function' ? { tabId: agentWebTabId(panelPage) } : panelPage._webTabId ? { tabId: panelPage._webTabId } : {}) } : {};
       const aimUrl = () => panelPage ? (typeof chatPanelWebUrl === 'function' ? chatPanelWebUrl(t) : '') || '' : t.url;
@@ -32350,21 +32445,21 @@
       // Waits until the page is done with the last input: its own work (browser-act.js quietDown) and the requests it
       // started, in turns, since an answer often starts the next round. Returns the requests it gave up on.
       const settlePage = async () => {
-        const nt = getNativeTarget(), start = Date.now(), input = takeUnsettled(), since = actAcquiredAt;
+        const nt = getNativeTarget(), start = Date.now(), input = takeUnsettled(), since = p.settle ? actAcquiredAt - 5000 : watchId || actAcquiredAt, most = Number.isInteger(p.settle) ? Math.min(6000, p.settle) : 6000;
         const net = maxMs => nt ? window.electronAPI.browserNetIdle(nt, { since, maxMs }).catch(() => ({ pending: [] })) : { pending: [] };
         const { socket } = await net(0), rev = getRev();
         // Typing and choosing a value change nothing by themselves: only a page that reacts is waited for.
         let settle = { ...(input || {}), quiet: true, tail: socket ? 300 : input ? 0 : 80 }, changed = false, pending = [];
-        while (Date.now() - start < 6000 && !haltReason()) {
+        while (Date.now() - start < most && !haltReason()) {
           let timer;
           const res = await Promise.race([
             runGuest({ phase: 'hitTest', points: [], settle }, false).catch(() => null), // null: another page is coming
-            new Promise(resolve => { timer = setTimeout(resolve, 5500, null); }),
+            new Promise(resolve => { timer = setTimeout(resolve, Math.min(5500, most), null); }),
           ]).finally(() => clearTimeout(timer));
           if (Number.isInteger(res?.revision)) { changed ||= res.revision !== rev; noteRevision(res.revision); }
           if (res?.viewport?.w > 0 && res.viewport.h > 0) lastViewport = { w: res.viewport.w, h: res.viewport.h };
           // Something has shown up: what is still open may be a slow beacon. Nothing has: it is the answer.
-          const until = Date.now() + (changed ? 3000 : 5000);
+          const until = Math.min(start + most, Date.now() + (changed ? 3000 : 5000));
           let waited = false;
           for (;;) {
             const r = await net(250);
@@ -32487,7 +32582,13 @@
       await prevTail;
       const lockWaitMs = Date.now() - actT0;
       const actAcquiredAt = Date.now();
-      if (!fastGlobal && typeof window !== 'undefined' && window.electronAPI?.browserNetIdle && (readOpts || shotOpts || steps.some(st => st.s?.checkpoint))) watchId = actAcquiredAt;
+      if (!fastGlobal && typeof window !== 'undefined' && window.electronAPI?.browserNetIdle && (p.more === true || readOpts || shotOpts || steps.some(st => st.s?.checkpoint))) watchId = actAcquiredAt;
+      // Steps sent one by one while the model is still writing (more: true) are one turn: the last call waits for them all.
+      const turn = cursorHost._tvTurn;
+      cursorHost._tvTurn = null;
+      if (turn && watchId && actAcquiredAt - turn.at < 60000) ({ watchId, touched, unsettled } = turn);
+      // settle: <ms>: wait for the page as after an action, at most this long: it has just been opened.
+      if (Number.isInteger(p.settle) && watchId) touched = true;
       t._tvActAbort = false;
       cursorHost._tvActAbort = false;
       let stepFailed = false;
@@ -32654,7 +32755,8 @@
         if (!ok) showFailure(steps[failedIndex], lastRaw);
         const wantFeedback = (ok || p.readOnError !== false) && (readOpts || shotOpts); // after a failure most agents look anyway: spare them the call
         const feedback = wantFeedback ? await captureFeedback(readOpts, shotOpts) : {};
-        if (!wantFeedback) await flushIfDirty();
+        if (p.more === true) cursorHost._tvTurn = { at: Date.now(), watchId, touched, unsettled: takeUnsettled() };
+        else if (!wantFeedback) await flushIfDirty();
         return { paneId: t.id, ok, count: results.length, total: steps.length, ...(ok ? {} : { failedIndex, reason: lastRaw?.reason || 'Step failed' }),
           ...(Number.isInteger(getRev()) ? { revision: getRev() } : {}),
           ...via, url: lastRaw?.url || aimUrl(), title: lastRaw?.title || '', results, ...feedback,
@@ -32750,7 +32852,7 @@
       if (!p.runId && host._tvTakeover) throw new Error('User has taken control of this browser. Ask them to hand it back ("Hand back to agent" in the browser area) before retrying.');
       if (!p.runId) {
         // Locks the page for the agent, like an act: the workflow then stays until finish:true or the end of the turn.
-        host._agentIconHtml = agentCardIcon(p.callerPaneId, t);
+        host._agentIconHtml = agentCardIcon(p.callerPaneId, t, p.as);
         registerLiveAgentCursor(target, host, wsp.id);
         host._setAgentBusy?.(true);
         host._setAgentBusy?.(false);

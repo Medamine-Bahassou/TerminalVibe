@@ -119,6 +119,18 @@ The frontend talks to PTY sessions through **one of two backends**, selected at 
 - Owns native **WebContentsView** browser tabs (`browser:create/show/hide/resize/navigate/...`), placed by renderer-reported bounds. These paint above the window DOM, so the settings window is a separate always-on-top `BrowserWindow`.
 - IPC for external links, clipboard, local file resolution, and the `~/.terminalvibe/` config directory.
 
+### `browser-pilot.js`
+
+Takes a goal and drives a page to it, for the browser's command bar (`attachPilotBar` in `app.js`, IPC `browser:pilot`) and for `delegate_task browser:true` with Claude Code (`delegate-mcp.js`). It is fast because it saves model round trips:
+
+- `ClaudeBrain` keeps one headless Claude Code process warm, with a short prompt of its own and no tools. `PilotHost` holds one per page and closes it after 5 idle minutes.
+- `Pilot` pushes the page after every turn: once as an outline in reading order (`outline:true` in `browser-snapshot.js`), then only the lines that changed.
+- The model answers in plain action lines (`click c5`, `type c1 "lamp" enter`, `done …`), and each line runs while it is still writing the next. A failed line drops the rest and is explained.
+
+A Claude chat hands its web tasks to it (`PILOT_RULE` in `delegate-mcp.js`). Agents that use the `browser_*` tools themselves get the same page view: `page` the first time, then `changes` (`outlineView`); `browser_read` with `rects:true` gives the lists with positions.
+
+`scripts/test-browser-pilot.js` tests it without a model; `scripts/eval-browser-agent.js` measures a real one (costs usage): the pilot alone, the tools alone (`--driver worker`) or a whole chat (`--driver chat`).
+
 ### `preload.js`
 
 Exposes a sandboxed `electronAPI` bridge via `contextBridge`: terminal, browser, clipboard, settings-window, and config methods.

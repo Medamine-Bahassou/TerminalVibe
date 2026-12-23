@@ -2666,7 +2666,7 @@ ipcMain.handle('browser:input', async (event, target, op) => {
 });
 // What the page's own snapshot can't see: frames from other sites (consent banners, card forms, embedded logins).
 // Each is read in its own process, with its rects moved into the page's coordinates.
-ipcMain.handle('browser:frames', async (event, target) => {
+ipcMain.handle('browser:frames', async (event, target, outline) => {
   const wc = resolveAgentGuest(event, target);
   const snapshot = require('../browser-snapshot');
   const src = snapshot._tvSrc || (snapshot._tvSrc = snapshot.toString());
@@ -2687,16 +2687,39 @@ ipcMain.handle('browser:frames', async (event, target) => {
       const child = b.seen ? frame.frames[b.index] : null;
       if (!child || out.length >= 8) continue;
       const x = dx + b.x, y = dy + b.y;
-      const snap = await ask(child, `(${src})(document,${JSON.stringify({ maxChars: 800, maxLinks: 10, maxControls: 30, viewportOnly: true })})`);
+      const snap = await ask(child, `(${src})(document,${JSON.stringify({ maxChars: 800, maxLinks: 10, maxControls: 30, viewportOnly: true, ...(outline === true ? { outline: true, maxChars: 2500 } : {}) })})`);
       if (snap && (snap.text || snap.controls?.length || snap.links?.length)) {
         const move = c => ({ ...c, ...(Array.isArray(c.rect) ? { rect: [Math.round(c.rect[0] + x), Math.round(c.rect[1] + y), c.rect[2], c.rect[3]] } : {}) });
-        out.push({ url: snap.url, rect: [Math.round(x), Math.round(y), b.w, b.h], text: snap.text, controls: snap.controls.map(move), links: snap.links.map(move) });
+        out.push({ url: snap.url, rect: [Math.round(x), Math.round(y), b.w, b.h], text: snap.text, ...(snap.outline ? { outline: snap.outline } : {}), controls: snap.controls.map(move), links: snap.links.map(move) });
       }
       if (depth < 3) await visit(child, x, y, depth + 1);
     }
   };
   await visit(wc.mainFrame, 0, 0, 0);
   return out;
+});
+// The browser's command bar: say what you want, and the pilot does it on that page (browser-pilot.js).
+let pilotHost = null;
+const pilots = () => pilotHost ??= new (require('./browser-pilot').PilotHost)({
+  rpc: (method, params) => dispatchAgentRequest({ method, params: { ...params, as: 'claude' } }), // whose logo rides with the cursor
+  launch: () => {
+    const env = providers.envFor('claude', terminalEnv()), bin = providers.detect(['claude'], env).claude;
+    if (!bin) return null;
+    const l = require('./chat-sdk').resolveLaunch(bin, providers.argsFor('claude')), cwd = path.join(CONFIG_DIR, 'scratch', 'browser-task');
+    fs.mkdirSync(cwd, { recursive: true });
+    return { command: l.file, args: l.args, env: { ...env, PWD: cwd }, cwd };
+  },
+  emit: (target, event) => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('browser:pilot-event', target, event); },
+});
+ipcMain.handle('browser:pilot', async (event, op, target, text) => {
+  if (!mainWindow || event.sender !== mainWindow.webContents) throw new Error('Not the main window');
+  if (!target || typeof target.paneId !== 'string') throw new Error('No page');
+  const at = { paneId: target.paneId, ...(typeof target.tabId === 'string' ? { tabId: target.tabId } : {}) };
+  try {
+    if (op === 'say') return await pilots().say(at, String(text || '').slice(0, 8000));
+    if (op === 'warm') pilots().warm(at); else if (op === 'stop') pilotHost?.stop(at); else if (op === 'close') pilotHost?.close(at);
+    return { ok: true };
+  } catch (err) { return { ok: false, report: err.message }; }
 });
 ipcMain.handle('browser:logs', (event, target) => require('./browser-logs').readLogs(resolveAgentGuest(event, target)));
 ipcMain.handle('browser:net-idle', (event, target, opts) => require('./browser-logs').netIdle(resolveAgentGuest(event, target), opts));
@@ -3185,6 +3208,7 @@ ipcMain.on('browser:destroy', (_e, id) => {
 
 // ── App lifecycle ──
 const cliArgs = parseCli();
+app.on('before-quit', () => pilotHost?.closeAll());
 
 // Disable the native Close and Quit accelerators while still delivering these
 // keys to the focused terminal, input, or webview.
@@ -3300,6 +3324,12 @@ app.whenReady().then(async () => {
       require('./browser-logs').watchPage(wc);
       // Agent/user navigations must not be cancelled by a page's beforeunload prompt.
       wc.on('will-prevent-unload', e => { e.preventDefault(); });
+      // What an agent's click opens in a new window would be out of its sight: it opens here instead.
+      wc.setWindowOpenHandler(({ url, referrer }) => {
+        if (!/^https?:/i.test(url) || !(_browserInputMod?.isAgentBlocked(wc) || _browserInputMod?.isAgentInputActive(wc))) return { action: 'allow' };
+        setImmediate(() => { if (!wc.isDestroyed()) wc.loadURL(url, { httpReferrer: referrer }).catch(() => {}); });
+        return { action: 'deny' };
+      });
       // Page zoom, as in Chrome: Ctrl+wheel and Ctrl+= / Ctrl+- / Ctrl+0 (level steps of 0.5, factor 1.2^level).
       // The tab's toolbar shows the level (its zoom indicator), so it hears about each change.
       const zoomBy = d => {

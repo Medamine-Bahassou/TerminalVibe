@@ -192,7 +192,7 @@ function mcpClient(env) {
     await bench('click + read', async i => {
       const r = await act({ action: 'click', target: { selector: i % 2 ? '#go' : '#b2' }, read: true });
       // The page writes its counters on click: a read that ran ahead of the click shows the old ones.
-      const text = r.snapshot.newText ?? r.snapshot.text ?? '';
+      const text = String(r.snapshot.changes ?? r.snapshot.page ?? r.snapshot.newText ?? r.snapshot.text ?? '').replaceAll("'", '"');
       assert.ok(text.includes(`"go":${(i + 1) >> 1},"b2":${(i + 2) >> 1},`), `stale read after click ${i + 1}: ${text.slice(0, 160)}`);
       return r;
     }, same('s.go+s.b2', n => n), { before: reset });

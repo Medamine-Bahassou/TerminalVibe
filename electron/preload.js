@@ -250,6 +250,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
   browserFrames: (target, opts) => ipcRenderer.invoke('browser:frames', target, opts),
   browserLogs: (target) => ipcRenderer.invoke('browser:logs', target),
   browserNetIdle: (target, opts) => ipcRenderer.invoke('browser:net-idle', target, opts),
+  // The browser's command bar (browser-pilot.js): op 'say' | 'warm' | 'stop' | 'close', target {paneId, tabId}.
+  browserPilot: (op, target, text) => ipcRenderer.invoke('browser:pilot', op, target, text),
+  onBrowserPilot: (cb) => { const l = (_e, target, ev) => cb(target, ev); ipcRenderer.on('browser:pilot-event', l); return () => ipcRenderer.removeListener('browser:pilot-event', l); },
   browserTargetId: (target) => ipcRenderer.invoke('browser:targetId', target),
   browserInputAbort: (target) => ipcRenderer.invoke('browser:input-abort', target),
   browserAgentLock: (target, blocked) => ipcRenderer.send('browser:agent-lock', target, blocked),

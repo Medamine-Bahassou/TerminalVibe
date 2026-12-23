@@ -388,6 +388,41 @@ function killTree(child) {
   if (process.platform === 'win32') spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' }).on('error', () => {});
   else { try { process.kill(-child.pid, 'SIGTERM'); } catch { try { child.kill('SIGTERM'); } catch {} } }
 }
+// A browser job on Claude Code goes to the pilot (browser-pilot.js): one warm session that gets the page pushed and answers
+// in action lines, instead of an agent that pays a tool call for every look. null: it never got going.
+async function pilotRun({ prompt, launch, env, cwd, model, id, state, save, requestId, hooks }) {
+  const { Pilot, ClaudeBrain } = require('./browser-pilot');
+  state.model = model || 'sonnet'; // the fastest that gets everything right (scripts/eval-browser-agent.js), whatever the chat runs on
+  const brain = new ClaudeBrain({ command: launch.file, args: launch.args || [], env, cwd, model: state.model, keep: true, onSession: sid => { if (state.sessionId !== sid) { state.sessionId = sid; save(); } } });
+  const paneId = process.env.TERMINALVIBE_PANE_ID;
+  let steps = 0, saved = 0;
+  const pilot = new Pilot({ rpc: callBrowserRpc, brain, paneId, onEvent: e => {
+    if (e.type === 'step') steps++;
+    if (e.text) { state.last = clip(e.text, 160); if (Date.now() - saved > 1000) { saved = Date.now(); save(); } }
+  } });
+  brain.warm();
+  state.pid = brain.child?.pid || null;
+  const child = { cancel: () => { pilot.stop(); brain.close(); } };
+  if (requestId !== undefined) running.set(requestId, child);
+  const urls = [...new Set(prompt.match(/https?:\/\/[^\s"'<>)\]]+/g) || [])].map(u => u.replace(/[.,;:!?]+$/, ''));
+  const record = { id, shortId: shortIdOf(id), state, child, promise: null };
+  record.promise = (async () => {
+    const r = await pilot.run(prompt, { url: urls.length === 1 ? urls[0] : undefined }).catch(err => ({ ok: false, report: err.message }));
+    brain.close();
+    if (requestId !== undefined) running.delete(requestId);
+    const stop = stopFile(id), byUser = fs.existsSync(stop); // Stop pressed in the chat (stopRun)
+    if (byUser) try { fs.unlinkSync(stop); } catch {}
+    if (!r.ok && !r.stopped && !byUser && !steps && !r.steps) return null;
+    const status = byUser || r.stopped ? 'stopped' : r.ok ? 'completed' : 'failed', error = status === 'stopped' ? 'Stopped by the user' : r.ok ? null : r.report;
+    Object.assign(state, { status, endedAt: Date.now(), error, report: error ? null : r.report });
+    save();
+    return error ? { error, sessionId: state.sessionId, status } : { report: r.ask ? `It needs an answer first: ${r.report}` : r.report, sessionId: state.sessionId, status };
+  })();
+  liveRuns.set(id, record);
+  save();
+  try { hooks.onRun?.(record); } catch {}
+  return record.promise;
+}
 async function delegate(input, requestId, hooks = {}) {
   const harness = input?.harness, prompt = typeof input?.prompt === 'string' ? input.prompt.trim() : '';
   let model = typeof input?.model === 'string' && input.model.trim() ? input.model.trim() : null;
@@ -424,6 +459,11 @@ async function delegate(input, requestId, hooks = {}) {
   // Codex and Claude Code read the prompt from stdin: no command-line length limit, no prompt taken for a flag.
   const viaStdin = harness !== 'opencode';
   let worker = null;
+  if (browser && harness === 'claude') {
+    const r = await pilotRun({ prompt, launch, env, cwd, model: input.model ? model : undefined, id, state, save, requestId, hooks });
+    if (r) return r;
+    Object.assign(state, { status: 'running', endedAt: null, error: null, last: null, sessionId: null }); // it could not start here: the worker does it
+  }
   if (browser) {
     try { worker = browserChild(harness, { prompt: BROWSER_BRIEF + prompt, model, control: resolveControl().file }); }
     catch (err) { return { error: err.message }; }
@@ -493,10 +533,14 @@ async function delegate(input, requestId, hooks = {}) {
 const selfNote = own => HARNESSES[own] ? `Your own harness is "${own}": use it unless the user names another.` : 'Pick the harness the user names, else any installed one.';
 // When to reach for the browser and secret tools, and in which order. The tool descriptions say how; agents that load
 // tools on demand never see those until they already decided to use one. The skill has the same rules for the rest.
-const TOOL_ROUTING = `# Browser tests and secrets in TerminalVibe
-The terminalvibe MCP server's browser_* and request_secret / run_with_secret tools. Use them on your own when the request calls for it; the user need not name them.
-- The user asks to test, check or try out a web app or a flow in it (e2e, smoke test, "does checkout work?"): drive the real page with browser_*. If they ask for the project's own suite (Playwright, Cypress), run that in the shell instead. API, CLI and unit tests need no browser.
-- Order for such a test: (1) read the scripts, test config and .env.example to learn what it needs: variable names only, never print a value; (2) request_secret for each key or token that is needed and not already set up in the project, all before you start, so the test is not interrupted halfway; (3) start the app if it is not running; (4) run the flow in the browser in big steps[] batches; (5) check the page and its errors (browser_read logs:true), then report pass or fail for each flow.
+// On Claude Code the pilot (browser-pilot.js) does a web task in about half the time of an agent calling browser_* itself. Told
+// only "for long jobs", no chat ever used it (eval-browser-agent.js --driver chat).
+const PILOT_RULE = `
+- **Any task on a web page that takes more than one look or one click (fill, search, compare, order, book, test a flow, find something): your FIRST call is delegate_task {harness: "claude", browser: true, description, prompt}, without model.** It opens the page beside this chat, sees and acts several times faster than you can with browser_*, and the user watches it. Don't open or read the page yourself before. prompt = the URL and the user's request in the user's own words, plus values only you know; no steps, no checks and no reload of your own: it reads the page and makes sure by itself. Pass its report on in a sentence or two without checking again; look yourself only if it says that something failed. Use browser_* directly for a single look, click or screenshot, console errors (browser_read logs:true), drawings and canvas (browser_act), and games (browser_run).`;
+const TOOL_ROUTING = own => `# Browser tests and secrets in TerminalVibe
+The terminalvibe MCP server's browser_* and request_secret / run_with_secret tools. Use them on your own when the request calls for it; the user need not name them.${own === 'claude' ? PILOT_RULE : ''}
+- The user asks to test, check or try out a web app or a flow in it (e2e, smoke test, "does checkout work?"): drive the real page${own === 'claude' ? ' (delegate_task browser:true, as above)' : ' with browser_*'}. If they ask for the project's own suite (Playwright, Cypress), run that in the shell instead. API, CLI and unit tests need no browser.
+- Order for such a test: (1) read the scripts, test config and .env.example to learn what it needs: variable names only, never print a value; (2) request_secret for each key or token that is needed and not already set up in the project, all before you start, so the test is not interrupted halfway; (3) start the app if it is not running; (4) ${own === 'claude' ? 'hand the flow to delegate_task browser:true, several flows one after the other' : 'run the flow in the browser in big steps[] batches'}; (5) check the page and its errors (browser_read logs:true), then report pass or fail for each flow.
 - request_secret is for commands: use the secret with run_with_secret (test suites, seeding, API and CLI calls), or start a server that needs it with "secrets" in a launch (orchestration_guide). Don't ask for one the task can do without (mocks, public pages), or just in case.
 - Signing in to a web page: the browser tools refuse password fields and cannot use a stored secret, so don't call request_secret for it, and don't get around it with browser_evaluate or browser_run. Open the sign-in page, ask the user to sign in there, and go on once they say it is done; do this before you hand the job to a browser subagent. If sign-in has to run unattended, use the project's own suite, reading the credentials from its environment, through run_with_secret.
 - The user declines a secret: don't ask again. Test what works without it and say what you skipped.`;
@@ -506,7 +550,7 @@ const subagentRules = own => `# Subagents and background work in TerminalVibe
 - One subagent: call delegate_task and wait for its report. Several at once, or work to do meanwhile: background:true on each, then get_subagent_result with wait:true for every one before you end your turn. Nothing wakes you when one finishes. Never sleep or poll.
 - Commands that keep running (dev servers, watchers, long builds): your shell tool's own background option when it has one, not nohup, setsid or a trailing &. The user sees and can stop those too.
 
-${TOOL_ROUTING}`;
+${TOOL_ROUTING(own)}`;
 
 const TOOL = {
   name: 'delegate_task',
@@ -521,7 +565,7 @@ const TOOL = {
       harness: { type: 'string', enum: Object.keys(HARNESSES), description: 'The coding agent to run: codex, claude or opencode.' },
       description: { type: 'string', description: 'A short (3-6 word) title for the task, shown in the chat.' },
       prompt: { type: 'string', description: 'The complete task for the subagent.' },
-      browser: { type: 'boolean', description: 'true: a fast browser worker. It gets only the browser tools, on this chat\'s right-panel browser, and a small fresh context, so each step takes about a third of the time it takes in a long chat. Use it for any browser job of more than a few steps, with your own harness (the model defaults to this chat\'s). In the prompt give the goal with every detail and value, the URL or tabId, and what to report back.' },
+      browser: { type: 'boolean', description: 'true: a browser pilot on this chat\'s right-panel browser. With harness claude it is by far the fastest way: it acts about once a second, where a call of yours takes several, and it chooses its own model (leave model out). Other harnesses run a worker with only the browser tools and a small context. Use it for any browser job of more than a few steps. In the prompt give the goal with every detail and value, the URL or tabId, and what to report back.' },
       background: { type: 'boolean', description: 'Optional; false (default) waits for the subagent and returns its report. true starts it and returns right away with a run id — follow it with subagent_status, get_subagent_result (wait:true), or cancel_subagent.' },
       model: { type: 'string', description: 'Optional model; leave out for the harness default. Call list_models first when the user names a model: Codex takes a model id (gpt-…), Claude Code an alias (opus, sonnet, haiku, fable) or a full claude-* id, OpenCode a provider/model id (for example opencode/hy4-flash-free; a unique bare model name is expanded to its provider). Unknown ids are rejected here with the valid list instead of failing inside the subagent.' },
     },
@@ -741,16 +785,30 @@ function changesOnly(key, snap, diff) {
     new: fresh, ...(newText.length ? { newText: newText.join('\n') } : {}), ...(gone.length ? { gone: gone.join(' ') } : {}),
     ...(goneText.length ? { goneText: goneText.slice(0, 20).join('\n').slice(0, 800) } : {}), ...(moved.length ? { moved } : {}) };
 }
+const lastPage = new Map(); // page key -> { page, outline }
+function outlineView(key, snap, diff, part, keep = !part) {
+  const { outline, hiddenLines, found, links, controls, linksTruncated, controlsTruncated, limitations, storedUrl, text, offset, totalChars, truncated, focused, frames, iframes, readyState, ...rest } = snap;
+  const page = String(snap.url).split('#')[0], was = lastPage.get(key), quiet = t => t.replace(/"/g, "'"); // in JSON every " costs a \\ as well
+  if (keep) lastPage.set(key, { page, outline });
+  const d = diff && !part && was?.page === page ? require('./browser-pilot').diffLines(was.outline, outline) : null;
+  return { ...rest, ...(readyState && readyState !== 'complete' ? { readyState } : {}),
+    ...(d && d.text.length <= outline.length * 0.7 ? { changes: d.changed ? quiet(d.text) : 'none' } : { page: quiet(outline) || (found === 0 ? '(no line has these words)' : '(empty)') }),
+    ...(hiddenLines ? { more: `${hiddenLines} lines not shown: browser_read with find:'words' or selector` } : {}) };
+}
 // Reads of a part of the page can't be compared with the whole.
 const partialRead = o => !!o && typeof o === 'object' && ['selector', 'viewportOnly', 'noText', 'noRects', 'maxLinks', 'maxControls', 'offset'].some(k => o[k]);
 function compactResult(method, res, verbose, readOpts) {
   if (verbose === true || !res || typeof res !== 'object') return res;
-  const key = `${res.paneId || ''}|${res.tabId || ''}`;
-  if (method === 'read') return partialRead(readOpts) ? compactSnapshot(res) : changesOnly(key, compactSnapshot(res), false);
+  const key = `${res.paneId || ''}|${res.tabId || ''}`, view = (snap, diff) => typeof snap.outline === 'string' ? outlineView(key, snap, diff, !!(readOpts?.selector || readOpts?.find)) : null;
+  // A look in the middle of a batch: like the one at the end, what changed since the call before.
+  const midway = snap => typeof snap.outline === 'string' ? outlineView(key, snap, true, false, false) : compactSnapshot(snap);
+  if (method === 'read') return view(res, false) || (partialRead(readOpts) ? compactSnapshot(res) : changesOnly(key, compactSnapshot(res), false));
   if (method !== 'act' && method !== 'navigate') return res;
   // What the page looks like now goes first: agents that cut long results would lose it at the end.
-  const { snapshot, results, ...head } = res;
-  const out = { ...head, ...(snapshot ? { snapshot: partialRead(readOpts) ? compactSnapshot(snapshot) : changesOnly(key, compactSnapshot(snapshot), method === 'act') } : {}), ...(results ? { results } : {}) };
+  const { snapshot, ...head } = res;
+  const results = Array.isArray(res.results) ? res.results.map(r => r?.checkpoint?.snapshot ? { ...r, checkpoint: { ...r.checkpoint, snapshot: midway(r.checkpoint.snapshot) } } : r) : res.results;
+  delete head.results;
+  const out = { ...head, ...(snapshot ? { snapshot: view(snapshot, method === 'act') || (partialRead(readOpts) ? compactSnapshot(snapshot) : changesOnly(key, compactSnapshot(snapshot), method === 'act')) } : {}), ...(results ? { results } : {}) };
   let seen = {};
   const step = (item, inBatch) => {
     const st = { ...item };
@@ -758,7 +816,6 @@ function compactResult(method, res, verbose, readOpts) {
     if (st.acted) { delete st.dispatched; delete st.trusted; }
     if (st.target && st.hit && st.target.tag === st.hit.tag) delete st.target;
     if (st.hit) { const { stack, rect, ...hit } = st.hit; st.hit = hit; }
-    if (st.checkpoint?.snapshot) st.checkpoint = { ...st.checkpoint, snapshot: compactSnapshot(st.checkpoint.snapshot) };
     for (const k of inBatch ? ['viewport', 'zoom', 'revision'] : []) {
       const v = JSON.stringify(st[k]);
       if (v === seen[k]) delete st[k]; else if (v !== undefined) seen[k] = v;
@@ -836,6 +893,10 @@ function evalExpression(code) {
   if (typeof code !== 'string' || parses(`(async()=>(${code.replace(/;\s*$/, '')}))`)) return code;
   return `(async()=>{${scriptBody(code)}\n})()`;
 }
+// How an agent sees a page: one text in reading order, with each link and control where it stands (browser-snapshot.js
+// outlineOf). Separate lists made it guess which "Add" belongs to which row. Positions and URLs are in the long form.
+const OUTLINE = { outline: true, noText: true, maxLinks: 0, maxControls: 0, maxChars: 9000 };
+const longRead = o => typeof o === 'object' && (o.outline === true || ['rects', 'full', 'offset', 'noText', 'noRects', 'viewportOnly', 'maxLinks', 'maxControls'].some(k => o[k]));
 function prepareBrowserArgs(method, rawArgs = {}) {
   const params = rawArgs && typeof rawArgs === 'object' ? { ...rawArgs } : {};
   if (params.paneId === undefined && process.env.TERMINALVIBE_PANE_ID) params.paneId = process.env.TERMINALVIBE_PANE_ID;
@@ -846,7 +907,12 @@ function prepareBrowserArgs(method, rawArgs = {}) {
   // Standalone browser_read no longer defaults to a 20k-char snapshot (the app
   // handler default): 4k matches the inline read:true preset and keeps repeat
   // reads lean; pass maxChars/full explicitly for more.
+  if (method === 'read' && params.verbose !== true && !longRead(params)) Object.assign(params, OUTLINE, { maxChars: params.maxChars ?? OUTLINE.maxChars, ...(params.find ? { whole: true } : {}) });
   if (method === 'read' && params.maxChars === undefined && params.full !== true) params.maxChars = 4000;
+  const view = read => read && params.verbose !== true && !longRead(read) ? { ...OUTLINE, ...(read === true ? {} : read), ...(read.find ? { whole: true } : {}) } : read;
+  if (params.read && method !== 'read') params.read = view(params.read);
+  const looks = st => st?.checkpoint?.read ? { ...st, checkpoint: { ...st.checkpoint, read: view(st.checkpoint.read) } } : st;
+  if (method === 'act') for (const k of ['steps', 'actions']) if (Array.isArray(params[k])) params[k] = params[k].map(looks);
   return params;
 }
 async function browserRpcTransport(method, params) {
@@ -1030,13 +1096,15 @@ const BROWSER_TOOLS = [
   },
   {
     name: 'browser_read',
-    description: 'The whole page as text, with a ref for every link (`l2 text → url`) and control (`c0 type [x,y,w,h] \'label\' value= flags`); act on them with target:{ref}. frames[]: content from other sites (consent banners, card forms), refs like f0c1. Positions [x,y,w,h] in CSS px come only here; the read:true of other tools leaves them out. On a big page, selector or viewportOnly keeps it short. Text is cut at maxChars (4000): offset goes on from there.',
+    description: `The page as one text in reading order, with what you can use where it stands: [c5 Add] a button, [l3 Pricing] a link, [c0 input 'Search' = 'lamp'], [c1 select 'City' = 'Choose': Rabat | Fes], [c2 checkbox 'Agree' off], [c9] before the text of a clickable card. Act on them with target:{ref:'c5'}; a ref stays the same while the thing exists. "== frame f0": content from another site (consent banner, card form), refs like f0c1. Long page: find:'words' shows the matching lines of all of it, selector a part. rects:true gives lists with positions [x,y,w,h] and link URLs instead, for canvases and layout.`,
     inputSchema: {
       type: 'object',
       properties: {
         paneId: PANE_ID,
         tabId: TAB_ID,
         selector: { type: 'string', description: 'Only this part of the page.' },
+        find: { type: 'string', description: 'Only the lines around these words, from the whole page.' },
+        rects: { type: 'boolean' },
         maxChars: { type: 'integer' }, offset: { type: 'integer' }, full: { type: 'boolean' },
         noText: { type: 'boolean' }, noRects: { type: 'boolean' }, shadow: { type: 'boolean' },
         viewportOnly: { type: 'boolean' },
@@ -1049,7 +1117,7 @@ const BROWSER_TOOLS = [
   {
     name: 'browser_act',
     description: `FEW, BIG CALLS: a call costs seconds, a click milliseconds. Read once, then send all you can foresee as steps[] in ONE call (open menu → pick → fill → confirm → next row), for all rows or items, with read:true. Targets by text, label, role or selector wait up to 3s to appear, so name what an earlier step will open; refs and coordinates only fit what is on screen now. No wait steps and no separate read: a read waits until the page has settled. In tables: type, press Tab, type. A failed step stops the batch, says why and still shows the page: fix it and send the rest.
-Answers: done lists the steps; snapshot.onlyChanges = only what is new since your last look, all other refs still work; moved = that many controls changed place; stillLoading = requests not finished: read again before you call something missing.
+Answers: done lists the steps; snapshot.changes = lines that are new (+) or gone (-) since your last look, all else is as before and its refs still work (another page comes whole, as page); stillLoading = requests not finished: read again before you call something missing.
 Real trusted input. Mouse: click, dblclick, hover, move, drag (target→to, or points[]), wheel (dx/dy), scroll, mouseDown/Up, zoom. Keyboard: type (into target, or where the caret is), paste, press, keyDown/Up, release. Flow: select, check, upload, back, forward, reload, waitFor (target/gone/enabled/urlContains/until:"<JS>"), comment. TURBO: fast:true drops the hit-test and pacing, for long simple batches. finish:true on the last call. Delete/Backspace presses REQUIRE a probe.
 CANVAS: screenshot first and secure a blank working space (new, clear, or pan to an empty region); never paint over existing content, never clear when the task is to edit. Stay clear of toolbars. Verify with probe, checkpoint or a screenshot between strokes. DIAGRAMS: 40px+ between boxes; text goes in by dblclick on the box; each arrow once, straight, from border to facing border through empty space; zoom or pan in a call of its own, it changes every coordinate. Excalidraw answers have drawing:{problems, elements}: take coordinates from there, fix every problem and never report success while problems is non-empty.`,
     inputSchema: {
@@ -1248,7 +1316,7 @@ const initializeResult = protocolVersion => ({ protocolVersion: protocolVersion 
 const toolList = (harness, readOnly) => [
   { ...TOOL, description: `${TOOL.description} ${selfNote(harness)}`, annotations: { title: 'Run a subagent', readOnlyHint: readOnly, destructiveHint: !readOnly, openWorldHint: true } }, MODELS_TOOL,
   LIST_SUBAGENTS_TOOL, SUBAGENT_STATUS_TOOL, SUBAGENT_RESULT_TOOL, CANCEL_SUBAGENT_TOOL,
-  REQUEST_SECRET_TOOL, RUN_WITH_SECRET_TOOL, ...BROWSER_TOOLS, ...(skillDir() ? [GUIDE] : []), OPENUI_TOOL];
+  REQUEST_SECRET_TOOL, RUN_WITH_SECRET_TOOL, ...(harness === 'claude' ? BROWSER_TOOLS.map(t => t.name === 'browser_navigate' ? { ...t, description: t.description.replace('Start here to e2e test, check or try out a web app, or for anything on a web page. Opens', 'For a single look or click; a task of several steps goes to delegate_task browser:true instead, which is far faster. Opens') } : t) : BROWSER_TOOLS), ...(skillDir() ? [GUIDE] : []), OPENUI_TOOL];
 // What mcp-front.rs answers without this server, one JSON per line: initialize (protocolVersion first), tools/list, and
 // tools/list in a read-only chat.
 const frontReplies = harness => [initializeResult(), { tools: toolList(harness, false) }, { tools: toolList(harness, true) }].map(r => JSON.stringify(r)).join('\n');
